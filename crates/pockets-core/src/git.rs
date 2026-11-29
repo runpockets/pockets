@@ -72,3 +72,70 @@ pub(crate) fn split_nul(bytes: &[u8]) -> Vec<String> {
         .map(|entry| String::from_utf8_lossy(entry).into_owned())
         .collect()
 }
+
+/// How `folder` relates to any containing Git working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkTreeLocation {
+    /// Folder is not inside a Git working tree.
+    NotGit,
+    /// Folder is the top-level root of its own Git working tree.
+    Root,
+    /// Folder sits in a subdirectory (e.g. `"pocket"`) of a parent Git repo.
+    Nested { prefix: String },
+}
+
+/// Inspects whether `folder` is outside Git, at a Git repository root, or
+/// nested inside a subdirectory of a parent Git repository.
+pub(crate) fn work_tree_location(git: &Path, folder: &Path) -> WorkTreeLocation {
+    let inside = run_text(git, folder, &["rev-parse", "--is-inside-work-tree"])
+        .is_ok_and(|out| out == "true");
+    if !inside {
+        return WorkTreeLocation::NotGit;
+    }
+    match run_text(git, folder, &["rev-parse", "--show-prefix"]) {
+        Ok(prefix) => {
+            let trimmed = prefix.trim_matches('/');
+            if trimmed.is_empty() {
+                WorkTreeLocation::Root
+            } else {
+                WorkTreeLocation::Nested {
+                    prefix: trimmed.to_owned(),
+                }
+            }
+        }
+        Err(_) => WorkTreeLocation::NotGit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_non_git_root_and_nested_work_trees() {
+        let Some(git_bin) = find_git() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(work_tree_location(&git_bin, &plain), WorkTreeLocation::NotGit);
+
+        let parent = tmp.path().join("parent-app");
+        let nested = parent.join("pocket");
+        std::fs::create_dir_all(&nested).unwrap();
+        run(&git_bin, &parent, &["init", "-q"]).unwrap();
+
+        assert_eq!(work_tree_location(&git_bin, &parent), WorkTreeLocation::Root);
+        assert_eq!(
+            work_tree_location(&git_bin, &nested),
+            WorkTreeLocation::Nested {
+                prefix: "pocket".to_owned(),
+            }
+        );
+
+        // Once the nested folder has its own `.git`, it is a standalone root.
+        run(&git_bin, &nested, &["init", "-q"]).unwrap();
+        assert_eq!(work_tree_location(&git_bin, &nested), WorkTreeLocation::Root);
+    }
+}

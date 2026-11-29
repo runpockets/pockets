@@ -2632,6 +2632,19 @@ describe("formatCapturedAt", () => {
 });
 
 describe("pocket card layout", () => {
+  it("stretches all pocket cards to the same size across rows", () => {
+    const grid = soleRuleBody(creationCss, ".creation-grid");
+    expect(grid).toContain("grid-auto-rows: 1fr;");
+    expect(grid).toContain("align-items: stretch;");
+    expect(grid).not.toContain("align-items: start;");
+    expect(soleRuleBody(creationCss, ".creation-grid > li")).toContain(
+      "display: flex;",
+    );
+    expect(soleRuleBody(creationCss, ".creation-card-footer")).toContain(
+      "margin-top: auto;",
+    );
+  });
+
   it("keeps the address row inside the card", () => {
     // A content-sized track would let address + copy + Tailscale badge push
     // past the card; the row wraps the badge instead.

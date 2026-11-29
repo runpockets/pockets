@@ -9,6 +9,26 @@
   gap: var(--space-6);
 }
 
+.hub-submission-nested-note {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--warn, var(--accent));
+  background: var(--bg);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.hub-submission-nested-note strong {
+  color: var(--text);
+}
+
+.hub-submission-nested-note code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
 .hub-submission-repo-form {
   display: grid;
   gap: var(--space-6);

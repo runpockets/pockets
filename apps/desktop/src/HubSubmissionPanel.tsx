@@ -17,6 +17,8 @@ export interface HubSubmissionReport {
   pocketName: string;
   detectedRepo?: string | null;
   resolvedRepo?: string | null;
+  nestedInParentPrefix?: string | null;
+  parentRepo?: string | null;
   alreadyInHub: boolean;
   readyToSubmit: boolean;
   remoteVerified: boolean;
@@ -176,6 +178,24 @@ export default function HubSubmissionPanel({
             </div>
           ) : report ? (
             <>
+              {report.nestedInParentPrefix && !report.remoteVerified && (
+                <div className="hub-submission-nested-note" role="note">
+                  <strong>Publish only the Pocket folder:</strong> this Pocket
+                  lives in <code>{report.nestedInParentPrefix}/</code> inside{" "}
+                  {report.parentRepo ? (
+                    <>
+                      <code>{report.parentRepo}</code>
+                    </>
+                  ) : (
+                    "a parent Git repository"
+                  )}
+                  . Push only <code>{report.nestedInParentPrefix}/</code> to its
+                  own standalone GitHub repository (with{" "}
+                  <code>pocket.yaml</code> at the root) so users pull just the
+                  Pocket version, not the original project.
+                </div>
+              )}
+
               <form
                 className="hub-submission-repo-form"
                 onSubmit={(event) => {

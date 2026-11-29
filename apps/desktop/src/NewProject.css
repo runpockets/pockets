@@ -66,6 +66,8 @@
   list-style: none;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  grid-auto-rows: 1fr;
+  align-items: stretch;
   gap: var(--space-14);
   margin: 0;
   padding: 0;

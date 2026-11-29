@@ -290,6 +290,12 @@ pub(crate) async fn fetch_validated_manifest_from_bases(
         repo.owner, repo.repo
     );
     match fetch_bounded_raw_file(client, &containerfile_url, "Containerfile").await? {
+        RawFileResult::Found(text) if crate::pocketize::is_placeholder_containerfile(&text) => {
+            Err(format!(
+                "{} is not a valid Pocket repository: Containerfile is still the unadapted Pockets placeholder.",
+                repo.display_slug()
+            ))
+        }
         RawFileResult::Found(text) if !text.trim().is_empty() => Ok(manifest),
         RawFileResult::Found(_) => Err(format!(
             "{} is not a valid Pocket repository: Containerfile is empty.",
@@ -796,6 +802,26 @@ storage:
             .await
             .expect_err("missing Containerfile must fail");
         assert!(err.contains("Containerfile"), "unexpected error: {err}");
+
+        let placeholder_base = spawn_mock_http(vec![
+            ("/runpockets/placeholder-cf/HEAD/pocket.yaml", 200, VALID_MANIFEST),
+            (
+                "/runpockets/placeholder-cf/HEAD/Containerfile",
+                200,
+                "# POCKETS-PLACEHOLDER-CONTAINERFILE\nFROM node:24-alpine\nUSER node\n",
+            ),
+        ])
+        .await;
+        let placeholder_repo = parse_github_repo("runpockets/placeholder-cf").unwrap();
+        let err = fetch_validated_manifest_from_bases(
+            &client,
+            &placeholder_base,
+            &placeholder_base,
+            &placeholder_repo,
+        )
+        .await
+        .expect_err("placeholder Containerfile must fail");
+        assert!(err.contains("placeholder"), "unexpected error: {err}");
 
         let not_pocket = parse_github_repo("runpockets/not-a-pocket").unwrap();
         let err = fetch_validated_manifest_from_bases(&client, &base, &base, &not_pocket)

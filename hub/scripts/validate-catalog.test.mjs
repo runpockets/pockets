@@ -104,6 +104,11 @@ test("Containerfile audit enforces non-root USER and blocks dangerous instructio
 
   const remoteAdd = VALID_CONTAINERFILE.replace("COPY --chown=node:node . .", "ADD https://example.com/a.tar.gz /app");
   assert.equal(validateContainerfile(remoteAdd).ok, false);
+
+  const placeholder = `# POCKETS-PLACEHOLDER-CONTAINERFILE\n${VALID_CONTAINERFILE}`;
+  const phRes = validateContainerfile(placeholder);
+  assert.equal(phRes.ok, false);
+  assert.ok(phRes.errors.some((e) => e.includes("placeholder")));
 });
 
 test("tree audit rejects symlinks, committed secrets, and missing README/LICENSE", () => {

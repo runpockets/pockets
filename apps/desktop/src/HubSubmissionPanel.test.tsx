@@ -132,4 +132,27 @@ describe("HubSubmissionPanel", () => {
     expect(await screen.findByText("Listed in Pockets Hub")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Open PR/i })).toBeNull();
   });
+
+  it("shows standalone-repo guidance and does not pre-fill the parent repo when nested in a subfolder", async () => {
+    native.mockResolvedValueOnce({
+      ...pendingReport,
+      detectedRepo: null,
+      resolvedRepo: null,
+      nestedInParentPrefix: "pocket",
+      parentRepo: "alice/original-app",
+      readyToSubmit: false,
+      catalogEntryJson: null,
+    });
+
+    render(<HubSubmissionPanel projectId="p1" />);
+    fireEvent.click(screen.getByText("Submit to Pockets Hub"));
+
+    const note = await screen.findByRole("note");
+    expect(note.textContent).toContain("Publish only the Pocket folder:");
+    expect(note.textContent).toContain("pocket/");
+    expect(note.textContent).toContain("alice/original-app");
+    expect(
+      (screen.getByPlaceholderText("owner/repo") as HTMLInputElement).value,
+    ).toBe("");
+  });
 });

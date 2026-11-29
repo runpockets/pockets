@@ -191,9 +191,8 @@ async fn run_git_fetch(git_bin: &Path, folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn is_git_work_tree(git_bin: &Path, folder: &Path) -> bool {
-    git::run_text(git_bin, folder, &["rev-parse", "--is-inside-work-tree"])
-        .is_ok_and(|out| out == "true")
+fn is_standalone_git_root(git_bin: &Path, folder: &Path) -> bool {
+    git::work_tree_location(git_bin, folder) == git::WorkTreeLocation::Root
 }
 
 fn resolve_upstream_ref(git_bin: &Path, folder: &Path, branch: Option<&str>) -> Option<String> {
@@ -366,7 +365,7 @@ fn inspect_local_upstream(
     project: &Project,
     fetch_error: Option<String>,
 ) -> Result<UpstreamStatus, String> {
-    if !is_git_work_tree(git_bin, folder) {
+    if !is_standalone_git_root(git_bin, folder) {
         return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
     }
     let Ok(remote_url) = git::run_text(git_bin, folder, &["remote", "get-url", "origin"]) else {
@@ -460,7 +459,7 @@ pub async fn check_project_upstream(
         let Some(git_bin) = git::find_git() else {
             return Ok((project, Some(folder), None, false));
         };
-        let has_origin = is_git_work_tree(&git_bin, &folder)
+        let has_origin = is_standalone_git_root(&git_bin, &folder)
             && git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"])
                 .is_ok_and(|u| !u.is_empty());
         Ok((project, Some(folder), Some(git_bin), has_origin))
@@ -575,8 +574,16 @@ pub async fn pull_project_upstream(
         let folder = development::folder(&store, &project.id)?;
         let git_bin = git::find_git()
             .ok_or("Git was not found on this computer. Install Git, then try again.")?;
-        if !is_git_work_tree(&git_bin, &folder) {
-            return Err("This Pocket's folder is not a Git repository.".into());
+        match git::work_tree_location(&git_bin, &folder) {
+            git::WorkTreeLocation::Root => {}
+            git::WorkTreeLocation::Nested { prefix } => {
+                return Err(format!(
+                    "This Pocket lives in subfolder '{prefix}/' of a parent Git repository, not its own standalone Pocket repository."
+                ));
+            }
+            git::WorkTreeLocation::NotGit => {
+                return Err("This Pocket's folder is not a Git repository.".into());
+            }
         }
         let remote_url = git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"])
             .map_err(|_| "This Pocket does not have an 'origin' Git remote.".to_owned())?;
@@ -998,5 +1005,44 @@ mod tests {
             .await
             .expect("check");
         assert_eq!(status.state, UpstreamState::NoRemote);
+    }
+
+    #[tokio::test]
+    async fn nested_pocket_subfolder_does_not_inherit_parent_git_remote() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bare = tmp.path().join("parent-remote.git");
+        let parent = tmp.path().join("original-project");
+        let pocket_dir = parent.join("pocket");
+        let data_dir = tmp.path().join("pockets-data");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&pocket_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        git_cmd(&bare, &["init", "-q", "--bare"]);
+        git_cmd(&parent, &["init", "-q"]);
+        git_cmd(&parent, &["config", "user.name", "Author"]);
+        git_cmd(&parent, &["config", "user.email", "author@example.com"]);
+        std::fs::write(parent.join("README.md"), "# Original Project\n").unwrap();
+        std::fs::write(pocket_dir.join("pocket.yaml"), manifest_yaml("0.1.0", "/data")).unwrap();
+        std::fs::write(pocket_dir.join("Containerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(pocket_dir.join("server.js"), "console.log('pocket');\n").unwrap();
+        git_cmd(&parent, &["add", "-A"]);
+        git_cmd(&parent, &["commit", "-q", "-m", "Initial parent commit"]);
+        git_cmd(&parent, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_cmd(&parent, &["push", "-q", "origin", "HEAD:main"]);
+
+        let ctx = AppContext::new(data_dir);
+        let project = development::link(&ctx.store(), None, &pocket_dir).expect("link nested");
+
+        let status = check_project_upstream(&ctx, &project.id, true)
+            .await
+            .expect("check");
+        assert_eq!(status.state, UpstreamState::NoRemote);
+        assert!(status.repo.is_none());
+
+        let err = pull_project_upstream(&ctx, &project.id, PullMode::FastForward)
+            .await
+            .unwrap_err();
+        assert!(err.contains("subfolder 'pocket/'"), "{err}");
     }
 }

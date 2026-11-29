@@ -114,12 +114,14 @@
    catalog's own order, the card's own pip carrying the state.
    The 300px floor is the handoff's own px value (a rem would rescale under
    the 13px base and shrink below it); min(100%, …) keeps one column usable
-   on narrower pages. */
+   on narrower pages. Equal-height rows (`grid-auto-rows: 1fr` with
+   `align-items: stretch`) keep every card in the grid the same size. */
 .creation-grid {
   list-style: none;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
-  align-items: start;
+  grid-auto-rows: 1fr;
+  align-items: stretch;
   gap: 1rem;
   margin: 1rem 0 0;
   padding: 0;

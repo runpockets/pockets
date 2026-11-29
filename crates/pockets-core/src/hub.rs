@@ -361,6 +361,13 @@ pub struct HubSubmissionReport {
     pub detected_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_repo: Option<String>,
+    /// Non-empty when the linked Pocket sits inside a subfolder (e.g. `"pocket"`)
+    /// of a parent Git repository rather than being its own Git repository root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_in_parent_prefix: Option<String>,
+    /// Parent repository's GitHub `owner/repo`, when nested inside a parent Git repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_repo: Option<String>,
     pub already_in_hub: bool,
     pub ready_to_submit: bool,
     pub remote_verified: bool,
@@ -419,20 +426,53 @@ pub(crate) fn parse_git_remote_github_repo(remote: &str) -> Option<GitHubRepo> {
     None
 }
 
-fn detect_github_remote(folder: &Path) -> Option<String> {
-    let git_bin = git::find_git()?;
-    let url = git::run_text(&git_bin, folder, &["remote", "get-url", "origin"]).ok()?;
-    parse_git_remote_github_repo(&url).map(|r| r.display_slug())
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LocalGitInfo {
+    /// GitHub `owner/repo` detected when the linked folder is its own Git root.
+    standalone_repo: Option<String>,
+    /// Subfolder prefix (e.g. `"pocket"`) when nested inside a parent Git repo.
+    nested_in_parent_prefix: Option<String>,
+    /// Parent repo's GitHub `owner/repo`, if any (never auto-filled for Hub).
+    parent_repo: Option<String>,
+}
+
+fn inspect_local_git(folder: &Path) -> LocalGitInfo {
+    let Some(git_bin) = git::find_git() else {
+        return LocalGitInfo::default();
+    };
+    let remote = git::run_text(&git_bin, folder, &["remote", "get-url", "origin"])
+        .ok()
+        .and_then(|url| parse_git_remote_github_repo(&url))
+        .map(|r| r.display_slug());
+    match git::work_tree_location(&git_bin, folder) {
+        git::WorkTreeLocation::Root => LocalGitInfo {
+            standalone_repo: remote,
+            nested_in_parent_prefix: None,
+            parent_repo: None,
+        },
+        git::WorkTreeLocation::Nested { prefix } => LocalGitInfo {
+            standalone_repo: None,
+            nested_in_parent_prefix: Some(prefix),
+            parent_repo: remote,
+        },
+        git::WorkTreeLocation::NotGit => LocalGitInfo::default(),
+    }
 }
 
 /// Audits a `Containerfile` against the same strict security rules enforced by
-/// Pockets Hub CI (non-root final USER, no curl|sh, no sockets, no hardcoded
-/// ENV secrets, no remote ADD).
+/// Pockets Hub CI (non-root final USER, no placeholder Containerfile, no
+/// curl|sh, no sockets, no hardcoded ENV secrets, no remote ADD).
 pub(crate) fn audit_containerfile(text: &str) -> Vec<String> {
     let mut issues = Vec::new();
     if text.trim().is_empty() {
         issues.push("Containerfile is empty.".into());
         return issues;
+    }
+    if crate::pocketize::is_placeholder_containerfile(text) {
+        issues.push(
+            "Containerfile is still the unadapted Pockets placeholder; adapt it for your app and remove '# POCKETS-PLACEHOLDER-CONTAINERFILE'."
+                .into(),
+        );
     }
 
     let mut logical_lines = Vec::new();
@@ -652,20 +692,25 @@ pub async fn check_hub_submission(
 ) -> Result<HubSubmissionReport, String> {
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, detected_repo, audit_root) = tokio::task::spawn_blocking(move || {
+    let (project, git_info, audit_root) = tokio::task::spawn_blocking(move || {
         let project = store.load(&pid)?;
         let linked = development::linked_folder(&store, &project.id).ok().flatten();
-        let detected_repo = linked
+        let git_info = linked
             .as_deref()
             .filter(|dir| dir.is_dir())
-            .and_then(detect_github_remote);
+            .map(inspect_local_git)
+            .unwrap_or_default();
         let audit_root = linked
             .filter(|dir| dir.is_dir())
             .unwrap_or_else(|| store.source_path(&project.id).unwrap_or_default());
-        Ok::<_, String>((project, detected_repo, audit_root))
+        Ok::<_, String>((project, git_info, audit_root))
     })
     .await
     .map_err(|_| "Checking Hub submission readiness was interrupted.".to_owned())??;
+
+    let detected_repo = git_info.standalone_repo;
+    let nested_in_parent_prefix = git_info.nested_in_parent_prefix;
+    let parent_repo = git_info.parent_repo;
 
     let raw_repo = repo_override
         .as_deref()
@@ -778,14 +823,21 @@ pub async fn check_hub_submission(
     // 3. GitHub repo & optional live remote verification
     let mut resolved_repo: Option<String> = None;
     let mut remote_verified = false;
+    let mut submitted_parent_repo = false;
     match parsed_repo {
         None => {
+            let detail = match nested_in_parent_prefix.as_deref() {
+                Some(prefix) => format!(
+                    "This Pocket lives in '{prefix}/' inside a parent Git repo. Publish only this Pocket folder to its own public GitHub repository (owner/repo) with pocket.yaml at the root, then enter it above."
+                ),
+                None => "Enter your public GitHub repository (owner/repo) after pushing this Pocket."
+                    .into(),
+            };
             checks.push(SubmissionCheck {
                 id: "github".into(),
                 label: "Public GitHub repository".into(),
                 status: "fail".into(),
-                detail: "Enter your public GitHub repository (owner/repo) after pushing this Pocket."
-                    .into(),
+                detail,
             });
         }
         Some(Err(err)) => {
@@ -798,54 +850,100 @@ pub async fn check_hub_submission(
         }
         Some(Ok(repo)) => {
             let slug = repo.display_slug();
-            resolved_repo = Some(slug.clone());
-            if verify_remote {
-                let client = http_client(HUB_FETCH_TIMEOUT)?;
-                match fetch_validated_manifest(&client, &repo).await {
-                    Ok(remote_manifest) => {
-                        if remote_manifest.metadata.id != project.manifest.metadata.id {
+            let matches_parent = nested_in_parent_prefix.is_some()
+                && parent_repo
+                    .as_deref()
+                    .is_some_and(|parent| parent.eq_ignore_ascii_case(&slug));
+            if matches_parent {
+                submitted_parent_repo = true;
+                let prefix = nested_in_parent_prefix.as_deref().unwrap_or("pocket");
+                checks.push(SubmissionCheck {
+                    id: "github".into(),
+                    label: "Public GitHub repository".into(),
+                    status: "fail".into(),
+                    detail: format!(
+                        "{slug} is the parent Git repository containing this '{prefix}/' subfolder. Publish only this Pocket folder to its own standalone GitHub repository so users don't pull the original project."
+                    ),
+                });
+            } else {
+                resolved_repo = Some(slug.clone());
+                if verify_remote {
+                    let client = http_client(HUB_FETCH_TIMEOUT)?;
+                    match fetch_validated_manifest(&client, &repo).await {
+                        Ok(remote_manifest) => {
+                            if remote_manifest.metadata.id != project.manifest.metadata.id {
+                                checks.push(SubmissionCheck {
+                                    id: "github".into(),
+                                    label: "Public GitHub repository".into(),
+                                    status: "fail".into(),
+                                    detail: format!(
+                                        "Remote {slug} has metadata.id '{}' which differs from local '{}'.",
+                                        remote_manifest.metadata.id, project.manifest.metadata.id
+                                    ),
+                                });
+                            } else {
+                                remote_verified = true;
+                                checks.push(SubmissionCheck {
+                                    id: "github".into(),
+                                    label: "Public GitHub repository".into(),
+                                    status: "pass".into(),
+                                    detail: format!(
+                                        "Verified public repo {slug} (pocket.yaml {} + Containerfile).",
+                                        format_version_tag(&remote_manifest.metadata.version)
+                                    ),
+                                });
+                            }
+                        }
+                        Err(err) => {
                             checks.push(SubmissionCheck {
                                 id: "github".into(),
                                 label: "Public GitHub repository".into(),
                                 status: "fail".into(),
-                                detail: format!(
-                                    "Remote {slug} has metadata.id '{}' which differs from local '{}'.",
-                                    remote_manifest.metadata.id, project.manifest.metadata.id
-                                ),
-                            });
-                        } else {
-                            remote_verified = true;
-                            checks.push(SubmissionCheck {
-                                id: "github".into(),
-                                label: "Public GitHub repository".into(),
-                                status: "pass".into(),
-                                detail: format!(
-                                    "Verified public repo {slug} (pocket.yaml {} + Containerfile).",
-                                    format_version_tag(&remote_manifest.metadata.version)
-                                ),
+                                detail: err,
                             });
                         }
                     }
-                    Err(err) => {
-                        checks.push(SubmissionCheck {
-                            id: "github".into(),
-                            label: "Public GitHub repository".into(),
-                            status: "fail".into(),
-                            detail: err,
-                        });
-                    }
+                } else {
+                    checks.push(SubmissionCheck {
+                        id: "github".into(),
+                        label: "Public GitHub repository".into(),
+                        status: "pending".into(),
+                        detail: format!(
+                            "Using {slug}. Click Verify GitHub repo to check the pushed repository before opening a PR."
+                        ),
+                    });
                 }
-            } else {
-                checks.push(SubmissionCheck {
-                    id: "github".into(),
-                    label: "Public GitHub repository".into(),
-                    status: "pending".into(),
-                    detail: format!(
-                        "Using {slug}. Click Verify GitHub repo to check the pushed repository before opening a PR."
-                    ),
-                });
             }
         }
+    }
+
+    if let Some(ref prefix) = nested_in_parent_prefix {
+        let standalone_check = if remote_verified {
+            let slug = resolved_repo.as_deref().unwrap_or("your repository");
+            SubmissionCheck {
+                id: "standalone".into(),
+                label: "Standalone Pocket repository".into(),
+                status: "pass".into(),
+                detail: format!(
+                    "Verified standalone repository {slug} separate from parent folder '{prefix}/'."
+                ),
+            }
+        } else {
+            let parent_clause = match parent_repo.as_deref() {
+                Some(parent) => format!(" of parent repository {parent}"),
+                None => " of a parent Git repository".into(),
+            };
+            SubmissionCheck {
+                id: "standalone".into(),
+                label: "Standalone Pocket repository".into(),
+                status: "warn".into(),
+                detail: format!(
+                    "This Pocket lives inside '{prefix}/'{parent_clause}. Publish only this Pocket folder to its own GitHub repository so users only pull the Pocket version, not the original project."
+                ),
+            }
+        };
+        let insert_idx = checks.len().saturating_sub(1);
+        checks.insert(insert_idx, standalone_check);
     }
 
     // 4. Check whether already listed in Pockets Hub
@@ -868,7 +966,8 @@ pub async fn check_hub_submission(
     };
 
     let has_failures = checks.iter().any(|c| c.status == "fail");
-    let ready_to_submit = !has_failures && resolved_repo.is_some() && !already_in_hub;
+    let ready_to_submit =
+        !has_failures && resolved_repo.is_some() && !already_in_hub && !submitted_parent_repo;
 
     let catalog_entry_json = resolved_repo.as_deref().map(|slug| {
         serde_json::to_string_pretty(&serde_json::json!({
@@ -898,6 +997,8 @@ pub async fn check_hub_submission(
         pocket_name: project.manifest.metadata.name,
         detected_repo,
         resolved_repo,
+        nested_in_parent_prefix,
+        parent_repo,
         already_in_hub,
         ready_to_submit,
         remote_verified,
@@ -1095,6 +1196,101 @@ storage:
 
         let secret_env = "FROM node:22-alpine\nENV API_KEY=supersecret\nUSER node\n";
         assert!(!audit_containerfile(secret_env).is_empty());
+
+        let placeholder = "# POCKETS-PLACEHOLDER-CONTAINERFILE\nFROM node:24-alpine\nUSER node\n";
+        let ph_issues = audit_containerfile(placeholder);
+        assert!(ph_issues.iter().any(|m| m.contains("placeholder")));
+    }
+
+    #[test]
+    fn inspect_local_git_separates_standalone_root_from_nested_pocket_subfolder() {
+        let Some(git_bin) = git::find_git() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("existing-app");
+        let nested = parent.join("pocket");
+        std::fs::create_dir_all(&nested).unwrap();
+        git::run(&git_bin, &parent, &["init", "-q"]).unwrap();
+        git::run(
+            &git_bin,
+            &parent,
+            &["remote", "add", "origin", "https://github.com/alice/existing-app.git"],
+        )
+        .unwrap();
+
+        let root_info = inspect_local_git(&parent);
+        assert_eq!(root_info.standalone_repo.as_deref(), Some("alice/existing-app"));
+        assert_eq!(root_info.nested_in_parent_prefix, None);
+        assert_eq!(root_info.parent_repo, None);
+
+        let nested_info = inspect_local_git(&nested);
+        assert_eq!(nested_info.standalone_repo, None);
+        assert_eq!(nested_info.nested_in_parent_prefix.as_deref(), Some("pocket"));
+        assert_eq!(nested_info.parent_repo.as_deref(), Some("alice/existing-app"));
+    }
+
+    #[tokio::test]
+    async fn check_hub_submission_blocks_parent_repo_and_guides_nested_pocket_subfolder() {
+        let Some(git_bin) = git::find_git() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("existing-app");
+        let pocket_dir = parent.join("pocket");
+        let data_dir = tmp.path().join("pockets-data");
+        std::fs::create_dir_all(&pocket_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        git::run(&git_bin, &parent, &["init", "-q"]).unwrap();
+        git::run(
+            &git_bin,
+            &parent,
+            &["remote", "add", "origin", "https://github.com/alice/existing-app.git"],
+        )
+        .unwrap();
+
+        std::fs::write(pocket_dir.join("pocket.yaml"), COINKIWI_MANIFEST.replace("coinkiwi", "budget-pocket").replace("CoinKiwi", "Budget Pocket")).unwrap();
+        std::fs::write(
+            pocket_dir.join("Containerfile"),
+            "FROM node:22-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nCMD [\"node\", \"server.js\"]\n",
+        )
+        .unwrap();
+        std::fs::write(pocket_dir.join("README.md"), "# Budget Pocket\n").unwrap();
+        std::fs::write(pocket_dir.join("LICENSE"), "MIT\n").unwrap();
+
+        let ctx = AppContext::new(data_dir);
+        let project = development::link(&ctx.store(), None, &pocket_dir).expect("link nested");
+
+        // Without repo override: does NOT auto-fill the parent repo, includes standalone guidance.
+        let initial = check_hub_submission(&ctx, &project.id, None, false)
+            .await
+            .expect("check");
+        assert_eq!(initial.detected_repo, None);
+        assert_eq!(initial.resolved_repo, None);
+        assert_eq!(initial.nested_in_parent_prefix.as_deref(), Some("pocket"));
+        assert_eq!(initial.parent_repo.as_deref(), Some("alice/existing-app"));
+        assert!(!initial.ready_to_submit);
+        assert!(initial.checks.iter().any(|c| c.id == "standalone" && c.status == "warn"));
+
+        // Manually entering the parent repo is explicitly rejected and emits no catalog snippet.
+        let parent_attempt = check_hub_submission(
+            &ctx,
+            &project.id,
+            Some("alice/existing-app".into()),
+            false,
+        )
+        .await
+        .expect("check parent attempt");
+        assert!(!parent_attempt.ready_to_submit);
+        assert_eq!(parent_attempt.catalog_entry_json, None);
+        let gh_check = parent_attempt
+            .checks
+            .iter()
+            .find(|c| c.id == "github")
+            .expect("github check");
+        assert_eq!(gh_check.status, "fail");
+        assert!(gh_check.detail.contains("parent Git repository"));
     }
 
     #[test]

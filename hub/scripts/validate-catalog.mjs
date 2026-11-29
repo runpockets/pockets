@@ -52,6 +52,7 @@ const STARTER_PLACEHOLDER_DESCRIPTIONS = [
   "minimal hello pocket",
   "starter pocket",
 ];
+const PLACEHOLDER_CONTAINERFILE_MARKER = "# POCKETS-PLACEHOLDER-CONTAINERFILE";
 
 // ---------------------------------------------------------------------------
 // Minimal strict YAML subset parser for `pocket.yaml` (zero dependencies).
@@ -490,6 +491,11 @@ export function validateContainerfile(text) {
   }
   if (Buffer.byteLength(text, "utf8") > MAX_ROOT_CONFIG_BYTES) {
     errors.push("Containerfile exceeds the 128 KiB size limit.");
+  }
+  if (text.includes(PLACEHOLDER_CONTAINERFILE_MARKER)) {
+    errors.push(
+      "Containerfile is still the unadapted Pockets placeholder; adapt it for your app and remove '# POCKETS-PLACEHOLDER-CONTAINERFILE'.",
+    );
   }
 
   // Join backslash-continued lines for instruction inspection.
