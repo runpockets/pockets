@@ -1008,3 +1008,71 @@ button.creation-lightbox-close {
   top: 1.4rem;
   right: 1.4rem;
 }
+
+.creation-logs-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10, 10px);
+  padding: var(--space-12) 0 var(--space-4, 4px);
+}
+
+.creation-installed-logs {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.creation-snapshots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
+}
+
+.creation-snapshots-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.creation-snapshots-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.creation-snapshots-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.creation-snapshot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+}
+
+.creation-snapshot-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.creation-snapshot-label {
+  font-size: 13px;
+}
+
+.creation-snapshot-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}

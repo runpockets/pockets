@@ -56,6 +56,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{self, Manifest};
+use crate::projects::NetworkMode;
 use crate::runtime;
 
 /// Fixed Podman container name of the bundled example.
@@ -107,6 +108,27 @@ const IMAGE_ID_PREFIX: &str = "sha256:";
 /// Required hex length of the digest part of a managed image ID.
 const IMAGE_ID_HEX_LEN: usize = 64;
 
+/// Default memory limit for installed Pocket containers.
+const DEFAULT_MEMORY_LIMIT: &str = "512m";
+
+/// Default process count limit for installed Pocket containers.
+const DEFAULT_PIDS_LIMIT: &str = "256";
+
+/// Default restart policy so crashed installed Pockets recover automatically.
+const DEFAULT_RESTART_POLICY: &str = "on-failure:5";
+
+/// Default CPU cap applied when the Podman engine exposes at least this many CPUs.
+const DEFAULT_CPU_LIMIT: u32 = 2;
+
+/// Network name prefix for Pockets-owned offline internal bridges.
+const OFFLINE_NETWORK_PREFIX: &str = "pockets-offline-";
+
+/// Default number of log lines fetched for an installed Pocket.
+pub const DEFAULT_LOG_TAIL: u32 = 200;
+
+/// Maximum number of log lines allowed per installed Pocket log request.
+pub const MAX_LOG_TAIL: u32 = 1000;
+
 /// A fully validated lifecycle target: everything the lifecycle
 /// functions may vary — exact container name, ownership label value,
 /// dedicated data volume, image reference, internal port, and container
@@ -140,6 +162,8 @@ pub struct ManagedTarget {
     port: u16,
     /// Container mount path, from `storage.path`.
     storage_path: String,
+    /// Outbound network mode for this installed Pocket.
+    network_mode: NetworkMode,
 }
 
 impl Target {
@@ -185,7 +209,37 @@ impl Target {
             image_id: image_id.to_owned(),
             port: manifest.web.port,
             storage_path: manifest.storage.path.clone(),
+            network_mode: NetworkMode::Standard,
         }))
+    }
+
+    /// Configures the outbound network mode for a managed target.
+    pub fn with_network_mode(mut self, mode: NetworkMode) -> Self {
+        if let Target::Managed(ref mut managed) = self {
+            managed.network_mode = mode;
+        }
+        self
+    }
+
+    /// Name of the dedicated offline internal network when `NetworkMode::Offline` is active.
+    fn offline_network(&self) -> Option<String> {
+        match self {
+            Target::Bundled => None,
+            Target::Managed(managed) if managed.network_mode == NetworkMode::Offline => {
+                Some(format!("{OFFLINE_NETWORK_PREFIX}{}", managed.project_id))
+            }
+            Target::Managed(_) => None,
+        }
+    }
+
+    /// Deterministic offline network name for any managed target (used for cleanup).
+    fn managed_offline_network_name(&self) -> Option<String> {
+        match self {
+            Target::Bundled => None,
+            Target::Managed(managed) => {
+                Some(format!("{OFFLINE_NETWORK_PREFIX}{}", managed.project_id))
+            }
+        }
     }
 
     /// The exact Podman container name of this target.
@@ -264,10 +318,15 @@ impl Target {
         }
     }
 
-    /// Fixed isolation flags and a Podman-published persistent loopback port.
+    /// Fixed isolation flags, default resource bounds, and a Podman-published
+    /// persistent loopback port.
     fn run_args(&self, host_port: u16) -> Vec<String> {
+        self.run_args_with_cpus(host_port, runtime::detected_engine_cpu_cores())
+    }
+
+    fn run_args_with_cpus(&self, host_port: u16, engine_cpu_cores: Option<u32>) -> Vec<String> {
         let publish = format!("{LOOPBACK_IP}:{host_port}:{}", self.port());
-        vec![
+        let mut args = vec![
             "run".to_owned(),
             "--detach".to_owned(),
             "--name".to_owned(),
@@ -275,6 +334,18 @@ impl Target {
             "--label".to_owned(),
             self.ownership_label_arg(),
             "--pull=never".to_owned(),
+            format!("--memory={DEFAULT_MEMORY_LIMIT}"),
+            format!("--pids-limit={DEFAULT_PIDS_LIMIT}"),
+            format!("--restart={DEFAULT_RESTART_POLICY}"),
+        ];
+        if engine_cpu_cores.is_some_and(|cpus| cpus >= DEFAULT_CPU_LIMIT) {
+            args.push(format!("--cpus={DEFAULT_CPU_LIMIT}"));
+        }
+        if let Some(network) = self.offline_network() {
+            args.push("--network".to_owned());
+            args.push(network);
+        }
+        args.extend([
             "--cap-drop=ALL".to_owned(),
             "--security-opt=no-new-privileges".to_owned(),
             "--publish".to_owned(),
@@ -282,7 +353,8 @@ impl Target {
             "--volume".to_owned(),
             format!("{}:{}", self.volume(), self.storage_path()),
             self.image().to_owned(),
-        ]
+        ]);
+        args
     }
 
     /// Host preflight before any mutation. The bundled manifest is
@@ -477,6 +549,7 @@ pub(crate) async fn start_target(
 
     let port = site.address(store, None)?.port;
     ensure_data_volume(bin, target).await?;
+    ensure_offline_network(bin, target).await?;
     // Recreate from the fixed arguments; a saved container
     // configuration is never restarted. `rm` without `-v` keeps data.
     if let Some(container) = existing {
@@ -529,6 +602,68 @@ pub async fn stop_target(bin: &Path, target: &Target) -> Result<PocketStatus, St
 
     // Reconcile from Podman rather than assuming the stop succeeded.
     Ok(status_for(lookup_owned(bin, target, true).await?, &name))
+}
+
+/// Reads recent combined stdout/stderr logs from an owned installed container,
+/// bounded in line count, byte size (64 KiB), and execution time (5 seconds).
+pub async fn logs_target(bin: &Path, target: &Target, tail: u32) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let clamped = tail.clamp(1, MAX_LOG_TAIL).to_string();
+    let Some(container) = lookup_owned(bin, target, false).await? else {
+        return Ok(String::new());
+    };
+    let mut child = tokio::process::Command::new(bin)
+        .args(["logs", "--tail", &clamped, &container.id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("Could not read Pocket logs: {err}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Pocket log stdout was not piped.".to_owned())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Pocket log stderr was not piped.".to_owned())?;
+    let collect = async {
+        let mut log = crate::builder::BoundedLog::default();
+        let mut out = [0u8; 4096];
+        let mut err = [0u8; 4096];
+        let mut reading_out = true;
+        let mut reading_err = true;
+        while reading_out || reading_err {
+            tokio::select! {
+                read = stdout.read(&mut out), if reading_out => {
+                    let count = read?;
+                    reading_out = count > 0;
+                    log.extend(&out[..count]);
+                }
+                read = stderr.read(&mut err), if reading_err => {
+                    let count = read?;
+                    reading_err = count > 0;
+                    log.extend(&err[..count]);
+                }
+            }
+        }
+        Ok::<_, std::io::Error>((child.wait().await?, log))
+    };
+    let (status, log) = tokio::time::timeout(std::time::Duration::from_secs(5), collect)
+        .await
+        .map_err(|_| "Reading Pocket logs timed out.".to_owned())?
+        .map_err(|err| format!("Could not read Pocket logs: {err}"))?;
+    if !status.success() {
+        return Err("Podman could not read logs for this Pocket.".to_owned());
+    }
+    Ok(log
+        .text()
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect())
 }
 
 /// Removes the target's owned container, whether it is running or not,
@@ -604,6 +739,17 @@ const BACKUP_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// volume claiming the managed name, and enforces [`MAX_BACKUP_ARCHIVE_BYTES`].
 pub async fn export_volume(bin: &Path, target: &Target, destination: &Path) -> Result<(), String> {
     export_volume_with_limit(bin, target, destination, Some(MAX_BACKUP_ARCHIVE_BYTES)).await
+}
+
+/// Exports the target's Pockets-owned Podman volume with a custom size cap
+/// (used by automatic pre-update snapshots).
+pub(crate) async fn export_volume_capped(
+    bin: &Path,
+    target: &Target,
+    destination: &Path,
+    max_bytes: u64,
+) -> Result<(), String> {
+    export_volume_with_limit(bin, target, destination, Some(max_bytes)).await
 }
 
 async fn export_volume_with_limit(
@@ -706,7 +852,12 @@ fn validate_tar_backup(source: &Path) -> Result<(), String> {
 /// (avoiding leftover stale files), and rolls back to the snapshot if `podman
 /// volume import` fails. If rollback itself fails, the rollback snapshot is
 /// preserved on disk and its path is included in the returned error.
-pub async fn restore_volume(bin: &Path, target: &Target, source: &Path) -> Result<(), String> {
+pub async fn restore_volume(
+    bin: &Path,
+    target: &Target,
+    source: &Path,
+    staging_dir: &Path,
+) -> Result<(), String> {
     reject_bundled_removal(target)?;
     validate_tar_backup(source)?;
     let had_volume = volume_exists(bin, target, "restore").await?;
@@ -715,7 +866,9 @@ pub async fn restore_volume(bin: &Path, target: &Target, source: &Path) -> Resul
     remove_target(bin, target).await?;
 
     let rollback_path = if had_volume {
-        let temp = std::env::temp_dir().join(format!(
+        std::fs::create_dir_all(staging_dir)
+            .map_err(|err| format!("Could not prepare rollback staging directory: {err}"))?;
+        let temp = staging_dir.join(format!(
             "pockets-restore-rollback-{}-{}.tar",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
@@ -901,6 +1054,7 @@ pub(crate) async fn replace_target(
     // volume must be ours, before anything destructive happens.
     ensure_candidate_image(bin, next).await?;
     ensure_data_volume(bin, next).await?;
+    ensure_offline_network(bin, next).await?;
 
     // Graceful stop, then retire the old definition; the volume stays.
     stop_target(bin, previous).await?;
@@ -1141,6 +1295,7 @@ pub async fn stop(bin: &Path) -> Result<PocketStatus, String> {
 /// Used only by the native live Podman test; production paths go
 /// through the general target lookups.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn inspect_owned(bin: &Path) -> Result<Option<OwnedContainer>, String> {
     lookup_owned(bin, &Target::bundled(), true).await
 }
@@ -1264,6 +1419,125 @@ async fn volume_exists(bin: &Path, target: &Target, refusal: &str) -> Result<boo
         ));
     }
     Ok(true)
+}
+
+#[derive(Debug, Deserialize)]
+struct OfflineNetworkInspect {
+    id: String,
+    name: String,
+    driver: String,
+    internal: bool,
+    dns_enabled: bool,
+    labels: Option<HashMap<String, String>>,
+}
+
+/// Creates or verifies the Pockets-owned internal bridge when a managed Pocket
+/// is configured for `NetworkMode::Offline`. Does nothing in `Standard` mode.
+async fn ensure_offline_network(bin: &Path, target: &Target) -> Result<(), String> {
+    let Some(network_name) = target.offline_network() else {
+        return Ok(());
+    };
+    let label = target.ownership_label_arg();
+    let create = runtime::run(
+        bin,
+        &[
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--internal",
+            "--disable-dns",
+            "--label",
+            &label,
+            &network_name,
+        ],
+    )
+    .await;
+    if let Err(err) = create {
+        if !err.to_lowercase().contains("already exists") {
+            return Err(format!(
+                "Could not create offline network {network_name}: {err}"
+            ));
+        }
+    }
+    let inspected = inspect_offline_network(bin, &network_name).await?;
+    let ownership = target.ownership_value();
+    let owned = inspected
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(OWNERSHIP_LABEL))
+        .is_some_and(|val| val == &ownership);
+    if inspected.name != network_name
+        || inspected.driver != "bridge"
+        || !inspected.internal
+        || inspected.dns_enabled
+        || !owned
+    {
+        return Err(format!(
+            "network {network_name} exists but is not a Pockets-owned offline bridge \
+             (expected internal bridge with {OWNERSHIP_LABEL}={ownership}); refusing to use it"
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a managed Pocket's owned offline internal bridge if it exists.
+/// Refuses to remove a foreign network claiming the managed name.
+pub(crate) async fn remove_offline_network(bin: &Path, target: &Target) -> Result<(), String> {
+    reject_bundled_removal(target)?;
+    let Some(network_name) = target.managed_offline_network_name() else {
+        return Ok(());
+    };
+    let filter = format!("name=^{network_name}$");
+    let rows = runtime::run(
+        bin,
+        &[
+            "network",
+            "ls",
+            "--filter",
+            &filter,
+            "--format",
+            "{{.Name}}",
+        ],
+    )
+    .await?;
+    if !String::from_utf8_lossy(&rows.stdout)
+        .lines()
+        .any(|line| line.trim() == network_name)
+    {
+        return Ok(());
+    }
+    let inspected = inspect_offline_network(bin, &network_name).await?;
+    let ownership = target.ownership_value();
+    let owned = inspected
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(OWNERSHIP_LABEL))
+        .is_some_and(|val| val == &ownership);
+    if inspected.name != network_name || !is_safe_container_id(&inspected.id) || !owned {
+        return Err(format!(
+            "network {network_name} exists but is not managed by Pockets \
+             (expected label {OWNERSHIP_LABEL}={ownership}); refusing to remove it"
+        ));
+    }
+    runtime::run(bin, &["network", "rm", &inspected.id]).await?;
+    Ok(())
+}
+
+async fn inspect_offline_network(
+    bin: &Path,
+    network_name: &str,
+) -> Result<OfflineNetworkInspect, String> {
+    let output = runtime::run(bin, &["network", "inspect", network_name]).await?;
+    let entries: Vec<OfflineNetworkInspect> = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("could not parse `podman network inspect` output: {err}"))?;
+    let [entry] = entries.try_into().map_err(|entries: Vec<_>| {
+        format!(
+            "`podman network inspect` returned {} results for {network_name}, expected exactly one",
+            entries.len()
+        )
+    })?;
+    Ok(entry)
 }
 
 /// Looks up the target's owned container, or `None` when it does not
@@ -2163,7 +2437,8 @@ exit 0
         std::fs::write(&bad_file, b"plain text, definitely not a tar archive")
             .expect("write bad file");
         let (bin, record) = fake_podman(dir.path(), "");
-        let err = restore_volume(&bin, &managed_target(), &bad_file)
+        let staging = dir.path().join("staging");
+        let err = restore_volume(&bin, &managed_target(), &bad_file, &staging)
             .await
             .expect_err("non-tar file must be rejected");
         assert!(err.contains("not a valid Pocket backup"), "got {err}");
@@ -2213,7 +2488,8 @@ exit 0
         ]
         .join("\n");
         let (bin, record) = fake_podman(ok_dir.path(), &ok_script);
-        restore_volume(&bin, &managed_target(), &valid_tar)
+        let ok_staging = ok_dir.path().join("staging");
+        restore_volume(&bin, &managed_target(), &valid_tar, &ok_staging)
             .await
             .expect("valid tar should restore");
         assert_eq!(
@@ -2284,7 +2560,8 @@ exit 0
         ]
         .join("\n");
         let (bin, _) = fake_podman(fail_dir.path(), &fail_script);
-        let err = restore_volume(&bin, &managed_target(), &fail_tar)
+        let fail_staging = fail_dir.path().join("staging");
+        let err = restore_volume(&bin, &managed_target(), &fail_tar, &fail_staging)
             .await
             .expect_err("failed import must return error");
         assert!(err.contains("corrupt tar payload"), "got {err}");
@@ -2347,8 +2624,9 @@ exit 0
         ]
         .join("\n");
         let (bin, record) = fake_podman(dir.path(), &script);
+        let staging = dir.path().join("staging");
 
-        let err = restore_volume(&bin, &managed_target(), &tar_path)
+        let err = restore_volume(&bin, &managed_target(), &tar_path, &staging)
             .await
             .expect_err("double failure must return an error");
 
@@ -3267,5 +3545,90 @@ exit 0
         ] {
             assert_eq!(loopback_url_port(url), None, "{url} must yield no port");
         }
+    }
+
+    #[test]
+    fn installed_run_args_apply_default_resource_limits_restart_and_offline_network() {
+        let target = managed_target();
+        let single_cpu_args = target.run_args_with_cpus(18788, Some(1));
+        assert!(single_cpu_args.iter().any(|arg| arg == "--memory=512m"));
+        assert!(single_cpu_args.iter().any(|arg| arg == "--pids-limit=256"));
+        assert!(single_cpu_args
+            .iter()
+            .any(|arg| arg == "--restart=on-failure:5"));
+        assert!(!single_cpu_args.iter().any(|arg| arg.starts_with("--cpus")));
+        assert!(!single_cpu_args.iter().any(|arg| arg == "--network"));
+
+        let multi_cpu_args = target.run_args_with_cpus(18788, Some(4));
+        assert!(multi_cpu_args.iter().any(|arg| arg == "--cpus=2"));
+
+        let offline = target.with_network_mode(NetworkMode::Offline);
+        let offline_args = offline.run_args_with_cpus(18788, Some(4));
+        let net_idx = offline_args
+            .iter()
+            .position(|arg| arg == "--network")
+            .expect("offline target must attach to owned internal bridge");
+        assert_eq!(
+            offline_args.get(net_idx + 1).map(String::as_str),
+            Some("pockets-offline-0123456789abcdef0123456789abcdef")
+        );
+        assert!(!offline_args.iter().any(|arg| arg == "host"));
+    }
+
+    #[tokio::test]
+    async fn logs_target_fetches_bounded_sanitized_logs_for_owned_container() {
+        let dir = tempfile::TempDir::new().expect("temp fixture dir");
+        let script = [
+            format!(
+                r#"if [ "$1" = "ps" ]; then printf '{}'; fi"#,
+                managed_ps_row()
+            ),
+            format!(
+                r#"if [ "$1" = "inspect" ]; then printf '{}'; fi"#,
+                managed_inspect_json(Some(MANAGED_OWNERSHIP))
+            ),
+            r#"if [ "$1" = "logs" ]; then printf 'line-1\x07\nline-2\tready\n'; printf 'err-line\n' >&2; fi"#
+                .to_owned(),
+        ]
+        .join("\n");
+        let (bin, record) = fake_podman(dir.path(), &script);
+
+        let logs = logs_target(&bin, &managed_target(), 5000)
+            .await
+            .expect("logs should succeed");
+        assert!(logs.contains("line-1\nline-2\tready\n"), "got {logs:?}");
+        assert!(logs.contains("err-line\n"), "got {logs:?}");
+        assert!(!logs.contains('\x07'), "control bytes must be stripped");
+
+        let calls = invocations(&record);
+        assert!(
+            calls
+                .iter()
+                .any(|line| line == &format!("logs --tail 1000 {ID}")),
+            "tail must be clamped to MAX_LOG_TAIL: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_network_refuses_foreign_or_non_internal_network() {
+        let dir = tempfile::TempDir::new().expect("temp fixture dir");
+        let net_name = format!("{OFFLINE_NETWORK_PREFIX}{MANAGED_ID}");
+        let script = format!(
+            r#"
+            if [ "$1" = "network" ] && [ "$2" = "create" ]; then
+                echo "network name {net_name} already exists" >&2
+                exit 125
+            fi
+            if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
+                printf '[{{"id":"{ID}","name":"{net_name}","driver":"bridge","internal":false,"dns_enabled":true,"labels":{{}}}}]'
+            fi
+            "#
+        );
+        let (bin, _) = fake_podman(dir.path(), &script);
+        let target = managed_target().with_network_mode(NetworkMode::Offline);
+        let err = ensure_offline_network(&bin, &target)
+            .await
+            .expect_err("non-internal foreign network must be refused");
+        assert!(err.contains("refusing"), "got {err}");
     }
 }

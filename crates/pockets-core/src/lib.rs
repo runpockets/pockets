@@ -15,6 +15,7 @@ use serde::Serialize;
 pub mod app_update;
 pub mod builder;
 pub mod creation;
+pub mod data_snapshots;
 pub mod development;
 pub mod development_commands;
 pub mod favicon;
@@ -49,6 +50,7 @@ pub mod tailscale;
 pub mod tailscale_portal;
 pub mod uninstall;
 pub mod upstream;
+pub mod validate;
 pub mod versions;
 
 /// Semantic version baked into this Pockets binary (set from the release tag
@@ -106,15 +108,51 @@ impl AppContext {
         projects::Store::new(self.data_dir.join("projects"))
     }
 
+    /// Ensures an owner-only (`0700`) staging directory exists under Pockets'
+    /// data directory for temporary backup exports, uploads, and pre-restore
+    /// rollback snapshots (avoiding small RAM-backed `/tmp` filesystems).
+    pub fn staging_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.data_dir.join("tmp");
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("Could not create Pockets staging directory: {err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(dir)
+    }
+
     /// Runs non-fatal startup maintenance: sweeps orphaned preview containers
-    /// from earlier runs and restores the Tailscale port 443 launcher if any
-    /// installed Pocket is opted in.
+    /// and stale transfer staging files, restarts installed Pockets that were
+    /// left running before a reboot, and restores the Tailscale port 443
+    /// launcher if any installed Pocket is opted in.
     pub async fn startup_housekeeping(&self) {
+        sweep_stale_staging_files(&self.data_dir.join("tmp"));
         for problem in preview::sweep_at_launch(self).await {
             eprintln!("preview orphan sweep: {problem}");
         }
+        project_lifecycle::reconcile_desired_running(self).await;
         let store = self.store();
         tailscale::startup_sync_portal(&store, &self.tailscale_portal).await;
+    }
+}
+
+/// Removes stale temporary transfer archives (`pockets-export-*`,
+/// `pockets-import-*`) left behind after a crash while leaving
+/// `pockets-restore-rollback-*` manual recovery snapshots intact.
+pub(crate) fn sweep_stale_staging_files(staging_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("pockets-export-") || name.starts_with("pockets-import-") {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -289,5 +327,41 @@ pub async fn open_path_in_os(path: &Path) -> Result<(), String> {
         runtime::run(Path::new("xdg-open"), &[path_str])
             .await
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_dir_is_owner_only_and_sweep_preserves_rollback_archives() {
+        let temp = tempfile::tempdir().expect("temp data dir");
+        let ctx = AppContext::new(temp.path().to_path_buf());
+        let staging = ctx.staging_dir().expect("staging dir created");
+        assert_eq!(staging, temp.path().join("tmp"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "staging directory must be owner-only 0700");
+        }
+
+        let stale_export = staging.join("pockets-export-123.tar");
+        let stale_import = staging.join("pockets-import-456.tar");
+        let rollback = staging.join("pockets-restore-rollback-789.tar");
+        std::fs::write(&stale_export, b"export").unwrap();
+        std::fs::write(&stale_import, b"import").unwrap();
+        std::fs::write(&rollback, b"rollback").unwrap();
+
+        sweep_stale_staging_files(&staging);
+
+        assert!(!stale_export.exists(), "stale export should be swept");
+        assert!(!stale_import.exists(), "stale import should be swept");
+        assert!(
+            rollback.exists(),
+            "manual rollback recovery archive must be preserved"
+        );
     }
 }

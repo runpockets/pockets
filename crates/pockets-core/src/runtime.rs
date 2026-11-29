@@ -75,6 +75,7 @@ impl DetectionReport {
 /// during machine bootstrap), so multi-install setups (e.g. Homebrew Podman
 /// alongside Podman Desktop) consistently route commands to the active binary.
 static PREFERRED_PODMAN: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static ENGINE_CPU_CORES: OnceLock<RwLock<Option<u32>>> = OnceLock::new();
 
 fn preferred_podman() -> Option<PathBuf> {
     let lock = PREFERRED_PODMAN.get_or_init(|| RwLock::new(None));
@@ -86,6 +87,18 @@ fn set_preferred_podman(path: Option<PathBuf>) {
     let lock = PREFERRED_PODMAN.get_or_init(|| RwLock::new(None));
     if let Ok(mut guard) = lock.write() {
         *guard = path;
+    }
+}
+
+pub(crate) fn detected_engine_cpu_cores() -> Option<u32> {
+    let lock = ENGINE_CPU_CORES.get_or_init(|| RwLock::new(None));
+    *lock.read().ok()?
+}
+
+fn set_detected_engine_cpu_cores(cores: Option<u32>) {
+    let lock = ENGINE_CPU_CORES.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = cores;
     }
 }
 
@@ -201,6 +214,7 @@ pub async fn detect_runtime() -> DetectionReport {
     let candidates = candidate_paths(&std::env::var_os("PATH").unwrap_or_default());
     let (ready_bin, report) = detect_from_candidates(&candidates).await;
     set_preferred_podman(ready_bin);
+    set_detected_engine_cpu_cores(report.cpu_cores);
     report
 }
 

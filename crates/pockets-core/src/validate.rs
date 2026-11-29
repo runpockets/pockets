@@ -1,0 +1,236 @@
+//! Local Pocket folder validation for CLI and coding agents.
+//!
+//! Runs Pockets' canonical manifest parser, snapshot capture rules, and
+//! Containerfile security audit without executing any code, pulling images,
+//! or reading host secrets.
+
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::manifest::{Architecture, PreviewApi, RuntimeVariable};
+use crate::{hub, manifest, source};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub port: u16,
+    pub healthcheck: String,
+    pub storage_path: String,
+    pub architectures: Vec<Architecture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_apis: Vec<PreviewApi>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_variables: Vec<RuntimeVariable>,
+}
+
+impl From<&manifest::Manifest> for ManifestSummary {
+    fn from(m: &manifest::Manifest) -> Self {
+        Self {
+            id: m.metadata.id.clone(),
+            name: m.metadata.name.clone(),
+            version: m.metadata.version.clone(),
+            description: m.metadata.description.clone(),
+            port: m.web.port,
+            healthcheck: m.web.healthcheck.clone(),
+            storage_path: m.storage.path.clone(),
+            architectures: m.runtime.architectures.clone(),
+            preview_apis: m.preview_apis.clone(),
+            runtime_variables: m.runtime_variables.clone(),
+        }
+    }
+}
+
+/// Machine-readable validation report for a local Pocket folder.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationReport {
+    pub ok: bool,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ManifestSummary>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Validates a local Pocket directory (or direct path to `pocket.yaml`) against
+/// Pockets' manifest schema, snapshot capture rules, and Containerfile security
+/// policy. Never executes code or accesses the network.
+pub fn validate_path(path: &Path) -> ValidationReport {
+    let target_dir = if path
+        .file_name()
+        .is_some_and(|name| name == "pocket.yaml")
+        && path.is_file()
+    {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+
+    let display_path = std::fs::canonicalize(target_dir)
+        .unwrap_or_else(|_| target_dir.to_path_buf())
+        .display()
+        .to_string();
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut manifest_summary: Option<ManifestSummary> = None;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut containerfile_text: Option<String> = None;
+
+    match source::capture_approved(target_dir, "Pocket folder") {
+        Ok((files, parsed_manifest, summary)) => {
+            manifest_summary = Some(ManifestSummary::from(&parsed_manifest));
+            file_count = summary.files.len();
+            total_bytes = summary.total_bytes;
+            containerfile_text = Some(summary.containerfile);
+
+            let has_root_server_js = files.iter().any(|(rel, _)| rel == "server.js");
+            if !has_root_server_js {
+                warnings.push(
+                    "No root server.js found. Live preview requires a dependency-free root server.js; custom Containerfiles still work for Build & start."
+                        .to_owned(),
+                );
+            }
+            if parsed_manifest.runtime.architectures.len() < 2 {
+                warnings.push(
+                    "pocket.yaml declares only one architecture. If this Pocket has no native binaries, consider architectures: [arm64, amd64] for Mac and Linux portability."
+                        .to_owned(),
+                );
+            }
+        }
+        Err(capture_err) => {
+            errors.push(capture_err);
+            // Best-effort secondary reads so agents see manifest and
+            // Containerfile issues in a single pass.
+            let manifest_path = target_dir.join("pocket.yaml");
+            if let Ok(yaml) = std::fs::read_to_string(&manifest_path) {
+                match manifest::parse_manifest(&yaml) {
+                    Ok(parsed) => {
+                        if let Err(host_err) = parsed.validate_host() {
+                            if !errors.iter().any(|e| e == &host_err) {
+                                errors.push(host_err);
+                            }
+                        }
+                        manifest_summary = Some(ManifestSummary::from(&parsed));
+                    }
+                    Err(manifest_err) => {
+                        if !errors.iter().any(|e| e.contains(&manifest_err)) {
+                            errors.push(format!("pocket.yaml: {manifest_err}"));
+                        }
+                    }
+                }
+            }
+            let cf_path = target_dir.join("Containerfile");
+            if let Ok(cf) = std::fs::read_to_string(&cf_path) {
+                containerfile_text = Some(cf);
+            }
+        }
+    }
+
+    if let Some(cf) = containerfile_text.as_deref() {
+        for issue in hub::audit_containerfile(cf) {
+            if !errors.contains(&issue) {
+                errors.push(issue);
+            }
+        }
+    }
+
+    // Warn when local secret files are present in the folder (Pockets excludes
+    // them from snapshots, but agents should avoid committing or depending on them).
+    for secret_name in [
+        ".env",
+        ".env.local",
+        ".env.production",
+        "credentials.json",
+    ] {
+        if target_dir.join(secret_name).exists() {
+            warnings.push(format!(
+                "Found local secret file '{secret_name}'. Pockets excludes it from snapshots and previews; declare variables under runtimeVariables in pocket.yaml instead."
+            ));
+        }
+    }
+
+    ValidationReport {
+        ok: errors.is_empty(),
+        path: display_path,
+        manifest: manifest_summary,
+        file_count,
+        total_bytes,
+        errors,
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_manifest() -> &'static str {
+        include_str!("../../../examples/hello-pocket/pocket.yaml")
+    }
+
+    fn valid_containerfile() -> &'static str {
+        "FROM docker.io/library/node:24-alpine\nWORKDIR /app\nCOPY server.js ./\nUSER node\nCMD [\"node\", \"server.js\"]\n"
+    }
+
+    #[test]
+    fn valid_pocket_folder_and_manifest_path_pass() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(dir.path().join("Containerfile"), valid_containerfile()).unwrap();
+        std::fs::write(dir.path().join("server.js"), "console.log('ok');\n").unwrap();
+
+        let report = validate_path(dir.path());
+        assert!(report.ok, "expected valid report, got {:?}", report.errors);
+        assert_eq!(report.manifest.as_ref().unwrap().id, "hello-pocket");
+        assert!(report.warnings.is_empty(), "got {:?}", report.warnings);
+
+        let via_manifest = validate_path(&dir.path().join("pocket.yaml"));
+        assert!(via_manifest.ok, "validating pocket.yaml path should pass");
+    }
+
+    #[test]
+    fn root_user_containerfile_and_bad_manifest_report_actionable_errors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(
+            dir.path().join("Containerfile"),
+            "FROM docker.io/library/node:24-alpine\nENV API_KEY=hardcoded\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("server.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+
+        let report = validate_path(dir.path());
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("non-root USER")),
+            "expected non-root USER error: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("hardcodes a credential")),
+            "expected hardcoded ENV secret error: {:?}",
+            report.errors
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains(".env")),
+            "expected .env warning: {:?}",
+            report.warnings
+        );
+    }
+}

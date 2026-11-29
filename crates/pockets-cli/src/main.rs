@@ -39,8 +39,15 @@ enum Commands {
     Serve(ServerFlags),
     Doctor {
         bootstrap: bool,
+        json: bool,
     },
-    List,
+    List {
+        json: bool,
+    },
+    Validate {
+        path: PathBuf,
+        json: bool,
+    },
     New {
         name: String,
         parent: Option<PathBuf>,
@@ -59,13 +66,20 @@ enum Commands {
         source: String,
     },
     Start {
-        id: String,
+        id: Option<String>,
     },
     Stop {
-        id: String,
+        id: Option<String>,
     },
     Status {
-        id: String,
+        id: Option<String>,
+        json: bool,
+    },
+    Logs {
+        id: Option<String>,
+        preview: bool,
+        tail: Option<u32>,
+        json: bool,
     },
     Service {
         action: ServiceAction,
@@ -102,7 +116,7 @@ enum TailscaleAction {
 }
 
 const HELP_TEXT: &str = "\
-Pockets — Local-first home for personal self-hosted web apps.
+Pockets: Local-first home for personal self-hosted web apps.
 
 Usage:
   pockets [OPTIONS] [COMMAND]
@@ -113,16 +127,19 @@ Commands:
   serve [--port PORT] [--tailscale] [--public-url URL] [--dev-origin URL]
                                           Run local web dashboard daemon in foreground
   tailscale [on|off|status] [--port PORT] Manage private Tailscale HTTPS access for the dashboard
-  doctor [--bootstrap]                    Check Podman, Tailscale, and local environment health
-  list                                    List registered Pockets
+  doctor [--bootstrap] [--json]           Check Podman, Tailscale, and local environment health
+  list [--json]                           List registered Pockets
+  validate [PATH] [--json]                Validate pocket.yaml, Containerfile, and folder hygiene (default: .)
   new <NAME> [--parent DIR] [--folder SLUG]
                                           Create a new Pocket starter folder and register it
   link [PATH] [--id ID]                   Link an existing Pocket folder (default: .)
   init [PATH] [--name NAME] [--id SLUG]   Pocketize an existing project folder in place and link it
   add <OWNER/REPO | GITHUB_URL>           Clone & register a Pocket from GitHub
-  start <ID>                              Start an installed Pocket
-  stop <ID>                               Stop a running Pocket
-  status <ID>                             Show status for an installed Pocket
+  start [ID]                              Start an installed Pocket (defaults to linked folder)
+  stop [ID]                               Stop a running Pocket (defaults to linked folder)
+  status [ID] [--json]                    Show status for an installed Pocket (defaults to linked folder)
+  logs [ID] [--preview] [--tail N] [--json]
+                                          Show recent logs for an installed or preview Pocket
   service [install|uninstall|print] [--port PORT] [--tailscale] [--public-url URL]
                                           Install/uninstall/print background service (launchd/systemd)
   url [--rotate] [--origin URL]           Print a one-time sign-in link for another browser (--rotate revokes existing sessions)
@@ -186,16 +203,45 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
         "serve" => Commands::Serve(parse_server_flags(args)?),
         "doctor" => {
             let mut bootstrap = false;
+            let mut json = false;
             for arg in args {
-                if arg == "--bootstrap" {
-                    bootstrap = true;
-                } else {
-                    return Err(format!("Unknown option for doctor: {arg}"));
+                match arg.as_str() {
+                    "--bootstrap" => bootstrap = true,
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown option for doctor: {other}")),
                 }
             }
-            Commands::Doctor { bootstrap }
+            Commands::Doctor { bootstrap, json }
         }
-        "list" => Commands::List,
+        "list" => {
+            let mut json = false;
+            for arg in args {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!("Unknown option for list: {arg}"));
+                }
+            }
+            Commands::List { json }
+        }
+        "validate" => {
+            let mut path = PathBuf::from(".");
+            let mut has_path = false;
+            let mut json = false;
+            for arg in args {
+                if arg == "--json" {
+                    json = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("Unknown option for validate: {arg}"));
+                } else if has_path {
+                    return Err(format!("Unexpected argument: {arg}"));
+                } else {
+                    path = PathBuf::from(arg);
+                    has_path = true;
+                }
+            }
+            Commands::Validate { path, json }
+        }
         "new" => {
             let mut name = None;
             let mut parent = None;
@@ -292,21 +338,97 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
                 .ok_or("Usage: pockets add <OWNER/REPO | https://github.com/OWNER/REPO>")?
                 .clone(),
         },
-        "start" => Commands::Start {
-            id: args
-                .first()
-                .ok_or("Usage: pockets start <ID>")?
-                .clone(),
-        },
-        "stop" => Commands::Stop {
-            id: args.first().ok_or("Usage: pockets stop <ID>")?.clone(),
-        },
-        "status" => Commands::Status {
-            id: args
-                .first()
-                .ok_or("Usage: pockets status <ID>")?
-                .clone(),
-        },
+        "start" => {
+            let mut id = None;
+            for arg in args {
+                if arg.starts_with('-') {
+                    return Err(format!("Unknown option for start: {arg}"));
+                } else if id.is_some() {
+                    return Err(format!("Unexpected argument: {arg}"));
+                } else {
+                    id = Some(arg.clone());
+                }
+            }
+            Commands::Start { id }
+        }
+        "stop" => {
+            let mut id = None;
+            for arg in args {
+                if arg.starts_with('-') {
+                    return Err(format!("Unknown option for stop: {arg}"));
+                } else if id.is_some() {
+                    return Err(format!("Unexpected argument: {arg}"));
+                } else {
+                    id = Some(arg.clone());
+                }
+            }
+            Commands::Stop { id }
+        }
+        "status" => {
+            let mut id = None;
+            let mut json = false;
+            for arg in args {
+                if arg == "--json" {
+                    json = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("Unknown option for status: {arg}"));
+                } else if id.is_some() {
+                    return Err(format!("Unexpected argument: {arg}"));
+                } else {
+                    id = Some(arg.clone());
+                }
+            }
+            Commands::Status { id, json }
+        }
+        "logs" => {
+            let mut id = None;
+            let mut preview = false;
+            let mut tail = None;
+            let mut json = false;
+            let mut idx = 0;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--preview" => {
+                        preview = true;
+                        idx += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        idx += 1;
+                    }
+                    "--tail" => {
+                        let raw = args.get(idx + 1).ok_or("Missing value for --tail")?;
+                        let parsed = raw
+                            .parse::<u32>()
+                            .map_err(|_| format!("Invalid --tail value '{raw}'"))?;
+                        tail = Some(parsed);
+                        idx += 2;
+                    }
+                    other => {
+                        if let Some(raw) = other.strip_prefix("--tail=") {
+                            let parsed = raw
+                                .parse::<u32>()
+                                .map_err(|_| format!("Invalid --tail value '{raw}'"))?;
+                            tail = Some(parsed);
+                            idx += 1;
+                        } else if other.starts_with('-') {
+                            return Err(format!("Unknown option for logs: {other}"));
+                        } else if id.is_some() {
+                            return Err(format!("Unexpected argument: {other}"));
+                        } else {
+                            id = Some(other.to_owned());
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            Commands::Logs {
+                id,
+                preview,
+                tail,
+                json,
+            }
+        }
         "service" => {
             let (action, rest_args) = match args.first().map(String::as_str) {
                 Some("install") => (ServiceAction::Install, &args[1..]),
@@ -493,8 +615,9 @@ async fn main() {
         Some(Commands::Help | Commands::Version) => Ok(()),
         Some(Commands::Open(flags)) => run_open(ctx, flags).await,
         Some(Commands::Serve(flags)) => run_serve(ctx, flags).await,
-        Some(Commands::Doctor { bootstrap }) => run_doctor(ctx, bootstrap).await,
-        Some(Commands::List) => run_list(ctx).await,
+        Some(Commands::Doctor { bootstrap, json }) => run_doctor(ctx, bootstrap, json).await,
+        Some(Commands::List { json }) => run_list(ctx, json).await,
+        Some(Commands::Validate { path, json }) => run_validate(path, json),
         Some(Commands::New {
             name,
             parent,
@@ -505,7 +628,13 @@ async fn main() {
         Some(Commands::Add { source }) => run_add(ctx, source).await,
         Some(Commands::Start { id }) => run_start(ctx, id).await,
         Some(Commands::Stop { id }) => run_stop(ctx, id).await,
-        Some(Commands::Status { id }) => run_status(ctx, id).await,
+        Some(Commands::Status { id, json }) => run_status(ctx, id, json).await,
+        Some(Commands::Logs {
+            id,
+            preview,
+            tail,
+            json,
+        }) => run_logs(ctx, id, preview, tail, json).await,
         Some(Commands::Service { action, flags }) => run_service(ctx, action, flags).await,
         Some(Commands::Tailscale { action, port }) => run_tailscale(ctx, action, port).await,
         Some(Commands::Url { rotate, origin }) => run_url(ctx, rotate, origin).await,
@@ -913,7 +1042,48 @@ async fn run_serve(ctx: AppContext, flags: ServerFlags) -> Result<(), String> {
     server::run_daemon(ctx, options, Some(tx)).await
 }
 
-async fn run_doctor(ctx: AppContext, bootstrap: bool) -> Result<(), String> {
+async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Result<(), String> {
+    let runtime = if bootstrap {
+        pockets_core::bootstrap_runtime().await
+    } else {
+        pockets_core::detect_runtime().await
+    };
+    let tailscale_report = pockets_core::detect_tailscale(&ctx).await?;
+    let linger = service::check_linux_linger().await;
+    let daemon = match server::read_daemon_record(&ctx) {
+        Some(record) => {
+            let alive = server::probe_running_daemon(&record).await;
+            Some((record, alive))
+        }
+        None => None,
+    };
+
+    if json_output {
+        let payload = serde_json::json!({
+            "version": pockets_core::APP_VERSION,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "headless": is_headless_session(),
+            "dataDir": ctx.data_dir().display().to_string(),
+            "homeDir": fs_browser::user_home_dir().map(|p| p.display().to_string()),
+            "podman": runtime,
+            "tailscale": tailscale_report,
+            "systemdLinger": linger,
+            "daemon": daemon.as_ref().map(|(record, alive)| serde_json::json!({
+                "running": alive,
+                "port": record.port,
+                "pid": record.pid,
+                "remoteUrl": if *alive { record.remote_url.clone() } else { None },
+            })),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| format!("Could not serialize doctor report: {err}"))?
+        );
+        return Ok(());
+    }
+
     println!("Pockets v{}", pockets_core::APP_VERSION);
     println!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
     println!(
@@ -929,32 +1099,24 @@ async fn run_doctor(ctx: AppContext, bootstrap: bool) -> Result<(), String> {
         println!("Home directory: {}", home.display());
     }
 
-    let runtime = if bootstrap {
-        pockets_core::bootstrap_runtime().await
-    } else {
-        pockets_core::detect_runtime().await
-    };
-    println!("Podman: {:?} — {}", runtime.state, runtime.message);
-
-    let tailscale_report = pockets_core::detect_tailscale(&ctx).await?;
+    println!("Podman: {:?} ({})", runtime.state, runtime.message);
     println!(
-        "Tailscale: {:?} — {} (dns={:?})",
+        "Tailscale: {:?} ({}, dns={:?})",
         tailscale_report.state, tailscale_report.message, tailscale_report.dns_name
     );
 
-    if let Some(linger) = service::check_linux_linger().await {
-        if linger {
+    if let Some(linger_enabled) = linger {
+        if linger_enabled {
             println!("Systemd linger: enabled (daemon & containers survive SSH disconnect)");
         } else {
             let user = std::env::var("USER").unwrap_or_else(|_| "$USER".to_owned());
             println!(
-                "Systemd linger: disabled — run `sudo loginctl enable-linger {user}` so Pockets stays running after SSH disconnect"
+                "Systemd linger: disabled. Run `sudo loginctl enable-linger {user}` so Pockets stays running after SSH disconnect"
             );
         }
     }
 
-    if let Some(record) = server::read_daemon_record(&ctx) {
-        let alive = server::probe_running_daemon(&record).await;
+    if let Some((record, alive)) = daemon {
         println!(
             "Daemon: {} (port {}, pid {})",
             if alive { "running" } else { "stopped (stale record)" },
@@ -1043,8 +1205,38 @@ async fn run_tailscale(ctx: AppContext, action: TailscaleAction, port: u16) -> R
     }
 }
 
-async fn run_list(ctx: AppContext) -> Result<(), String> {
+async fn run_list(ctx: AppContext, json_output: bool) -> Result<(), String> {
     let projects = creation::list_projects(&ctx).await?;
+    if json_output {
+        let store = ctx.store();
+        let rows: Vec<serde_json::Value> = projects
+            .into_iter()
+            .map(|item| {
+                let linked_folder = pockets_core::development::linked_folder(&store, &item.project.id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.display().to_string());
+                serde_json::json!({
+                    "id": item.project.id,
+                    "manifestId": item.project.manifest.metadata.id,
+                    "name": item.project.manifest.metadata.name,
+                    "version": item.project.manifest.metadata.version,
+                    "phase": item.project.phase,
+                    "networkMode": item.project.network_mode,
+                    "desiredRunning": item.project.desired_running,
+                    "hasPendingChanges": item.project.has_pending_changes(),
+                    "linked": item.development_linked,
+                    "linkedFolder": linked_folder,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows)
+                .map_err(|err| format!("Could not serialize project list: {err}"))?
+        );
+        return Ok(());
+    }
     if projects.is_empty() {
         println!("No Pockets registered yet. Run `pockets new <name>` or `pockets link .`.");
         return Ok(());
@@ -1059,6 +1251,105 @@ async fn run_list(ctx: AppContext) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn run_validate(path: PathBuf, json_output: bool) -> Result<(), String> {
+    let report = pockets_core::validate::validate_path(&path);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|err| format!("Could not serialize validation report: {err}"))?
+        );
+        if report.ok {
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+
+    if let Some(manifest) = &report.manifest {
+        println!(
+            "Pocket: {} (id: {}, v{})",
+            manifest.name, manifest.id, manifest.version
+        );
+    }
+    println!("Path:   {}", report.path);
+    if report.file_count > 0 {
+        println!(
+            "Files:  {} ({} bytes)",
+            report.file_count, report.total_bytes
+        );
+    }
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
+    if report.ok {
+        println!("OK: Pocket manifest, snapshot hygiene, and Containerfile passed validation.");
+        Ok(())
+    } else {
+        for err in &report.errors {
+            eprintln!("error: {err}");
+        }
+        std::process::exit(1);
+    }
+}
+
+/// Resolves an optional Pocket selector to its 32-char native project ID.
+/// Accepts a native 32-char ID, a unique manifest `metadata.id`, or `None`
+/// (resolving the current working directory against linked Pocket folders).
+fn resolve_project_id_in(
+    store: &pockets_core::projects::Store,
+    selector: Option<&str>,
+    cwd: &std::path::Path,
+) -> Result<String, String> {
+    if let Some(raw) = selector {
+        if pockets_core::projects::validate_project_id(raw).is_ok() {
+            return Ok(raw.to_owned());
+        }
+        let matches: Vec<_> = store
+            .list()?
+            .into_iter()
+            .filter(|project| project.manifest.metadata.id == raw)
+            .collect();
+        return match matches.as_slice() {
+            [only] => Ok(only.id.clone()),
+            [] => Err(format!(
+                "No registered Pocket matches '{raw}'. Run `pockets list` to see registered Pockets."
+            )),
+            many => {
+                let ids: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
+                Err(format!(
+                    "Multiple Pockets use manifest id '{raw}' ({}). Pass the full 32-character project ID.",
+                    ids.join(", ")
+                ))
+            }
+        };
+    }
+
+    let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut best_match: Option<(usize, String)> = None;
+    for project in store.list()? {
+        let Ok(Some(folder)) = pockets_core::development::linked_folder(store, &project.id) else {
+            continue;
+        };
+        let canonical_folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+        if canonical_cwd.starts_with(&canonical_folder) {
+            let depth = canonical_folder.components().count();
+            if best_match.as_ref().is_none_or(|(best_depth, _)| depth > *best_depth) {
+                best_match = Some((depth, project.id));
+            }
+        }
+    }
+    best_match.map(|(_, id)| id).ok_or_else(|| {
+        "Current folder is not linked to a Pocket. Pass a Pocket ID, run `pockets link .`, or run `pockets list`."
+            .to_owned()
+    })
+}
+
+fn resolve_project_id(ctx: &AppContext, selector: Option<String>) -> Result<String, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("Could not read current directory: {err}"))?;
+    resolve_project_id_in(&ctx.store(), selector.as_deref(), &cwd)
 }
 
 async fn run_new(
@@ -1165,8 +1456,9 @@ async fn run_add(ctx: AppContext, source: String) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_start(ctx: AppContext, id: String) -> Result<(), String> {
-    let view = project_lifecycle::start_project(&ctx, id).await?;
+async fn run_start(ctx: AppContext, id: Option<String>) -> Result<(), String> {
+    let resolved = resolve_project_id(&ctx, id)?;
+    let view = project_lifecycle::start_project(&ctx, resolved).await?;
     println!(
         "{:?} (ready={}) {}",
         view.status.state,
@@ -1176,20 +1468,83 @@ async fn run_start(ctx: AppContext, id: String) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_stop(ctx: AppContext, id: String) -> Result<(), String> {
-    let view = project_lifecycle::stop_project(&ctx, id).await?;
-    println!("{:?} — {}", view.status.state, view.status.message);
+async fn run_stop(ctx: AppContext, id: Option<String>) -> Result<(), String> {
+    let resolved = resolve_project_id(&ctx, id)?;
+    let view = project_lifecycle::stop_project(&ctx, resolved).await?;
+    println!("{:?}: {}", view.status.state, view.status.message);
     Ok(())
 }
 
-async fn run_status(ctx: AppContext, id: String) -> Result<(), String> {
-    let view = project_lifecycle::project_status(&ctx, id).await?;
+async fn run_status(ctx: AppContext, id: Option<String>, json_output: bool) -> Result<(), String> {
+    let resolved = resolve_project_id(&ctx, id)?;
+    let store = ctx.store();
+    let project = store.load(&resolved)?;
+    let linked_folder = pockets_core::development::linked_folder(&store, &resolved)
+        .ok()
+        .flatten()
+        .map(|p| p.display().to_string());
+    let view = project_lifecycle::project_status(&ctx, resolved.clone()).await?;
+    if json_output {
+        let payload = serde_json::json!({
+            "id": project.id,
+            "manifestId": project.manifest.metadata.id,
+            "name": project.manifest.metadata.name,
+            "version": project.manifest.metadata.version,
+            "phase": project.phase,
+            "networkMode": project.network_mode,
+            "desiredRunning": project.desired_running,
+            "hasPendingChanges": project.has_pending_changes(),
+            "linkedFolder": linked_folder,
+            "status": view,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| format!("Could not serialize Pocket status: {err}"))?
+        );
+        return Ok(());
+    }
     println!(
         "{:?} (ready={}) {}",
         view.status.state,
         view.ready,
         view.status.url.as_deref().unwrap_or("")
     );
+    Ok(())
+}
+
+async fn run_logs(
+    ctx: AppContext,
+    id: Option<String>,
+    preview: bool,
+    tail: Option<u32>,
+    json_output: bool,
+) -> Result<(), String> {
+    let resolved = resolve_project_id(&ctx, id)?;
+    let output = if preview {
+        pockets_core::project_preview::project_preview_logs(&ctx, resolved.clone()).await?
+    } else {
+        project_lifecycle::project_logs(&ctx, resolved.clone(), tail).await?
+    };
+    if json_output {
+        let payload = serde_json::json!({
+            "id": resolved,
+            "environment": if preview { "preview" } else { "installed" },
+            "logs": output,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| format!("Could not serialize logs: {err}"))?
+        );
+        return Ok(());
+    }
+    if !output.is_empty() {
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    }
     Ok(())
 }
 
@@ -1495,5 +1850,126 @@ mod tests {
         );
 
         assert_eq!(background_service_tip(&InstallMethod::Development), None);
+    }
+
+    #[test]
+    fn parses_logs_command() {
+        let cwd_default = parse_cli(&["logs".to_owned()]).unwrap();
+        assert!(matches!(
+            cwd_default.command,
+            Some(Commands::Logs {
+                id: None,
+                preview: false,
+                tail: None,
+                json: false,
+            })
+        ));
+
+        let installed = parse_cli(&["logs".to_owned(), "abc123".to_owned()]).unwrap();
+        assert!(matches!(
+            installed.command,
+            Some(Commands::Logs {
+                id: Some(id),
+                preview: false,
+                tail: None,
+                json: false,
+            }) if id == "abc123"
+        ));
+
+        let with_opts = parse_cli(&[
+            "logs".to_owned(),
+            "abc123".to_owned(),
+            "--preview".to_owned(),
+            "--tail".to_owned(),
+            "50".to_owned(),
+            "--json".to_owned(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_opts.command,
+            Some(Commands::Logs {
+                id: Some(id),
+                preview: true,
+                tail: Some(50),
+                json: true,
+            }) if id == "abc123"
+        ));
+
+        assert!(parse_cli(&["logs".to_owned(), "abc".to_owned(), "--tail".to_owned(), "bad".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parses_validate_and_json_agent_commands() {
+        let default_validate = parse_cli(&["validate".to_owned()]).unwrap();
+        assert!(matches!(
+            default_validate.command,
+            Some(Commands::Validate { path, json: false }) if path == PathBuf::from(".")
+        ));
+
+        let json_validate =
+            parse_cli(&["validate".to_owned(), "./app".to_owned(), "--json".to_owned()]).unwrap();
+        assert!(matches!(
+            json_validate.command,
+            Some(Commands::Validate { path, json: true }) if path == PathBuf::from("./app")
+        ));
+
+        let list_json = parse_cli(&["list".to_owned(), "--json".to_owned()]).unwrap();
+        assert!(matches!(list_json.command, Some(Commands::List { json: true })));
+
+        let doctor_json = parse_cli(&["doctor".to_owned(), "--json".to_owned()]).unwrap();
+        assert!(matches!(
+            doctor_json.command,
+            Some(Commands::Doctor {
+                bootstrap: false,
+                json: true
+            })
+        ));
+
+        let status_cwd = parse_cli(&["status".to_owned(), "--json".to_owned()]).unwrap();
+        assert!(matches!(
+            status_cwd.command,
+            Some(Commands::Status {
+                id: None,
+                json: true
+            })
+        ));
+    }
+
+    #[test]
+    fn resolves_project_by_linked_folder_and_manifest_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = pockets_core::projects::Store::new(dir.path().join("projects"));
+        let pocket_dir = dir.path().join("my-app");
+        let sub_dir = pocket_dir.join("public");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(
+            pocket_dir.join("pocket.yaml"),
+            include_str!("../../../examples/hello-pocket/pocket.yaml"),
+        )
+        .unwrap();
+        std::fs::write(
+            pocket_dir.join("Containerfile"),
+            "FROM docker.io/library/node:24-alpine\nUSER node\n",
+        )
+        .unwrap();
+
+        let project = pockets_core::development::link(&store, None, &pocket_dir).unwrap();
+        assert_eq!(
+            resolve_project_id_in(&store, None, &pocket_dir).unwrap(),
+            project.id
+        );
+        assert_eq!(
+            resolve_project_id_in(&store, None, &sub_dir).unwrap(),
+            project.id
+        );
+        assert_eq!(
+            resolve_project_id_in(&store, Some("hello-pocket"), dir.path()).unwrap(),
+            project.id
+        );
+        assert_eq!(
+            resolve_project_id_in(&store, Some(&project.id), dir.path()).unwrap(),
+            project.id
+        );
+        assert!(resolve_project_id_in(&store, None, dir.path()).is_err());
     }
 }

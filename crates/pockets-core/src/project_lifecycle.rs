@@ -48,7 +48,7 @@ use std::path::Path;
 use crate::health;
 use crate::local_sites::{self, Site};
 use crate::pocket::{self, PocketState, PocketStatus, Target};
-use crate::projects::{Project, Store};
+use crate::projects::{NetworkMode, Project, Store};
 use crate::tailscale;
 use crate::{require_podman, AppContext, PocketView};
 
@@ -177,6 +177,9 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
         start(&store, &bin, &id, &values).await?
     };
     let project = store.load(&id)?;
+    if let Err(err) = set_desired_running(&store, &id, true) {
+        eprintln!("pockets: could not persist running state for {id}: {err}");
+    }
     let mut view = view;
     let (port, slug) = apply_managed_site(&mut view, &store, &project)?;
     view.tailscale = Some(match port {
@@ -204,8 +207,84 @@ pub async fn stop_project(ctx: &AppContext, id: String) -> Result<PocketView, St
     let store = ctx.store();
     let bin = require_podman()?;
     let mut view = stop(&store, &bin, &id).await?;
+    if let Err(err) = set_desired_running(&store, &id, false) {
+        eprintln!("pockets: could not persist stopped state for {id}: {err}");
+    }
     view.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
     Ok(view)
+}
+
+/// Reads recent combined stdout/stderr logs from a built project's installed container.
+pub async fn project_logs(
+    ctx: &AppContext,
+    id: String,
+    tail: Option<u32>,
+) -> Result<String, String> {
+    let store = ctx.store();
+    let bin = require_podman()?;
+    let project = store.load(&id)?;
+    let image_id = require_built(&project)?;
+    let target = managed_target(&project, image_id)?;
+    pocket::logs_target(&bin, &target, tail.unwrap_or(pocket::DEFAULT_LOG_TAIL)).await
+}
+
+/// Updates the outbound network policy (`standard` or `offline`) for a project.
+/// Restart the installed Pocket for a change to take effect on a running container.
+pub async fn set_project_network_mode(
+    ctx: &AppContext,
+    id: String,
+    mode: NetworkMode,
+) -> Result<Project, String> {
+    let _serializing = ctx.controller.lifecycle_guard().await;
+    let store = ctx.store();
+    let mut project = store.load(&id)?;
+    let previous = project.network_mode;
+    project.network_mode = mode;
+    store.save(&project)?;
+
+    if previous == NetworkMode::Offline && mode == NetworkMode::Standard {
+        if let (Some(bin), Some(image_id)) = (
+            crate::runtime::find_podman(),
+            project.built_image_id.as_deref(),
+        ) {
+            if let Ok(target) = managed_target(&project, image_id) {
+                let is_running = pocket::inspect_target(&bin, &target)
+                    .await
+                    .is_ok_and(|s| s.state == PocketState::Running);
+                if !is_running {
+                    let _ = pocket::remove_offline_network(&bin, &target).await;
+                }
+            }
+        }
+    }
+    Ok(project)
+}
+
+/// Best-effort startup recovery: starts installed Pockets that were left
+/// running before a daemon, Podman VM, or host restart. Never fails daemon
+/// startup if Podman is unavailable or one Pocket fails to start.
+pub(crate) async fn reconcile_desired_running(ctx: &AppContext) {
+    let report = crate::runtime::detect_runtime().await;
+    if report.state != crate::runtime::RuntimeState::Ready {
+        return;
+    }
+    let store = ctx.store();
+    let candidates: Vec<String> = match store.list() {
+        Ok(projects) => projects
+            .into_iter()
+            .filter(|project| project.desired_running && project.built_image_id.is_some())
+            .map(|project| project.id)
+            .collect(),
+        Err(err) => {
+            eprintln!("pockets: could not inspect projects for startup recovery: {err}");
+            return;
+        }
+    };
+    for id in candidates {
+        if let Err(err) = start_project(ctx, id.clone()).await {
+            eprintln!("pockets: could not auto-start Pocket {id} on startup: {err}");
+        }
+    }
 }
 
 /// Resolves and validates a running Pocket's browser URL, opens it in the host
@@ -303,6 +382,7 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
             crate::runtime_env::clear(bin, &scope).await?;
         }
         tailscale::cleanup_on_delete(&cleanup_store, &ctx.tailscale_portal, &id).await;
+        let _ = crate::data_snapshots::remove_all(&cleanup_store, &id);
         crate::runtime_settings::forget_project(&cleanup_store, id.clone()).await
     })
     .await
@@ -351,7 +431,11 @@ pub async fn restore_project_data_from_path(
     let bin = require_podman()?;
     let project = store.load(&id)?;
     let target = managed_target(&project, require_built(&project)?)?;
-    pocket::restore_volume(&bin, &target, source).await?;
+    let staging_dir = ctx.staging_dir()?;
+    pocket::restore_volume(&bin, &target, source, &staging_dir).await?;
+    if let Err(err) = set_desired_running(&store, &id, false) {
+        eprintln!("pockets: could not persist stopped state for {id}: {err}");
+    }
     let mut status = status_for_project(&bin, &project).await?;
     status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
     let file_name = display_name.unwrap_or_else(|| {
@@ -363,11 +447,40 @@ pub async fn restore_project_data_from_path(
     Ok(RestoreDataResult { file_name, status })
 }
 
+/// Lists automatic pre-update data volume snapshots saved for a Pocket.
+pub async fn list_project_data_snapshots(
+    ctx: &AppContext,
+    id: String,
+) -> Result<Vec<crate::data_snapshots::DataSnapshot>, String> {
+    let store = ctx.store();
+    tokio::task::spawn_blocking(move || {
+        store.load(&id)?;
+        crate::data_snapshots::list(&store, &id)
+    })
+    .await
+    .map_err(|_| "Listing data snapshots was interrupted.".to_owned())?
+}
+
+/// Restores a Pocket's data volume from a stored automatic pre-update snapshot.
+pub async fn restore_project_data_snapshot(
+    ctx: &AppContext,
+    id: String,
+    snapshot_id: String,
+) -> Result<RestoreDataResult, String> {
+    let store = ctx.store();
+    let archive = crate::data_snapshots::archive_path(&store, &id, &snapshot_id)?;
+    let display = format!("pre-update-{}.tar", &snapshot_id[..8]);
+    restore_project_data_from_path(ctx, id, &archive, Some(display)).await
+}
+
 pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
     let bin = require_podman()?;
     let mut view = reset_data(&store, &bin, &id).await?;
+    if let Err(err) = set_desired_running(&store, &id, false) {
+        eprintln!("pockets: could not persist stopped state for {id}: {err}");
+    }
     view.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
     Ok(view)
 }
@@ -528,6 +641,9 @@ async fn delete(
         let target = managed_target(&project, image_id)?;
         pocket::remove_target(bin, &target).await?;
         pocket::remove_volume(bin, &target).await?;
+        if project.network_mode == NetworkMode::Offline {
+            pocket::remove_offline_network(bin, &target).await?;
+        }
     }
     clear_runtime_settings.await?;
     store.remove(id)
@@ -572,8 +688,21 @@ fn build_first_message(project: &Project) -> String {
 /// record's validated id, the image is pinned to the record's immutable
 /// built digest, and the port and mount path come from its pinned installed
 /// manifest, never pending working source. Arbitrary arguments are impossible.
+fn set_desired_running(store: &Store, id: &str, desired_running: bool) -> Result<(), String> {
+    let mut project = store.load(id)?;
+    if project.desired_running == desired_running {
+        return Ok(());
+    }
+    project.desired_running = desired_running;
+    store.save(&project)?;
+    Ok(())
+}
+
 fn managed_target(project: &Project, image_id: &str) -> Result<Target, String> {
-    Target::managed(project.installed_manifest(), &project.id, image_id)
+    Ok(
+        Target::managed(project.installed_manifest(), &project.id, image_id)?
+            .with_network_mode(project.network_mode),
+    )
 }
 
 /// Reconciles the target's status from Podman and probes the record

@@ -138,13 +138,25 @@ pub(crate) async fn apply_candidate(
         // First installation still does not launch the app.
         return save_installation(store, &previous, next).await;
     };
-    let previous_target = Target::managed(&installed.manifest, &previous.id, &installed.image_id)?;
+    let previous_target = Target::managed(&installed.manifest, &previous.id, &installed.image_id)?
+        .with_network_mode(previous.network_mode);
     let replacement = next.installed.as_ref().ok_or("the update has no image")?;
-    let next_target = Target::managed(&replacement.manifest, &next.id, &replacement.image_id)?;
+    let next_target = Target::managed(&replacement.manifest, &next.id, &replacement.image_id)?
+        .with_network_mode(next.network_mode);
     let current = pocket::inspect_target(bin, &previous_target).await?;
     if current.state == PocketState::Running {
         crate::local_sites::Site::Managed(&previous)
             .running_address(store, current.url.as_deref())?;
+    }
+    // Best-effort automatic data volume snapshot before replacing an existing
+    // installed Pocket so schema-changing updates can be rolled back safely.
+    if let Err(err) =
+        crate::data_snapshots::capture_pre_update(store, bin, &previous, &previous_target).await
+    {
+        eprintln!(
+            "pockets: skipped automatic pre-update data snapshot for {}: {err}",
+            previous.id
+        );
     }
     let receipt = pocket::replace_target(bin, &previous_target, &next_target).await?;
     let readiness = if receipt.was_running {

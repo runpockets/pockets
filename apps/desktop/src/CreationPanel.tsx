@@ -16,6 +16,11 @@ import type { PocketUsage } from "./PocketSidebar";
 import { type PipTone } from "./Status";
 import { IconExternalLink, IconPlus } from "./Icons";
 import { FileIcon } from "./FileIcon";
+import { InstalledRuntimeControls } from "./InstalledRuntimeControls";
+import {
+  PreUpdateSnapshots,
+  type RestoreSnapshotResult,
+} from "./PreUpdateSnapshots";
 import {
   QrCodeSvg,
   type TailscaleReport,
@@ -101,6 +106,8 @@ export interface Project {
   totalBytes: number;
   containerfile: string;
   sourceDigest: string;
+  networkMode?: "standard" | "offline";
+  desiredRunning?: boolean;
 }
 
 function pocketLogoInitial(name: string): string {
@@ -1690,6 +1697,14 @@ export default function CreationPanel({
       // dialogs survive) and the card's Update affordance reappears from the
       // fresh data.
       onRestored={handleRefreshAll}
+      onSnapshotRestored={(projectId, result) => {
+        applyStatus(projectId, { status: "ready", value: result.status });
+        setDataFeedback({
+          id: projectId,
+          tone: "ok",
+          message: `Restored data from ${result.fileName}. Start this Pocket when you are ready.`,
+        });
+      }}
     />
   );
 
@@ -2164,6 +2179,7 @@ function ProjectCard({
   onShowTailscaleQr,
   onSelectProject,
   onRestored,
+  onSnapshotRestored,
 }: {
   project: Project;
   inWorkspace: boolean;
@@ -2225,8 +2241,13 @@ function ProjectCard({
   onShowTailscaleQr: (project: Project, url: string) => void;
   onSelectProject?: (id: string) => void;
   onRestored: () => void;
+  onSnapshotRestored: (
+    projectId: string,
+    result: RestoreSnapshotResult,
+  ) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [dataOpen, setDataOpen] = useState(false);
   // The ⋯ menu (rarely needed and destructive actions live there, so the
   // main action row never wraps) and the address copy confirmation.
   const [menuOpen, setMenuOpen] = useState(false);
@@ -3069,7 +3090,19 @@ function ProjectCard({
                 </div>
               </details>
             )}
-            <details className="creation-data">
+            {built && (
+              <InstalledRuntimeControls
+                project={project}
+                running={running}
+                runtimeReady={runtimeReady}
+                busy={busy}
+                onUpdated={onRestored}
+              />
+            )}
+            <details
+              className="creation-data"
+              onToggle={(event) => setDataOpen(event.currentTarget.open)}
+            >
               <summary className="section-disclosure">
                 Data
                 <span className="creation-disclosure-meta">
@@ -3109,6 +3142,16 @@ function ProjectCard({
                         Restore backup…
                       </button>
                     </div>
+                    <PreUpdateSnapshots
+                      projectId={project.id}
+                      open={dataOpen}
+                      installedDigest={installedDigest}
+                      runtimeReady={runtimeReady}
+                      busy={busy}
+                      onRestored={(result) =>
+                        onSnapshotRestored(project.id, result)
+                      }
+                    />
                     <div className="creation-data-reset">
                       <div className="creation-data-reset-text">
                         <span>Reset data</span>

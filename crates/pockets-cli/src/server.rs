@@ -884,6 +884,34 @@ fn is_loopback_host(host: &str, port: u16) -> bool {
     expected.iter().any(|candidate| candidate == &lower)
 }
 
+/// Loopback hosts (`127.0.0.1:<port>` and `localhost:<port>`) whose browser
+/// cookie scope is shared across ports with live preview proxies or other
+/// local services. Browser sessions are redirected to `pockets.localhost:<port>`
+/// before any cookie is minted.
+fn is_ambiguous_loopback_host(host: &str, port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{port}") || lower == format!("localhost:{port}")
+}
+
+fn canonical_loopback_redirect(port: u16, path: &str, query: &str) -> Response<ResponseBody> {
+    let safe_path = if path.starts_with('/') && !path.starts_with("//") {
+        path
+    } else {
+        "/"
+    };
+    let location = if query.is_empty() {
+        format!("http://pockets.localhost:{port}{safe_path}")
+    } else {
+        format!("http://pockets.localhost:{port}{safe_path}?{query}")
+    };
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, location)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(ResponseBody::empty())
+        .unwrap()
+}
+
 fn is_dev_host(host: &str, dev_origin: Option<&str>) -> bool {
     let Some(dev) = dev_origin else {
         return false;
@@ -1080,11 +1108,20 @@ async fn handle_request(
     }
     let remote_client =
         !is_loopback_host(host, state.port) && !is_dev_host(host, state.dev_origin.as_deref());
+    let ambiguous_loopback = is_ambiguous_loopback_host(host, state.port);
     let secure_cookie = is_https_request(req.headers(), host, &extra_origins);
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
+
+    // Redirect browser navigations on `127.0.0.1:<port>` or `localhost:<port>`
+    // to `pockets.localhost:<port>` before consuming one-time codes or setting
+    // cookies so the session cookie is never scoped to the same hostname as
+    // live preview proxies (`http://127.0.0.1:<ephemeral>`).
+    if ambiguous_loopback && method == Method::GET && !path.starts_with("/api/") {
+        return canonical_loopback_redirect(state.port, &path, &query);
+    }
 
     // CORS preflight only for explicit --dev-origin during local Vite dev.
     if method == Method::OPTIONS {
@@ -1189,6 +1226,17 @@ async fn handle_request(
         }
 
         (&Method::POST, "/auth/session") => {
+            if ambiguous_loopback {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({
+                        "error": format!(
+                            "Open Pockets at http://pockets.localhost:{}/ instead of 127.0.0.1 or localhost so your session cookie stays isolated from preview and app ports.",
+                            state.port
+                        )
+                    }),
+                );
+            }
             let body_bytes = match read_bounded_body(req.into_body(), 4096).await {
                 Ok(bytes) => bytes,
                 Err(msg) => {
@@ -1444,7 +1492,13 @@ where
 }
 
 async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<ResponseBody> {
-    let temp = std::env::temp_dir().join(format!("pockets-export-{}.tar", Uuid::new_v4().simple()));
+    let staging = match ctx.staging_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": error }));
+        }
+    };
+    let temp = staging.join(format!("pockets-export-{}.tar", Uuid::new_v4().simple()));
     let file_name = match project_lifecycle::export_project_data_to_path(ctx, id, &temp).await {
         Ok(name) => name,
         Err(error) => {
@@ -1501,7 +1555,13 @@ async fn handle_backup_upload(
     display_name: Option<String>,
     body: Incoming,
 ) -> Response<ResponseBody> {
-    let temp = std::env::temp_dir().join(format!("pockets-import-{}.tar", Uuid::new_v4().simple()));
+    let staging = match ctx.staging_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": error }));
+        }
+    };
+    let temp = staging.join(format!("pockets-import-{}.tar", Uuid::new_v4().simple()));
     if let Err(err) = stream_body_to_temp_file(body, &temp, MAX_BACKUP_ARCHIVE_BYTES).await {
         return match err {
             UploadStreamError::Empty => json_response(
@@ -1856,7 +1916,46 @@ mod tests {
             .await
             .expect("mint bootstrap code");
 
-        // 3. First use of ?code= sets the session cookie and redirects to /.
+        // 2b. Visiting /auth/bootstrap on 127.0.0.1 redirects to pockets.localhost
+        //     without consuming the one-time code, and POST /auth/session on
+        //     127.0.0.1 refuses to mint a session cookie on that ambiguous host.
+        let redirect_resp = raw_http(
+            port,
+            &format!(
+                "GET /auth/bootstrap?code={code} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            redirect_resp.starts_with("HTTP/1.1 307"),
+            "127.0.0.1 bootstrap must redirect to pockets.localhost: {redirect_resp}"
+        );
+        assert!(
+            redirect_resp.contains(&format!(
+                "http://pockets.localhost:{port}/auth/bootstrap?code={code}"
+            )),
+            "redirect must target pockets.localhost with preserved code: {redirect_resp}"
+        );
+
+        let ambiguous_post_body = format!(r#"{{"token":"{initial_token}"}}"#);
+        let ambiguous_post = raw_http(
+            port,
+            &format!(
+                "POST /auth/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ambiguous_post_body}",
+                ambiguous_post_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            ambiguous_post.starts_with("HTTP/1.1 403"),
+            "POST /auth/session on 127.0.0.1 must be refused: {ambiguous_post}"
+        );
+        assert!(
+            !ambiguous_post.contains("Set-Cookie"),
+            "refused ambiguous host must never set a session cookie: {ambiguous_post}"
+        );
+
+        // 3. First use of ?code= on pockets.localhost sets the session cookie and redirects to /.
         let boot_resp = raw_http(
             port,
             &format!(
@@ -2055,6 +2154,35 @@ mod tests {
         assert!(
             !temp_aborted.exists(),
             "temp export file must be removed even if client disconnects early"
+        );
+    }
+
+    #[test]
+    fn ambiguous_loopback_hosts_redirect_to_pockets_localhost() {
+        assert!(is_ambiguous_loopback_host("127.0.0.1:18786", 18786));
+        assert!(is_ambiguous_loopback_host("localhost:18786", 18786));
+        assert!(!is_ambiguous_loopback_host("pockets.localhost:18786", 18786));
+        assert!(!is_ambiguous_loopback_host("localhost:1420", 18786));
+        assert!(!is_ambiguous_loopback_host("cloud.tail.ts.net:18786", 18786));
+
+        let resp = canonical_loopback_redirect(18786, "/auth/bootstrap", "code=abc");
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("http://pockets.localhost:18786/auth/bootstrap?code=abc")
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let double_slash = canonical_loopback_redirect(18786, "//evil.example", "");
+        assert_eq!(
+            double_slash
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://pockets.localhost:18786/")
         );
     }
 }

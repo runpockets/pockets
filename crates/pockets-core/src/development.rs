@@ -176,7 +176,7 @@ pub(crate) fn status(store: &Store, id: &str) -> Result<DevelopmentStatus, Strin
 
 /// The linked development folder as recorded, without checking that it is
 /// still available. `None` means the project has no linked folder.
-pub(crate) fn linked_folder(store: &Store, id: &str) -> Result<Option<PathBuf>, String> {
+pub fn linked_folder(store: &Store, id: &str) -> Result<Option<PathBuf>, String> {
     Ok(read_link(store, id)?.and_then(|link| link.folder))
 }
 
@@ -220,7 +220,7 @@ fn write_link(store: &Store, link: &Link) -> Result<(), String> {
 /// Link a folder to an existing Pocket or register it once as a new draft.
 /// Linking captures an initial snapshot only for a new project. Attaching or
 /// relinking an existing project does not change its working/installed source.
-pub(crate) fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project, String> {
+pub fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project, String> {
     let metadata = std::fs::symlink_metadata(selected)
         .map_err(|error| format!("The selected folder could not be read: {error}"))?;
     if !metadata.is_dir() {

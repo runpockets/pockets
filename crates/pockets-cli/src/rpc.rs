@@ -118,6 +118,28 @@ struct SetTailscaleArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ProjectLogsArgs {
+    id: String,
+    #[serde(default)]
+    tail: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetNetworkModeArgs {
+    id: String,
+    mode: pockets_core::projects::NetworkMode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreDataSnapshotArgs {
+    id: String,
+    snapshot_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RuntimeSettingsArgs {
     id: String,
     environment: runtime_settings::Environment,
@@ -431,6 +453,31 @@ pub async fn dispatch(
         "set_project_tailscale" => {
             let args: SetTailscaleArgs = parse_args(body)?;
             to_json(project_lifecycle::set_project_tailscale(ctx, args.id, args.enabled).await?)
+        }
+        "project_logs" => {
+            let args: ProjectLogsArgs = parse_args(body)?;
+            to_json(project_lifecycle::project_logs(ctx, args.id, args.tail).await?)
+        }
+        "set_project_network_mode" => {
+            let args: SetNetworkModeArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::set_project_network_mode(ctx, args.id, args.mode).await?,
+            )
+        }
+        "list_project_data_snapshots" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(project_lifecycle::list_project_data_snapshots(ctx, args.id).await?)
+        }
+        "restore_project_data_snapshot" => {
+            let args: RestoreDataSnapshotArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::restore_project_data_snapshot(
+                    ctx,
+                    args.id,
+                    args.snapshot_id,
+                )
+                .await?,
+            )
         }
 
         "project_runtime_settings" => {

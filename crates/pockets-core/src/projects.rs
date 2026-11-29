@@ -46,6 +46,29 @@ pub enum Phase {
     Installed,
 }
 
+/// Outbound network policy for an installed Pocket container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NetworkMode {
+    /// Standard Podman container networking with outbound internet access.
+    #[default]
+    Standard,
+    /// Dedicated Pockets-owned internal bridge with DNS disabled: the Pocket
+    /// still serves HTTP on loopback and Tailscale Serve, with zero outbound
+    /// network egress.
+    Offline,
+}
+
+impl NetworkMode {
+    pub fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Immutable summary of the imported source snapshot, captured at import
 /// time. The original host source path is intentionally not part of it (or
 /// of any record).
@@ -164,6 +187,14 @@ pub struct Project {
     /// field existed load unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_from: Option<String>,
+    /// Outbound network mode for the installed Pocket container. Defaults to
+    /// `standard` for older records written before this field existed.
+    #[serde(default, skip_serializing_if = "NetworkMode::is_standard")]
+    pub network_mode: NetworkMode,
+    /// Whether the user left this installed Pocket running so the daemon can
+    /// restore it automatically after a host or VM reboot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desired_running: bool,
 }
 
 impl Project {
@@ -191,6 +222,8 @@ impl Project {
             // caller who *does* know one (an installed-edit copy) sets the
             // field explicitly after the import.
             edited_from: None,
+            network_mode: NetworkMode::Standard,
+            desired_running: false,
         })
     }
 
@@ -644,7 +677,7 @@ fn is_project_id(value: &str) -> bool {
 /// join so `..`, separators, or empty ids cannot escape the store root.
 /// Crate-visible so the sibling-file surfaces ([`crate::thumb`]) join ids
 /// onto the store root behind the same one shape rule.
-pub(crate) fn validate_project_id(id: &str) -> Result<(), String> {
+pub fn validate_project_id(id: &str) -> Result<(), String> {
     if is_project_id(id) {
         Ok(())
     } else {
@@ -1452,5 +1485,33 @@ mod tests {
             store.load(&alias_id).is_err(),
             "load must refuse a symlinked project directory"
         );
+    }
+
+    #[test]
+    fn network_mode_and_desired_running_default_and_round_trip() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::new(dir.path().join("projects"));
+        let project = store
+            .create(
+                manifest::bundled_manifest().expect("bundled manifest"),
+                test_summary(),
+            )
+            .expect("create project");
+        assert_eq!(project.network_mode, NetworkMode::Standard);
+        assert!(!project.desired_running);
+
+        let record_path = store.record_path(&project.id).expect("record path");
+        let initial_raw = std::fs::read_to_string(&record_path).expect("raw json");
+        assert!(!initial_raw.contains("networkMode"));
+        assert!(!initial_raw.contains("desiredRunning"));
+
+        let mut updated = project.clone();
+        updated.network_mode = NetworkMode::Offline;
+        updated.desired_running = true;
+        store.save(&updated).expect("save updated project");
+
+        let reloaded = store.load(&project.id).expect("reload updated project");
+        assert_eq!(reloaded.network_mode, NetworkMode::Offline);
+        assert!(reloaded.desired_running);
     }
 }
