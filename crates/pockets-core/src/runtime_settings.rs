@@ -99,6 +99,7 @@ trait Credentials {
     fn remove(&self, account: &str) -> Result<(), String>;
 }
 
+#[cfg(target_os = "macos")]
 struct Keychain;
 
 #[cfg(target_os = "macos")]

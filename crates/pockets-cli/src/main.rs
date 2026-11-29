@@ -677,18 +677,15 @@ fn is_headless_session() -> bool {
     let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
         || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("SSH_CLIENT").is_some_and(|v| !v.is_empty());
-    if has_ssh {
-        return true;
+    #[cfg(target_os = "macos")]
+    {
+        has_ssh
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        !has_display
-    }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    {
-        false
+        has_ssh || !has_display
     }
 }
 
