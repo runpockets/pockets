@@ -1,0 +1,50 @@
+name: Acknowledge Hub submission
+
+on:
+  pull_request_target:
+    types: [opened]
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  acknowledge:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      (
+        (github.event_name == 'pull_request_target' &&
+          github.event.pull_request.author_association != 'OWNER' &&
+          github.event.pull_request.author_association != 'MEMBER') ||
+        (github.event_name == 'issues' &&
+          contains(github.event.issue.labels.*.name, 'submission'))
+      )
+    steps:
+      - name: Post queue acknowledgement comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const isPr = context.eventName === "pull_request_target";
+            const ciNote = isPr
+              ? "Automated validation checks will run on this PR shortly—if anything fails, push fixes to your repository or branch and the check will re-run."
+              : "A maintainer will review the details and check your repository against Pockets Hub rules.";
+
+            const body = [
+              "Thanks for submitting your Pocket to **Pockets Hub**!",
+              "",
+              "Your submission is in the **launch review queue**. During early launch, submissions are reviewed and merged in batches while core Pockets stabilizes, so it may take a little longer than usual before this is merged.",
+              "",
+              ciNote,
+              "",
+              "In the meantime, anyone can already install and try your Pocket directly in Pockets via **New pocket → GitHub** using your `owner/repo` slug.",
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });

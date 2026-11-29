@@ -1,5 +1,7 @@
 ## Submit a Pocket to Pockets Hub
 
+> **Note:** Submissions are reviewed and merged in batches during early launch while core Pockets stabilizes. While your PR is in the queue, anyone can already pull your Pocket directly in Pockets via **New pocket → GitHub**.
+
 - **Repository (`owner/repo`):** `owner/repo`
 - **What does this Pocket do?** (1–2 sentences)
 - **Screenshot(s):** (optional, helpful for review)

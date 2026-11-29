@@ -154,7 +154,9 @@ export default function HubSubmissionPanel({
           <p className="hint">
             Publish this Pocket in your own public GitHub repository, verify it
             against Pockets Hub rules, and open a pull request to{" "}
-            <code>runpockets/pockets-hub</code>.
+            <code>runpockets/pockets-hub</code>. Submissions are queued and
+            reviewed in batches; in the meantime, anyone can pull your repo
+            directly from <strong>New pocket → GitHub</strong>.
           </p>
 
           {loading && report === null && (

@@ -24,3 +24,7 @@ Each Pocket lives in its own independent GitHub repository. This repository only
    Or submit via the **Submit a Pocket** issue form.
 
 Automated CI validates every pull request against the strict validator in `scripts/validate-catalog.mjs` before maintainer review.
+
+### Review queue
+
+Submissions are open and reviewed in batches during early launch while core Pockets stabilizes. While your submission is in the queue, anyone can already install your Pocket directly in Pockets via **New pocket → GitHub** using your `owner/repo` slug.

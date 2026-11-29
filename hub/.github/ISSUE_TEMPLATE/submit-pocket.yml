@@ -8,6 +8,8 @@ body:
       value: |
         Submit your public Pocket repository to **Pockets Hub**.
         If you're comfortable opening a Pull Request directly, you can also edit `catalog.json` on GitHub.
+
+        **Note:** Submissions are reviewed and merged in batches during early launch while core Pockets stabilizes. While your submission is in the queue, anyone can already pull your Pocket directly in Pockets via **New pocket → GitHub**.
   - type: input
     id: repo
     attributes:
