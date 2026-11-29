@@ -4,11 +4,9 @@
   <img alt="Pockets" src="brand/pockets-wordmark-light.svg" height="44" />
 </picture>
 
-**A home for the personal software you build.**
+If AI coding tools democratise software creation, Pockets democratises software ownership. A home for the personal software you build.
 
-If AI coding tools democratise software creation, Pockets democratises software ownership.
-
-Build a personal web app with Claude Code, Cursor, Codex, or your own editor, watch it live-reload in an isolated preview, and install it locally on macOS, Linux, or a homelab with persistent storage, native secrets, backups, version history, and optional private Tailscale access from your phone. No cloud accounts, no mandatory subscriptions, and no container wrangling.
+Build a personal web app with any coding agent or editor, and watch it live-reload in an isolated preview. When it's ready, install it locally on macOS, Linux, or a homelab with persistent storage, local secrets, backups, version history, and optional private Tailscale access from your phone — no cloud accounts, no subscriptions, and no container wrangling.
 
 Installed Pockets are ordinary single-container web apps with their own data volumes: portable, local-first, and completely yours.
 
@@ -27,7 +25,7 @@ pockets
 ```
 
 1. Installs `pockets` and `podman` automatically.
-2. Runs Pockets in the background (`brew services`) and initializes/starts your Podman VM automatically on first run.
+2. Runs Pockets in the background (`brew services`) and initialises/starts your Podman VM automatically on first run.
 3. Opens `http://pockets.localhost:18786/` in your default browser already signed in.
 
 Already using Podman Desktop or the official macOS installer? Run `brew install --ignore-dependencies runpockets/tap/pockets` to reuse your existing Podman.
