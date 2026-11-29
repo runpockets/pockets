@@ -3587,7 +3587,7 @@ exit 0
                 r#"if [ "$1" = "inspect" ]; then printf '{}'; fi"#,
                 managed_inspect_json(Some(MANAGED_OWNERSHIP))
             ),
-            r#"if [ "$1" = "logs" ]; then printf 'line-1\x07\nline-2\tready\n'; printf 'err-line\n' >&2; fi"#
+            r#"if [ "$1" = "logs" ]; then printf 'line-1\007\nline-2\tready\n'; printf 'err-line\n' >&2; fi"#
                 .to_owned(),
         ]
         .join("\n");
