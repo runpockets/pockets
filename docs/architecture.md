@@ -7,7 +7,7 @@ Pockets lets people own and run small self-hosted web applications locally witho
 Pockets ships as a single cross-platform Rust binary (`pockets`, built from `crates/pockets-core` and `crates/pockets-cli`) embedding its React + TypeScript web dashboard (`apps/desktop`):
 
 - **Loopback-only control plane:** `pockets serve` binds exclusively to `127.0.0.1:18786` (serving `http://pockets.localhost:18786/`). On remote/headless hosts, the daemon still binds strictly to `127.0.0.1` and can optionally be reached privately via Tailscale Serve (`--tailscale`) or an explicit trusted reverse-proxy origin (`--public-url` / `POCKETS_PUBLIC_URL`).
-- **Authenticated local API:** Every request validates the `Host` header against loopback dashboard hosts (`pockets.localhost`, `localhost`, `127.0.0.1`) plus any explicitly configured Tailscale or `--public-url` origin, enforces strict `Origin` checks on state-changing `POST` requests, and protects `/api/*` with a per-machine 256-bit random session key (`session.key`, `0600` permissions) verified via an `HttpOnly; SameSite=Strict` cookie (`Secure` when served over HTTPS) or `Authorization: Bearer` header.
+- **Authenticated local API:** Every request validates the `Host` header against loopback dashboard hosts (`pockets.localhost`, `localhost`, `127.0.0.1`) plus any explicitly configured Tailscale or `--public-url` origin, redirects browser navigations on `127.0.0.1` or `localhost` to `pockets.localhost` before minting cookies (so session cookies never share a hostname with live preview proxies), enforces strict `Origin` checks on state-changing `POST` requests, and protects `/api/*` with a per-machine 256-bit random session key (`session.key`, `0600` permissions) verified via an `HttpOnly; SameSite=Strict` cookie (`Secure` when served over HTTPS) or `Authorization: Bearer` header.
 - **No shell interpolation:** Rust owns runtime discovery, fixed argument arrays, container identity, port allocation, readiness probes, Tailscale Serve routing, and secret handling. Never accept arbitrary shell commands, image names, host mounts, or container flags from the frontend.
 - **Podman engine:** Pockets uses the installed Podman CLI via fixed argument arrays. On Linux, rootless Podman runs natively without a VM. On macOS, `pockets` can automatically initialize and start a Podman machine VM (`podman machine init` / `podman machine start`) when needed.
 
@@ -15,8 +15,10 @@ Pockets ships as a single cross-platform Rust binary (`pockets`, built from `cra
 
 - A `pocket.yaml` manifest is data, not a deployment script.
 - No privileged mode, host networking, engine socket exposure, or arbitrary host directory mounts.
-- Containers run with dropped Linux capabilities (`--cap-drop=ALL`) and `no-new-privileges`.
-- Persistent Pocket data lives in a dedicated Podman named volume, separate from source snapshots.
+- Containers run with dropped Linux capabilities (`--cap-drop=ALL`), `no-new-privileges`, default memory (`512m`), process (`--pids-limit=256`), and engine-aware CPU (`--cpus=2` when the engine exposes at least 2 CPUs) limits, plus `--restart=on-failure:5` for crash recovery.
+- Installed Pockets support an optional `offline` network mode backed by a dedicated Pockets-owned internal bridge (`pockets-offline-<id>`, `--internal --disable-dns`), keeping loopback HTTP and Tailscale Serve working with zero outbound network egress.
+- Persistent Pocket data lives in a dedicated Podman named volume, separate from source snapshots. Backup export, upload, and pre-restore rollback archives stage inside an owner-only (`0700`) `tmp/` directory under Pockets' data directory rather than `/tmp`.
+- Installed Pockets left running are marked `desiredRunning` and restored best-effort when the Pockets daemon starts after a host or VM reboot.
 - Installed Pockets bind strictly to loopback (`127.0.0.1`) on persistent assigned ports starting at `18788`, reachable via `http://<name>.localhost:<port>`.
 - Runtime launch pins the immutable built image ID (`sha256:...`) rather than trusting mutable tags.
 

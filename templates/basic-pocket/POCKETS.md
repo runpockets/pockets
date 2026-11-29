@@ -88,13 +88,13 @@ identity; do not generate a separate project or edit Pockets' managed snapshots.
 ## Iterate and verify
 
 1. Review the files, then implement the requested app in this folder.
-2. Run `node --check server.js` and `npm test` when authorized by the user's
-   session. The starter tests and server require no dependency installation.
-3. In Pockets, choose **Develop → Start**. Saved edits refresh automatically;
+2. Run `pockets validate` (or `pockets validate --json`), `node --check server.js`, and `npm test` when authorized by the user's
+   session. The starter tests and server require no dependency installation, and `pockets validate` checks `pocket.yaml`, snapshot hygiene, and `Containerfile` security without executing app code.
+3. In Pockets, choose **Develop -> Start**. Saved edits refresh automatically;
    CSS swaps live and other changes reload after the health check. Broken code
-   reports an error and retries after a fix. Use the preview to review design.
+   reports an error and retries after a fix. Use `pockets logs --preview` (or `pockets status --json`) from this folder to inspect diagnostics, and use the preview to review design.
 4. Pockets validates the manifest/source on Start and **Sync source**. After
-   reviewing the result, the user chooses **Sync source → Build/Update** to
+   reviewing the result, the user chooses **Sync source -> Build/Update** to
    install the captured version. Further external edits do not deploy it.
 
 Preview uses separate, disposable test data. Stop discards preview data;

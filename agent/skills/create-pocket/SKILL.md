@@ -67,10 +67,9 @@ Before running generated code, dependency installation scripts, image builds, or
 
 After code review and the required execution approval:
 
-1. If the repository tools are available, validate `pocket.yaml` with their
-   command. Otherwise Pockets validates it on preview Start and Sync source;
-   do not invent a globally installed Pockets CLI or SDK command.
-2. Run the generated project's `npm test`. Prefer 1–5 focused cases covering the requested behaviour, health, and persistence; reuse starter tests where appropriate.
+1. Run `pockets validate` (or `pockets validate --json`) inside the Pocket folder to verify `pocket.yaml`, `Containerfile` security, and snapshot hygiene. If the `pockets` CLI is not installed yet, fall back to `npm run pocket -- validate ./my-pocket/pocket.yaml` when the repository tools are available.
+2. Run the generated project's `npm test`. Prefer 1 to 5 focused cases covering the requested behaviour, health, and persistence; reuse starter tests where appropriate.
+3. If preview or an installed Pocket fails to become ready, run `pockets logs --preview` or `pockets logs` from the linked folder to inspect runtime diagnostics before making fixes.
 3. If formatting dependencies have been approved and installed, run the project's `npm run format:check`.
 4. Fix concrete failures, not speculative future requirements. Stop and report a blocker after two materially different failed approaches.
 

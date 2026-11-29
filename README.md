@@ -4,11 +4,13 @@
   <img alt="Pockets" src="brand/pockets-wordmark-light.svg" height="44" />
 </picture>
 
-**Run personal self-hosted web apps locally without managing containers.**
+**A home for the personal software you build.**
 
-Pockets is an open-source, local-first home for small self-hosted web apps on macOS, Linux, and homelabs. Build a Pocket in your preferred editor or coding tool, watch it live-reload in an isolated preview, and install it locally with persistent storage, native secrets, backups, version history, and optional private Tailscale access from your phone.
+If AI coding tools democratise software creation, Pockets democratises software ownership.
 
-Installed Pockets are ordinary containerized web apps with their own data volumes: self-contained, local, and completely yours.
+Build a personal web app with Claude Code, Cursor, Codex, or your own editor, watch it live-reload in an isolated preview, and install it locally on macOS, Linux, or a homelab with persistent storage, native secrets, backups, version history, and optional private Tailscale access from your phone. No cloud accounts, no mandatory subscriptions, and no container wrangling.
+
+Installed Pockets are ordinary single-container web apps with their own data volumes: portable, local-first, and completely yours.
 
 ---
 
@@ -81,14 +83,17 @@ Open the Pocket folder in your preferred coding tool and click **Start** in **Wo
 
 ```sh
 pockets                     # Start daemon (if needed) and open dashboard in browser
-pockets doctor              # Check Podman, Tailscale, data dir, and daemon status
+pockets doctor [--json]     # Check Podman, Tailscale, data dir, and daemon status
 pockets url                 # Print authenticated sign-in URL for another browser
-pockets list                # List registered Pockets
+pockets list [--json]       # List registered Pockets
+pockets validate [path]     # Validate pocket.yaml, Containerfile, and folder hygiene (--json for agents)
 pockets new <name>          # Create and register a new Pocket starter folder
 pockets link [path]         # Link an existing Pocket folder (defaults to .)
 pockets add <owner/repo>    # Clone and register a Pocket from GitHub
-pockets start <id>          # Start an installed Pocket
-pockets stop <id>           # Stop a running Pocket (preserves data)
+pockets start [id]          # Start an installed Pocket (defaults to current linked folder)
+pockets stop [id]           # Stop a running Pocket (preserves data)
+pockets status [id]         # Show status for an installed Pocket (--json for agents)
+pockets logs [id]           # Show recent logs for an installed Pocket (or --preview, --json)
 pockets service install     # Install & enable launchd (macOS) or systemd --user (Linux)
 pockets service uninstall   # Stop & remove the background service
 pockets tailscale on|off    # Enable/disable private Tailscale HTTPS access for the dashboard
@@ -107,9 +112,9 @@ Stops the background service, cleans up any Pockets Tailscale Serve routes, unin
 
 ## Security Model
 
-* **Authenticated loopback control plane:** The daemon binds strictly to `127.0.0.1:18786`, enforces `Host` and `Origin` checks against DNS rebinding and cross-port attacks, and protects `/api/*` with a per-machine 256-bit `HttpOnly; SameSite=Strict` session token (`0600`).
-* **Least-privilege containers:** No privileged mode, no host networking, no arbitrary host directory mounts, dropped Linux capabilities, `no-new-privileges`, and no engine socket exposure to Pockets.
-* **Explicit approval boundaries:** Creating or linking source runs no code; previewing and building/installing are explicit user actions; secrets never enter snapshots, build contexts, or container CLI args.
+* **Authenticated loopback control plane:** The daemon binds strictly to `127.0.0.1:18786`, redirects ambiguous `127.0.0.1` / `localhost` browser visits to `pockets.localhost` so session cookies stay isolated from preview and app ports, enforces `Host` and `Origin` checks against DNS rebinding and cross-port attacks, and protects `/api/*` with a per-machine 256-bit `HttpOnly; SameSite=Strict` session token (`0600`).
+* **Least-privilege, bounded containers:** No privileged mode, no host networking, no arbitrary host directory mounts, dropped Linux capabilities, `no-new-privileges`, default memory/PID/CPU limits, optional offline internal-bridge networking, and no engine socket exposure to Pockets.
+* **Explicit approval boundaries:** Creating or linking source runs no code; previewing and building/installing are explicit user actions; secrets never enter snapshots, build contexts, or container CLI args; backup and rollback staging stays inside an owner-only (`0700`) directory under Pockets' data directory.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and [docs/architecture.md](docs/architecture.md) for architectural details.
 
