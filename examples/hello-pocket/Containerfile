@@ -1,6 +1,6 @@
 # Hello Pocket: minimal single-container example Pocket.
 # Official Node image, no dependencies to install, runs as the non-root "node" user.
-FROM node:24-alpine
+FROM docker.io/library/node:24-alpine
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

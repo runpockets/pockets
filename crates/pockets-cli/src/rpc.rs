@@ -460,9 +460,7 @@ pub async fn dispatch(
         }
         "set_project_network_mode" => {
             let args: SetNetworkModeArgs = parse_args(body)?;
-            to_json(
-                project_lifecycle::set_project_network_mode(ctx, args.id, args.mode).await?,
-            )
+            to_json(project_lifecycle::set_project_network_mode(ctx, args.id, args.mode).await?)
         }
         "list_project_data_snapshots" => {
             let args: IdArg = parse_args(body)?;
@@ -471,12 +469,8 @@ pub async fn dispatch(
         "restore_project_data_snapshot" => {
             let args: RestoreDataSnapshotArgs = parse_args(body)?;
             to_json(
-                project_lifecycle::restore_project_data_snapshot(
-                    ctx,
-                    args.id,
-                    args.snapshot_id,
-                )
-                .await?,
+                project_lifecycle::restore_project_data_snapshot(ctx, args.id, args.snapshot_id)
+                    .await?,
             )
         }
 
@@ -512,9 +506,7 @@ pub async fn dispatch(
 
         "check_hub_submission" => {
             let args: CheckHubSubmissionArgs = parse_args(body)?;
-            to_json(
-                hub::check_hub_submission(ctx, &args.id, args.repo, args.verify_remote).await?,
-            )
+            to_json(hub::check_hub_submission(ctx, &args.id, args.repo, args.verify_remote).await?)
         }
 
         "inspect_github_pocket" => {

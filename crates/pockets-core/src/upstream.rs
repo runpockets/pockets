@@ -153,11 +153,24 @@ async fn run_git_fetch(git_bin: &Path, folder: &Path) -> Result<(), String> {
             "core.quotepath=off",
             "-c",
             "color.ui=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "submodule.recurse=false",
             "fetch",
             "--no-tags",
             "--quiet",
             "origin",
         ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("LC_ALL", "C")
@@ -195,26 +208,70 @@ fn is_standalone_git_root(git_bin: &Path, folder: &Path) -> bool {
     git::work_tree_location(git_bin, folder) == git::WorkTreeLocation::Root
 }
 
+fn is_safe_git_ref(reference: &str) -> bool {
+    !reference.is_empty()
+        && !reference.starts_with('-')
+        && !reference.contains("..")
+        && !reference.contains(':')
+        && !reference
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
 fn resolve_upstream_ref(git_bin: &Path, folder: &Path, branch: Option<&str>) -> Option<String> {
     if let Ok(upstream) = git::run_text(
         git_bin,
         folder,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     ) {
-        if !upstream.is_empty() {
-            return Some(upstream);
+        if is_safe_git_ref(&upstream) {
+            let full_ref = format!("refs/remotes/{upstream}");
+            if git::run(
+                git_bin,
+                folder,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &full_ref,
+                ],
+            )
+            .is_ok()
+            {
+                return Some(upstream);
+            }
         }
     }
     if let Some(branch) = branch {
-        let candidate = format!("refs/remotes/origin/{branch}");
-        if git::run(git_bin, folder, &["rev-parse", "--verify", "--quiet", &candidate]).is_ok() {
-            return Some(format!("origin/{branch}"));
+        if is_safe_git_ref(branch) {
+            let candidate = format!("refs/remotes/origin/{branch}");
+            if git::run(
+                git_bin,
+                folder,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &candidate,
+                ],
+            )
+            .is_ok()
+            {
+                return Some(format!("origin/{branch}"));
+            }
         }
     }
     if git::run(
         git_bin,
         folder,
-        &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/HEAD",
+        ],
     )
     .is_ok()
     {
@@ -255,16 +312,31 @@ fn working_tree_is_dirty(git_bin: &Path, folder: &Path) -> Result<bool, String> 
     let untracked = git::run(
         git_bin,
         folder,
-        &["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
     )?;
     Ok(git::split_nul(&untracked)
         .into_iter()
         .any(|path| !is_ignored_untracked(&path)))
 }
 
-fn parse_ahead_behind(git_bin: &Path, folder: &Path, upstream_ref: &str) -> Result<(u32, u32), String> {
+fn parse_ahead_behind(
+    git_bin: &Path,
+    folder: &Path,
+    upstream_ref: &str,
+) -> Result<(u32, u32), String> {
     let range = format!("HEAD...{upstream_ref}");
-    let out = git::run_text(git_bin, folder, &["rev-list", "--left-right", "--count", &range])?;
+    let out = git::run_text(
+        git_bin,
+        folder,
+        &["rev-list", "--left-right", "--count", &range],
+    )?;
     let mut parts = out.split_whitespace();
     let ahead = parts
         .next()
@@ -516,15 +588,30 @@ fn validate_upstream_tree(
     if containerfile.trim().is_empty() {
         return Err("The upstream update has an empty Containerfile.".into());
     }
+    if crate::pocketize::is_placeholder_containerfile(&containerfile) {
+        return Err(
+            "The upstream update still contains the unadapted Pockets placeholder Containerfile."
+                .into(),
+        );
+    }
     Ok(())
 }
 
-fn allocate_backup_branch(git_bin: &Path, folder: &Path, short_sha: &str) -> Result<String, String> {
+fn allocate_backup_branch(
+    git_bin: &Path,
+    folder: &Path,
+    short_sha: &str,
+) -> Result<String, String> {
     let base = format!("pockets-backup-{short_sha}");
     if git::run(
         git_bin,
         folder,
-        &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{base}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{base}"),
+        ],
     )
     .is_err()
     {
@@ -792,7 +879,10 @@ mod tests {
         .unwrap();
         git_cmd(&author, &["add", "-A"]);
         git_cmd(&author, &["commit", "-q", "-m", "Initial commit"]);
-        git_cmd(&author, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_cmd(
+            &author,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
         git_cmd(&author, &["push", "-q", "origin", "HEAD:main"]);
         git_cmd(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
@@ -922,9 +1012,10 @@ mod tests {
         assert!(fx.user_dir.join("custom.js").is_file());
 
         // ReplaceWithUpstream creates a backup branch and resets cleanly.
-        let replaced = pull_project_upstream(&fx.ctx, &fx.project.id, PullMode::ReplaceWithUpstream)
-            .await
-            .expect("replace");
+        let replaced =
+            pull_project_upstream(&fx.ctx, &fx.project.id, PullMode::ReplaceWithUpstream)
+                .await
+                .expect("replace");
         assert!(replaced.updated);
         let backup = replaced.backup_branch.expect("backup branch created");
         assert!(backup.starts_with("pockets-backup-"), "{backup}");
@@ -1023,12 +1114,19 @@ mod tests {
         git_cmd(&parent, &["config", "user.name", "Author"]);
         git_cmd(&parent, &["config", "user.email", "author@example.com"]);
         std::fs::write(parent.join("README.md"), "# Original Project\n").unwrap();
-        std::fs::write(pocket_dir.join("pocket.yaml"), manifest_yaml("0.1.0", "/data")).unwrap();
+        std::fs::write(
+            pocket_dir.join("pocket.yaml"),
+            manifest_yaml("0.1.0", "/data"),
+        )
+        .unwrap();
         std::fs::write(pocket_dir.join("Containerfile"), "FROM scratch\n").unwrap();
         std::fs::write(pocket_dir.join("server.js"), "console.log('pocket');\n").unwrap();
         git_cmd(&parent, &["add", "-A"]);
         git_cmd(&parent, &["commit", "-q", "-m", "Initial parent commit"]);
-        git_cmd(&parent, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_cmd(
+            &parent,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
         git_cmd(&parent, &["push", "-q", "origin", "HEAD:main"]);
 
         let ctx = AppContext::new(data_dir);

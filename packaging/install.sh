@@ -39,12 +39,21 @@ esac
 if ! command -v podman >/dev/null 2>&1; then
   echo "Podman not found — installing Podman..."
   if [ "$OS" = "Linux" ]; then
+    SUDO=""
+    if [ "$(id -u)" -ne 0 ]; then
+      if command -v sudo >/dev/null 2>&1; then
+        SUDO="sudo"
+      else
+        echo "Please install Podman as root or install sudo, then re-run this script." >&2
+        exit 1
+      fi
+    fi
     if command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get update && sudo apt-get install -y podman
+      $SUDO apt-get update && $SUDO apt-get install -y podman
     elif command -v dnf >/dev/null 2>&1; then
-      sudo dnf install -y podman
+      $SUDO dnf install -y podman
     elif command -v pacman >/dev/null 2>&1; then
-      sudo pacman -Sy --noconfirm podman
+      $SUDO pacman -Sy --noconfirm podman
     else
       echo "Please install Podman via your distro package manager, then re-run this script." >&2
       exit 1
@@ -60,12 +69,22 @@ if [ -z "$VERSION" ]; then
   echo "Could not determine latest Pockets release version." >&2
   exit 1
 fi
+case "$VERSION" in
+  v*) ;;
+  *) VERSION="v$VERSION" ;;
+esac
+case "$VERSION" in
+  *[!A-Za-z0-9._-]*|*..* )
+    echo "Invalid Pockets release version: $VERSION" >&2
+    exit 1
+    ;;
+esac
 
 ARCHIVE_NAME="pockets-$VERSION-$TARGET.tar.gz"
 URL="https://github.com/$REPO/releases/download/$VERSION/$ARCHIVE_NAME"
 SUMS_URL="https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS.txt"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
 echo "Downloading Pockets $VERSION ($TARGET)..."
 curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE_NAME"
@@ -104,7 +123,7 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 
 echo "Verified SHA-256 checksum for $ARCHIVE_NAME."
-tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$TMP_DIR"
+tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$TMP_DIR" pockets
 
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "$TMP_DIR/pockets" "$INSTALL_DIR/pockets"

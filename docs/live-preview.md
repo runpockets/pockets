@@ -3,10 +3,10 @@
 ## External project workflow
 
 Linked projects now have a project-owned development workspace and preview.
-Choose **Link project**, open **Develop**, and choose **Start** in the preview
-pane. Edit the linked folder in any coding tool. The native host watches saved
-files even while that tool has focus. **Open in browser** uses the same loopback
-proxy as the embedded pane.
+Choose **Link project** (or run `pockets link .`), open **Manage** on the Pocket
+card, and choose **Start** in **Workspace preview**. Edit the linked folder in
+any coding tool. The daemon watches saved files even while that tool has focus.
+**Open in browser** uses the same loopback proxy as the embedded pane.
 
 Preview is explicit code execution. It does not build or install an image.
 **Sync source** captures a separate authoritative snapshot for a later explicit
@@ -18,9 +18,9 @@ relinking or unlinking the development folder.
 
 The initial profile needs a root `server.js`, a valid Pocket manifest and
 dependency-free Node runtime code. `devDependencies` may be declared but are
-not installed. The existing Podman VM must be operational and
-`docker.io/library/node:24-alpine` cached. Preview never pulls an image or
-installs packages. Preview runs on an internal network. Start from Pockets to
+not installed. Podman must be operational (with its VM running on macOS, or
+rootless Podman on Linux) and `docker.io/library/node:24-alpine` cached. Preview
+never pulls an image or installs packages. Preview runs on an internal network. Start from Pockets to
 load saved Preview variables and any approved API access. Variables stay
 available across live reload until Stop, which removes the engine secrets.
 See [runtime variables](creation.md#runtime-variables).
@@ -102,9 +102,10 @@ stale-while-revalidate startup across browsers, devices, and restarts.
 - Port/storage changes recreate only the owned preview container. They preserve
   its active variables, data volume, and proxy origin. Failed configuration
   changes can be reverted. The startup sweep skips active previews.
-- Native commands are `project_preview_start`, `project_preview_status`,
-  `project_preview_stop`, `project_preview_open`, `project_preview_set_bounds`
-  `project_preview_hide` and `project_preview_logs`.
+- RPC commands are `project_preview_start`, `project_preview_status`,
+  `project_preview_stop`, `project_preview_open`, `project_preview_logs`,
+  `project_preview_network`, `set_project_preview_network`, and
+  `project_preview_review_api_access`.
 
 The opt-in `project_preview_live` test exercises the production watcher against
 a disposable project and existing Podman engine, including CSS refresh, code

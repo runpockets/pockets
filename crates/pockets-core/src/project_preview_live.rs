@@ -395,8 +395,7 @@ async fn desktop_created_starter_runs_and_refreshes_without_waiting_for_api_appr
         .tempdir_in("/private/tmp")
         .unwrap();
     let store = Store::new(temp.path().join("app-data/projects"));
-    let project = crate::scaffold::create(&store, temp.path(), "New Pocket", "new-pocket")
-    .unwrap();
+    let project = crate::scaffold::create(&store, temp.path(), "New Pocket", "new-pocket").unwrap();
     let source = crate::development::folder(&store, &project.id).unwrap();
     let manifest = std::fs::read_to_string(source.join("pocket.yaml")).unwrap();
     atomic_write(
@@ -472,7 +471,10 @@ async fn desktop_created_starter_runs_and_refreshes_without_waiting_for_api_appr
                 return Err("Ignoring the request changed the running preview.".into());
             }
         }
-        if !preview::logs(&bin, &id).await?.contains("pocket listening") {
+        if !preview::logs(&bin, &id, None)
+            .await?
+            .contains("pocket listening")
+        {
             return Err(
                 "The project-owned preview logs did not include the starter output.".into(),
             );

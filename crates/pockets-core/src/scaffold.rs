@@ -167,13 +167,7 @@ mod tests {
         let parent = temp.path().join("my projects");
         std::fs::create_dir(&parent).unwrap();
         let store = Store::new(temp.path().join("app-data/projects"));
-        let project = create(
-            &store,
-            &parent,
-            "Alex's \"Tracker\": Δ",
-            "crypto-tracker",
-        )
-        .unwrap();
+        let project = create(&store, &parent, "Alex's \"Tracker\": Δ", "crypto-tracker").unwrap();
         assert_eq!(project.manifest.metadata.name, "Alex's \"Tracker\": Δ");
         assert_eq!(project.manifest.metadata.id, "crypto-tracker");
         assert!(project.installed.is_none());
@@ -237,11 +231,9 @@ mod tests {
         }
         assert!(create(&store, temp.path(), "Bad\nName", "bad-name").is_err());
         assert!(create(&store, temp.path(), "Bad\u{2028}Name", "bad-name").is_err());
-        assert!(
-            render("My __POCKET_CUSTOM__ App", "valid-slug")
-                .unwrap_err()
-                .contains("unresolved template value")
-        );
+        assert!(render("My __POCKET_CUSTOM__ App", "valid-slug")
+            .unwrap_err()
+            .contains("unresolved template value"));
         let max_name = "a".repeat(80);
         let max_slug = "a".repeat(63);
         assert!(inputs(&max_name, &max_slug).is_ok());

@@ -110,7 +110,7 @@ async fn restore_after_failure(
     };
     match recovery {
         Ok(()) => format!(
-            "{cause} The previous installed version was restored. Saved data was not rolled back."
+            "{cause} The previous installed version was restored. Saved data was not rolled back automatically (you can restore a pre-update snapshot under Data & Backups if needed)."
         ),
         Err(error) => format!(
             "{cause} Restoring the previous version also failed: {error}. \
@@ -128,11 +128,10 @@ pub(crate) async fn apply_candidate(
     candidate: BuiltCandidate,
 ) -> Result<Project, String> {
     let root = store.root().to_path_buf();
-    let (previous, next) = tokio::task::spawn_blocking(move || {
-        prepare_installation(&Store::new(root), &candidate)
-    })
-    .await
-    .map_err(|_| "preparing the installed revision was interrupted".to_owned())??;
+    let (previous, next) =
+        tokio::task::spawn_blocking(move || prepare_installation(&Store::new(root), &candidate))
+            .await
+            .map_err(|_| "preparing the installed revision was interrupted".to_owned())??;
 
     let Some(installed) = previous.installed.as_ref() else {
         // First installation still does not launch the app.
@@ -148,17 +147,20 @@ pub(crate) async fn apply_candidate(
         crate::local_sites::Site::Managed(&previous)
             .running_address(store, current.url.as_deref())?;
     }
-    // Best-effort automatic data volume snapshot before replacing an existing
-    // installed Pocket so schema-changing updates can be rolled back safely.
-    if let Err(err) =
-        crate::data_snapshots::capture_pre_update(store, bin, &previous, &previous_target).await
-    {
-        eprintln!(
-            "pockets: skipped automatic pre-update data snapshot for {}: {err}",
-            previous.id
-        );
-    }
-    let receipt = pocket::replace_target(bin, &previous_target, &next_target).await?;
+    // Capture a best-effort automatic data volume snapshot once all preflights
+    // succeed and the previous container has been stopped (writes quiesced),
+    // before the candidate image starts touching the data volume.
+    let receipt = pocket::replace_target_with_hook(bin, &previous_target, &next_target, || async {
+        if let Err(err) =
+            crate::data_snapshots::capture_pre_update(store, bin, &previous, &previous_target).await
+        {
+            eprintln!(
+                "pockets: skipped automatic pre-update data snapshot for {}: {err}",
+                previous.id
+            );
+        }
+    })
+    .await?;
     let readiness = if receipt.was_running {
         match &receipt.status.url {
             Some(url) if receipt.status.state == PocketState::Running => {

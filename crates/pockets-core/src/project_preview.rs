@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{Manifest, PreviewApi};
-use crate::AppContext;
 use crate::preview::{self, LaunchOptions, PreviewState, PreviewStatus, Previews};
 use crate::preview_source::MirroredSource;
 use crate::projects::{Project, SourceSummary, Store};
+use crate::AppContext;
 
 const POLL: Duration = Duration::from_millis(400);
 const RECONCILE: Duration = Duration::from_secs(15);
@@ -337,6 +337,7 @@ fn report(previews: &Previews, id: &str, error: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn watch_project(
     store: Store,
     bin: PathBuf,
@@ -964,5 +965,19 @@ pub async fn project_preview_logs(ctx: &AppContext, project_id: String) -> Resul
     {
         return Ok(String::new());
     }
-    preview::logs(&crate::require_podman()?, &project_id).await
+    preview::logs(&crate::require_podman()?, &project_id, None).await
+}
+
+/// Reads preview container logs directly from Podman (for standalone CLI
+/// invocations like `pockets logs --preview` that do not share the running
+/// daemon's in-memory preview registry).
+pub async fn project_preview_logs_direct(
+    ctx: &AppContext,
+    project_id: String,
+    tail: Option<u32>,
+) -> Result<String, String> {
+    let store = ctx.store();
+    store.load(&project_id)?;
+    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    preview::logs(&crate::require_podman()?, &project_id, tail).await
 }

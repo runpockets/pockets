@@ -59,14 +59,31 @@ pub struct ValidationReport {
     pub warnings: Vec<String>,
 }
 
+fn read_regular_text_capped(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Validates a local Pocket directory (or direct path to `pocket.yaml`) against
 /// Pockets' manifest schema, snapshot capture rules, and Containerfile security
 /// policy. Never executes code or accesses the network.
 pub fn validate_path(path: &Path) -> ValidationReport {
-    let target_dir = if path
-        .file_name()
-        .is_some_and(|name| name == "pocket.yaml")
-        && path.is_file()
+    let target_dir = if path.file_name().is_some_and(|name| name == "pocket.yaml")
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
     {
         path.parent().unwrap_or(path)
     } else {
@@ -109,9 +126,9 @@ pub fn validate_path(path: &Path) -> ValidationReport {
         Err(capture_err) => {
             errors.push(capture_err);
             // Best-effort secondary reads so agents see manifest and
-            // Containerfile issues in a single pass.
+            // Containerfile issues in a single pass (symlink-safe & capped at 128 KiB).
             let manifest_path = target_dir.join("pocket.yaml");
-            if let Ok(yaml) = std::fs::read_to_string(&manifest_path) {
+            if let Some(yaml) = read_regular_text_capped(&manifest_path, 128 * 1024) {
                 match manifest::parse_manifest(&yaml) {
                     Ok(parsed) => {
                         if let Err(host_err) = parsed.validate_host() {
@@ -129,7 +146,7 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                 }
             }
             let cf_path = target_dir.join("Containerfile");
-            if let Ok(cf) = std::fs::read_to_string(&cf_path) {
+            if let Some(cf) = read_regular_text_capped(&cf_path, 128 * 1024) {
                 containerfile_text = Some(cf);
             }
         }
@@ -149,9 +166,13 @@ pub fn validate_path(path: &Path) -> ValidationReport {
         ".env",
         ".env.local",
         ".env.production",
+        ".env.development",
         "credentials.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
     ] {
-        if target_dir.join(secret_name).exists() {
+        if std::fs::symlink_metadata(target_dir.join(secret_name)).is_ok() {
             warnings.push(format!(
                 "Found local secret file '{secret_name}'. Pockets excludes it from snapshots and previews; declare variables under runtimeVariables in pocket.yaml instead."
             ));
@@ -212,10 +233,7 @@ mod tests {
         let report = validate_path(dir.path());
         assert!(!report.ok);
         assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| e.contains("non-root USER")),
+            report.errors.iter().any(|e| e.contains("non-root USER")),
             "expected non-root USER error: {:?}",
             report.errors
         );

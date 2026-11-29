@@ -63,6 +63,7 @@ export default function HubSubmissionPanel({
     setExpanded(false);
     setRepoInput("");
     setRepoDirty(false);
+    setCheckedInput(null);
     setReport(null);
     setLoading(false);
     setVerifying(false);
@@ -97,7 +98,11 @@ export default function HubSubmissionPanel({
           setRepoInput((prev) => (prev === "" ? next.detectedRepo! : prev));
         }
       } catch (failure) {
-        if (epoch.current === current) setError(String(failure));
+        if (epoch.current === current) {
+          setError(
+            failure instanceof Error ? failure.message : String(failure),
+          );
+        }
       } finally {
         if (epoch.current === current) {
           setLoading(false);
@@ -137,7 +142,8 @@ export default function HubSubmissionPanel({
   }
 
   const reportMatchesInput = checkedInput === repoInput.trim();
-  const canOpenPr = reportMatchesInput && report?.readyToSubmit && report.remoteVerified;
+  const canOpenPr =
+    reportMatchesInput && report?.readyToSubmit && report.remoteVerified;
 
   return (
     <details
@@ -205,10 +211,13 @@ export default function HubSubmissionPanel({
                   void runCheck(repoInput, true);
                 }}
               >
-                <label className="hub-submission-label">
-                  Public GitHub repository
+                <div className="hub-submission-label">
+                  <label htmlFor={`hub-repo-input-${projectId}`}>
+                    Public GitHub repository
+                  </label>
                   <div className="hub-submission-repo-row">
                     <input
+                      id={`hub-repo-input-${projectId}`}
                       type="text"
                       value={repoInput}
                       disabled={loading || verifying}
@@ -222,40 +231,42 @@ export default function HubSubmissionPanel({
                     />
                     <button
                       type="submit"
-                      disabled={
-                        loading || verifying || repoInput.trim() === ""
-                      }
+                      disabled={loading || verifying || repoInput.trim() === ""}
                     >
                       {verifying ? "Verifying…" : "Verify GitHub repo"}
                     </button>
                   </div>
-                </label>
+                </div>
               </form>
 
               <ul
                 className="hub-submission-checks"
                 aria-label="Hub submission checks"
               >
-                {report.checks.filter((check) => reportMatchesInput || check.id !== "github").map((check) => (
-                  <li
-                    key={check.id}
-                    className="hub-submission-check"
-                    data-status={check.status}
-                  >
-                    <div className="hub-submission-check-head">
-                      <span className="hub-submission-check-label">
-                        {check.label}
-                      </span>
-                      <StatusPip
-                        tone={checkTone(check.status)}
-                        word={checkWord(check.status)}
-                      />
-                    </div>
-                    <p className="hub-submission-check-detail">
-                      {check.detail}
-                    </p>
-                  </li>
-                ))}
+                {report.checks
+                  .filter(
+                    (check) => reportMatchesInput || check.id !== "github",
+                  )
+                  .map((check) => (
+                    <li
+                      key={check.id}
+                      className="hub-submission-check"
+                      data-status={check.status}
+                    >
+                      <div className="hub-submission-check-head">
+                        <span className="hub-submission-check-label">
+                          {check.label}
+                        </span>
+                        <StatusPip
+                          tone={checkTone(check.status)}
+                          word={checkWord(check.status)}
+                        />
+                      </div>
+                      <p className="hub-submission-check-detail">
+                        {check.detail}
+                      </p>
+                    </li>
+                  ))}
               </ul>
 
               {reportMatchesInput && report.catalogEntryJson && (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   invoke,
   registerFolderPicker,
@@ -6,6 +6,7 @@ import {
   type FolderPickRequest,
 } from "./api";
 import { IconClose, IconFolderOpen } from "./Icons";
+import { useOverlay } from "./OverlayContext";
 import "./FolderPickerModal.css";
 
 interface ActivePick {
@@ -20,14 +21,17 @@ function splitDestinationPath(parent: string, child: string) {
 }
 
 export default function FolderPickerModal() {
+  const { setOverlay } = useOverlay();
   const [active, setActive] = useState<ActivePick | null>(null);
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [pathInput, setPathInput] = useState("");
   const [showHidden, setShowHidden] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const loadPath = useCallback(async (target?: string, hidden = false) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -35,14 +39,24 @@ export default function FolderPickerModal() {
         path: target ?? null,
         showHidden: hidden,
       });
+      if (loadSeqRef.current !== seq) return;
       setListing(next);
       setPathInput(next.currentPath);
     } catch (failure) {
-      setError(String(failure));
+      if (loadSeqRef.current !== seq) return;
+      setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, []);
+
+  useEffect(() => {
+    if (active === null) return;
+    setOverlay(true);
+    return () => setOverlay(false);
+  }, [active, setOverlay]);
 
   useEffect(() => {
     registerFolderPicker((request) => {

@@ -79,6 +79,15 @@ struct GitHubRepoMeta {
     default_branch: Option<String>,
 }
 
+fn valid_owner(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 39
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn valid_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
@@ -88,6 +97,15 @@ fn valid_segment(s: &str) -> bool {
         && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_branch_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
+        && s.split('/').all(valid_segment)
 }
 
 /// Parses either `owner/repo`, `github.com/owner/repo`, or
@@ -102,12 +120,13 @@ pub fn parse_github_repo(raw: &str) -> Result<GitHubRepo, String> {
         return Err("Invalid GitHub repository reference.".into());
     }
 
-    let path = if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("https://www.github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("github.com/") {
-        rest
+    let lower = trimmed.to_ascii_lowercase();
+    let path = if lower.starts_with("https://github.com/") {
+        &trimmed["https://github.com/".len()..]
+    } else if lower.starts_with("https://www.github.com/") {
+        &trimmed["https://www.github.com/".len()..]
+    } else if lower.starts_with("github.com/") {
+        &trimmed["github.com/".len()..]
     } else if trimmed.contains("://") || trimmed.starts_with("git@") {
         return Err(
             "Only public https://github.com/<owner>/<repo> repositories are supported.".into(),
@@ -126,7 +145,7 @@ pub fn parse_github_repo(raw: &str) -> Result<GitHubRepo, String> {
     }
 
     let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
-    if !valid_segment(owner) || !valid_segment(repo) {
+    if !valid_owner(owner) || !valid_segment(repo) {
         return Err(
             "Enter a valid GitHub repository like owner/repo or https://github.com/owner/repo."
                 .into(),
@@ -137,6 +156,31 @@ pub fn parse_github_repo(raw: &str) -> Result<GitHubRepo, String> {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
     })
+}
+
+pub(crate) async fn read_response_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    size_error: &str,
+    read_error_prefix: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length() {
+        if len as usize > max_bytes {
+            return Err(size_error.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("{read_error_prefix}: {err}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(size_error.to_owned());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -172,25 +216,15 @@ async fn fetch_bounded_raw_file(
             response.status().as_u16()
         ));
     }
-    if let Some(len) = response.content_length() {
-        if len as usize > MAX_ROOT_FILE_BYTES {
-            return Err(format!(
-                "{label} exceeds the 128 KiB maximum size allowed for a Pocket."
-            ));
-        }
-    }
-
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| format!("Could not read {label} from GitHub: {err}"))?;
-    if bytes.len() > MAX_ROOT_FILE_BYTES {
-        return Err(format!(
-            "{label} exceeds the 128 KiB maximum size allowed for a Pocket."
-        ));
-    }
-    let text = String::from_utf8(bytes.to_vec())
-        .map_err(|_| format!("{label} must be valid UTF-8 text."))?;
+    let bytes = read_response_bounded(
+        response,
+        MAX_ROOT_FILE_BYTES,
+        &format!("{label} exceeds the 128 KiB maximum size allowed for a Pocket."),
+        &format!("Could not read {label} from GitHub"),
+    )
+    .await?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{label} must be valid UTF-8 text."))?;
     Ok(RawFileResult::Found(text))
 }
 
@@ -220,22 +254,26 @@ async fn probe_github_repo_branch(
         return Ok(None);
     }
 
-    let meta = response
-        .bytes()
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<GitHubRepoMeta>(&bytes).ok());
+    let meta = read_response_bounded(
+        response,
+        256 * 1024,
+        "GitHub repository metadata exceeds maximum size.",
+        "Could not read GitHub repository metadata",
+    )
+    .await
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<GitHubRepoMeta>(&bytes).ok());
     Ok(meta.and_then(|m| m.default_branch))
 }
 
 /// Validates and parses the `pocket.yaml` + `Containerfile` of a remote GitHub
 /// repository using raw GitHub URLs (avoiding API rate limits in the common case).
-pub(crate) async fn fetch_validated_manifest_from_bases(
+pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
     client: &reqwest::Client,
     raw_base: &str,
     api_base: &str,
     repo: &GitHubRepo,
-) -> Result<Manifest, String> {
+) -> Result<(Manifest, String), String> {
     let mut git_ref = "HEAD".to_owned();
     let manifest_url = format!(
         "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
@@ -248,7 +286,7 @@ pub(crate) async fn fetch_validated_manifest_from_bases(
             // Distinguish missing/private repo from a repo without pocket.yaml,
             // and retry with the explicit default branch if GitHub reports one.
             if let Some(branch) = probe_github_repo_branch(client, api_base, repo).await? {
-                if branch != "HEAD" && valid_segment(&branch) {
+                if branch != "HEAD" && valid_branch_ref(&branch) {
                     git_ref = branch;
                     let retry_url = format!(
                         "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
@@ -278,12 +316,8 @@ pub(crate) async fn fetch_validated_manifest_from_bases(
         }
     };
 
-    let manifest = manifest::parse_manifest(&yaml).map_err(|err| {
-        format!(
-            "{} has an invalid pocket.yaml: {err}",
-            repo.display_slug()
-        )
-    })?;
+    let manifest = manifest::parse_manifest(&yaml)
+        .map_err(|err| format!("{} has an invalid pocket.yaml: {err}", repo.display_slug()))?;
 
     let containerfile_url = format!(
         "{raw_base}/{}/{}/{git_ref}/Containerfile",
@@ -296,7 +330,7 @@ pub(crate) async fn fetch_validated_manifest_from_bases(
                 repo.display_slug()
             ))
         }
-        RawFileResult::Found(text) if !text.trim().is_empty() => Ok(manifest),
+        RawFileResult::Found(text) if !text.trim().is_empty() => Ok((manifest, text)),
         RawFileResult::Found(_) => Err(format!(
             "{} is not a valid Pocket repository: Containerfile is empty.",
             repo.display_slug()
@@ -308,6 +342,17 @@ pub(crate) async fn fetch_validated_manifest_from_bases(
     }
 }
 
+pub(crate) async fn fetch_validated_manifest_from_bases(
+    client: &reqwest::Client,
+    raw_base: &str,
+    api_base: &str,
+    repo: &GitHubRepo,
+) -> Result<Manifest, String> {
+    fetch_validated_manifest_and_containerfile_from_bases(client, raw_base, api_base, repo)
+        .await
+        .map(|(manifest, _)| manifest)
+}
+
 /// Fetches and validates a public GitHub Pocket's manifest using the default
 /// GitHub endpoints. Shared by both repo inspection and the Pockets Hub catalog.
 pub(crate) async fn fetch_validated_manifest(
@@ -315,6 +360,19 @@ pub(crate) async fn fetch_validated_manifest(
     repo: &GitHubRepo,
 ) -> Result<Manifest, String> {
     fetch_validated_manifest_from_bases(client, RAW_GITHUB_BASE, GITHUB_API_BASE, repo).await
+}
+
+pub(crate) async fn fetch_validated_manifest_and_containerfile(
+    client: &reqwest::Client,
+    repo: &GitHubRepo,
+) -> Result<(Manifest, String), String> {
+    fetch_validated_manifest_and_containerfile_from_bases(
+        client,
+        RAW_GITHUB_BASE,
+        GITHUB_API_BASE,
+        repo,
+    )
+    .await
 }
 
 fn normalized_slug(raw: &str) -> String {
@@ -416,27 +474,9 @@ pub async fn inspect_github_pocket(
 }
 
 fn find_git() -> Result<PathBuf, String> {
-    let candidates = [
-        "/usr/bin/git",
-        "/opt/homebrew/bin/git",
-        "/usr/local/bin/git",
-        "git",
-    ];
-    for candidate in candidates {
-        let path = Path::new(candidate);
-        if path.is_absolute() && path.is_file() {
-            return Ok(path.to_path_buf());
-        }
-    }
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let full = dir.join("git");
-            if full.is_file() {
-                return Ok(full);
-            }
-        }
-    }
-    Err("Git was not found on this computer. Install Git to pull Pockets from GitHub.".into())
+    crate::git::find_git().ok_or_else(|| {
+        "Git was not found on this computer. Install Git to pull Pockets from GitHub.".into()
+    })
 }
 
 async fn run_git_clone(git: &Path, url: &str, dest: &Path) -> Result<(), String> {
@@ -444,7 +484,25 @@ async fn run_git_clone(git: &Path, url: &str, dest: &Path) -> Result<(), String>
         .to_str()
         .ok_or("Destination folder path must be valid UTF-8.")?;
     let mut cmd = Command::new(git);
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "submodule.recurse=false",
+    ]);
+    if url.starts_with("https://") {
+        cmd.args(["-c", "protocol.file.allow=never"]);
+    }
     cmd.args(["clone", "--depth=1", "--single-branch", "--", url, dest_str])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -522,11 +580,29 @@ async fn add_github_pocket_from_url(
     let git = find_git()?;
 
     let parent = match dest_parent {
-        Some(dir) => dir,
+        Some(dir) => {
+            if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err("Destination parent must be a regular directory.".into());
+                }
+            }
+            development::reject_managed_folder(&ctx.store(), &dir)?;
+            dir
+        }
         None => ctx.data_dir().join("repos"),
     };
     let folder_name = repo.repo_folder_name();
     let dest = parent.join(&folder_name);
+
+    // Reject symlinks at the final destination path before checking contents.
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Destination '{}' is a symbolic link; refusing to use it.",
+                crate::fs_browser::abbreviate_home_dir(&dest)
+            ));
+        }
+    }
 
     // If this exact repository was already cloned earlier, relink it cleanly.
     if dest.is_dir() && dest.join("pocket.yaml").is_file() {
@@ -534,13 +610,15 @@ async fn add_github_pocket_from_url(
         if dest.is_dir() && dest.join("pocket.yaml").is_file() {
             let store = ctx.store();
             let canonical = std::fs::canonicalize(&dest).unwrap_or(dest);
-            return tokio::task::spawn_blocking(move || development::link(&store, None, &canonical))
-                .await
-                .map_err(|_| "Registering the GitHub Pocket was interrupted.".to_owned())?;
+            return tokio::task::spawn_blocking(move || {
+                development::link(&store, None, &canonical)
+            })
+            .await
+            .map_err(|_| "Registering the GitHub Pocket was interrupted.".to_owned())?;
         }
     }
 
-    if dest.exists() {
+    if std::fs::symlink_metadata(&dest).is_ok() {
         return Err(format!(
             "Destination '{}' already exists and does not contain a pocket.yaml.",
             crate::fs_browser::abbreviate_home_dir(&dest)
@@ -804,7 +882,11 @@ storage:
         assert!(err.contains("Containerfile"), "unexpected error: {err}");
 
         let placeholder_base = spawn_mock_http(vec![
-            ("/runpockets/placeholder-cf/HEAD/pocket.yaml", 200, VALID_MANIFEST),
+            (
+                "/runpockets/placeholder-cf/HEAD/pocket.yaml",
+                200,
+                VALID_MANIFEST,
+            ),
             (
                 "/runpockets/placeholder-cf/HEAD/Containerfile",
                 200,
@@ -827,7 +909,10 @@ storage:
         let err = fetch_validated_manifest_from_bases(&client, &base, &base, &not_pocket)
             .await
             .expect_err("missing pocket.yaml must fail");
-        assert!(err.contains("missing pocket.yaml"), "unexpected error: {err}");
+        assert!(
+            err.contains("missing pocket.yaml"),
+            "unexpected error: {err}"
+        );
 
         let missing = parse_github_repo("runpockets/does-not-exist").unwrap();
         let err = fetch_validated_manifest_from_bases(&client, &base, &base, &missing)
@@ -921,12 +1006,7 @@ storage:
         let staging_leftovers: Vec<_> = std::fs::read_dir(&repos_dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains("-clone-")
-            })
+            .filter(|entry| entry.file_name().to_string_lossy().contains("-clone-"))
             .collect();
         assert!(
             staging_leftovers.is_empty(),
@@ -946,12 +1026,7 @@ storage:
         let staging_after_fail: Vec<_> = std::fs::read_dir(&repos_dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains("-clone-")
-            })
+            .filter(|entry| entry.file_name().to_string_lossy().contains("-clone-"))
             .collect();
         assert!(staging_after_fail.is_empty());
     }

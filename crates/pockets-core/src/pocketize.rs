@@ -253,15 +253,17 @@ fn placeholder_containerfile(
 
 fn render_pocket_yaml(name: &str, id: &str) -> Result<String, String> {
     let arch = Architecture::from_host()?;
-    let template = scaffold::template_file("pocket.yaml")
-        .ok_or("Bundled starter pocket.yaml is missing.")?;
+    let template =
+        scaffold::template_file("pocket.yaml").ok_or("Bundled starter pocket.yaml is missing.")?;
     let yaml_name = serde_json::to_string(name.trim()).map_err(|e| e.to_string())?;
     let rendered = template
         .replace("__POCKET_ID__", id)
         .replace("__POCKET_NAME__", &yaml_name)
         .replace("__POCKET_ARCH__", arch.as_str());
     if rendered.contains("__POCKET_") {
-        return Err("The manifest has an unresolved template value. Choose a different name.".into());
+        return Err(
+            "The manifest has an unresolved template value. Choose a different name.".into(),
+        );
     }
     let manifest = crate::manifest::parse_manifest(&rendered)?;
     manifest.validate_host()?;
@@ -354,14 +356,22 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
             );
             false
         }
-        Err(_) => match std::fs::symlink_metadata(&nested_pocket_yaml) {
-            Ok(m) if m.is_file() => {
-                effective_dir = nested_pocket_dir;
-                is_nested_pocket = true;
-                true
+        Err(_) => {
+            let nested_dir_is_real = std::fs::symlink_metadata(&nested_pocket_dir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+            if nested_dir_is_real {
+                match std::fs::symlink_metadata(&nested_pocket_yaml) {
+                    Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                        effective_dir = nested_pocket_dir;
+                        is_nested_pocket = true;
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
             }
-            _ => false,
-        },
+        }
     };
 
     let folder_path = fs_browser::abbreviate_home_dir(&effective_dir);
@@ -418,6 +428,14 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
     let mut existing_files_kept = Vec::new();
 
     if !already_pocket {
+        if let Ok(cf_meta) = std::fs::symlink_metadata(canonical.join("Containerfile")) {
+            if cf_meta.file_type().is_symlink() || !cf_meta.is_file() {
+                blockers.push(
+                    "Root Containerfile exists but is not a regular file. Remove or fix it before continuing."
+                        .into(),
+                );
+            }
+        }
         for filename in [
             "pocket.yaml",
             "Containerfile",
@@ -474,11 +492,7 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
     })
 }
 
-fn write_new_file(
-    path: &Path,
-    bytes: &[u8],
-    created: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+fn write_new_file(path: &Path, bytes: &[u8], created: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -489,9 +503,36 @@ fn write_new_file(
         .map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
+fn write_atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Could not resolve parent directory for {}", path.display()))?;
+    let temp = parent.join(format!(
+        ".pockets-atomic-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|err| format!("Could not stage {}: {err}", path.display()))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| {
+                let _ = std::fs::remove_file(&temp);
+                format!("Could not flush {}: {err}", path.display())
+            })?;
+    }
+    std::fs::rename(&temp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        format!("Could not replace {}: {err}", path.display())
+    })
+}
+
 fn rollback(created: &[PathBuf], agents_backup: &Option<(PathBuf, Vec<u8>)>) {
     if let Some((path, original)) = agents_backup {
-        let _ = std::fs::write(path, original);
+        let _ = write_atomic_replace(path, original);
     }
     for path in created.iter().rev() {
         let _ = std::fs::remove_file(path);
@@ -526,6 +567,17 @@ pub fn pocketize(
             "This folder already contains pocket.yaml. Use Link existing project instead.".into(),
         );
     }
+    let nested_pocket_dir = canonical.join("pocket");
+    if std::fs::symlink_metadata(&nested_pocket_dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && std::fs::symlink_metadata(nested_pocket_dir.join("pocket.yaml"))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        return Err(
+            "This folder already contains a Pocket under 'pocket/pocket.yaml'. Link the 'pocket' subfolder instead."
+                .into(),
+        );
+    }
 
     // Dry-run source rules before writing anything so obvious blockers fail cleanly.
     source::source_signature(&canonical)?;
@@ -537,8 +589,8 @@ pub fn pocketize(
     let manifest_text = render_pocket_yaml(name, id)?;
     let pockets_md = render_pockets_md()?;
     let containerignore = render_containerignore();
-    let starter_agents = scaffold::template_file("AGENTS.md")
-        .ok_or("Bundled starter AGENTS.md is missing.")?;
+    let starter_agents =
+        scaffold::template_file("AGENTS.md").ok_or("Bundled starter AGENTS.md is missing.")?;
 
     let mut created_paths: Vec<PathBuf> = Vec::new();
     let mut agents_backup: Option<(PathBuf, Vec<u8>)> = None;
@@ -609,9 +661,7 @@ pub fn pocketize(
                 let existing_text = String::from_utf8(original.clone())
                     .map_err(|_| "Existing AGENTS.md is not valid UTF-8.".to_owned())?;
                 agents_backup = Some((agents_path.clone(), original));
-                let separator = if existing_text.is_empty() {
-                    ""
-                } else if existing_text.ends_with("\n\n") {
+                let separator = if existing_text.is_empty() || existing_text.ends_with("\n\n") {
                     ""
                 } else if existing_text.ends_with('\n') {
                     "\n"
@@ -619,7 +669,7 @@ pub fn pocketize(
                     "\n\n"
                 };
                 let updated = format!("{existing_text}{separator}{AGENTS_APPEND_SECTION}");
-                std::fs::write(&agents_path, updated.as_bytes())
+                write_atomic_replace(&agents_path, updated.as_bytes())
                     .map_err(|err| format!("Could not update AGENTS.md: {err}"))?;
                 files_updated.push("AGENTS.md".to_owned());
             }
@@ -819,7 +869,11 @@ mod tests {
         assert!(nested_info.folder_path.ends_with("dabn/pocket"));
         assert_eq!(nested_info.existing_name.as_deref(), Some("Dabn"));
         assert_eq!(nested_info.existing_id.as_deref(), Some("dabn"));
-        assert!(nested_info.blockers.is_empty(), "{:?}", nested_info.blockers);
+        assert!(
+            nested_info.blockers.is_empty(),
+            "{:?}",
+            nested_info.blockers
+        );
 
         // Symlink inside repo does not block clean-room inspection,
         // but in-place pocketize (`pockets init`) still refuses it before writing anything.

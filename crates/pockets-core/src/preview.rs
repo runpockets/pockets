@@ -878,6 +878,7 @@ enum RefreshFailure {
 /// One gate → restart → probe cycle. The failure stage decides what the
 /// entry may truthfully claim afterwards (see [`RefreshFailure`]); the
 /// messages are actionable either way.
+#[allow(clippy::too_many_arguments)]
 async fn refresh_cycle(
     previews: &Previews,
     bin: &Path,
@@ -1123,15 +1124,19 @@ fn first_hash_token(stdout: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Read the last output from an owned preview, bounded in size and time.
-pub(crate) async fn logs(bin: &Path, id: &str) -> Result<String, String> {
+/// Read the last output from an owned preview, bounded in line count, size, and time.
+pub(crate) async fn logs(bin: &Path, id: &str, tail: Option<u32>) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
+    let clamped = tail
+        .unwrap_or(100)
+        .clamp(1, crate::pocket::MAX_LOG_TAIL)
+        .to_string();
     let Some(container) = lookup_owned(bin, id, false).await? else {
         return Ok(String::new());
     };
     let mut child = tokio::process::Command::new(bin)
-        .args(["logs", "--tail", "100", &container.id])
+        .args(["logs", "--tail", &clamped, &container.id])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1175,11 +1180,7 @@ pub(crate) async fn logs(bin: &Path, id: &str) -> Result<String, String> {
     if !status.success() {
         return Err("The container runtime could not read the preview logs.".into());
     }
-    Ok(log
-        .text()
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect())
+    Ok(crate::pocket::sanitize_log_text(&log.text()))
 }
 
 /// Stops and removes the session's preview, then tears down shared objects
@@ -3322,11 +3323,9 @@ if [ "$1" = "inspect" ]; then printf '{inspect}'; fi"#,
     async fn stop_keeps_the_shared_network_while_another_preview_is_active() {
         let dir = tempfile::TempDir::new().expect("temp fixture dir");
         let other = "ab".repeat(16);
-        let script = format!(
-            r#"if [ "$1" = "ps" ]; then printf '[]'; fi
-if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then printf '[]'; fi"#,
-        );
-        let (bin, record) = fake_podman(dir.path(), &script);
+        let script = r#"if [ "$1" = "ps" ]; then printf '[]'; fi
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then printf '[]'; fi"#;
+        let (bin, record) = fake_podman(dir.path(), script);
         let previews = Previews::default();
         seeded_ready(&previews, "http://127.0.0.1:41111", PROXY_URL);
         previews.begin(&other);

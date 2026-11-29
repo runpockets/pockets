@@ -261,9 +261,7 @@ pub async fn apply_update() -> Result<ApplyUpdateResult, String> {
             Ok(ApplyUpdateResult {
                 updated_to: target_version.clone(),
                 restarting: true,
-                message: format!(
-                    "Updated Pockets to v{target_version}. Restarting the daemon…"
-                ),
+                message: format!("Updated Pockets to v{target_version}. Restarting the daemon…"),
             })
         }
         InstallMethod::Binary { exe_path } => {
@@ -273,9 +271,7 @@ pub async fn apply_update() -> Result<ApplyUpdateResult, String> {
             Ok(ApplyUpdateResult {
                 updated_to: target_version.clone(),
                 restarting: true,
-                message: format!(
-                    "Updated Pockets to v{target_version}. Restarting the daemon…"
-                ),
+                message: format!("Updated Pockets to v{target_version}. Restarting the daemon…"),
             })
         }
         InstallMethod::Development => Err(format!(
@@ -394,7 +390,10 @@ pub(crate) fn extract_release_notes(body: &str) -> Vec<String> {
             Some(idx) => content[..idx].trim(),
             None => content.trim(),
         };
-        let cleaned = cleaned.trim_start_matches("**").trim_end_matches("**").trim();
+        let cleaned = cleaned
+            .trim_start_matches("**")
+            .trim_end_matches("**")
+            .trim();
         if cleaned.is_empty()
             || cleaned.starts_with("Full Changelog:")
             || cleaned.starts_with("http://")
@@ -501,21 +500,15 @@ async fn verify_installed_version(bin: &Path, target_version: &str) -> Result<()
     let installed_semver = parse_semver(&installed).ok_or_else(|| {
         format!("Invalid version '{installed}' reported by upgraded Pockets binary.")
     })?;
-    let target_semver = parse_semver(target_version).ok_or_else(|| {
-        format!("Invalid target Pockets version '{target_version}'.")
-    })?;
+    let target_semver = parse_semver(target_version)
+        .ok_or_else(|| format!("Invalid target Pockets version '{target_version}'."))?;
 
-    if installed_semver == target_semver {
+    if installed_semver >= target_semver {
         return Ok(());
     }
-    if installed_semver < target_semver {
-        return Err(format!(
-            "Homebrew upgrade finished, but installed Pockets is still v{installed} instead of v{target_version}. \
-             The Homebrew tap may still be publishing v{target_version} — try again in a few minutes or run `brew update && brew upgrade pockets`."
-        ));
-    }
     Err(format!(
-        "Homebrew upgrade finished, but installed Pockets reported v{installed} instead of expected v{target_version}."
+        "Upgrade finished, but installed Pockets is still v{installed} instead of v{target_version}. \
+         The Homebrew tap may still be publishing v{target_version} — try again in a few minutes or run `brew update && brew upgrade pockets`."
     ))
 }
 
@@ -584,11 +577,17 @@ fn parse_checksum_for_asset(sums_text: &str, asset_name: &str) -> Option<String>
     None
 }
 
+const MAX_SUMS_BYTES: usize = 1024 * 1024;
+const MAX_RELEASE_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+
 async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Result<(), String> {
     let triple = release_target_triple().ok_or_else(|| {
         "Automatic binary replacement is not supported on this platform yet.".to_owned()
     })?;
-    let tag = format!("v{target_version}");
+    let (major, minor, patch) = parse_semver(target_version)
+        .ok_or_else(|| format!("Invalid target Pockets version '{target_version}'."))?;
+    let canonical_version = format!("{major}.{minor}.{patch}");
+    let tag = format!("v{canonical_version}");
     let asset = format!("pockets-{tag}-{triple}.tar.gz");
     let sums_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}/{tag}/SHA256SUMS.txt");
     let archive_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}/{tag}/{asset}");
@@ -606,10 +605,15 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
             sums_resp.status().as_u16()
         ));
     }
-    let sums_text = sums_resp
-        .text()
-        .await
-        .map_err(|err| format!("Could not read SHA256SUMS.txt: {err}"))?;
+    let sums_bytes = crate::github_install::read_response_bounded(
+        sums_resp,
+        MAX_SUMS_BYTES,
+        "SHA256SUMS.txt exceeds maximum supported size.",
+        "Could not read SHA256SUMS.txt",
+    )
+    .await?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_owned())?;
     let expected_sha = parse_checksum_for_asset(&sums_text, &asset)
         .ok_or_else(|| format!("SHA256SUMS.txt did not include a checksum for {asset}."))?;
 
@@ -624,10 +628,13 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
             archive_resp.status().as_u16()
         ));
     }
-    let archive_bytes = archive_resp
-        .bytes()
-        .await
-        .map_err(|err| format!("Could not read release archive: {err}"))?;
+    let archive_bytes = crate::github_install::read_response_bounded(
+        archive_resp,
+        MAX_RELEASE_ARCHIVE_BYTES,
+        "Release archive exceeds maximum supported size.",
+        "Could not read release archive",
+    )
+    .await?;
 
     let mut hasher = Sha256::new();
     hasher.update(&archive_bytes);
@@ -642,8 +649,17 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
         .parent()
         .ok_or_else(|| "Could not resolve executable directory.".to_owned())?;
     let staging = parent.join(format!(".pockets-update-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&staging)
-        .map_err(|err| format!("Could not create staging directory (check permissions on {}): {err}", parent.display()))?;
+    tokio::fs::create_dir_all(&staging).await.map_err(|err| {
+        format!(
+            "Could not create staging directory (check permissions on {}): {err}",
+            parent.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700));
+    }
 
     let result = async {
         let archive_path = staging.join(&asset);
@@ -666,12 +682,18 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
         .await?;
 
         let extracted = staging.join("pockets");
+        let extracted_meta = std::fs::symlink_metadata(&extracted)
+            .map_err(|err| format!("Extracted binary is missing: {err}"))?;
+        if extracted_meta.file_type().is_symlink() || !extracted_meta.is_file() {
+            return Err("Extracted Pockets binary is not a regular file.".to_owned());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755))
                 .map_err(|err| format!("Could not mark updated binary executable: {err}"))?;
         }
+        verify_installed_version(&extracted, &canonical_version).await?;
         std::fs::rename(&extracted, exe_path).map_err(|err| {
             format!(
                 "Could not replace {} (check write permissions): {err}",
@@ -682,7 +704,8 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
     }
     .await;
 
-    let _ = std::fs::remove_dir_all(&staging);
+    let cleanup_staging = staging.clone();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cleanup_staging)).await;
     result
 }
 
@@ -694,7 +717,11 @@ enum RestartStrategy {
 fn resolve_restart_binary(strategy: &RestartStrategy) -> PathBuf {
     match strategy {
         RestartStrategy::Homebrew { prefix } => {
-            let opt_bin = prefix.join("opt").join("pockets").join("bin").join("pockets");
+            let opt_bin = prefix
+                .join("opt")
+                .join("pockets")
+                .join("bin")
+                .join("pockets");
             if opt_bin.is_file() {
                 opt_bin
             } else {
@@ -761,9 +788,7 @@ mod tests {
     #[test]
     fn detects_homebrew_dev_and_binary_installs() {
         assert_eq!(
-            detect_install_method(Path::new(
-                "/opt/homebrew/Cellar/pockets/0.1.0/bin/pockets"
-            )),
+            detect_install_method(Path::new("/opt/homebrew/Cellar/pockets/0.1.0/bin/pockets")),
             InstallMethod::Homebrew {
                 prefix: PathBuf::from("/opt/homebrew"),
                 has_brew_podman: Path::new("/opt/homebrew/opt/podman").exists(),

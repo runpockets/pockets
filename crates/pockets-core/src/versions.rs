@@ -304,11 +304,10 @@ pub(crate) fn list(store: &Store, project_id: &str) -> Result<VersionsReport, St
 
     // Walk oldest to newest holding only the previous snapshot, so memory
     // stays at two snapshots however long the history is.
-    let snapshot_of =
-        |revision_id: &str| -> Result<(String, BTreeMap<String, Vec<u8>>), String> {
-            let snap = crate::revisions::revision_snapshot(store, &project.id, revision_id)?;
-            Ok((snap.manifest_version, snap.files.into_iter().collect()))
-        };
+    let snapshot_of = |revision_id: &str| -> Result<(String, BTreeMap<String, Vec<u8>>), String> {
+        let snap = crate::revisions::revision_snapshot(store, &project.id, revision_id)?;
+        Ok((snap.manifest_version, snap.files.into_iter().collect()))
+    };
     let mut versions = Vec::with_capacity(entries.len());
     let mut previous: Option<BTreeMap<String, Vec<u8>>> = None;
     let mut previous_version: Option<String> = None;
@@ -318,8 +317,9 @@ pub(crate) fn list(store: &Store, project_id: &str) -> Result<VersionsReport, St
         let current_norm = normalized_manifest_version(&raw_version);
         let manifest_version = match &previous_version {
             None => (current_norm != DEFAULT_STARTER_VERSION).then(|| raw_version.clone()),
-            Some(prev) => (current_norm != normalized_manifest_version(prev))
-                .then(|| raw_version.clone()),
+            Some(prev) => {
+                (current_norm != normalized_manifest_version(prev)).then(|| raw_version.clone())
+            }
         };
         let changes = match &previous {
             Some(previous) => without_changes_file(diff_snapshots(previous, &current)),

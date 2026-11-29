@@ -7,6 +7,7 @@
 - **Screenshot(s):** (optional, helpful for review)
 
 ### Submission checklist
+
 - [ ] Added my repo to `catalog.json` with `"verified": false` (only maintainers grant `Verified`)
 - [ ] Repository is public with `pocket.yaml`, `Containerfile`, `README.md`, and `LICENSE` at its root
 - [ ] `Containerfile` runs as a non-root `USER` (no `USER root`, no `curl | sh`, no hardcoded secrets)

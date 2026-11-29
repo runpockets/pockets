@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import type { Project } from "./CreationPanel";
 
@@ -30,8 +30,10 @@ export function InstalledRuntimeControls({
   busy,
   onUpdated,
 }: InstalledRuntimeControlsProps) {
-  const [networkMode, setNetworkMode] = useState<"standard" | "offline">(
-    project.networkMode ?? "standard",
+  const serverMode: "standard" | "offline" =
+    project.networkMode === "offline" ? "offline" : "standard";
+  const [pendingMode, setPendingMode] = useState<"standard" | "offline" | null>(
+    null,
   );
   const [networkBusy, setNetworkBusy] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
@@ -41,10 +43,39 @@ export function InstalledRuntimeControls({
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsCopied, setLogsCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
-  // Keep local toggle aligned when the parent project prop refreshes.
-  const effectiveMode =
-    networkBusy ? networkMode : (project.networkMode ?? networkMode);
+  // Clear optimistic override once the parent project prop reflects it.
+  useEffect(() => {
+    if (pendingMode !== null && serverMode === pendingMode) {
+      setPendingMode(null);
+    }
+  }, [pendingMode, serverMode]);
+
+  // Reset per-project UI state when switching Pockets.
+  useEffect(() => {
+    setPendingMode(null);
+    setNetworkError(null);
+    setRestartNotice(false);
+    setLogs(null);
+    setLogsError(null);
+    setLogsCopied(false);
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, [project.id]);
+
+  // Once the Pocket is stopped, the new network mode will take effect on next start.
+  useEffect(() => {
+    if (!running) {
+      setRestartNotice(false);
+    }
+  }, [running]);
+
+  const effectiveMode = pendingMode ?? serverMode;
   const isOffline = effectiveMode === "offline";
 
   const handleToggleOffline = useCallback(async () => {
@@ -52,22 +83,24 @@ export function InstalledRuntimeControls({
     const nextMode: "standard" | "offline" = isOffline ? "standard" : "offline";
     setNetworkBusy(true);
     setNetworkError(null);
-    setNetworkMode(nextMode);
+    setPendingMode(nextMode);
     try {
       const updated = await invoke<Project>("set_project_network_mode", {
         id: project.id,
         mode: nextMode,
       });
-      setNetworkMode(updated.networkMode ?? nextMode);
+      setPendingMode(
+        updated.networkMode === "offline" ? "offline" : "standard",
+      );
       setRestartNotice(running);
       onUpdated();
     } catch (err) {
-      setNetworkMode(project.networkMode ?? "standard");
+      setPendingMode(null);
       setNetworkError(errorMessage(err));
     } finally {
       setNetworkBusy(false);
     }
-  }, [busy, isOffline, networkBusy, onUpdated, project.id, project.networkMode, running]);
+  }, [busy, isOffline, networkBusy, onUpdated, project.id, running]);
 
   const loadLogs = useCallback(async () => {
     if (logsLoading || !runtimeReady) return;
@@ -91,7 +124,13 @@ export function InstalledRuntimeControls({
     try {
       await navigator.clipboard.writeText(logs);
       setLogsCopied(true);
-      window.setTimeout(() => setLogsCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setLogsCopied(false);
+      }, 1800);
     } catch {
       // Clipboard may be unavailable in restricted contexts.
     }

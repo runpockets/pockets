@@ -942,7 +942,7 @@ async fn forwarded_head_is_well_formed_for_a_strict_upstream() {
     assert_eq!(lines[0], "GET / HTTP/1.1", "origin-form request line");
     let forwarded = &lines[1..];
     assert!(
-        forwarded.iter().any(|line| *line == "accept: */*"),
+        forwarded.contains(&"accept: */*"),
         "client headers survive: {forwarded:?}"
     );
     let expected_host = format!("Host: 127.0.0.1:{port}");

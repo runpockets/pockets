@@ -456,7 +456,13 @@ impl BoundedLog {
     }
 
     pub(crate) fn text(&self) -> String {
-        String::from_utf8_lossy(&self.bytes).into_owned()
+        let mut start = 0;
+        if self.truncated {
+            while start < self.bytes.len() && (self.bytes[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+        }
+        String::from_utf8_lossy(&self.bytes[start..]).into_owned()
     }
 }
 
@@ -516,7 +522,7 @@ mod tests {
         // Straddling write: the oldest bytes drop and the flag flips.
         let mut log = BoundedLog::default();
         log.extend(&vec![b'a'; MAX_LOG_BYTES - 4]);
-        log.extend(&vec![b'b'; 10]);
+        log.extend(&[b'b'; 10]);
         assert!(log.truncated);
         assert_eq!(log.bytes.len(), MAX_LOG_BYTES);
         assert!(log.text().starts_with('a'));

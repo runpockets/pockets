@@ -118,7 +118,10 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
         let head = &trimmed[..trimmed.len().min(512)];
         let head_lower = head.to_ascii_lowercase();
-        if head_lower.contains("<svg") && !head_lower.contains("<html") && !head_lower.contains("<!doctype html") {
+        if head_lower.contains("<svg")
+            && !head_lower.contains("<html")
+            && !head_lower.contains("<!doctype html")
+        {
             return Some("image/svg+xml");
         }
     }
@@ -231,13 +234,10 @@ fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
     let needle = attr_name.as_bytes();
     let mut pos = 0;
     while pos + needle.len() < bytes.len() {
-        let Some(found) = lower[pos..].find(attr_name) else {
-            return None;
-        };
+        let found = lower[pos..].find(attr_name)?;
         let start = pos + found;
-        let before_ok = start == 0
-            || bytes[start - 1].is_ascii_whitespace()
-            || bytes[start - 1] == b'<';
+        let before_ok =
+            start == 0 || bytes[start - 1].is_ascii_whitespace() || bytes[start - 1] == b'<';
         let after = start + needle.len();
         if before_ok {
             let rest = &tag[after..];
@@ -351,7 +351,9 @@ fn favicon_filename_priority(file_name: &str) -> Option<u8> {
         "icon.svg" => Some(5),
         "logo.svg" => Some(6),
         "icon.png" => Some(7),
-        _ if lower.starts_with("favicon-") && content_type_for_extension(Path::new(&lower)).is_some() => {
+        _ if lower.starts_with("favicon-")
+            && content_type_for_extension(Path::new(&lower)).is_some() =>
+        {
             Some(4)
         }
         _ => None,
@@ -369,7 +371,7 @@ fn is_scannable_text_file(path: &Path) -> bool {
 }
 
 fn collect_candidates(
-    root: &Path,
+    _root: &Path,
     dir: &Path,
     depth: usize,
     text_files: &mut Vec<PathBuf>,
@@ -395,7 +397,7 @@ fn collect_candidates(
         };
         if meta.is_dir() {
             if !EXCLUDED_DIRS.contains(&name) {
-                collect_candidates(root, &path, depth + 1, text_files, image_files);
+                collect_candidates(_root, &path, depth + 1, text_files, image_files);
             }
         } else if meta.is_file() {
             if let Some(prio) = favicon_filename_priority(name) {
@@ -690,14 +692,16 @@ async fn resolve_github_repo_favicon_from_base(
         let client = client.clone();
         let url = format!("{repo_prefix}/{path}");
         let path_owned = (*path).to_owned();
-        static_set.spawn(async move {
-            (idx, fetch_remote_image(&client, &url, &path_owned).await)
-        });
+        static_set
+            .spawn(async move { (idx, fetch_remote_image(&client, &url, &path_owned).await) });
     }
     let mut best_static: Option<(usize, FaviconAsset)> = None;
     while let Some(res) = static_set.join_next().await {
         if let Ok((idx, Some(asset))) = res {
-            if best_static.as_ref().is_none_or(|(best_idx, _)| idx < *best_idx) {
+            if best_static
+                .as_ref()
+                .is_none_or(|(best_idx, _)| idx < *best_idx)
+            {
                 best_static = Some((idx, asset));
             }
         }
@@ -737,7 +741,9 @@ async fn resolve_github_repo_favicon_from_base(
                 continue;
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            for prefix in ["", "public/", "static/", "assets/", "web/", "client/", "src/"] {
+            for prefix in [
+                "", "public/", "static/", "assets/", "web/", "client/", "src/",
+            ] {
                 let candidate = format!("{prefix}{rel_str}");
                 let url = format!("{repo_prefix}/{candidate}");
                 if let Some(asset) = fetch_remote_image(client, &url, &candidate).await {
@@ -813,7 +819,8 @@ mod tests {
         )
         .unwrap();
 
-        let asset = resolve_from_directory(dir.path()).expect("should resolve unencoded inline svg");
+        let asset =
+            resolve_from_directory(dir.path()).expect("should resolve unencoded inline svg");
         assert_eq!(asset.content_type, "image/svg+xml");
         let text = String::from_utf8(asset.bytes).unwrap();
         assert!(text.contains("<text y='24'>🥝</text>"));
@@ -880,8 +887,7 @@ mod tests {
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("");
-                    if let Some((_, content_type, body)) =
-                        routes.iter().find(|(p, _, _)| p == path)
+                    if let Some((_, content_type, body)) = routes.iter().find(|(p, _, _)| p == path)
                     {
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

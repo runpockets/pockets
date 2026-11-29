@@ -736,11 +736,15 @@ export default function CreationPanel({
     };
   }, []);
 
+  const listSeqRef = useRef(0);
+
   const refresh = useCallback(
     async (silent = false) => {
+      const seq = ++listSeqRef.current;
       if (!silent) setListing(true);
       try {
         const value = await invoke<Project[]>("list_projects");
+        if (listSeqRef.current !== seq) return;
         setProjects({ status: "ready", value });
         // Thumbs ride the catalog refresh: every path that re-reads the list
         // (mount, refreshKey, explicit Refresh, a finished build) re-reads
@@ -749,11 +753,12 @@ export default function CreationPanel({
         // up the list that is already on screen.
         void loadThumbs(value);
       } catch (err) {
+        if (listSeqRef.current !== seq) return;
         if (!silent) {
           setProjects({ status: "error", message: errorMessage(err) });
         }
       } finally {
-        if (!silent) setListing(false);
+        if (!silent && listSeqRef.current === seq) setListing(false);
       }
     },
     [loadThumbs],

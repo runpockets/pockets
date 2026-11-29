@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { authenticateSession, registerAuthRequired } from "./api";
+import { useOverlay } from "./OverlayContext";
 
 export default function AuthGateModal() {
+  const { setOverlay } = useOverlay();
   const [open, setOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -11,6 +13,12 @@ export default function AuthGateModal() {
     registerAuthRequired(() => setOpen(true));
     return () => registerAuthRequired(null);
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setOverlay(true);
+    return () => setOverlay(false);
+  }, [open, setOverlay]);
 
   if (!open) return null;
 
@@ -51,7 +59,10 @@ export default function AuthGateModal() {
           sign-in link (or session token) below:
         </p>
 
-        <form className="folder-picker-pathbar" onSubmit={(e) => void submit(e)}>
+        <form
+          className="folder-picker-pathbar"
+          onSubmit={(e) => void submit(e)}
+        >
           <input
             type="password"
             value={tokenInput}

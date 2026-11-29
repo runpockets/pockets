@@ -3,7 +3,7 @@
  * cross-platform Pockets daemon (`pockets serve`).
  *
  * Replaces `@tauri-apps/api/core` and `@tauri-apps/api/event` so the React UI
- * runs identically in any desktop or mobile browser on macOS, Linux, and Windows.
+ * runs identically in any desktop or mobile browser on macOS and Linux (including WSL2).
  */
 
 export interface DirectoryEntry {
@@ -74,7 +74,10 @@ async function pickFolder(request: FolderPickRequest): Promise<string | null> {
   if (folderPickerHandler !== null) {
     return folderPickerHandler(request);
   }
-  const entered = window.prompt(`${request.title}\n${request.description}`);
+  const promptText = request.description
+    ? `${request.title}\n${request.description}`
+    : request.title;
+  const entered = window.prompt(promptText);
   if (entered === null || entered.trim() === "") return null;
   return entered.trim();
 }
@@ -130,6 +133,9 @@ async function downloadBackup(id: string): Promise<string | null> {
       credentials: "include",
     },
   );
+  if (response.status === 401) {
+    authRequiredHandler?.();
+  }
   if (!response.ok) {
     let message = `Could not export backup (HTTP ${response.status}).`;
     try {

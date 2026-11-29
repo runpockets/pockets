@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import {
   IconCheck,
@@ -7,6 +7,7 @@ import {
   IconExternalLink,
   IconPocketsMark,
 } from "./Icons";
+import { useOverlay } from "./OverlayContext";
 import { Spinner } from "./Status";
 import "./AppUpdateModal.css";
 
@@ -46,13 +47,21 @@ export default function AppUpdateModal({
   onClose,
   onRecheck,
 }: AppUpdateModalProps) {
+  const { setOverlay } = useOverlay();
   const [phase, setPhase] = useState<Phase>("idle");
   const [updatedTo, setUpdatedTo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const busy = phase === "updating" || phase === "restarting";
   const installedPendingReload = phase === "restart-manual";
+
+  useEffect(() => {
+    if (!open || status === null) return;
+    setOverlay(true);
+    return () => setOverlay(false);
+  }, [open, status, setOverlay]);
 
   useEffect(() => {
     if (!open) {
@@ -61,6 +70,12 @@ export default function AppUpdateModal({
       setError(null);
       setCopied(false);
     }
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
   }, [open]);
 
   useEffect(() => {
@@ -146,14 +161,21 @@ export default function AppUpdateModal({
     try {
       await navigator.clipboard.writeText(status.manualCommand);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {
       // Clipboard may be unavailable in restricted contexts; command stays selectable.
     }
   }
 
   const hasUpdate = status.updateAvailable && status.latestVersion !== null;
-  const targetDisplay = updatedTo ?? status.latestVersion ?? status.currentVersion;
+  const targetDisplay =
+    updatedTo ?? status.latestVersion ?? status.currentVersion;
   const heading = installedPendingReload
     ? "Update installed"
     : hasUpdate

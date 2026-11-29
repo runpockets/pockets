@@ -139,10 +139,7 @@ pub async fn export_development_project(
     .await
 }
 
-pub async fn development_status(
-    ctx: &AppContext,
-    id: String,
-) -> Result<DevelopmentStatus, String> {
+pub async fn development_status(ctx: &AppContext, id: String) -> Result<DevelopmentStatus, String> {
     let store = ctx.store();
     tokio::task::spawn_blocking(move || development::status(&store, &id))
         .await

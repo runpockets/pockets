@@ -74,10 +74,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 }
 
 /// Lists subdirectories inside `path` (or the user's home directory when `None`).
-pub fn browse_directory(
-    path: Option<&str>,
-    show_hidden: bool,
-) -> Result<DirectoryListing, String> {
+pub fn browse_directory(path: Option<&str>, show_hidden: bool) -> Result<DirectoryListing, String> {
     let target = match path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => expand_tilde(raw),
         None => user_home_dir()

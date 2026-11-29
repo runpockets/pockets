@@ -29,7 +29,7 @@ jobs:
           script: |
             const isPr = context.eventName === "pull_request_target";
             const ciNote = isPr
-              ? "Automated validation checks will run on this PR shortly—if anything fails, push fixes to your repository or branch and the check will re-run."
+              ? "Automated validation checks will run on this PR shortly; if anything fails, push fixes to your repository or branch and the check will re-run."
               : "A maintainer will review the details and check your repository against Pockets Hub rules.";
 
             const body = [

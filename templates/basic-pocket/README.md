@@ -8,8 +8,8 @@ own app and keep the lifecycle bits.
 ## Run in Pockets
 
 If this project was created in Pockets it is already registered. Otherwise,
-choose **Link project** (or run `pockets link .` in this folder). Choose **Develop**, then
-**Start** in the preview pane with Podman operational and the Node preview
+choose **Link project** (or run `pockets link .` in this folder). Open **Manage**, then
+click **Start** in **Workspace preview** with Podman operational and the Node preview
 image cached. Saved edits in your coding tool refresh automatically.
 
 Open this folder as your coding tool’s workspace. `AGENTS.md` points to the

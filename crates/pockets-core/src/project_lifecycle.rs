@@ -116,6 +116,7 @@ pub async fn set_project_tailscale(
 pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let store = ctx.store();
     let bin = require_podman()?;
+    let _ = crate::runtime::ensure_engine_cpu_cores(&bin).await;
     let mut serializing = ctx.controller.lifecycle_guard().await;
     let project = store.load(&id)?;
     let image_id = require_built(&project)?;
@@ -365,6 +366,12 @@ pub async fn open_project(
 pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> {
     let _settings = ctx.runtime_settings.0.lock().await;
     let _serializing = ctx.controller.lifecycle_guard().await;
+    let Some(_build_guard) = ctx.build_jobs.try_claim() else {
+        return Err(
+            "Cannot delete a Pocket while a build or update is in progress. Wait for it to finish and try again."
+                .to_owned(),
+        );
+    };
     let store = ctx.store();
     crate::project_preview::stop_owned(ctx, &id).await?;
     let bin = if store.load(&id)?.built_image_id.is_some() {
@@ -382,7 +389,13 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
             crate::runtime_env::clear(bin, &scope).await?;
         }
         tailscale::cleanup_on_delete(&cleanup_store, &ctx.tailscale_portal, &id).await;
-        let _ = crate::data_snapshots::remove_all(&cleanup_store, &id);
+        let snap_store = cleanup_store.clone();
+        let snap_id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::data_snapshots::remove_all(&snap_store, &snap_id)
+        })
+        .await
+        .map_err(|_| "Removing stored data snapshots was interrupted.".to_owned())??;
         crate::runtime_settings::forget_project(&cleanup_store, id.clone()).await
     })
     .await
@@ -427,12 +440,34 @@ pub async fn restore_project_data_from_path(
     display_name: Option<String>,
 ) -> Result<RestoreDataResult, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
+    restore_project_data_locked(ctx, id, source, display_name).await
+}
+
+async fn restore_project_data_locked(
+    ctx: &AppContext,
+    id: String,
+    source: &Path,
+    display_name: Option<String>,
+) -> Result<RestoreDataResult, String> {
     let store = ctx.store();
     let bin = require_podman()?;
     let project = store.load(&id)?;
     let target = managed_target(&project, require_built(&project)?)?;
     let staging_dir = ctx.staging_dir()?;
-    pocket::restore_volume(&bin, &target, source, &staging_dir).await?;
+    let restore_outcome = pocket::restore_volume(&bin, &target, source, &staging_dir).await;
+    if let Err(err) = restore_outcome {
+        // `restore_volume` stops and removes the container before importing; if
+        // the import failed afterwards, reconcile persisted running/Tailscale
+        // state so the dashboard does not report a dead container as active.
+        let is_running = pocket::inspect_target(&bin, &target)
+            .await
+            .is_ok_and(|s| s.state == PocketState::Running);
+        if !is_running {
+            let _ = set_desired_running(&store, &id, false);
+            let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
+        }
+        return Err(err);
+    }
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
     }
@@ -467,10 +502,17 @@ pub async fn restore_project_data_snapshot(
     id: String,
     snapshot_id: String,
 ) -> Result<RestoreDataResult, String> {
+    let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let archive = crate::data_snapshots::archive_path(&store, &id, &snapshot_id)?;
+    let resolve_id = id.clone();
+    let resolve_snap = snapshot_id.clone();
+    let archive = tokio::task::spawn_blocking(move || {
+        crate::data_snapshots::archive_path(&store, &resolve_id, &resolve_snap)
+    })
+    .await
+    .map_err(|_| "Resolving data snapshot path was interrupted.".to_owned())??;
     let display = format!("pre-update-{}.tar", &snapshot_id[..8]);
-    restore_project_data_from_path(ctx, id, &archive, Some(display)).await
+    restore_project_data_locked(ctx, id, &archive, Some(display)).await
 }
 
 pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketView, String> {
@@ -641,12 +683,14 @@ async fn delete(
         let target = managed_target(&project, image_id)?;
         pocket::remove_target(bin, &target).await?;
         pocket::remove_volume(bin, &target).await?;
-        if project.network_mode == NetworkMode::Offline {
-            pocket::remove_offline_network(bin, &target).await?;
-        }
+        pocket::remove_offline_network(bin, &target).await?;
     }
     clear_runtime_settings.await?;
-    store.remove(id)
+    let remove_store = store.clone();
+    let remove_id = id.to_owned();
+    tokio::task::spawn_blocking(move || remove_store.remove(&remove_id))
+        .await
+        .map_err(|_| "Removing project record was interrupted.".to_owned())?
 }
 
 /// Synchronous record mutation: marks the built project as previewed and
@@ -1023,9 +1067,9 @@ exit 0
 
         delete(&store, Some(&bin), &id, async {
             assert!(project_dir.is_dir());
-            assert_eq!(
-                invocations(&record).last(),
-                Some(&format!("volume rm {volume}"))
+            assert!(
+                invocations(&record).contains(&format!("volume rm {volume}")),
+                "volume must be removed before clearing settings"
             );
             Ok(())
         })
@@ -1041,8 +1085,9 @@ exit 0
                 format!("volume ls --filter name=^{volume}$ --format json"),
                 format!("volume inspect {volume}"),
                 format!("volume rm {volume}"),
+                format!("network ls --filter name=^pockets-offline-{id}$ --format {{{{.Name}}}}"),
             ],
-            "container first, volume second, image untouched"
+            "container first, volume second, offline network check third, image untouched"
         );
         assert!(!project_dir.exists(), "the record directory must be gone");
         assert!(store.load(&id).is_err(), "a deleted project must not load");

@@ -7,10 +7,10 @@ installation and updates without needing a model connection for this workflow.
 ## Normal user workflow
 
 1. Choose **New pocket**, enter a project name (and optional custom folder slug),
-   then choose **Choose location & create**. The native picker selects a parent
+   then choose **Create project…**. The folder picker selects a parent
    directory; Pockets creates a new subfolder and registers a linked draft. It
    never overwrites existing folders or executes code during creation.
-2. For an existing local folder, open **From existing -> Local folder** and
+2. For an existing local folder, open **Or start from an existing Pocket → Local folder** and
    choose **Choose local folder…**:
    - If the folder already contains `pocket.yaml`, Pockets shows its manifest
      name and ID and lets you click **Link folder** (or run `pockets link .`).
@@ -28,12 +28,15 @@ installation and updates without needing a model connection for this workflow.
 4. Choose **Start** in the preview pane. Saved source edits refresh automatically
    while you iterate in your coding tool. Preview data is separate and
    disposable; preview Stop discards it and keeps the preview stopped.
-5. Choose **Sync source** to capture the version you want to install, then
-   **Build and start** for the first installation or **Update** for an installed
-   app. These are explicit deployment actions; editing source never deploys.
-   The first install opens the Pocket's named `.localhost` site on its assigned port.
-   Installed-app **Open** starts the app and opens the same address. **Stop**
-   retains data.
+5. Choose **Build & start** for the first installation or **Update** for an
+   installed app (Pockets automatically syncs your linked folder before
+   building, or you can click **Sync source** first to review changes). These
+   are explicit deployment actions; editing source never deploys. Before
+   replacing an installed container on **Update**, Pockets stops the container
+   to quiesce writes and captures an automatic pre-update data volume snapshot
+   (up to 500 MiB, last 3 kept). The first install opens the Pocket's named
+   `.localhost` site on its assigned port. Installed-app **Open** starts the
+   app and opens the same address. **Stop** retains data.
 
 The current preview profile supports a dependency-free root `server.js` with
 the Node image already cached and Podman operational. Use **Preview API access**

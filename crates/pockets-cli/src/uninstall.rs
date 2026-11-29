@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use pockets_core::app_update::InstallMethod;
 use pockets_core::uninstall::{
-    self, PocketsDataCleanupReport, PocketsUninstallOutcome, PodmanInstallKind,
-    UninstallInspection,
+    self, PocketsDataCleanupReport, PocketsUninstallOutcome, PodmanInstallKind, UninstallInspection,
 };
 use pockets_core::{tailscale, AppContext};
 
@@ -45,17 +44,13 @@ pub fn parse_uninstall_flags(args: &[String]) -> Result<UninstallFlags, String> 
             }
             "--uninstall-podman" => {
                 if flags.uninstall_podman == Some(false) {
-                    return Err(
-                        "Cannot pass both --uninstall-podman and --keep-podman.".to_owned()
-                    );
+                    return Err("Cannot pass both --uninstall-podman and --keep-podman.".to_owned());
                 }
                 flags.uninstall_podman = Some(true);
             }
             "--keep-podman" => {
                 if flags.uninstall_podman == Some(true) {
-                    return Err(
-                        "Cannot pass both --uninstall-podman and --keep-podman.".to_owned()
-                    );
+                    return Err("Cannot pass both --uninstall-podman and --keep-podman.".to_owned());
                 }
                 flags.uninstall_podman = Some(false);
             }
@@ -205,11 +200,7 @@ pub fn resolve_plan(
             );
         }
         InstallMethod::Binary { exe_path } => {
-            let _ = writeln!(
-                writer,
-                "  • Remove Pockets binary ({})",
-                exe_path.display()
-            );
+            let _ = writeln!(writer, "  • Remove Pockets binary ({})", exe_path.display());
         }
         InstallMethod::Development => {
             let _ = writeln!(
@@ -219,7 +210,10 @@ pub fn resolve_plan(
         }
     }
     let _ = writeln!(writer);
-    let _ = writeln!(writer, "Your Pocket source code folders will NOT be touched.");
+    let _ = writeln!(
+        writer,
+        "Your Pocket source code folders will NOT be touched."
+    );
 
     if !flags.yes {
         let _ = writeln!(writer);
@@ -239,7 +233,7 @@ pub fn resolve_plan(
     let remove_data = match flags.remove_data {
         Some(choice) => choice,
         None if !has_data_to_remove => false,
-        None if !is_tty => false,
+        None if flags.yes || !is_tty => false,
         None => {
             let _ = writeln!(writer);
             let _ = writeln!(
@@ -270,7 +264,8 @@ pub fn resolve_plan(
                         parts.push(format!("{n} {}", plural(n, "image", "images")));
                     }
                     if !parts.is_empty() {
-                        let _ = writeln!(writer, "  • Pockets Podman resources: {}", parts.join(", "));
+                        let _ =
+                            writeln!(writer, "  • Pockets Podman resources: {}", parts.join(", "));
                     }
                 } else if !inv.engine_reachable {
                     let _ = writeln!(
@@ -295,7 +290,10 @@ pub fn resolve_plan(
     let (uninstall_podman, remove_podman_machines) = match &inspection.podman_install {
         PodmanInstallKind::NotInstalled => {
             if flags.uninstall_podman == Some(true) {
-                let _ = writeln!(writer, "\nPodman is not installed; skipping Podman removal.");
+                let _ = writeln!(
+                    writer,
+                    "\nPodman is not installed; skipping Podman removal."
+                );
             }
             (false, false)
         }
@@ -318,7 +316,7 @@ pub fn resolve_plan(
 
             let choice = match flags.uninstall_podman {
                 Some(explicit) => explicit,
-                None if !is_tty => false,
+                None if flags.yes || !is_tty => false,
                 None => {
                     let _ = writeln!(writer);
                     let _ = writeln!(
@@ -347,7 +345,7 @@ pub fn resolve_plan(
         PodmanInstallKind::LinuxPackageManager { manager, .. } => {
             let choice = match flags.uninstall_podman {
                 Some(explicit) => explicit,
-                None if !is_tty => false,
+                None if flags.yes || !is_tty => false,
                 None => {
                     let _ = writeln!(writer);
                     let _ = writeln!(
@@ -384,11 +382,17 @@ fn write_podman_workload_status(
                 let mut parts = Vec::new();
                 if !inv.other_containers.is_empty() {
                     let n = inv.other_containers.len();
-                    parts.push(format!("{n} non-Pockets {}", plural(n, "container", "containers")));
+                    parts.push(format!(
+                        "{n} non-Pockets {}",
+                        plural(n, "container", "containers")
+                    ));
                 }
                 if !inv.other_volumes.is_empty() {
                     let n = inv.other_volumes.len();
-                    parts.push(format!("{n} non-Pockets {}", plural(n, "volume", "volumes")));
+                    parts.push(format!(
+                        "{n} non-Pockets {}",
+                        plural(n, "volume", "volumes")
+                    ));
                 }
                 let _ = writeln!(
                     writer,
@@ -583,11 +587,9 @@ mod tests {
             }
         );
 
-        assert!(parse_uninstall_flags(&[
-            "--remove-data".to_owned(),
-            "--keep-data".to_owned()
-        ])
-        .is_err());
+        assert!(
+            parse_uninstall_flags(&["--remove-data".to_owned(), "--keep-data".to_owned()]).is_err()
+        );
         assert!(parse_uninstall_flags(&[
             "--uninstall-podman".to_owned(),
             "--keep-podman".to_owned()

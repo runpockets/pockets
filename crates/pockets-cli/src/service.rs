@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use pockets_core::fs_browser;
 
+#[cfg(target_os = "macos")]
 const MACOS_LABEL: &str = "dev.pockets.daemon";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +16,87 @@ pub struct ServiceConfig {
     pub port: u16,
     pub enable_tailscale: bool,
     pub public_url: Option<String>,
+    pub data_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn systemd_quote(arg: &str) -> String {
+    let needs_quote = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '%'));
+    if !needs_quote {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Best-effort extraction of an existing `--public-url` configured in the
+/// installed service file so `pockets tailscale on/off` does not wipe it.
+pub fn read_existing_public_url() -> Option<String> {
+    let path = service_file_path().ok()?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        let marker = "<string>--public-url</string>";
+        let after = contents.split_once(marker)?.1;
+        let start = after.find("<string>")? + "<string>".len();
+        let rest = &after[start..];
+        let end = rest.find("</string>")?;
+        let raw = rest[..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for line in contents.lines() {
+            if let Some(exec) = line.strip_prefix("ExecStart=") {
+                if let Some((_, after)) = exec.split_once("--public-url ") {
+                    let token = after
+                        .trim_start()
+                        .split_whitespace()
+                        .next()
+                        .map(|s| s.trim_matches('"'))?;
+                    if !token.is_empty() {
+                        return Some(token.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +116,11 @@ pub fn render_template(config: &ServiceConfig) -> String {
 
 pub fn render_template_for(exe: &str, config: &ServiceConfig) -> String {
     let port = config.port;
+    let mut prefix_args: Vec<String> = Vec::new();
+    if let Some(dir) = config.data_dir.as_deref() {
+        prefix_args.push("--data-dir".to_owned());
+        prefix_args.push(dir.display().to_string());
+    }
     let mut extra_args: Vec<String> = Vec::new();
     if config.enable_tailscale {
         extra_args.push("--tailscale".to_owned());
@@ -48,10 +135,17 @@ pub fn render_template_for(exe: &str, config: &ServiceConfig) -> String {
         let log_path = fs_browser::user_home_dir()
             .map(|h| h.join("Library/Logs/pockets.log").display().to_string())
             .unwrap_or_else(|| "/tmp/pockets.log".to_owned());
-        let extra_xml: String = extra_args
+        let mut all_args = vec![exe.to_owned()];
+        all_args.extend(prefix_args);
+        all_args.push("serve".to_owned());
+        all_args.push("--port".to_owned());
+        all_args.push(port.to_string());
+        all_args.extend(extra_args);
+        let args_xml: String = all_args
             .iter()
-            .map(|arg| format!("    <string>{arg}</string>\n"))
+            .map(|arg| format!("    <string>{}</string>\n", xml_escape(arg)))
             .collect();
+        let escaped_log = xml_escape(&log_path);
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,11 +154,7 @@ pub fn render_template_for(exe: &str, config: &ServiceConfig) -> String {
   <key>Label</key><string>{MACOS_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{exe}</string>
-    <string>serve</string>
-    <string>--port</string>
-    <string>{port}</string>
-{extra_xml}  </array>
+{args_xml}  </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -72,8 +162,8 @@ pub fn render_template_for(exe: &str, config: &ServiceConfig) -> String {
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{log_path}</string>
-  <key>StandardErrorPath</key><string>{log_path}</string>
+  <key>StandardOutPath</key><string>{escaped_log}</string>
+  <key>StandardErrorPath</key><string>{escaped_log}</string>
 </dict>
 </plist>
 "#
@@ -82,11 +172,13 @@ pub fn render_template_for(exe: &str, config: &ServiceConfig) -> String {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let suffix = if extra_args.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", extra_args.join(" "))
-        };
+        let mut all_args = vec![systemd_quote(exe)];
+        all_args.extend(prefix_args.iter().map(String::as_str).map(systemd_quote));
+        all_args.push("serve".to_owned());
+        all_args.push("--port".to_owned());
+        all_args.push(port.to_string());
+        all_args.extend(extra_args.iter().map(String::as_str).map(systemd_quote));
+        let exec_start = all_args.join(" ");
         format!(
             r#"[Unit]
 Description=Pockets local self-hosted web app daemon
@@ -94,7 +186,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart={exe} serve --port {port}{suffix}
+ExecStart={exec_start}
 Restart=on-failure
 RestartSec=2
 
@@ -138,7 +230,9 @@ pub async fn check_linux_linger() -> Option<bool> {
     if !output.status.success() {
         return None;
     }
-    let val = String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+    let val = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
     match val.as_str() {
         "yes" => Some(true),
         "no" => Some(false),
@@ -163,9 +257,7 @@ async fn ensure_linux_linger() -> Option<bool> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn current_unix_user() -> Option<String> {
-    std::env::var("USER")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
+    std::env::var("USER").ok().filter(|u| !u.trim().is_empty())
 }
 
 pub async fn install(config: &ServiceConfig) -> Result<InstallOutcome, String> {
@@ -174,6 +266,7 @@ pub async fn install(config: &ServiceConfig) -> Result<InstallOutcome, String> {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
     }
+    let existed = path.exists();
     let contents = render_template(config);
     std::fs::write(&path, contents)
         .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
@@ -183,7 +276,12 @@ pub async fn install(config: &ServiceConfig) -> Result<InstallOutcome, String> {
         let path_str = path.to_string_lossy().into_owned();
         // Unload any prior version cleanly; ignore errors if not previously loaded.
         let _ = run_cmd("launchctl", &["unload", &path_str]).await;
-        run_cmd("launchctl", &["load", "-w", &path_str]).await?;
+        if let Err(err) = run_cmd("launchctl", &["load", "-w", &path_str]).await {
+            if !existed {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Err(err);
+        }
         Ok(InstallOutcome {
             path,
             linger_enabled: None,
@@ -192,9 +290,18 @@ pub async fn install(config: &ServiceConfig) -> Result<InstallOutcome, String> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        run_cmd("systemctl", &["--user", "daemon-reload"]).await?;
-        run_cmd("systemctl", &["--user", "enable", "pockets.service"]).await?;
-        run_cmd("systemctl", &["--user", "restart", "pockets.service"]).await?;
+        let setup = async {
+            run_cmd("systemctl", &["--user", "daemon-reload"]).await?;
+            run_cmd("systemctl", &["--user", "enable", "pockets.service"]).await?;
+            run_cmd("systemctl", &["--user", "restart", "pockets.service"]).await
+        }
+        .await;
+        if let Err(err) = setup {
+            if !existed {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Err(err);
+        }
         let linger_enabled = ensure_linux_linger().await;
         Ok(InstallOutcome {
             path,
@@ -218,7 +325,11 @@ pub async fn uninstall() -> Result<PathBuf, String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = run_cmd("systemctl", &["--user", "disable", "--now", "pockets.service"]).await;
+        let _ = run_cmd(
+            "systemctl",
+            &["--user", "disable", "--now", "pockets.service"],
+        )
+        .await;
         if path.exists() {
             std::fs::remove_file(&path)
                 .map_err(|err| format!("Could not remove {}: {err}", path.display()))?;
@@ -262,6 +373,7 @@ mod tests {
                 port: 18786,
                 enable_tailscale: false,
                 public_url: None,
+                data_dir: None,
             },
         );
         assert!(text.contains("/usr/local/bin/pockets"));
@@ -278,10 +390,13 @@ mod tests {
                 port: 18786,
                 enable_tailscale: true,
                 public_url: Some("https://pockets.example.com".to_owned()),
+                data_dir: Some(PathBuf::from("/srv/pockets data")),
             },
         );
         assert!(text.contains("--tailscale"));
         assert!(text.contains("--public-url"));
         assert!(text.contains("https://pockets.example.com"));
+        assert!(text.contains("--data-dir"));
+        assert!(text.contains("/srv/pockets data"));
     }
 }

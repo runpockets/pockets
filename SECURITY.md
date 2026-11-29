@@ -17,6 +17,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 Instead, report vulnerabilities privately via **GitHub Private Vulnerability Reporting** on this repository's **Security** tab (`Security → Advisories → Report a vulnerability`).
 
 Please include:
+
 - A clear description of the vulnerability and affected component (daemon API, container boundary, preview proxy/egress gateway, secret storage, Tailscale integration, or manifest validation).
 - Minimal reproduction steps or proof of concept.
 - Your assessment of impact.

@@ -167,13 +167,13 @@ export async function createPocket(target) {
   }
 
   const parent = path.dirname(destPath);
-  const parentInfo = await stat(parent).catch(() => null);
+  const parentInfo = await lstat(parent).catch(() => null);
   if (!parentInfo) {
     result.errors.push(`parent directory does not exist: ${parent}`);
     return result;
   }
-  if (!parentInfo.isDirectory()) {
-    result.errors.push(`parent is not a directory: ${parent}`);
+  if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) {
+    result.errors.push(`parent is not a real directory: ${parent}`);
     return result;
   }
 

@@ -44,66 +44,27 @@ branch:
 ```
 
 Field notes:
-- `repo` *(required)*: Public GitHub repository slug (`owner/repo`).
-- `name`, `description` *(optional fallback)*: Used only when the repo is
+
+- `repo` _(required)_: Public GitHub repository slug (`owner/repo`).
+- `name`, `description` _(optional fallback)_: Used only when the repo is
   unreachable or offline; overridden automatically by `metadata.name` and
   `metadata.description` from the repository's `pocket.yaml`.
-- `verified` *(optional)*: Displays the `Verified` badge on the Hub card.
+- `verified` _(optional)_: Displays the `Verified` badge on the Hub card.
 
-## Automated PR validation workflow for `runpockets/pockets-hub`
+## Automated PR validation & submission workflows for `runpockets/pockets-hub`
 
-Add `.github/workflows/validate-catalog.yml` to `runpockets/pockets-hub` so
-every PR automatically verifies that every listed repository exists, is public,
-and contains both a valid `pocket.yaml` and a non-empty `Containerfile`:
+The canonical Hub repository templates and workflows live under [`hub/`](../hub/):
 
-```yaml
-name: Validate Pockets Hub catalog
+- **[`hub/scripts/validate-catalog.mjs`](../hub/scripts/validate-catalog.mjs)** (with unit tests in [`hub/scripts/validate-catalog.test.mjs`](../hub/scripts/validate-catalog.test.mjs)): validates `catalog.json` structure (preventing duplicate entries and non-maintainer `verified: true` edits), fetches each repository's `pocket.yaml` and `Containerfile`, enforces the full manifest schema and `Containerfile` security audit (non-root `USER`, no placeholder `Containerfile`, no `curl|sh`, no sockets, no hardcoded `ENV` secrets), and audits the repo tree for symlinks, committed secrets, and required `README.md` + `LICENSE`.
+- **[`hub/.github/workflows/validate-catalog.yml`](../hub/.github/workflows/validate-catalog.yml)**: runs validator unit tests and validates `catalog.json` on every PR and push using the base branch's trusted copy of `validate-catalog.mjs` and `catalog.json`.
+- **[`hub/.github/workflows/submission-ack.yml`](../hub/.github/workflows/submission-ack.yml)**: posts an acknowledgement comment on new submission PRs and issues.
+- **[`hub/.github/ISSUE_TEMPLATE/submit-pocket.yml`](../hub/.github/ISSUE_TEMPLATE/submit-pocket.yml)** and **[`hub/.github/PULL_REQUEST_TEMPLATE.md`](../hub/.github/PULL_REQUEST_TEMPLATE.md)**: submission templates linked directly from the in-app **Submit to Pockets Hub** readiness panel.
 
-on:
-  pull_request:
-  push:
-    branches: [main]
+You can validate a local Pocket folder against the same Hub rules before opening a PR:
 
-jobs:
-  validate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Validate every catalog entry
-        run: |
-          node -e '
-          const fs = require("node:fs");
-          const catalog = JSON.parse(fs.readFileSync("catalog.json", "utf8"));
-          if (catalog.version !== 1 || !Array.isArray(catalog.pockets)) {
-            throw new Error("catalog.json must have version: 1 and a pockets array");
-          }
-          (async () => {
-            for (const entry of catalog.pockets) {
-              if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(entry.repo)) {
-                throw new Error(`Invalid repo slug: ${entry.repo}`);
-              }
-              const base = `https://raw.githubusercontent.com/${entry.repo}/HEAD`;
-              const [manifestRes, cfRes] = await Promise.all([
-                fetch(`${base}/pocket.yaml`),
-                fetch(`${base}/Containerfile`),
-              ]);
-              if (!manifestRes.ok) {
-                throw new Error(`${entry.repo}: missing pocket.yaml (HTTP ${manifestRes.status})`);
-              }
-              if (!cfRes.ok || (await cfRes.text()).trim().length === 0) {
-                throw new Error(`${entry.repo}: missing or empty Containerfile`);
-              }
-              const yaml = await manifestRes.text();
-              if (!yaml.includes("apiVersion: pockets.dev/v1alpha1") || !yaml.includes("kind: Pocket")) {
-                throw new Error(`${entry.repo}: pocket.yaml is missing apiVersion/kind`);
-              }
-              console.log(`OK: ${entry.repo}`);
-            }
-          })().catch((err) => { console.error(err); process.exit(1); });
-          '
+```sh
+pockets validate ./my-pocket
+node hub/scripts/validate-catalog.mjs --local ./my-pocket
 ```
 
 ## Testing a custom catalog locally

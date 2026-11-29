@@ -218,7 +218,10 @@ impl Site<'_> {
     }
 }
 
-fn write_sites(path: &std::path::Path, sites: &BTreeMap<String, Assignment>) -> std::io::Result<()> {
+fn write_sites(
+    path: &std::path::Path,
+    sites: &BTreeMap<String, Assignment>,
+) -> std::io::Result<()> {
     let staged = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let bytes = serde_json::to_vec(sites)
         .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
@@ -420,10 +423,9 @@ mod tests {
             .address(&legacy_store, None)
             .unwrap();
         assert_eq!(legacy_migrated.host, "pockets-2.localhost");
-        let legacy_saved: serde_json::Value = serde_json::from_slice(
-            &fs::read(legacy_temp.path().join("local-sites.json")).unwrap(),
-        )
-        .unwrap();
+        let legacy_saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(legacy_temp.path().join("local-sites.json")).unwrap())
+                .unwrap();
         assert!(legacy_saved.get("pockets.localhost").is_none());
         assert_eq!(legacy_saved["pockets-2.localhost"]["id"], legacy_proj.id);
     }

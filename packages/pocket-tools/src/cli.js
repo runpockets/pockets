@@ -43,7 +43,7 @@ if (command === "create") {
       "  2. Inside the new folder, run npm test after reviewing the code; no install is needed for the starter.",
     );
     console.log(
-      "  3. In Pockets, choose Link project, then Develop → Start for live preview. Read POCKETS.md and README.md for the runtime contract and explicit installation steps.",
+      "  3. In Pockets, choose Link project (or run `pockets link .`), then open Manage -> Workspace preview -> Start for live preview. Read POCKETS.md and README.md for the runtime contract and explicit installation steps.",
     );
     process.exitCode = 0;
   } else {

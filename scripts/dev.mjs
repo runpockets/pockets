@@ -121,7 +121,9 @@ function fetchDevBootstrapUrl() {
       const line = stdout
         .split(/\r?\n/)
         .map((part) => part.trim())
-        .find((part) => part.startsWith("http://localhost:1420/auth/bootstrap?code="));
+        .find((part) =>
+          part.startsWith("http://localhost:1420/auth/bootstrap?code="),
+        );
       if (!line) {
         reject(new Error("`pockets url` did not return a dev sign-in URL."));
         return;
@@ -137,7 +139,9 @@ function maybeOpen() {
   fetchDevBootstrapUrl()
     .then((devUrl) => {
       if (shuttingDown) return;
-      console.log(`${tag("dev", 32)} Opening http://localhost:1420/ in browser…`);
+      console.log(
+        `${tag("dev", 32)} Opening http://localhost:1420/ in browser…`,
+      );
       openBrowser(devUrl);
     })
     .catch((err) => {

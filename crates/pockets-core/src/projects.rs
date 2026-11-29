@@ -431,7 +431,7 @@ impl Store {
         };
         // lstat never follows the final symlink: a substituted project
         // directory is refused before its record is even located.
-        let dir_meta = std::fs::symlink_metadata(&dir).map_err(|err| unreadable(err))?;
+        let dir_meta = std::fs::symlink_metadata(&dir).map_err(&unreadable)?;
         if !dir_meta.is_dir() {
             return Err(format!(
                 "the project entry {} is not a real directory; symlinks and \
@@ -441,14 +441,14 @@ impl Store {
             ));
         }
         // Likewise the record itself must be a plain regular file.
-        let record_meta = std::fs::symlink_metadata(&path).map_err(|err| unreadable(err))?;
+        let record_meta = std::fs::symlink_metadata(&path).map_err(&unreadable)?;
         if !record_meta.is_file() {
             return Err(corrupt_record(
                 &path,
                 "it is not a regular file; Pockets never reads symlinks or special files",
             ));
         }
-        let text = std::fs::read_to_string(&path).map_err(|err| unreadable(err))?;
+        let text = std::fs::read_to_string(&path).map_err(unreadable)?;
         let mut project: Project = serde_json::from_str(&text).map_err(|err| {
             corrupt_record(&path, &format!("it is not a valid project record: {err}"))
         })?;
@@ -1082,7 +1082,8 @@ mod tests {
                 .expect("stored record is JSON");
         assert_eq!(store.load(&project.id).expect("baseline load"), project);
 
-        let cases: Vec<(&str, fn(&mut serde_json::Value))> = vec![
+        type RecordMutator = fn(&mut serde_json::Value);
+        let cases: Vec<(&str, RecordMutator)> = vec![
             (
                 "installed.imageId digest must be 64 lowercase hexadecimal",
                 |v| v["installed"]["imageId"] = serde_json::json!("sha256:deadbeef"),

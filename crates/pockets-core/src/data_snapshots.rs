@@ -23,6 +23,7 @@ pub const MAX_AUTO_SNAPSHOT_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_RETAINED_SNAPSHOTS: usize = 3;
 
 const INDEX_FILE: &str = "snapshots.json";
+const MAX_INDEX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -67,28 +68,84 @@ fn project_backup_dir(store: &Store, project_id: &str) -> Result<PathBuf, String
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|err| format!("Could not create data snapshot directory: {err}"))?;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Data snapshot directory is not a regular directory.".to_owned());
+        }
+    } else {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("Could not create data snapshot directory: {err}"))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!("Could not secure data snapshot directory permissions: {err}")
+        })?;
     }
     Ok(())
 }
 
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+}
+
 fn read_index(dir: &Path) -> SnapshotIndex {
+    use std::io::Read;
+
     let path = dir.join(INDEX_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return SnapshotIndex {
             version: 1,
             snapshots: Vec::new(),
         };
     };
-    serde_json::from_slice(&bytes).unwrap_or(SnapshotIndex {
-        version: 1,
-        snapshots: Vec::new(),
-    })
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        eprintln!(
+            "pockets: ignoring non-regular data snapshot index at {}",
+            path.display()
+        );
+        return SnapshotIndex {
+            version: 1,
+            snapshots: Vec::new(),
+        };
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return SnapshotIndex {
+            version: 1,
+            snapshots: Vec::new(),
+        };
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_INDEX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_INDEX_BYTES
+    {
+        eprintln!(
+            "pockets: ignoring oversized or unreadable data snapshot index at {}",
+            path.display()
+        );
+        return SnapshotIndex {
+            version: 1,
+            snapshots: Vec::new(),
+        };
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(index) => index,
+        Err(err) => {
+            eprintln!(
+                "pockets: ignoring malformed data snapshot index at {}: {err}",
+                path.display()
+            );
+            SnapshotIndex {
+                version: 1,
+                snapshots: Vec::new(),
+            }
+        }
+    }
 }
 
 fn write_index(dir: &Path, index: &SnapshotIndex) -> Result<(), String> {
@@ -125,7 +182,10 @@ fn write_index(dir: &Path, index: &SnapshotIndex) -> Result<(), String> {
 /// Lists surviving automatic pre-update data snapshots for a project, newest first.
 pub fn list(store: &Store, project_id: &str) -> Result<Vec<DataSnapshot>, String> {
     let dir = project_backup_dir(store, project_id)?;
-    if !dir.is_dir() {
+    let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+        return Ok(Vec::new());
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Ok(Vec::new());
     }
     let index = read_index(&dir);
@@ -133,10 +193,11 @@ pub fn list(store: &Store, project_id: &str) -> Result<Vec<DataSnapshot>, String
         .snapshots
         .into_iter()
         .filter(|entry| {
-            validate_snapshot_id(&entry.id).is_ok() && dir.join(format!("{}.tar", entry.id)).is_file()
+            validate_snapshot_id(&entry.id).is_ok()
+                && is_regular_file(&dir.join(format!("{}.tar", entry.id)))
         })
         .collect();
-    surviving.sort_by(|a, b| b.created_at_seconds.cmp(&a.created_at_seconds));
+    surviving.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_seconds));
     Ok(surviving)
 }
 
@@ -156,8 +217,13 @@ pub fn archive_path(store: &Store, project_id: &str, snapshot_id: &str) -> Resul
 /// Removes all stored automatic snapshots for a deleted project.
 pub fn remove_all(store: &Store, project_id: &str) -> Result<(), String> {
     let dir = project_backup_dir(store, project_id)?;
-    if !dir.exists() {
-        return Ok(());
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("Could not inspect stored data snapshots: {err}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("Stored data snapshot path is a symlink; refusing to remove it.".to_owned());
     }
     std::fs::remove_dir_all(&dir)
         .map_err(|err| format!("Could not remove stored data snapshots: {err}"))
@@ -186,19 +252,27 @@ async fn capture_pre_update_with_limit(
         return Ok(None);
     }
 
+    let root_dir = backups_root(store);
     let dir = project_backup_dir(store, &project.id)?;
-    ensure_private_dir(&backups_root(store))?;
-    ensure_private_dir(&dir)?;
+    let prepare_root = root_dir.clone();
+    let prepare_dir = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        ensure_private_dir(&prepare_root)?;
+        ensure_private_dir(&prepare_dir)
+    })
+    .await
+    .map_err(|_| "Preparing data snapshot directory was interrupted.".to_owned())??;
 
     let snapshot_id = Uuid::new_v4().simple().to_string();
     let dest = dir.join(format!("{snapshot_id}.tar"));
 
     if let Err(err) = pocket::export_volume_capped(bin, target, &dest, max_bytes).await {
-        let _ = std::fs::remove_file(&dest);
+        let _ = tokio::fs::remove_file(&dest).await;
         return Err(err);
     }
 
-    let bytes = std::fs::metadata(&dest)
+    let bytes = tokio::fs::metadata(&dest)
+        .await
         .map(|meta| meta.len())
         .unwrap_or(0);
     let created_at_seconds = SystemTime::now()
@@ -223,20 +297,40 @@ async fn capture_pre_update_with_limit(
         reason: "Before update".to_owned(),
     };
 
-    let mut index = read_index(&dir);
-    index.version = 1;
-    index.snapshots.insert(0, snapshot.clone());
+    let commit_dir = dir.clone();
+    let commit_dest = dest.clone();
+    let commit_snapshot = snapshot.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut index = read_index(&commit_dir);
+        index.version = 1;
+        index.snapshots.insert(0, commit_snapshot);
+        index
+            .snapshots
+            .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_seconds));
 
-    if index.snapshots.len() > MAX_RETAINED_SNAPSHOTS {
-        let evicted = index.snapshots.split_off(MAX_RETAINED_SNAPSHOTS);
+        let evicted = if index.snapshots.len() > MAX_RETAINED_SNAPSHOTS {
+            index.snapshots.split_off(MAX_RETAINED_SNAPSHOTS)
+        } else {
+            Vec::new()
+        };
+
+        // Commit the updated index BEFORE deleting evicted archives so a write
+        // failure never permanently destroys older good snapshots.
+        if let Err(err) = write_index(&commit_dir, &index) {
+            let _ = std::fs::remove_file(&commit_dest);
+            return Err(err);
+        }
+
         for old in evicted {
             if validate_snapshot_id(&old.id).is_ok() {
-                let _ = std::fs::remove_file(dir.join(format!("{}.tar", old.id)));
+                let _ = std::fs::remove_file(commit_dir.join(format!("{}.tar", old.id)));
             }
         }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Recording data snapshot index was interrupted.".to_owned())??;
 
-    write_index(&dir, &index)?;
     Ok(Some(snapshot))
 }
 
@@ -333,8 +427,14 @@ exit 1
         let err = capture_pre_update_with_limit(&store, &bin, &project, &target, 4)
             .await
             .expect_err("oversized export must fail cap");
-        assert!(err.contains("exceeds the maximum supported size"), "got {err}");
-        assert_eq!(list(&store, &project.id).unwrap().len(), MAX_RETAINED_SNAPSHOTS);
+        assert!(
+            err.contains("exceeds the maximum supported size"),
+            "got {err}"
+        );
+        assert_eq!(
+            list(&store, &project.id).unwrap().len(),
+            MAX_RETAINED_SNAPSHOTS
+        );
 
         // Project deletion cleans up all stored snapshots.
         remove_all(&store, &project.id).unwrap();

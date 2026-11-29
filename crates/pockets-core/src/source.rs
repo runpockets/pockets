@@ -99,8 +99,8 @@ const EXCLUDED_COMPONENTS: [&str; 7] = [
 ];
 /// Hidden entries stay out of snapshots, except these root ignore files.
 const ROOT_IGNORE_EXCEPTIONS: [&str; 3] = [".containerignore", ".dockerignore", ".gitignore"];
-/// Credential file names excluded at any depth.
-const CREDENTIAL_NAMES: [&str; 3] = ["credentials.json", "id_rsa", "id_ed25519"];
+/// Credential file names excluded at any depth (case-insensitive).
+const CREDENTIAL_NAMES: [&str; 4] = ["credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"];
 /// Credential extensions excluded at any depth (case-insensitive).
 const CREDENTIAL_EXTENSIONS: [&str; 4] = ["pem", "key", "p12", "pfx"];
 
@@ -137,12 +137,11 @@ pub fn import_project(store: &Store, selected_dir: &Path) -> Result<Project, Str
 /// real folder (never a symlink), the snapshot is captured under the
 /// fixed exclusion and limit rules, and the manifest is parsed and
 /// host-validated from the exact captured bytes, so the summary's
+pub(crate) type CapturedSnapshot = (Vec<(String, Vec<u8>)>, Manifest, SourceSummary);
+
 /// Containerfile and digest cover exactly what was approved. `what`
 /// names the folder in user-facing errors.
-pub(crate) fn capture_approved(
-    root: &Path,
-    what: &str,
-) -> Result<(Vec<(String, Vec<u8>)>, Manifest, SourceSummary), String> {
+pub(crate) fn capture_approved(root: &Path, what: &str) -> Result<CapturedSnapshot, String> {
     let root_meta = std::fs::symlink_metadata(root)
         .map_err(|err| format!("{what} {} could not be read: {err}", root.display()))?;
     if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
@@ -454,7 +453,7 @@ fn stage_swap_and_save(
     // Persist last: if the record cannot be saved, roll the previous
     // snapshot back in so the stored record and the managed tree keep
     // agreeing with each other.
-    if let Err(err) = store.save(&updated) {
+    if let Err(err) = store.save(updated) {
         let abandoned = project_dir.join(format!("source.rejected-{tag}"));
         let restored = std::fs::rename(&source_dir, &abandoned)
             .and_then(|()| std::fs::rename(&backup, &source_dir));
@@ -908,7 +907,7 @@ fn is_excluded(name: &str, at_root: bool) -> bool {
     if name.starts_with('.') {
         return !(at_root && ROOT_IGNORE_EXCEPTIONS.contains(&name));
     }
-    if CREDENTIAL_NAMES.contains(&name) {
+    if CREDENTIAL_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
         return true;
     }
     match name.rsplit_once('.') {

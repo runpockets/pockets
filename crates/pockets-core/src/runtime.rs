@@ -95,6 +95,18 @@ pub(crate) fn detected_engine_cpu_cores() -> Option<u32> {
     *lock.read().ok()?
 }
 
+pub(crate) async fn ensure_engine_cpu_cores(bin: &Path) -> Option<u32> {
+    if let Some(cores) = detected_engine_cpu_cores() {
+        return Some(cores);
+    }
+    let output = run(bin, &["info", "--format", "json"]).await.ok()?;
+    let cores = parse_cpu_cores(&output.stdout);
+    if cores.is_some() {
+        set_detected_engine_cpu_cores(cores);
+    }
+    cores
+}
+
 fn set_detected_engine_cpu_cores(cores: Option<u32>) {
     let lock = ENGINE_CPU_CORES.get_or_init(|| RwLock::new(None));
     if let Ok(mut guard) = lock.write() {
@@ -259,12 +271,8 @@ pub async fn bootstrap_runtime() -> DetectionReport {
 
         if !has_machine {
             // Initial machine setup may download a ~500MB VM image on first run.
-            if let Err(err) = run_with_timeout(
-                &bin,
-                &["machine", "init"],
-                Duration::from_secs(300),
-            )
-            .await
+            if let Err(err) =
+                run_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300)).await
             {
                 return DetectionReport {
                     state: RuntimeState::Unavailable,
@@ -276,12 +284,8 @@ pub async fn bootstrap_runtime() -> DetectionReport {
             }
         }
 
-        if let Err(err) = run_with_timeout(
-            &bin,
-            &["machine", "start"],
-            Duration::from_secs(120),
-        )
-        .await
+        if let Err(err) =
+            run_with_timeout(&bin, &["machine", "start"], Duration::from_secs(120)).await
         {
             return DetectionReport {
                 state: RuntimeState::Unavailable,
@@ -414,6 +418,7 @@ pub(crate) async fn run_to_file(
         .open(&temp_path)
         .await
         .map_err(|err| format!("Could not create the backup file: {err}"))?;
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
 
     let work = async {
         let err_task = tokio::spawn(async move {
@@ -506,7 +511,30 @@ pub(crate) async fn run_to_file(
         let _ = tokio::fs::remove_file(&temp_path).await;
         return Err(format!("Could not save the backup file: {err}"));
     }
+    temp_guard.disarm();
     Ok(())
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Run a runtime command and stream `source` into its stdin, bounded by
@@ -557,12 +585,30 @@ pub(crate) async fn run_from_file(
         };
         let read_out = async {
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf).await;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_USER_MESSAGE_BYTES * 2 {
+                    let take = (MAX_USER_MESSAGE_BYTES * 2 - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
             buf
         };
         let read_err = async {
             let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf).await;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_USER_MESSAGE_BYTES * 2 {
+                    let take = (MAX_USER_MESSAGE_BYTES * 2 - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
             buf
         };
         let (write_res, out_bytes, err_bytes) = tokio::join!(write_in, read_out, read_err);

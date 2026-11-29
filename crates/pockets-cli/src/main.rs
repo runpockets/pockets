@@ -122,9 +122,9 @@ Usage:
   pockets [OPTIONS] [COMMAND]
 
 Commands:
-  open [--port PORT] [--tailscale] [--public-url URL] [--no-bootstrap]
+  open [--port PORT] [--tailscale|--no-tailscale] [--public-url URL] [--no-bootstrap]
                                           Start daemon (if needed) and open dashboard (default)
-  serve [--port PORT] [--tailscale] [--public-url URL] [--dev-origin URL]
+  serve [--port PORT] [--tailscale|--no-tailscale] [--public-url URL] [--dev-origin URL] [--no-bootstrap]
                                           Run local web dashboard daemon in foreground
   tailscale [on|off|status] [--port PORT] Manage private Tailscale HTTPS access for the dashboard
   doctor [--bootstrap] [--json]           Check Podman, Tailscale, and local environment health
@@ -140,7 +140,7 @@ Commands:
   status [ID] [--json]                    Show status for an installed Pocket (defaults to linked folder)
   logs [ID] [--preview] [--tail N] [--json]
                                           Show recent logs for an installed or preview Pocket
-  service [install|uninstall|print] [--port PORT] [--tailscale] [--public-url URL]
+  service [install|uninstall|print] [--port PORT] [--tailscale|--no-tailscale] [--public-url URL]
                                           Install/uninstall/print background service (launchd/systemd)
   url [--rotate] [--origin URL]           Print a one-time sign-in link for another browser (--rotate revokes existing sessions)
   auth rotate                             Rotate the session key and revoke all existing browser sessions
@@ -162,12 +162,16 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
     while i < raw.len() {
         let arg = &raw[i];
         if arg == "--data-dir" {
-            let val = raw
-                .get(i + 1)
-                .ok_or("Missing value for --data-dir")?;
+            let val = raw.get(i + 1).ok_or("Missing value for --data-dir")?;
+            if val.trim().is_empty() {
+                return Err("Value for --data-dir cannot be empty.".to_owned());
+            }
             data_dir = Some(PathBuf::from(val));
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            if val.trim().is_empty() {
+                return Err("Value for --data-dir cannot be empty.".to_owned());
+            }
             data_dir = Some(PathBuf::from(val));
             i += 1;
         } else {
@@ -283,6 +287,7 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
         }
         "link" => {
             let mut path = PathBuf::from(".");
+            let mut has_path = false;
             let mut id = None;
             let mut idx = 0;
             while idx < args.len() {
@@ -295,7 +300,11 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
                         return Err(format!("Unknown option for link: {other}"));
                     }
                     positional => {
+                        if has_path {
+                            return Err(format!("Unexpected argument: {positional}"));
+                        }
                         path = PathBuf::from(positional);
+                        has_path = true;
                         idx += 1;
                     }
                 }
@@ -304,17 +313,14 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
         }
         "init" => {
             let mut path = PathBuf::from(".");
+            let mut has_path = false;
             let mut name = None;
             let mut id = None;
             let mut idx = 0;
             while idx < args.len() {
                 match args[idx].as_str() {
                     "--name" => {
-                        name = Some(
-                            args.get(idx + 1)
-                                .ok_or("Missing value for --name")?
-                                .clone(),
-                        );
+                        name = Some(args.get(idx + 1).ok_or("Missing value for --name")?.clone());
                         idx += 2;
                     }
                     "--id" => {
@@ -325,19 +331,33 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
                         return Err(format!("Unknown option for init: {other}"));
                     }
                     positional => {
+                        if has_path {
+                            return Err(format!("Unexpected argument: {positional}"));
+                        }
                         path = PathBuf::from(positional);
+                        has_path = true;
                         idx += 1;
                     }
                 }
             }
             Commands::Init { path, name, id }
         }
-        "add" => Commands::Add {
-            source: args
-                .first()
-                .ok_or("Usage: pockets add <OWNER/REPO | https://github.com/OWNER/REPO>")?
-                .clone(),
-        },
+        "add" => {
+            let mut source = None;
+            for arg in args {
+                if arg.starts_with('-') {
+                    return Err(format!("Unknown option for add: {arg}"));
+                } else if source.is_some() {
+                    return Err(format!("Unexpected argument: {arg}"));
+                } else {
+                    source = Some(arg.clone());
+                }
+            }
+            Commands::Add {
+                source: source
+                    .ok_or("Usage: pockets add <OWNER/REPO | https://github.com/OWNER/REPO>")?,
+            }
+        }
         "start" => {
             let mut id = None;
             for arg in args {
@@ -599,6 +619,7 @@ async fn main() {
         return;
     }
 
+    let explicit_data_dir = cli.data_dir.clone();
     let ctx = match cli.data_dir {
         Some(dir) => AppContext::new(dir),
         None => match AppContext::from_default_data_dir() {
@@ -635,8 +656,12 @@ async fn main() {
             tail,
             json,
         }) => run_logs(ctx, id, preview, tail, json).await,
-        Some(Commands::Service { action, flags }) => run_service(ctx, action, flags).await,
-        Some(Commands::Tailscale { action, port }) => run_tailscale(ctx, action, port).await,
+        Some(Commands::Service { action, flags }) => {
+            run_service(ctx, action, flags, explicit_data_dir).await
+        }
+        Some(Commands::Tailscale { action, port }) => {
+            run_tailscale(ctx, action, port, explicit_data_dir).await
+        }
         Some(Commands::Url { rotate, origin }) => run_url(ctx, rotate, origin).await,
         Some(Commands::Auth { action }) => run_auth(ctx, action).await,
         Some(Commands::Uninstall(flags)) => uninstall::run_uninstall(ctx, flags).await,
@@ -780,11 +805,19 @@ fn format_serve_startup_lines(
     dev_origin: Option<&str>,
     remote_url: Option<&str>,
 ) -> Vec<String> {
-    let mut lines = vec![format!("Pockets daemon listening on http://127.0.0.1:{port}")];
+    let mut lines = vec![format!(
+        "Pockets daemon listening on http://127.0.0.1:{port}"
+    )];
     if let Some(dev) = dev_origin {
-        lines.push(format!("Dev dashboard URL: {}", server::dashboard_url_for(dev)));
+        lines.push(format!(
+            "Dev dashboard URL: {}",
+            server::dashboard_url_for(dev)
+        ));
     }
-    lines.push(format!("Local dashboard URL: {}", server::dashboard_url(port)));
+    lines.push(format!(
+        "Local dashboard URL: {}",
+        server::dashboard_url(port)
+    ));
     if let Some(remote) = remote_url {
         lines.push(format!(
             "Remote dashboard URL: {}",
@@ -898,15 +931,14 @@ async fn try_open_existing_daemon(ctx: &AppContext, headless: bool) -> bool {
             };
             let remote_url = match existing.remote_url.as_deref() {
                 Some(remote) => {
-                    let remote_boot = match server::request_bootstrap_code(existing.port, &token)
-                        .await
-                    {
-                        Ok(code) => Some(server::bootstrap_code_url_for(remote, &code)),
-                        Err(err) => {
-                            eprintln!("warning: {err}");
-                            None
-                        }
-                    };
+                    let remote_boot =
+                        match server::request_bootstrap_code(existing.port, &token).await {
+                            Ok(code) => Some(server::bootstrap_code_url_for(remote, &code)),
+                            Err(err) => {
+                                eprintln!("warning: {err}");
+                                None
+                            }
+                        };
                     Some((remote, remote_boot))
                 }
                 None => None,
@@ -1119,7 +1151,11 @@ async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Resu
     if let Some((record, alive)) = daemon {
         println!(
             "Daemon: {} (port {}, pid {})",
-            if alive { "running" } else { "stopped (stale record)" },
+            if alive {
+                "running"
+            } else {
+                "stopped (stale record)"
+            },
             record.port,
             record.pid
         );
@@ -1134,7 +1170,15 @@ async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Resu
     Ok(())
 }
 
-async fn run_tailscale(ctx: AppContext, action: TailscaleAction, port: u16) -> Result<(), String> {
+async fn run_tailscale(
+    ctx: AppContext,
+    action: TailscaleAction,
+    port: u16,
+    explicit_data_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    if port == 0 {
+        return Err("Port must be between 1 and 65535 for `pockets tailscale`.".to_owned());
+    }
     match action {
         TailscaleAction::Status => {
             let report = pockets_core::detect_tailscale(&ctx).await?;
@@ -1152,14 +1196,20 @@ async fn run_tailscale(ctx: AppContext, action: TailscaleAction, port: u16) -> R
         TailscaleAction::On => {
             let ts_url = tailscale::enable_port_serve(port).await?;
             let token = server::load_or_create_session_token(&ctx)?;
+            let mut restarted_service = false;
             if let Ok(path) = service::service_file_path() {
                 if path.exists() {
+                    let preserved_public_url = default_server_flags()
+                        .public_url
+                        .or_else(service::read_existing_public_url);
                     let config = service::ServiceConfig {
                         port,
                         enable_tailscale: true,
-                        public_url: default_server_flags().public_url,
+                        public_url: preserved_public_url,
+                        data_dir: explicit_data_dir,
                     };
                     let outcome = service::install(&config).await?;
+                    restarted_service = true;
                     println!(
                         "Updated and restarted background service at {} with Tailscale enabled.",
                         outcome.path.display()
@@ -1168,11 +1218,27 @@ async fn run_tailscale(ctx: AppContext, action: TailscaleAction, port: u16) -> R
             }
             println!("Tailscale dashboard enabled:");
             let mut sign_in_url = None;
-            if let Some(existing) = server::read_daemon_record(&ctx) {
-                if server::probe_running_daemon(&existing).await {
-                    if let Ok(code) = server::request_bootstrap_code(existing.port, &token).await {
-                        sign_in_url = Some(server::bootstrap_code_url_for(&ts_url, &code));
+            let mut running_port = None;
+            let attempts = if restarted_service { 10 } else { 1 };
+            for _ in 0..attempts {
+                if let Some(existing) = server::read_daemon_record(&ctx) {
+                    if server::probe_running_daemon(&existing).await {
+                        running_port = Some(existing.port);
+                        break;
                     }
+                }
+                if restarted_service {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+            if let Some(daemon_port) = running_port {
+                if !restarted_service {
+                    if let Err(err) = server::notify_tailscale_change(daemon_port, &token).await {
+                        eprintln!("warning: {err}");
+                    }
+                }
+                if let Ok(code) = server::request_bootstrap_code(daemon_port, &token).await {
+                    sign_in_url = Some(server::bootstrap_code_url_for(&ts_url, &code));
                 }
             }
             if let Some(url) = sign_in_url {
@@ -1185,18 +1251,38 @@ async fn run_tailscale(ctx: AppContext, action: TailscaleAction, port: u16) -> R
         }
         TailscaleAction::Off => {
             tailscale::disable_port_serve(port).await?;
+            let mut restarted_service = false;
             if let Ok(path) = service::service_file_path() {
                 if path.exists() {
+                    let preserved_public_url = default_server_flags()
+                        .public_url
+                        .or_else(service::read_existing_public_url);
                     let config = service::ServiceConfig {
                         port,
                         enable_tailscale: false,
-                        public_url: default_server_flags().public_url,
+                        public_url: preserved_public_url,
+                        data_dir: explicit_data_dir,
                     };
                     let outcome = service::install(&config).await?;
+                    restarted_service = true;
                     println!(
                         "Updated and restarted background service at {} (loopback only).",
                         outcome.path.display()
                     );
+                }
+            }
+            if !restarted_service {
+                if let (Ok(token), Some(existing)) = (
+                    server::load_or_create_session_token(&ctx),
+                    server::read_daemon_record(&ctx),
+                ) {
+                    if server::probe_running_daemon(&existing).await {
+                        if let Err(err) =
+                            server::notify_tailscale_change(existing.port, &token).await
+                        {
+                            eprintln!("warning: {err}");
+                        }
+                    }
                 }
             }
             println!("Disabled Tailscale HTTPS access for the Pockets dashboard.");
@@ -1212,10 +1298,11 @@ async fn run_list(ctx: AppContext, json_output: bool) -> Result<(), String> {
         let rows: Vec<serde_json::Value> = projects
             .into_iter()
             .map(|item| {
-                let linked_folder = pockets_core::development::linked_folder(&store, &item.project.id)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.display().to_string());
+                let linked_folder =
+                    pockets_core::development::linked_folder(&store, &item.project.id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.display().to_string());
                 serde_json::json!({
                     "id": item.project.id,
                     "manifestId": item.project.manifest.metadata.id,
@@ -1335,7 +1422,10 @@ fn resolve_project_id_in(
         let canonical_folder = std::fs::canonicalize(&folder).unwrap_or(folder);
         if canonical_cwd.starts_with(&canonical_folder) {
             let depth = canonical_folder.components().count();
-            if best_match.as_ref().is_none_or(|(best_depth, _)| depth > *best_depth) {
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth > *best_depth)
+            {
                 best_match = Some((depth, project.id));
             }
         }
@@ -1382,9 +1472,18 @@ async fn run_new(
 }
 
 async fn run_link(ctx: AppContext, path: PathBuf, id: Option<String>) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("Could not inspect '{}': {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' is a symbolic link. Pass the real folder path instead.",
+            path.display()
+        ));
+    }
     let canonical = std::fs::canonicalize(&path)
         .map_err(|err| format!("Could not resolve '{}': {err}", path.display()))?;
-    let project = development_commands::link_development_folder(&ctx, id, canonical.clone()).await?;
+    let project =
+        development_commands::link_development_folder(&ctx, id, canonical.clone()).await?;
     println!(
         "Linked Pocket '{}' (id: {}) -> {}",
         project.manifest.metadata.name,
@@ -1400,13 +1499,21 @@ async fn run_init(
     name: Option<String>,
     id: Option<String>,
 ) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("Could not inspect '{}': {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' is a symbolic link. Pass the real folder path instead.",
+            path.display()
+        ));
+    }
     let canonical = std::fs::canonicalize(&path)
         .map_err(|err| format!("Could not resolve '{}': {err}", path.display()))?;
     let inspection =
         development_commands::inspect_pocketize_folder(&ctx, canonical.clone()).await?;
     if inspection.already_pocket {
         return Err(format!(
-            "'{}' already has a pocket.yaml. Run `pockets link {}` instead.",
+            "'{}' already has a pocket.yaml. Run `pockets link \"{}\"` instead.",
             inspection.folder_path, inspection.folder_path
         ));
     }
@@ -1522,7 +1629,8 @@ async fn run_logs(
 ) -> Result<(), String> {
     let resolved = resolve_project_id(&ctx, id)?;
     let output = if preview {
-        pockets_core::project_preview::project_preview_logs(&ctx, resolved.clone()).await?
+        pockets_core::project_preview::project_preview_logs_direct(&ctx, resolved.clone(), tail)
+            .await?
     } else {
         project_lifecycle::project_logs(&ctx, resolved.clone(), tail).await?
     };
@@ -1572,13 +1680,22 @@ async fn run_service(
     ctx: AppContext,
     action: ServiceAction,
     flags: ServerFlags,
+    explicit_data_dir: Option<PathBuf>,
 ) -> Result<(), String> {
+    if flags.port == 0 && !matches!(action, ServiceAction::Uninstall) {
+        return Err("Port must be between 1 and 65535 for `pockets service`.".to_owned());
+    }
+    let validated_public_url = match flags.public_url.as_deref() {
+        Some(raw) => Some(server::parse_trusted_origin(raw)?.origin),
+        None => None,
+    };
     let headless = is_headless_session();
     let enable_tailscale = should_enable_tailscale_dashboard(&flags, headless);
     let config = service::ServiceConfig {
         port: flags.port,
         enable_tailscale,
-        public_url: flags.public_url.clone(),
+        public_url: validated_public_url.clone(),
+        data_dir: explicit_data_dir,
     };
     match action {
         ServiceAction::Print => {
@@ -1664,6 +1781,8 @@ async fn run_service(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -1776,7 +1895,7 @@ mod tests {
                 path,
                 name: None,
                 id: None,
-            }) if path == PathBuf::from(".")
+            }) if path == Path::new(".")
         ));
 
         let with_args = parse_cli(&[
@@ -1821,7 +1940,9 @@ mod tests {
         let prod_lines = format_serve_startup_lines(18786, None, None);
         let prod_joined = prod_lines.join("\n");
         assert!(prod_joined.contains("Run `pockets` to open in your default browser"));
-        assert!(prod_joined.contains("`pockets url` for a one-time sign-in link for another browser"));
+        assert!(
+            prod_joined.contains("`pockets url` for a one-time sign-in link for another browser")
+        );
         assert!(!prod_joined.contains("?token="));
         assert!(!prod_joined.contains("?code="));
         assert!(!prod_joined.contains("/auth/bootstrap"));
@@ -1895,7 +2016,13 @@ mod tests {
             }) if id == "abc123"
         ));
 
-        assert!(parse_cli(&["logs".to_owned(), "abc".to_owned(), "--tail".to_owned(), "bad".to_owned()]).is_err());
+        assert!(parse_cli(&[
+            "logs".to_owned(),
+            "abc".to_owned(),
+            "--tail".to_owned(),
+            "bad".to_owned()
+        ])
+        .is_err());
     }
 
     #[test]
@@ -1903,18 +2030,25 @@ mod tests {
         let default_validate = parse_cli(&["validate".to_owned()]).unwrap();
         assert!(matches!(
             default_validate.command,
-            Some(Commands::Validate { path, json: false }) if path == PathBuf::from(".")
+            Some(Commands::Validate { path, json: false }) if path == Path::new(".")
         ));
 
-        let json_validate =
-            parse_cli(&["validate".to_owned(), "./app".to_owned(), "--json".to_owned()]).unwrap();
+        let json_validate = parse_cli(&[
+            "validate".to_owned(),
+            "./app".to_owned(),
+            "--json".to_owned(),
+        ])
+        .unwrap();
         assert!(matches!(
             json_validate.command,
-            Some(Commands::Validate { path, json: true }) if path == PathBuf::from("./app")
+            Some(Commands::Validate { path, json: true }) if path == Path::new("./app")
         ));
 
         let list_json = parse_cli(&["list".to_owned(), "--json".to_owned()]).unwrap();
-        assert!(matches!(list_json.command, Some(Commands::List { json: true })));
+        assert!(matches!(
+            list_json.command,
+            Some(Commands::List { json: true })
+        ));
 
         let doctor_json = parse_cli(&["doctor".to_owned(), "--json".to_owned()]).unwrap();
         assert!(matches!(

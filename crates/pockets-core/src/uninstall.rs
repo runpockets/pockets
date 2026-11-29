@@ -175,7 +175,9 @@ pub async fn inspect(ctx: &AppContext) -> UninstallInspection {
     let report = runtime::detect_runtime().await;
     let podman_install = detect_podman_install(&install_method).await;
     let podman_inventory = match podman_install.podman_bin() {
-        Some(bin) => Some(inspect_podman_inventory(bin, report.state == runtime::RuntimeState::Ready).await),
+        Some(bin) => {
+            Some(inspect_podman_inventory(bin, report.state == runtime::RuntimeState::Ready).await)
+        }
         None => None,
     };
 
@@ -281,7 +283,12 @@ fn is_podman_desktop_present() -> bool {
 async fn detect_linux_podman_package_manager() -> Option<LinuxPackageManager> {
     if command_exists("dpkg-query")
         && command_exists("apt-get")
-        && probe_stdout_equals("dpkg-query", &["-W", "-f=${Status}", "podman"], "install ok installed").await
+        && probe_stdout_equals(
+            "dpkg-query",
+            &["-W", "-f=${Status}", "podman"],
+            "install ok installed",
+        )
+        .await
     {
         return Some(LinuxPackageManager::Apt);
     }
@@ -420,12 +427,8 @@ pub async fn remove_pockets_data(
     if let (Some(bin), Some(inv)) = (podman_bin, inventory) {
         if inv.engine_reachable {
             for container in &inv.pockets_containers {
-                match runtime::run_with_timeout(
-                    bin,
-                    &["rm", "-f", container],
-                    CLEANUP_CMD_TIMEOUT,
-                )
-                .await
+                match runtime::run_with_timeout(bin, &["rm", "-f", container], CLEANUP_CMD_TIMEOUT)
+                    .await
                 {
                     Ok(_) => report.containers_removed += 1,
                     Err(err) => report
@@ -465,12 +468,8 @@ pub async fn remove_pockets_data(
             }
 
             for secret in &inv.pockets_secrets {
-                match runtime::run_with_timeout(
-                    bin,
-                    &["secret", "rm", secret],
-                    CLEANUP_CMD_TIMEOUT,
-                )
-                .await
+                match runtime::run_with_timeout(bin, &["secret", "rm", secret], CLEANUP_CMD_TIMEOUT)
+                    .await
                 {
                     Ok(_) => report.secrets_removed += 1,
                     Err(err) => report
@@ -480,12 +479,8 @@ pub async fn remove_pockets_data(
             }
 
             for image in &inv.pockets_images {
-                match runtime::run_with_timeout(
-                    bin,
-                    &["rmi", "-f", image],
-                    CLEANUP_CMD_TIMEOUT,
-                )
-                .await
+                match runtime::run_with_timeout(bin, &["rmi", "-f", image], CLEANUP_CMD_TIMEOUT)
+                    .await
                 {
                     Ok(_) => report.images_removed += 1,
                     Err(err) => report
@@ -502,12 +497,25 @@ pub async fn remove_pockets_data(
     }
 
     if data_dir.exists() {
-        match std::fs::remove_dir_all(data_dir) {
-            Ok(()) => report.data_dir_removed = true,
-            Err(err) => report.warnings.push(format!(
-                "Could not remove Pockets data directory {}: {err}",
-                data_dir.display()
-            )),
+        let canonical_data =
+            std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let is_root = canonical_data.parent().is_none();
+        let is_home = crate::fs_browser::user_home_dir()
+            .and_then(|h| std::fs::canonicalize(h).ok())
+            .is_some_and(|home| home == canonical_data);
+        if is_root || is_home {
+            report.warnings.push(format!(
+                "Refusing to remove unsafe data directory path: {}",
+                canonical_data.display()
+            ));
+        } else {
+            match std::fs::remove_dir_all(data_dir) {
+                Ok(()) => report.data_dir_removed = true,
+                Err(err) => report.warnings.push(format!(
+                    "Could not remove Pockets data directory {}: {err}",
+                    data_dir.display()
+                )),
+            }
         }
     }
 
@@ -547,7 +555,12 @@ pub async fn stop_homebrew_service(prefix: &Path) -> Result<(), String> {
     let Some(brew) = find_brew(prefix) else {
         return Ok(());
     };
-    let _ = run_bounded(&brew, &["services", "stop", "pockets"], BREW_SERVICE_TIMEOUT).await;
+    let _ = run_bounded(
+        &brew,
+        &["services", "stop", "pockets"],
+        BREW_SERVICE_TIMEOUT,
+    )
+    .await;
     Ok(())
 }
 
@@ -713,6 +726,7 @@ pub(crate) fn is_pockets_network(name: &str, labels: &BTreeMap<String, String>) 
     has_pockets_label(labels)
         || name == "pockets-preview"
         || name.starts_with("pockets-egress-net-")
+        || name.starts_with("pockets-offline-")
 }
 
 pub(crate) fn is_pockets_secret(name: &str, labels: &BTreeMap<String, String>) -> bool {
@@ -1057,7 +1071,13 @@ mod tests {
             engine_reachable: false,
             ..Default::default()
         };
-        let report = remove_pockets_data(&data_dir, Some(Path::new("/usr/bin/podman")), Some(&inv), false).await;
+        let report = remove_pockets_data(
+            &data_dir,
+            Some(Path::new("/usr/bin/podman")),
+            Some(&inv),
+            false,
+        )
+        .await;
         assert!(report.data_dir_removed);
         assert!(!data_dir.exists());
         assert_eq!(report.warnings.len(), 1);

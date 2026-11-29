@@ -23,16 +23,30 @@ const MAX_SNAPSHOT_FILES = 2000;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
-const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?$/;
+const REPO_SLUG_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?$/;
 const ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const IMAGE_RE = /^[^\s-][^\s]*$/;
 const HEALTHCHECK_RE = /^\/(?!\/)[^\s?#]*$/;
-const STORAGE_PATH_RE = /^\/(?!(?:\.|\.\.)(?:\/|$))[A-Za-z0-9_.-]+(?:\/(?!(?:\.|\.\.)(?:\/|$))[A-Za-z0-9_.-]+)*$/;
-const PREVIEW_HOST_RE = /^(?!.*\.(?:localhost|local|internal|test|invalid)$)(?!.*\.home\.arpa$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const ENV_NAME_RE = /^(?!(?:HOST|PORT|DATA_DIR)$)(?!POCKETS_)[A-Za-z_][A-Za-z0-9_]*$/;
-const HIDDEN_DISPLAY_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069]/;
+const STORAGE_PATH_RE =
+  /^\/(?!(?:\.|\.\.)(?:\/|$))[A-Za-z0-9_.-]+(?:\/(?!(?:\.|\.\.)(?:\/|$))[A-Za-z0-9_.-]+)*$/;
+const PREVIEW_HOST_RE =
+  /^(?!.*\.(?:localhost|local|internal|test|invalid)$)(?!.*\.home\.arpa$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const ENV_NAME_RE =
+  /^(?!(?:HOST|PORT|DATA_DIR)$)(?!POCKETS_)[A-Za-z_][A-Za-z0-9_]*$/;
+const HIDDEN_DISPLAY_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069]/;
 
-const EXCLUDED_DIRS = new Set([".git", "node_modules", "data", "dist", "target"]);
+const EXCLUDED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "venv",
+  ".venv",
+  "__pycache__",
+  "data",
+  "dist",
+  "target",
+]);
 const FORBIDDEN_CREDENTIAL_NAMES = new Set([
   ".env",
   ".env.local",
@@ -44,7 +58,12 @@ const FORBIDDEN_CREDENTIAL_NAMES = new Set([
   "id_ecdsa",
 ]);
 const FORBIDDEN_CREDENTIAL_EXTS = new Set([".pem", ".key", ".p12", ".pfx"]);
-const ALLOWED_CATALOG_ENTRY_KEYS = new Set(["repo", "name", "description", "verified"]);
+const ALLOWED_CATALOG_ENTRY_KEYS = new Set([
+  "repo",
+  "name",
+  "description",
+  "verified",
+]);
 
 const STARTER_PLACEHOLDER_DESCRIPTIONS = [
   "a small persistent web app you control",
@@ -92,7 +111,9 @@ function parseYamlScalar(raw, lineNo) {
     try {
       return JSON.parse(s);
     } catch (err) {
-      throw new Error(`Line ${lineNo}: Invalid double-quoted string (${err.message}).`);
+      throw new Error(
+        `Line ${lineNo}: Invalid double-quoted string (${err.message}).`,
+      );
     }
   }
   if (s.startsWith("'")) {
@@ -153,7 +174,9 @@ export function parseStrictPocketYaml(text) {
     if (trimmed === "") continue;
     if (trimmed === "---") {
       if (sawDocStart || lines.length > 0) {
-        throw new Error(`Line ${lineNo}: Multiple YAML documents are forbidden.`);
+        throw new Error(
+          `Line ${lineNo}: Multiple YAML documents are forbidden.`,
+        );
       }
       sawDocStart = true;
       continue;
@@ -184,11 +207,16 @@ export function parseStrictPocketYaml(text) {
         else if (ch === quote) quote = null;
       } else if (ch === '"' || ch === "'") {
         quote = ch;
-      } else if (ch === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+      } else if (
+        ch === ":" &&
+        (i + 1 === text.length || /\s/.test(text[i + 1]))
+      ) {
         const key = text.slice(0, i).trim();
         const val = text.slice(i + 1).trim();
         if (key === "<<") {
-          throw new Error(`Line ${lineNo}: YAML merge keys (<<) are forbidden.`);
+          throw new Error(
+            `Line ${lineNo}: YAML merge keys (<<) are forbidden.`,
+          );
         }
         return [key.replace(/^["']|["']$/g, ""), val];
       }
@@ -217,8 +245,15 @@ export function parseStrictPocketYaml(text) {
           obj[key] = null;
         }
       } else {
-        if (valStr === "|" || valStr === ">" || valStr === "|-" || valStr === ">-") {
-          throw new Error(`Line ${lineNo}: Block scalars are not supported for '${key}'.`);
+        if (
+          valStr === "|" ||
+          valStr === ">" ||
+          valStr === "|-" ||
+          valStr === ">-"
+        ) {
+          throw new Error(
+            `Line ${lineNo}: Block scalars are not supported for '${key}'.`,
+          );
         }
         obj[key] = parseYamlScalar(valStr, lineNo);
       }
@@ -249,9 +284,10 @@ export function parseStrictPocketYaml(text) {
         const [k, vStr] = splitKeyValue(rest, lineNo);
         const item = {};
         if (vStr === "") {
-          item[k] = cursor < lines.length && lines[cursor].indent > itemIndent
-            ? parseBlock(lines[cursor].indent)
-            : null;
+          item[k] =
+            cursor < lines.length && lines[cursor].indent > itemIndent
+              ? parseBlock(lines[cursor].indent)
+              : null;
         } else {
           item[k] = parseYamlScalar(vStr, lineNo);
         }
@@ -274,7 +310,9 @@ export function parseStrictPocketYaml(text) {
 
   const parsed = parseBlock(lines[0]?.indent ?? 0);
   if (cursor < lines.length) {
-    throw new Error(`Line ${lines[cursor].lineNo}: Unexpected trailing content.`);
+    throw new Error(
+      `Line ${lines[cursor].lineNo}: Unexpected trailing content.`,
+    );
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("pocket.yaml root must be a YAML mapping.");
@@ -303,7 +341,9 @@ function checkDisplayLine(value, maxLen, field, errors) {
     errors.push(`${field} must be at most ${maxLen} characters.`);
   }
   if (HIDDEN_DISPLAY_RE.test(value)) {
-    errors.push(`${field} must be a single line with no control or bidi characters.`);
+    errors.push(
+      `${field} must be a single line with no control or bidi characters.`,
+    );
   }
 }
 
@@ -313,7 +353,11 @@ export function validatePocketManifest(yamlText) {
   try {
     manifest = parseStrictPocketYaml(yamlText);
   } catch (err) {
-    return { ok: false, errors: [`pocket.yaml parse error: ${err.message}`], manifest: null };
+    return {
+      ok: false,
+      errors: [`pocket.yaml parse error: ${err.message}`],
+      manifest: null,
+    };
   }
 
   checkNoUnknownKeys(
@@ -344,9 +388,16 @@ export function validatePocketManifest(yamlText) {
   if (!md || typeof md !== "object" || Array.isArray(md)) {
     errors.push("metadata must be an object.");
   } else {
-    checkNoUnknownKeys(md, new Set(["id", "name", "version", "description"]), "metadata", errors);
+    checkNoUnknownKeys(
+      md,
+      new Set(["id", "name", "version", "description"]),
+      "metadata",
+      errors,
+    );
     if (typeof md.id !== "string" || !ID_RE.test(md.id) || md.id.length > 63) {
-      errors.push("metadata.id must be a lowercase alphanumeric slug with single hyphens (max 63 chars).");
+      errors.push(
+        "metadata.id must be a lowercase alphanumeric slug with single hyphens (max 63 chars).",
+      );
     }
     checkDisplayLine(md.name, 80, "metadata.name", errors);
     checkDisplayLine(md.version, 64, "metadata.version", errors);
@@ -355,9 +406,13 @@ export function validatePocketManifest(yamlText) {
       const lower = md.description.trim().toLowerCase();
       if (
         lower.includes("__pocket_") ||
-        STARTER_PLACEHOLDER_DESCRIPTIONS.some((p) => lower === p || lower.startsWith(p))
+        STARTER_PLACEHOLDER_DESCRIPTIONS.some(
+          (p) => lower === p || lower.startsWith(p),
+        )
       ) {
-        errors.push("metadata.description still contains a starter placeholder; describe what your Pocket does.");
+        errors.push(
+          "metadata.description still contains a starter placeholder; describe what your Pocket does.",
+        );
       }
     }
   }
@@ -367,19 +422,36 @@ export function validatePocketManifest(yamlText) {
   if (!rt || typeof rt !== "object" || Array.isArray(rt)) {
     errors.push("runtime must be an object.");
   } else {
-    checkNoUnknownKeys(rt, new Set(["image", "architectures"]), "runtime", errors);
+    checkNoUnknownKeys(
+      rt,
+      new Set(["image", "architectures"]),
+      "runtime",
+      errors,
+    );
     if (typeof rt.image !== "string" || !IMAGE_RE.test(rt.image)) {
-      errors.push("runtime.image must be a valid non-empty image reference without spaces or leading '-'.");
+      errors.push(
+        "runtime.image must be a valid non-empty image reference without spaces or leading '-'.",
+      );
     }
-    if (!Array.isArray(rt.architectures) || rt.architectures.length < 1 || rt.architectures.length > 2) {
-      errors.push("runtime.architectures must contain 1 or 2 architectures ('arm64', 'amd64').");
+    if (
+      !Array.isArray(rt.architectures) ||
+      rt.architectures.length < 1 ||
+      rt.architectures.length > 2
+    ) {
+      errors.push(
+        "runtime.architectures must contain 1 or 2 architectures ('arm64', 'amd64').",
+      );
     } else {
       const seen = new Set();
       for (const arch of rt.architectures) {
         if (arch !== "arm64" && arch !== "amd64") {
-          errors.push(`runtime.architectures contains unsupported architecture '${arch}'.`);
+          errors.push(
+            `runtime.architectures contains unsupported architecture '${arch}'.`,
+          );
         } else if (seen.has(arch)) {
-          errors.push(`runtime.architectures contains duplicate architecture '${arch}'.`);
+          errors.push(
+            `runtime.architectures contains duplicate architecture '${arch}'.`,
+          );
         }
         seen.add(arch);
       }
@@ -395,8 +467,13 @@ export function validatePocketManifest(yamlText) {
     if (!Number.isInteger(web.port) || web.port < 1 || web.port > 65535) {
       errors.push("web.port must be an integer between 1 and 65535.");
     }
-    if (typeof web.healthcheck !== "string" || !HEALTHCHECK_RE.test(web.healthcheck)) {
-      errors.push("web.healthcheck must be an absolute path like '/health' with no query string or spaces.");
+    if (
+      typeof web.healthcheck !== "string" ||
+      !HEALTHCHECK_RE.test(web.healthcheck)
+    ) {
+      errors.push(
+        "web.healthcheck must be an absolute path like '/health' with no query string or spaces.",
+      );
     }
   }
 
@@ -406,11 +483,22 @@ export function validatePocketManifest(yamlText) {
     errors.push("storage must be an object.");
   } else {
     checkNoUnknownKeys(storage, new Set(["name", "path"]), "storage", errors);
-    if (typeof storage.name !== "string" || !ID_RE.test(storage.name) || storage.name.length > 63) {
-      errors.push("storage.name must be a lowercase alphanumeric slug with single hyphens (max 63 chars).");
+    if (
+      typeof storage.name !== "string" ||
+      !ID_RE.test(storage.name) ||
+      storage.name.length > 63
+    ) {
+      errors.push(
+        "storage.name must be a lowercase alphanumeric slug with single hyphens (max 63 chars).",
+      );
     }
-    if (typeof storage.path !== "string" || !STORAGE_PATH_RE.test(storage.path)) {
-      errors.push("storage.path must be a clean absolute container path like '/data'.");
+    if (
+      typeof storage.path !== "string" ||
+      !STORAGE_PATH_RE.test(storage.path)
+    ) {
+      errors.push(
+        "storage.path must be a clean absolute container path like '/data'.",
+      );
     }
   }
 
@@ -429,9 +517,20 @@ export function validatePocketManifest(yamlText) {
           errors.push(`${scope} must be an object.`);
           return;
         }
-        checkNoUnknownKeys(api, new Set(["host", "name", "purpose"]), scope, errors);
-        if (typeof api.host !== "string" || api.host.length > 253 || !PREVIEW_HOST_RE.test(api.host)) {
-          errors.push(`${scope}.host must be a lowercase public hostname (no schemes, ports, paths, or private TLDs).`);
+        checkNoUnknownKeys(
+          api,
+          new Set(["host", "name", "purpose"]),
+          scope,
+          errors,
+        );
+        if (
+          typeof api.host !== "string" ||
+          api.host.length > 253 ||
+          !PREVIEW_HOST_RE.test(api.host)
+        ) {
+          errors.push(
+            `${scope}.host must be a lowercase public hostname (no schemes, ports, paths, or private TLDs).`,
+          );
         } else if (hosts.has(api.host)) {
           errors.push(`${scope}.host '${api.host}' is duplicated.`);
         } else {
@@ -458,9 +557,20 @@ export function validatePocketManifest(yamlText) {
           errors.push(`${scope} must be an object.`);
           return;
         }
-        checkNoUnknownKeys(v, new Set(["name", "kind", "purpose", "required"]), scope, errors);
-        if (typeof v.name !== "string" || v.name.length > 128 || !ENV_NAME_RE.test(v.name)) {
-          errors.push(`${scope}.name must be a valid non-reserved environment variable name.`);
+        checkNoUnknownKeys(
+          v,
+          new Set(["name", "kind", "purpose", "required"]),
+          scope,
+          errors,
+        );
+        if (
+          typeof v.name !== "string" ||
+          v.name.length > 128 ||
+          !ENV_NAME_RE.test(v.name)
+        ) {
+          errors.push(
+            `${scope}.name must be a valid non-reserved environment variable name.`,
+          );
         } else if (names.has(v.name)) {
           errors.push(`${scope}.name '${v.name}' is duplicated.`);
         } else {
@@ -499,13 +609,18 @@ export function validateContainerfile(text) {
   }
 
   // Join backslash-continued lines for instruction inspection.
+  // In Containerfile/Dockerfile syntax, `#` comment lines inside a backslash
+  // continuation are ignored without breaking the continuation.
   const logicalLines = [];
   let buf = "";
   for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
     const trimmed = rawLine.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) {
+    if (trimmed.startsWith("#")) {
+      continue;
+    }
+    if (trimmed === "") {
       if (buf) {
-        logicalLines.push(buf);
+        logicalLines.push(buf.trim());
         buf = "";
       }
       continue;
@@ -536,24 +651,38 @@ export function validateContainerfile(text) {
       lastUser = userSpec;
     } else if (instr === "ADD") {
       if (/\bhttps?:\/\//i.test(args)) {
-        errors.push("Containerfile must not use 'ADD http(s)://...' to fetch unverified remote URLs during build.");
+        errors.push(
+          "Containerfile must not use 'ADD http(s)://...' to fetch unverified remote URLs during build.",
+        );
       }
     } else if (instr === "RUN") {
-      if (/\b(?:curl|wget)\b[^|]*\|\s*(?:ba|z|da)?sh\b/i.test(args)) {
-        errors.push("Containerfile must not pipe curl/wget directly into a shell in RUN instructions.");
+      if (
+        /\b(?:curl|wget)\b[^]*\|\s*(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh\b/i.test(
+          args,
+        )
+      ) {
+        errors.push(
+          "Containerfile must not pipe curl/wget directly into a shell in RUN instructions.",
+        );
       }
       if (/\b(?:docker|podman)\.sock\b/i.test(args)) {
-        errors.push("Containerfile must not reference container engine sockets.");
+        errors.push(
+          "Containerfile must not reference container engine sockets.",
+        );
       }
       if (/--privileged\b/i.test(args)) {
         errors.push("Containerfile must not use --privileged.");
       }
     } else if (instr === "ENV") {
-      const secretAssign = /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)[A-Z0-9_]*)\s*(?:=|\s+)\s*([^\s]+)/i.exec(args);
-      if (secretAssign) {
+      const secretAssignRe =
+        /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)[A-Z0-9_]*)\s*(?:=|\s+)\s*([^\s]+)/gi;
+      let secretAssign;
+      while ((secretAssign = secretAssignRe.exec(args)) !== null) {
         const val = secretAssign[2].replace(/^["']|["']$/g, "");
         if (val !== "" && !val.startsWith("$")) {
-          errors.push(`Containerfile ENV '${secretAssign[1]}' appears to hardcode a credential; declare it under runtimeVariables instead.`);
+          errors.push(
+            `Containerfile ENV '${secretAssign[1]}' appears to hardcode a credential; declare it under runtimeVariables instead.`,
+          );
         }
       }
     }
@@ -563,11 +692,16 @@ export function validateContainerfile(text) {
     errors.push("Containerfile must contain at least one FROM instruction.");
   }
   if (!lastUser) {
-    errors.push("Containerfile must end its final stage with a non-root USER instruction (for example, 'USER node').");
+    errors.push(
+      "Containerfile must end its final stage with a non-root USER instruction (for example, 'USER node').",
+    );
   } else {
     const userPart = lastUser.split(":")[0].toLowerCase();
-    if (userPart === "root" || userPart === "0") {
-      errors.push("Containerfile final USER must be non-root (found root/0).");
+    const isNumericZero = /^\d+$/.test(userPart) && Number(userPart) === 0;
+    if (userPart === "root" || isNumericZero || userPart.includes("$")) {
+      errors.push(
+        "Containerfile final USER must be an explicit non-root user (found root/0 or variable).",
+      );
     }
   }
 
@@ -591,7 +725,9 @@ export function validateTreeEntries(entries) {
     if (parts.some((p) => EXCLUDED_DIRS.has(p))) continue;
 
     if (entry.isSymlink) {
-      errors.push(`Repository contains symbolic link '${rel}' (Pockets rejects symlinks).`);
+      errors.push(
+        `Repository contains symbolic link '${rel}' (Pockets rejects symlinks).`,
+      );
       continue;
     }
 
@@ -599,28 +735,40 @@ export function validateTreeEntries(entries) {
     const baseLower = base.toLowerCase();
     if (parts.length === 1) {
       if (baseLower === "readme.md" || baseLower === "readme") hasReadme = true;
-      if (baseLower === "license" || baseLower === "license.md" || baseLower === "license.txt") {
+      if (
+        baseLower === "license" ||
+        baseLower === "license.md" ||
+        baseLower === "license.txt"
+      ) {
         hasLicense = true;
       }
     }
 
     if (FORBIDDEN_CREDENTIAL_NAMES.has(baseLower)) {
-      errors.push(`Repository commits secret/credential file '${rel}'. Remove it before submitting.`);
+      errors.push(
+        `Repository commits secret/credential file '${rel}'. Remove it before submitting.`,
+      );
     }
     const ext = path.extname(baseLower);
     if (FORBIDDEN_CREDENTIAL_EXTS.has(ext)) {
-      errors.push(`Repository commits private key/certificate '${rel}'. Remove it before submitting.`);
+      errors.push(
+        `Repository commits private key/certificate '${rel}'. Remove it before submitting.`,
+      );
     }
 
     if (entry.size > MAX_FILE_BYTES) {
-      errors.push(`File '${rel}' exceeds Pockets' 5 MiB per-file snapshot limit.`);
+      errors.push(
+        `File '${rel}' exceeds Pockets' 5 MiB per-file snapshot limit.`,
+      );
     }
     count++;
     totalBytes += entry.size;
   }
 
   if (count > MAX_SNAPSHOT_FILES) {
-    errors.push(`Repository contains ${count} files (exceeds Pockets' 2,000 file limit).`);
+    errors.push(
+      `Repository contains ${count} files (exceeds Pockets' 2,000 file limit).`,
+    );
   }
   if (totalBytes > MAX_TOTAL_BYTES) {
     errors.push(`Repository exceeds Pockets' 50 MiB total snapshot limit.`);
@@ -639,22 +787,43 @@ export function validateTreeEntries(entries) {
 // Catalog JSON & PR diff validation
 // ---------------------------------------------------------------------------
 
-export function validateCatalogStructure(rawBytes, baseRawBytes = null, options = {}) {
+export function validateCatalogStructure(
+  rawBytes,
+  baseRawBytes = null,
+  options = {},
+) {
   const errors = [];
   if (rawBytes.length > MAX_CATALOG_BYTES) {
-    return { ok: false, errors: ["catalog.json exceeds the 512 KiB maximum size."], catalog: null };
+    return {
+      ok: false,
+      errors: ["catalog.json exceeds the 512 KiB maximum size."],
+      catalog: null,
+    };
   }
   let catalog;
   try {
     catalog = JSON.parse(rawBytes.toString("utf8"));
   } catch (err) {
-    return { ok: false, errors: [`catalog.json is not valid JSON: ${err.message}`], catalog: null };
+    return {
+      ok: false,
+      errors: [`catalog.json is not valid JSON: ${err.message}`],
+      catalog: null,
+    };
   }
 
   if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
-    return { ok: false, errors: ["catalog.json root must be a JSON object."], catalog: null };
+    return {
+      ok: false,
+      errors: ["catalog.json root must be a JSON object."],
+      catalog: null,
+    };
   }
-  checkNoUnknownKeys(catalog, new Set(["version", "pockets"]), "catalog.json", errors);
+  checkNoUnknownKeys(
+    catalog,
+    new Set(["version", "pockets"]),
+    "catalog.json",
+    errors,
+  );
   if (catalog.version !== 1) {
     errors.push("catalog.json 'version' must be 1.");
   }
@@ -663,7 +832,9 @@ export function validateCatalogStructure(rawBytes, baseRawBytes = null, options 
     return { ok: false, errors, catalog: null };
   }
   if (catalog.pockets.length > MAX_CATALOG_ENTRIES) {
-    errors.push(`catalog.json supports at most ${MAX_CATALOG_ENTRIES} entries.`);
+    errors.push(
+      `catalog.json supports at most ${MAX_CATALOG_ENTRIES} entries.`,
+    );
   }
 
   const seenRepos = new Set();
@@ -674,12 +845,18 @@ export function validateCatalogStructure(rawBytes, baseRawBytes = null, options 
       return;
     }
     checkNoUnknownKeys(entry, ALLOWED_CATALOG_ENTRY_KEYS, scope, errors);
-    if (typeof entry.repo !== "string" || !REPO_SLUG_RE.test(entry.repo) || entry.repo.includes("..")) {
+    if (
+      typeof entry.repo !== "string" ||
+      !REPO_SLUG_RE.test(entry.repo) ||
+      entry.repo.includes("..")
+    ) {
       errors.push(`${scope}.repo must be a valid GitHub 'owner/repo' slug.`);
     } else {
       const lower = entry.repo.toLowerCase();
       if (seenRepos.has(lower)) {
-        errors.push(`${scope}.repo '${entry.repo}' is duplicated in catalog.json.`);
+        errors.push(
+          `${scope}.repo '${entry.repo}' is duplicated in catalog.json.`,
+        );
       }
       seenRepos.add(lower);
     }
@@ -737,7 +914,10 @@ async function githubFetch(url, headers = {}) {
   if (token) {
     reqHeaders.Authorization = `Bearer ${token}`;
   }
-  return fetch(url, { headers: reqHeaders, signal: AbortSignal.timeout(15_000) });
+  return fetch(url, {
+    headers: reqHeaders,
+    signal: AbortSignal.timeout(15_000),
+  });
 }
 
 export async function validateRemoteRepo(entry) {
@@ -747,15 +927,25 @@ export async function validateRemoteRepo(entry) {
     Accept: "application/vnd.github+json",
   });
   if (repoRes.status === 404) {
-    return { ok: false, errors: [`${slug}: repository not found or private.`], manifestId: null };
+    return {
+      ok: false,
+      errors: [`${slug}: repository not found or private.`],
+      manifestId: null,
+    };
   }
   if (!repoRes.ok) {
-    return { ok: false, errors: [`${slug}: GitHub API returned HTTP ${repoRes.status}.`], manifestId: null };
+    return {
+      ok: false,
+      errors: [`${slug}: GitHub API returned HTTP ${repoRes.status}.`],
+      manifestId: null,
+    };
   }
   const meta = await repoRes.json();
   if (meta.private) errors.push(`${slug}: repository must be public.`);
-  if (meta.archived) errors.push(`${slug}: archived repositories cannot be listed.`);
-  if (meta.disabled) errors.push(`${slug}: disabled repositories cannot be listed.`);
+  if (meta.archived)
+    errors.push(`${slug}: archived repositories cannot be listed.`);
+  if (meta.disabled)
+    errors.push(`${slug}: disabled repositories cannot be listed.`);
 
   const ref = meta.default_branch || "HEAD";
   const rawBase = `https://raw.githubusercontent.com/${slug}/${encodeURIComponent(ref)}`;
@@ -763,14 +953,19 @@ export async function validateRemoteRepo(entry) {
   const [manifestRes, cfRes, treeRes] = await Promise.all([
     githubFetch(`${rawBase}/pocket.yaml`),
     githubFetch(`${rawBase}/Containerfile`),
-    githubFetch(`https://api.github.com/repos/${slug}/git/trees/${encodeURIComponent(ref)}?recursive=1`, {
-      Accept: "application/vnd.github+json",
-    }),
+    githubFetch(
+      `https://api.github.com/repos/${slug}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      {
+        Accept: "application/vnd.github+json",
+      },
+    ),
   ]);
 
   let manifestId = null;
   if (!manifestRes.ok) {
-    errors.push(`${slug}: missing root pocket.yaml (HTTP ${manifestRes.status}).`);
+    errors.push(
+      `${slug}: missing root pocket.yaml (HTTP ${manifestRes.status}).`,
+    );
   } else {
     const yamlText = await manifestRes.text();
     const res = validatePocketManifest(yamlText);
@@ -794,7 +989,9 @@ export async function validateRemoteRepo(entry) {
   if (treeRes.ok) {
     const treeJson = await treeRes.json();
     if (treeJson.truncated) {
-      errors.push(`${slug}: repository tree is too large for Pockets snapshot limits.`);
+      errors.push(
+        `${slug}: repository tree is too large for Pockets snapshot limits.`,
+      );
     } else if (!Array.isArray(treeJson.tree)) {
       errors.push(`${slug}: GitHub returned an invalid repository tree.`);
     } else {
@@ -811,7 +1008,9 @@ export async function validateRemoteRepo(entry) {
       }
     }
   } else {
-    errors.push(`${slug}: could not inspect repository tree (HTTP ${treeRes.status}).`);
+    errors.push(
+      `${slug}: could not inspect repository tree (HTTP ${treeRes.status}).`,
+    );
   }
 
   return { ok: errors.length === 0, errors, manifestId };
@@ -821,7 +1020,30 @@ export async function validateRemoteRepo(entry) {
 // Local directory validation mode (--local <dir>)
 // ---------------------------------------------------------------------------
 
-function walkLocalDir(root, dir = root, out = []) {
+const MAX_WALK_DEPTH = 16;
+
+function readBoundedRegularFile(filePath, label) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch {
+    return { missing: true };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return {
+      error: `${label} must be a regular file (not a symbolic link or directory).`,
+    };
+  }
+  if (stat.size > MAX_ROOT_CONFIG_BYTES) {
+    return { error: `${label} exceeds the 128 KiB size limit.` };
+  }
+  return { content: fs.readFileSync(filePath, "utf8") };
+}
+
+function walkLocalDir(root, dir = root, out = [], depth = 0) {
+  if (depth > MAX_WALK_DEPTH) {
+    return out;
+  }
   for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
     if (EXCLUDED_DIRS.has(dirent.name)) continue;
     const full = path.join(dir, dirent.name);
@@ -829,9 +1051,9 @@ function walkLocalDir(root, dir = root, out = []) {
     if (dirent.isSymbolicLink()) {
       out.push({ path: rel, size: 0, isSymlink: true });
     } else if (dirent.isDirectory()) {
-      walkLocalDir(root, full, out);
+      walkLocalDir(root, full, out, depth + 1);
     } else if (dirent.isFile()) {
-      const stat = fs.statSync(full);
+      const stat = fs.lstatSync(full);
       out.push({ path: rel, size: stat.size, isSymlink: false });
     }
   }
@@ -843,17 +1065,23 @@ export function validateLocalPocketDir(dir) {
   const manifestPath = path.join(dir, "pocket.yaml");
   const cfPath = path.join(dir, "Containerfile");
 
-  if (!fs.existsSync(manifestPath)) {
+  const manifestFile = readBoundedRegularFile(manifestPath, "pocket.yaml");
+  if (manifestFile.missing) {
     errors.push("Missing root pocket.yaml.");
+  } else if (manifestFile.error) {
+    errors.push(manifestFile.error);
   } else {
-    const res = validatePocketManifest(fs.readFileSync(manifestPath, "utf8"));
+    const res = validatePocketManifest(manifestFile.content);
     errors.push(...res.errors);
   }
 
-  if (!fs.existsSync(cfPath)) {
+  const cfFile = readBoundedRegularFile(cfPath, "Containerfile");
+  if (cfFile.missing) {
     errors.push("Missing root Containerfile.");
+  } else if (cfFile.error) {
+    errors.push(cfFile.error);
   } else {
-    const res = validateContainerfile(fs.readFileSync(cfPath, "utf8"));
+    const res = validateContainerfile(cfFile.content);
     errors.push(...res.errors);
   }
 
@@ -897,17 +1125,22 @@ async function main() {
   }
 
   const raw = fs.readFileSync(catalogPath);
-  const baseRaw = basePath && fs.existsSync(basePath) ? fs.readFileSync(basePath) : null;
+  const baseRaw =
+    basePath && fs.existsSync(basePath) ? fs.readFileSync(basePath) : null;
   const allowVerifiedChange = process.env.ALLOW_VERIFIED_CHANGE === "1";
 
-  const structural = validateCatalogStructure(raw, baseRaw, { allowVerifiedChange });
+  const structural = validateCatalogStructure(raw, baseRaw, {
+    allowVerifiedChange,
+  });
   if (!structural.ok) {
     for (const err of structural.errors) console.error(`ERROR: ${err}`);
     process.exit(1);
   }
 
   if (offline) {
-    console.log(`OK (offline): ${structural.catalog.pockets.length} catalog entries passed structural checks.`);
+    console.log(
+      `OK (offline): ${structural.catalog.pockets.length} catalog entries passed structural checks.`,
+    );
     return;
   }
 
@@ -939,7 +1172,10 @@ async function main() {
 }
 
 const thisFile = fileURLToPath(import.meta.url);
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(thisFile)) {
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(thisFile)
+) {
   main().catch((err) => {
     console.error(`FATAL: ${err.message}`);
     process.exit(1);

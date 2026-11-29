@@ -909,9 +909,10 @@ async fn enable_port_serve_with_bin(bin: &Path, port: u16) -> Result<String, Str
     if report.state != TailscaleState::Ready {
         return Err(report.message);
     }
-    let dns_name = report.dns_name.as_deref().ok_or_else(|| {
-        "Tailscale did not report a MagicDNS name for this machine.".to_owned()
-    })?;
+    let dns_name = report
+        .dns_name
+        .as_deref()
+        .ok_or_else(|| "Tailscale did not report a MagicDNS name for this machine.".to_owned())?;
     enable_serve_route(bin, dns_name, port, port).await?;
     Ok(share_url(dns_name, port))
 }

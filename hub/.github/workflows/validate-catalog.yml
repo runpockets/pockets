@@ -3,6 +3,7 @@ name: Validate Pockets Hub catalog
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -27,18 +28,19 @@ jobs:
       - name: Run validator unit tests
         run: node --test scripts/validate-catalog.test.mjs
 
-      - name: Extract base catalog on pull requests
+      - name: Extract trusted base validator and catalog on pull requests
         if: github.event_name == 'pull_request'
         run: |
-          git show "origin/${GITHUB_BASE_REF}:catalog.json" > /tmp/base-catalog.json || true
+          git show "origin/${GITHUB_BASE_REF}:catalog.json" > /tmp/base-catalog.json
+          git show "origin/${GITHUB_BASE_REF}:scripts/validate-catalog.mjs" > /tmp/validate-catalog.mjs
 
       - name: Validate catalog.json and all listed Pocket repositories
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ALLOW_VERIFIED_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'maintainer-verified') && '1' || '0' }}
         run: |
-          if [ -s /tmp/base-catalog.json ]; then
-            node scripts/validate-catalog.mjs catalog.json --base /tmp/base-catalog.json
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node /tmp/validate-catalog.mjs catalog.json --base /tmp/base-catalog.json
           else
             node scripts/validate-catalog.mjs catalog.json
           fi

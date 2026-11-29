@@ -195,7 +195,9 @@ impl Credentials for FileVault {
             let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
         }
         let path = self.entry_path(account)?;
-        let temp = self.root.join(format!(".tmp-{}.json", uuid::Uuid::new_v4()));
+        let temp = self
+            .root
+            .join(format!(".tmp-{}.json", uuid::Uuid::new_v4()));
         {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
@@ -1208,7 +1210,9 @@ mod tests {
         let account = Environment::Installed.account(&"5".repeat(32));
 
         assert!(vault.get(&account).unwrap().is_none());
-        vault.set(&account, b"{\"version\":1,\"variables\":{}}").unwrap();
+        vault
+            .set(&account, b"{\"version\":1,\"variables\":{}}")
+            .unwrap();
         assert_eq!(
             vault.get(&account).unwrap().as_deref(),
             Some(&b"{\"version\":1,\"variables\":{}}"[..])

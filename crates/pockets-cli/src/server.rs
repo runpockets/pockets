@@ -338,9 +338,11 @@ pub struct DaemonOptions {
 pub struct ServerState {
     pub ctx: AppContext,
     pub port: u16,
+    pub pid: u32,
     pub token: Arc<RwLock<String>>,
     pub token_from_env: bool,
     pub dev_origin: Option<String>,
+    pub public_origin: Option<TrustedOrigin>,
     pub extra_origins: Arc<RwLock<Vec<TrustedOrigin>>>,
     pub bootstrap_codes: Arc<BootstrapCodes>,
 }
@@ -380,10 +382,17 @@ pub fn session_key_path(ctx: &AppContext) -> PathBuf {
     ctx.data_dir().join("session.key")
 }
 
+pub fn is_valid_session_token(token: &str) -> bool {
+    token.len() >= 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn read_session_token_from_disk(ctx: &AppContext) -> Option<String> {
     let existing = std::fs::read_to_string(session_key_path(ctx)).ok()?;
     let trimmed = existing.trim();
-    if trimmed.len() >= 32 {
+    if is_valid_session_token(trimmed) {
         Some(trimmed.to_owned())
     } else {
         None
@@ -423,10 +432,18 @@ fn write_session_token(ctx: &AppContext, token: &str) -> Result<(), String> {
 /// Loads a persistent per-machine 256-bit session token from `session.key`
 /// (`0600` perms), creating one on first run so browsers and Dock PWAs stay
 /// signed in across daemon restarts. Returns `(token, from_env)`.
-pub fn load_or_create_session_token_with_source(ctx: &AppContext) -> Result<(String, bool), String> {
+pub fn load_or_create_session_token_with_source(
+    ctx: &AppContext,
+) -> Result<(String, bool), String> {
     if let Ok(env_token) = std::env::var("POCKETS_AUTH_TOKEN") {
         let trimmed = env_token.trim();
         if !trimmed.is_empty() {
+            if !is_valid_session_token(trimmed) {
+                return Err(
+                    "POCKETS_AUTH_TOKEN must be at least 32 characters and contain only ASCII letters, digits, '-' or '_'."
+                        .to_owned(),
+                );
+            }
             return Ok((trimmed.to_owned(), true));
         }
     }
@@ -519,8 +536,11 @@ pub fn remove_daemon_record(ctx: &AppContext, pid: u32) {
 /// Checks whether a previously recorded daemon is still answering `/api/health`.
 pub async fn probe_running_daemon(record: &DaemonRecord) -> bool {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), record.port);
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), tokio::net::TcpStream::connect(addr)).await
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
     else {
         return false;
     };
@@ -532,27 +552,77 @@ pub async fn probe_running_daemon(record: &DaemonRecord) -> bool {
     if stream.write_all(req.as_bytes()).await.is_err() {
         return false;
     }
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     match tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => {
             let text = String::from_utf8_lossy(&buf[..n]);
             text.starts_with("HTTP/1.1 200")
+                && text.contains("\"ok\":true")
+                && text.contains("\"version\"")
         }
         _ => false,
     }
+}
+
+/// Notifies a running local daemon to reload its active Tailscale Serve
+/// origin into its Host/Origin allowlist and `daemon.json` without restarting.
+pub async fn notify_tailscale_change(port: u16, session_token: &str) -> Result<(), String> {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| format!("Timed out connecting to Pockets daemon on 127.0.0.1:{port}."))?
+            .map_err(|err| {
+                format!("Could not connect to Pockets daemon on 127.0.0.1:{port}: {err}")
+            })?;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "POST /auth/reload-tailscale HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {session_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|err| format!("Could not notify Pockets daemon of Tailscale update: {err}"))?;
+
+    let mut response_bytes = Vec::new();
+    let mut buf = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    response_bytes.extend_from_slice(&buf[..n]);
+                    if response_bytes.len() > 8192 {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let text = String::from_utf8_lossy(&response_bytes);
+    let status_line = text.lines().next().unwrap_or("");
+    if !status_line.starts_with("HTTP/1.1 200") {
+        return Err(format!(
+            "Running Pockets daemon did not reload Tailscale origin ({status_line})."
+        ));
+    }
+    Ok(())
 }
 
 /// Requests a short-lived, single-use `/auth/bootstrap?code=...` code from the
 /// running local daemon over loopback using the session key from `session.key`.
 pub async fn request_bootstrap_code(port: u16, session_token: &str) -> Result<String, String> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::net::TcpStream::connect(addr),
-    )
-    .await
-    .map_err(|_| format!("Timed out connecting to Pockets daemon on 127.0.0.1:{port}."))?
-    .map_err(|err| format!("Could not connect to Pockets daemon on 127.0.0.1:{port}: {err}"))?;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| format!("Timed out connecting to Pockets daemon on 127.0.0.1:{port}."))?
+            .map_err(|err| {
+                format!("Could not connect to Pockets daemon on 127.0.0.1:{port}: {err}")
+            })?;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let req = format!(
@@ -584,7 +654,9 @@ pub async fn request_bootstrap_code(port: u16, session_token: &str) -> Result<St
 
     let text = String::from_utf8_lossy(&response_bytes);
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return Err("Unexpected response from Pockets daemon while minting sign-in code.".to_owned());
+        return Err(
+            "Unexpected response from Pockets daemon while minting sign-in code.".to_owned(),
+        );
     };
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.starts_with("HTTP/1.1 200") {
@@ -612,7 +684,10 @@ pub fn bootstrap_code_url(port: u16, code: &str) -> String {
 }
 
 pub fn bootstrap_code_url_for(base_url: &str, code: &str) -> String {
-    format!("{}/auth/bootstrap?code={code}", base_url.trim_end_matches('/'))
+    format!(
+        "{}/auth/bootstrap?code={code}",
+        base_url.trim_end_matches('/')
+    )
 }
 
 pub fn dashboard_url(port: u16) -> String {
@@ -630,10 +705,12 @@ pub async fn run_daemon(
 ) -> Result<(), String> {
     let mut initial_origins = Vec::new();
     let mut primary_remote_url: Option<String> = None;
+    let mut public_origin: Option<TrustedOrigin> = None;
 
     if let Some(raw_public) = options.public_url.as_deref() {
         let parsed = parse_trusted_origin(raw_public)?;
         primary_remote_url = Some(parsed.origin.clone());
+        public_origin = Some(parsed.clone());
         initial_origins.push(parsed);
     }
 
@@ -705,16 +782,10 @@ pub async fn run_daemon(
                         }
                         let current_token = if !retry_token_from_env {
                             read_session_token_from_disk(&retry_ctx).unwrap_or_else(|| {
-                                retry_token
-                                    .read()
-                                    .map(|g| g.clone())
-                                    .unwrap_or_default()
+                                retry_token.read().map(|g| g.clone()).unwrap_or_default()
                             })
                         } else {
-                            retry_token
-                                .read()
-                                .map(|g| g.clone())
-                                .unwrap_or_default()
+                            retry_token.read().map(|g| g.clone()).unwrap_or_default()
                         };
                         let remote_url = existing_public.clone().or(Some(parsed.origin));
                         let _ = write_daemon_record(
@@ -753,9 +824,11 @@ pub async fn run_daemon(
     let state = Arc::new(ServerState {
         ctx: ctx.clone(),
         port: bound_port,
+        pid,
         token: shared_token,
         token_from_env: options.token_from_env,
         dev_origin: options.dev_origin,
+        public_origin,
         extra_origins,
         bootstrap_codes,
     });
@@ -780,7 +853,12 @@ pub async fn run_daemon(
                         let state = state.clone();
                         async move { Ok::<_, Infallible>(handle_request(state, req).await) }
                     });
-                    if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
+                    if let Err(err) = http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(15))
+                        .serve_connection(io, service)
+                        .await
+                    {
                         let msg = err.to_string();
                         if !msg.contains("connection closed before message completed") {
                             eprintln!("pockets daemon connection error: {msg}");
@@ -830,6 +908,8 @@ fn build_reexec_args(
     ];
     if enable_tailscale {
         args.push(std::ffi::OsString::from("--tailscale"));
+    } else {
+        args.push(std::ffi::OsString::from("--no-tailscale"));
     }
     if let Some(url) = public_url {
         args.push(std::ffi::OsString::from("--public-url"));
@@ -1003,7 +1083,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_authenticated(headers: &HeaderMap, expected_token: &str) -> bool {
+fn is_authenticated_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
@@ -1014,7 +1094,14 @@ fn is_authenticated(headers: &HeaderMap, expected_token: &str) -> bool {
             }
         }
     }
-    if let Some(cookie_header) = headers.get(header::COOKIE).and_then(|val| val.to_str().ok()) {
+    false
+}
+
+fn is_authenticated_cookie(headers: &HeaderMap, expected_token: &str) -> bool {
+    if let Some(cookie_header) = headers
+        .get(header::COOKIE)
+        .and_then(|val| val.to_str().ok())
+    {
         for part in cookie_header.split(';') {
             if let Some((name, val)) = part.trim().split_once('=') {
                 if name.trim() == COOKIE_NAME
@@ -1026,6 +1113,11 @@ fn is_authenticated(headers: &HeaderMap, expected_token: &str) -> bool {
         }
     }
     false
+}
+
+fn is_authenticated(headers: &HeaderMap, expected_token: &str) -> bool {
+    is_authenticated_bearer(headers, expected_token)
+        || is_authenticated_cookie(headers, expected_token)
 }
 
 fn percent_decode_query_value(input: &str) -> String {
@@ -1080,10 +1172,7 @@ fn extract_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-async fn handle_request(
-    state: Arc<ServerState>,
-    req: Request<Incoming>,
-) -> Response<ResponseBody> {
+async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Response<ResponseBody> {
     let extra_origins = state
         .extra_origins
         .read()
@@ -1100,7 +1189,12 @@ async fn handle_request(
             json!({ "error": "Refused request with disallowed Host header." }),
         );
     };
-    if !allowed_host(host, state.port, state.dev_origin.as_deref(), &extra_origins) {
+    if !allowed_host(
+        host,
+        state.port,
+        state.dev_origin.as_deref(),
+        &extra_origins,
+    ) {
         return json_response(
             StatusCode::FORBIDDEN,
             json!({ "error": "Refused request with disallowed Host header." }),
@@ -1181,53 +1275,107 @@ async fn handle_request(
 
         (&Method::POST, "/auth/bootstrap-code") => {
             if remote_client {
-                return json_response(
+                json_response(
                     StatusCode::FORBIDDEN,
                     json!({ "error": "Bootstrap codes can only be minted over loopback." }),
-                );
+                )
+            } else {
+                let current_token = state.current_token();
+                if !is_authenticated_bearer(req.headers(), &current_token) {
+                    json_response(
+                        StatusCode::UNAUTHORIZED,
+                        json!({ "error": "Authentication required." }),
+                    )
+                } else {
+                    let code = state.bootstrap_codes.issue();
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "code": code,
+                            "expiresInSeconds": BOOTSTRAP_CODE_TTL.as_secs(),
+                        }),
+                    )
+                }
             }
-            let current_token = state.current_token();
-            if !is_authenticated(req.headers(), &current_token) {
-                return json_response(
-                    StatusCode::UNAUTHORIZED,
-                    json!({ "error": "Authentication required." }),
-                );
+        }
+
+        (&Method::POST, "/auth/reload-tailscale") => {
+            if remote_client {
+                json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "Tailscale origins can only be reloaded over loopback." }),
+                )
+            } else {
+                let current_token = state.current_token();
+                if !is_authenticated_bearer(req.headers(), &current_token) {
+                    json_response(
+                        StatusCode::UNAUTHORIZED,
+                        json!({ "error": "Authentication required." }),
+                    )
+                } else {
+                    let mut next_origins = Vec::new();
+                    let mut primary_remote = state.public_origin.as_ref().map(|o| o.origin.clone());
+                    if let Some(public) = state.public_origin.clone() {
+                        next_origins.push(public);
+                    }
+                    let ts_url = tailscale::active_port_serve_url(state.port).await;
+                    if let Some(url) = ts_url.as_deref() {
+                        if let Ok(parsed) = parse_trusted_origin(url) {
+                            if primary_remote.is_none() {
+                                primary_remote = Some(parsed.origin.clone());
+                            }
+                            if !next_origins.contains(&parsed) {
+                                next_origins.push(parsed);
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = state.extra_origins.write() {
+                        *guard = next_origins;
+                    }
+                    let _ = write_daemon_record(
+                        &state.ctx,
+                        &DaemonRecord {
+                            pid: state.pid,
+                            port: state.port,
+                            token: current_token,
+                            remote_url: primary_remote.clone(),
+                        },
+                    );
+                    json_response(
+                        StatusCode::OK,
+                        json!({ "ok": true, "remoteUrl": primary_remote }),
+                    )
+                }
             }
-            let code = state.bootstrap_codes.issue();
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "code": code,
-                    "expiresInSeconds": BOOTSTRAP_CODE_TTL.as_secs(),
-                }),
-            )
         }
 
         (&Method::GET, "/auth/bootstrap") => {
             let current_token = state.current_token();
             let provided = extract_query_param(&query, "code").unwrap_or_default();
             if !state.bootstrap_codes.consume(&provided) {
-                return json_response(
+                json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({
                         "error": "This Pockets sign-in link is invalid, expired, or was already used. Run `pockets open` or `pockets url` for a fresh link."
                     }),
-                );
+                )
+            } else {
+                let cookie = session_cookie_header(&current_token, secure_cookie);
+                let mut builder = Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "/")
+                    .header(header::CACHE_CONTROL, "no-store");
+                if let Ok(val) = cookie.parse::<header::HeaderValue>() {
+                    builder = builder.header(header::SET_COOKIE, val);
+                }
+                builder.body(ResponseBody::empty()).unwrap()
             }
-            let cookie = session_cookie_header(&current_token, secure_cookie);
-            Response::builder()
-                .status(StatusCode::FOUND)
-                .header(header::SET_COOKIE, cookie)
-                .header(header::LOCATION, "/")
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(ResponseBody::empty())
-                .unwrap()
         }
 
         (&Method::POST, "/auth/session") => {
             if ambiguous_loopback {
-                return json_response(
+                json_response(
                     StatusCode::FORBIDDEN,
                     json!({
                         "error": format!(
@@ -1235,91 +1383,114 @@ async fn handle_request(
                             state.port
                         )
                     }),
-                );
-            }
-            let body_bytes = match read_bounded_body(req.into_body(), 4096).await {
-                Ok(bytes) => bytes,
-                Err(msg) => {
-                    return json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": msg }));
-                }
-            };
-            #[derive(Deserialize)]
-            struct TokenBody {
-                token: String,
-            }
-            let parsed: TokenBody = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(_) => {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "Enter your Pockets sign-in URL or session token." }),
-                    );
-                }
-            };
-            let current_token = state.current_token();
-            // Accept a pasted one-time bootstrap URL (`?code=...`), a raw one-time
-            // code, or the session token itself.
-            let raw = parsed.token.trim();
-            let valid = if let Some((_, rest)) = raw.split_once("code=") {
-                let code = rest.split(&['&', '#'][..]).next().unwrap_or(rest).trim();
-                state.bootstrap_codes.consume(code)
-            } else if let Some((_, rest)) = raw.split_once("token=") {
-                let candidate = rest.split(&['&', '#'][..]).next().unwrap_or(rest).trim();
-                constant_time_eq(candidate.as_bytes(), current_token.as_bytes())
+                )
             } else {
-                constant_time_eq(raw.as_bytes(), current_token.as_bytes())
-                    || state.bootstrap_codes.consume(raw)
-            };
-            if !valid {
-                return json_response(
-                    StatusCode::UNAUTHORIZED,
-                    json!({
-                        "error": "That sign-in link or token is invalid, expired, or already used. Run `pockets url` for a fresh link."
-                    }),
-                );
+                match read_bounded_body(req.into_body(), 4096).await {
+                    Err(msg) => {
+                        json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": msg }))
+                    }
+                    Ok(body_bytes) => {
+                        #[derive(Deserialize)]
+                        struct TokenBody {
+                            token: String,
+                        }
+                        match serde_json::from_slice::<TokenBody>(&body_bytes) {
+                            Err(_) => json_response(
+                                StatusCode::BAD_REQUEST,
+                                json!({ "error": "Enter your Pockets sign-in URL or session token." }),
+                            ),
+                            Ok(parsed) => {
+                                let current_token = state.current_token();
+                                // Accept a pasted one-time bootstrap URL (`?code=...`), a raw one-time
+                                // code, or the session token itself.
+                                let raw = parsed.token.trim();
+                                let valid = if let Some((_, rest)) = raw.split_once("code=") {
+                                    let code =
+                                        rest.split(&['&', '#'][..]).next().unwrap_or(rest).trim();
+                                    state.bootstrap_codes.consume(code)
+                                } else if let Some((_, rest)) = raw.split_once("token=") {
+                                    let candidate =
+                                        rest.split(&['&', '#'][..]).next().unwrap_or(rest).trim();
+                                    constant_time_eq(candidate.as_bytes(), current_token.as_bytes())
+                                } else {
+                                    constant_time_eq(raw.as_bytes(), current_token.as_bytes())
+                                        || state.bootstrap_codes.consume(raw)
+                                };
+                                if !valid {
+                                    json_response(
+                                        StatusCode::UNAUTHORIZED,
+                                        json!({
+                                            "error": "That sign-in link or token is invalid, expired, or already used. Run `pockets url` for a fresh link."
+                                        }),
+                                    )
+                                } else {
+                                    let cookie =
+                                        session_cookie_header(&current_token, secure_cookie);
+                                    let mut resp =
+                                        json_response(StatusCode::OK, json!({ "ok": true }));
+                                    if let Ok(val) = cookie.parse() {
+                                        resp.headers_mut().insert(header::SET_COOKIE, val);
+                                    }
+                                    resp
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let cookie = session_cookie_header(&current_token, secure_cookie);
-            let mut resp = json_response(StatusCode::OK, json!({ "ok": true }));
-            if let Ok(val) = cookie.parse() {
-                resp.headers_mut().insert(header::SET_COOKIE, val);
-            }
-            resp
         }
 
-        (&Method::POST, p) if p.starts_with("/api/rpc/") => {
+        (&Method::POST, p)
+            if p.strip_prefix("/api/rpc/")
+                .is_some_and(|cmd| !cmd.is_empty()) =>
+        {
             let current_token = state.current_token();
-            if !is_authenticated(req.headers(), &current_token) {
-                return json_response(
+            let bearer_ok = is_authenticated_bearer(req.headers(), &current_token);
+            let cookie_ok = !bearer_ok && is_authenticated_cookie(req.headers(), &current_token);
+            if !bearer_ok && !cookie_ok {
+                json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({
                         "error": "Your Pockets session is not authenticated. Open Pockets with `pockets` to refresh your session."
                     }),
-                );
-            }
-            let command = p.trim_start_matches("/api/rpc/").to_owned();
-            let body_bytes = match read_bounded_body(req.into_body(), MAX_RPC_BODY_BYTES).await {
-                Ok(bytes) => bytes,
-                Err(msg) => {
-                    return json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": msg }));
-                }
-            };
-            let body: Value = if body_bytes.is_empty() {
-                json!({})
+                )
+            } else if cookie_ok && request_origin.is_none() {
+                json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "Refused cookie-authenticated state change without an Origin header." }),
+                )
             } else {
-                match serde_json::from_slice(&body_bytes) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        return json_response(
-                            StatusCode::BAD_REQUEST,
-                            json!({ "error": format!("Invalid JSON body: {err}") }),
-                        );
+                let command = p.strip_prefix("/api/rpc/").unwrap_or("").to_owned();
+                match read_bounded_body(req.into_body(), MAX_RPC_BODY_BYTES).await {
+                    Err(msg) => {
+                        json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": msg }))
                     }
-                }
-            };
-            match rpc::dispatch(&state.ctx, &command, body, remote_client).await {
-                Ok(result) => json_response(StatusCode::OK, json!({ "ok": true, "result": result })),
-                Err(error) => {
-                    json_response(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": error }))
+                    Ok(body_bytes) => {
+                        let parsed: Result<Value, String> = if body_bytes.is_empty() {
+                            Ok(json!({}))
+                        } else {
+                            serde_json::from_slice(&body_bytes)
+                                .map_err(|err| format!("Invalid JSON body: {err}"))
+                        };
+                        match parsed {
+                            Err(err) => {
+                                json_response(StatusCode::BAD_REQUEST, json!({ "error": err }))
+                            }
+                            Ok(body) => {
+                                match rpc::dispatch(&state.ctx, &command, body, remote_client).await
+                                {
+                                    Ok(result) => json_response(
+                                        StatusCode::OK,
+                                        json!({ "ok": true, "result": result }),
+                                    ),
+                                    Err(error) => json_response(
+                                        StatusCode::BAD_REQUEST,
+                                        json!({ "ok": false, "error": error }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1327,69 +1498,94 @@ async fn handle_request(
         (&Method::GET, "/api/hub/favicon") => {
             let current_token = state.current_token();
             if !is_authenticated(req.headers(), &current_token) {
-                return json_response(
+                json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
-                );
+                )
+            } else if let Some(raw_repo) = extract_query_param(&query, "repo") {
+                let repo = percent_decode_query_value(&raw_repo);
+                let asset = pockets_core::favicon::resolve_github_repo_favicon(&repo).await;
+                favicon_response(asset)
+            } else {
+                favicon_response(None)
             }
-            let Some(raw_repo) = extract_query_param(&query, "repo") else {
-                return favicon_response(None);
-            };
-            let repo = percent_decode_query_value(&raw_repo);
-            let asset = pockets_core::favicon::resolve_github_repo_favicon(&repo).await;
-            favicon_response(asset)
         }
 
-        (&Method::GET, p) if p.starts_with("/api/projects/") && p.ends_with("/favicon") => {
+        (&Method::GET, p)
+            if p.strip_prefix("/api/projects/")
+                .and_then(|rest| rest.strip_suffix("/favicon"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
             let current_token = state.current_token();
             if !is_authenticated(req.headers(), &current_token) {
-                return json_response(
+                json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
-                );
+                )
+            } else {
+                let id = p
+                    .strip_prefix("/api/projects/")
+                    .and_then(|rest| rest.strip_suffix("/favicon"))
+                    .unwrap_or("")
+                    .to_owned();
+                let asset = pockets_core::favicon::resolve_project_favicon(&state.ctx, &id).await;
+                favicon_response(asset)
             }
-            let id = p
-                .trim_start_matches("/api/projects/")
-                .trim_end_matches("/favicon")
-                .to_owned();
-            let asset = pockets_core::favicon::resolve_project_favicon(&state.ctx, &id).await;
-            favicon_response(asset)
         }
 
-        (&Method::GET, p) if p.starts_with("/api/projects/") && p.ends_with("/backup") => {
+        (&Method::GET, p)
+            if p.strip_prefix("/api/projects/")
+                .and_then(|rest| rest.strip_suffix("/backup"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
             let current_token = state.current_token();
             if !is_authenticated(req.headers(), &current_token) {
-                return json_response(
+                json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
-                );
+                )
+            } else {
+                let id = p
+                    .strip_prefix("/api/projects/")
+                    .and_then(|rest| rest.strip_suffix("/backup"))
+                    .unwrap_or("")
+                    .to_owned();
+                handle_backup_download(&state.ctx, id).await
             }
-            let id = p
-                .trim_start_matches("/api/projects/")
-                .trim_end_matches("/backup")
-                .to_owned();
-            handle_backup_download(&state.ctx, id).await
         }
 
-        (&Method::POST, p) if p.starts_with("/api/projects/") && p.ends_with("/backup") => {
+        (&Method::POST, p)
+            if p.strip_prefix("/api/projects/")
+                .and_then(|rest| rest.strip_suffix("/backup"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
             let current_token = state.current_token();
-            if !is_authenticated(req.headers(), &current_token) {
-                return json_response(
+            let bearer_ok = is_authenticated_bearer(req.headers(), &current_token);
+            let cookie_ok = !bearer_ok && is_authenticated_cookie(req.headers(), &current_token);
+            if !bearer_ok && !cookie_ok {
+                json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
-                );
+                )
+            } else if cookie_ok && request_origin.is_none() {
+                json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "Refused cookie-authenticated state change without an Origin header." }),
+                )
+            } else {
+                let id = p
+                    .strip_prefix("/api/projects/")
+                    .and_then(|rest| rest.strip_suffix("/backup"))
+                    .unwrap_or("")
+                    .to_owned();
+                let display_name = req
+                    .headers()
+                    .get("x-backup-filename")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                handle_backup_upload(&state.ctx, id, display_name, req.into_body()).await
             }
-            let id = p
-                .trim_start_matches("/api/projects/")
-                .trim_end_matches("/backup")
-                .to_owned();
-            let display_name = req
-                .headers()
-                .get("x-backup-filename")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            handle_backup_upload(&state.ctx, id, display_name, req.into_body()).await
         }
 
         (&Method::GET, p) if !p.starts_with("/api/") => serve_static_asset(p),
@@ -1399,6 +1595,18 @@ async fn handle_request(
             json!({ "error": "Route not found." }),
         ),
     };
+
+    // Baseline defense-in-depth security headers on every response.
+    let headers = response.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(header::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(header::HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(header::HeaderValue::from_static("no-referrer"));
 
     // Attach CORS headers only when an explicitly configured dev origin matches.
     if let (Some(dev), Some(origin)) = (state.dev_origin.as_deref(), request_origin.as_deref()) {
@@ -1434,6 +1642,28 @@ async fn create_owner_only_temp_file(
     opts.open(path).await
 }
 
+struct StagingFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn stream_body_to_temp_file<B>(
     mut body: B,
     temp_path: &std::path::Path,
@@ -1447,11 +1677,19 @@ where
 
     let mut file = create_owner_only_temp_file(temp_path)
         .await
-        .map_err(|err| UploadStreamError::Internal(format!("Could not stage backup archive: {err}")))?;
+        .map_err(|err| {
+            UploadStreamError::Internal(format!("Could not stage backup archive: {err}"))
+        })?;
+    let mut guard = StagingFileGuard::new(temp_path.to_path_buf());
 
     let write_result: Result<u64, UploadStreamError> = async {
         let mut written: u64 = 0;
-        while let Some(frame) = body.frame().await {
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(60), body.frame())
+            .await
+            .map_err(|_| {
+                UploadStreamError::BadRequest("Timed out reading backup upload.".to_owned())
+            })?
+        {
             let frame = frame.map_err(|err| {
                 UploadStreamError::BadRequest(format!("Could not read request body: {err}"))
             })?;
@@ -1485,8 +1723,8 @@ where
     .await;
 
     drop(file);
-    if write_result.is_err() {
-        let _ = tokio::fs::remove_file(temp_path).await;
+    if write_result.is_ok() {
+        guard.disarm();
     }
     write_result
 }
@@ -1499,17 +1737,16 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
         }
     };
     let temp = staging.join(format!("pockets-export-{}.tar", Uuid::new_v4().simple()));
+    let mut guard = StagingFileGuard::new(temp.clone());
     let file_name = match project_lifecycle::export_project_data_to_path(ctx, id, &temp).await {
         Ok(name) => name,
         Err(error) => {
-            let _ = tokio::fs::remove_file(&temp).await;
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": error }));
         }
     };
     let file = match tokio::fs::File::open(&temp).await {
         Ok(file) => file,
         Err(err) => {
-            let _ = tokio::fs::remove_file(&temp).await;
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "error": format!("Could not open exported backup: {err}") }),
@@ -1520,7 +1757,6 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
         Ok(meta) => meta.len(),
         Err(err) => {
             drop(file);
-            let _ = tokio::fs::remove_file(&temp).await;
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "error": format!("Could not inspect exported backup: {err}") }),
@@ -1539,6 +1775,8 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
             &safe_name
         }
     );
+    // Transfer ownership of temp file cleanup to ResponseBody::temp_file.
+    guard.disarm();
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-tar")
@@ -1555,6 +1793,26 @@ async fn handle_backup_upload(
     display_name: Option<String>,
     body: Incoming,
 ) -> Response<ResponseBody> {
+    // Validate project id and built status BEFORE streaming up to 4 GiB to disk.
+    let store = ctx.store();
+    let project = match store.load(&id) {
+        Ok(project) => project,
+        Err(error) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": error }),
+            );
+        }
+    };
+    if project.built_image_id.is_none() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error": format!("Project {id} has not been built yet. Build it before restoring data.")
+            }),
+        );
+    }
     let staging = match ctx.staging_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -1562,6 +1820,7 @@ async fn handle_backup_upload(
         }
     };
     let temp = staging.join(format!("pockets-import-{}.tar", Uuid::new_v4().simple()));
+    let _guard = StagingFileGuard::new(temp.clone());
     if let Err(err) = stream_body_to_temp_file(body, &temp, MAX_BACKUP_ARCHIVE_BYTES).await {
         return match err {
             UploadStreamError::Empty => json_response(
@@ -1581,20 +1840,27 @@ async fn handle_backup_upload(
     }
     let outcome =
         project_lifecycle::restore_project_data_from_path(ctx, id, &temp, display_name).await;
-    let _ = tokio::fs::remove_file(&temp).await;
     match outcome {
         Ok(result) => json_response(StatusCode::OK, json!({ "ok": true, "result": result })),
-        Err(error) => json_response(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": error })),
+        Err(error) => json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": error }),
+        ),
     }
 }
 
 async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(30), body.frame())
+        .await
+        .map_err(|_| "Timed out reading request body.".to_owned())?
+    {
         let frame = frame.map_err(|err| format!("Could not read request body: {err}"))?;
         if let Some(chunk) = frame.data_ref() {
             if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(format!("Request body exceeds maximum size of {max_bytes} bytes."));
+                return Err(format!(
+                    "Request body exceeds maximum size of {max_bytes} bytes."
+                ));
             }
             out.extend_from_slice(chunk);
         }
@@ -1727,9 +1993,19 @@ mod tests {
     #[test]
     fn origin_guard_blocks_other_pockets_and_external_sites() {
         let none: Vec<TrustedOrigin> = Vec::new();
-        assert!(allowed_origin("http://pockets.localhost:18786", 18786, None, &none));
+        assert!(allowed_origin(
+            "http://pockets.localhost:18786",
+            18786,
+            None,
+            &none
+        ));
         assert!(allowed_origin("http://127.0.0.1:18786", 18786, None, &none));
-        assert!(!allowed_origin("http://notes.localhost:18788", 18786, None, &none));
+        assert!(!allowed_origin(
+            "http://notes.localhost:18788",
+            18786,
+            None,
+            &none
+        ));
         assert!(!allowed_origin("https://evil.example", 18786, None, &none));
         assert!(allowed_origin(
             "http://localhost:1420",
@@ -1772,7 +2048,11 @@ mod tests {
         let ts = parse_trusted_origin("https://cloud-vm.tail1234.ts.net:18786").unwrap();
         let extra = vec![ts];
         let headers = HeaderMap::new();
-        assert!(!is_https_request(&headers, "pockets.localhost:18786", &extra));
+        assert!(!is_https_request(
+            &headers,
+            "pockets.localhost:18786",
+            &extra
+        ));
         assert!(is_https_request(
             &headers,
             "cloud-vm.tail1234.ts.net:18786",
@@ -2109,7 +2389,9 @@ mod tests {
         assert!(!oversized_path.exists());
 
         // 4. Unified archive limit exceeds the old 512 MiB cap.
-        assert!(MAX_BACKUP_ARCHIVE_BYTES > 512 * 1024 * 1024);
+        const {
+            assert!(MAX_BACKUP_ARCHIVE_BYTES > 512 * 1024 * 1024);
+        }
     }
 
     #[tokio::test]
@@ -2161,18 +2443,28 @@ mod tests {
     fn ambiguous_loopback_hosts_redirect_to_pockets_localhost() {
         assert!(is_ambiguous_loopback_host("127.0.0.1:18786", 18786));
         assert!(is_ambiguous_loopback_host("localhost:18786", 18786));
-        assert!(!is_ambiguous_loopback_host("pockets.localhost:18786", 18786));
+        assert!(!is_ambiguous_loopback_host(
+            "pockets.localhost:18786",
+            18786
+        ));
         assert!(!is_ambiguous_loopback_host("localhost:1420", 18786));
-        assert!(!is_ambiguous_loopback_host("cloud.tail.ts.net:18786", 18786));
+        assert!(!is_ambiguous_loopback_host(
+            "cloud.tail.ts.net:18786",
+            18786
+        ));
 
         let resp = canonical_loopback_redirect(18786, "/auth/bootstrap", "code=abc");
         assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
-            resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
             Some("http://pockets.localhost:18786/auth/bootstrap?code=abc")
         );
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
 

@@ -54,10 +54,11 @@ identity; do not generate a separate project or edit Pockets' managed snapshots.
   configure their values in Pockets and start Preview there. Keep credentials
   out of `pocket.yaml`, source, browser responses, and logs.
 - Source snapshots and Preview exclude secrets (`.env*`, `credentials.json`,
-  `*.pem`, `*.key`, `*.p12`, `*.pfx`), Git metadata, local `data/`, `dist/`,
-  `target/`, `node_modules`, hidden entries (except root `.gitignore`,
-  `.containerignore`, `.dockerignore`), symlinks, and hard links. Do not depend
-  on excluded paths in preview or installation.
+  `id_rsa`, `id_ed25519`, `id_ecdsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), Git
+  metadata, local `data/`, `dist/`, `target/`, `node_modules`, `venv`,
+  `__pycache__`, hidden entries (except root `.gitignore`, `.containerignore`,
+  `.dockerignore`), symlinks, and hard links. Do not depend on excluded paths
+  in preview or installation.
 
 ## Instant startup for API-backed Pockets (optional)
 
@@ -90,12 +91,12 @@ identity; do not generate a separate project or edit Pockets' managed snapshots.
 1. Review the files, then implement the requested app in this folder.
 2. Run `pockets validate` (or `pockets validate --json`), `node --check server.js`, and `npm test` when authorized by the user's
    session. The starter tests and server require no dependency installation, and `pockets validate` checks `pocket.yaml`, snapshot hygiene, and `Containerfile` security without executing app code.
-3. In Pockets, choose **Develop -> Start**. Saved edits refresh automatically;
+3. In Pockets, open **Manage** on the Pocket card and click **Start** in **Workspace preview**. Saved edits refresh automatically;
    CSS swaps live and other changes reload after the health check. Broken code
    reports an error and retries after a fix. Use `pockets logs --preview` (or `pockets status --json`) from this folder to inspect diagnostics, and use the preview to review design.
 4. Pockets validates the manifest/source on Start and **Sync source**. After
-   reviewing the result, the user chooses **Sync source -> Build/Update** to
-   install the captured version. Further external edits do not deploy it.
+   reviewing the result, the user chooses **Build & start** / **Update** to
+   capture and install the current version. Further external edits do not deploy it.
 
 Preview uses separate, disposable test data. Stop discards preview data;
 installed data is separate and is retained by installed-app Stop/Update.

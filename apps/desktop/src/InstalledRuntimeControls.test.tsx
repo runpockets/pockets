@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InstalledRuntimeControls } from "./InstalledRuntimeControls";
 import type { Project } from "./CreationPanel";
@@ -121,5 +127,72 @@ describe("InstalledRuntimeControls", () => {
     await waitFor(() => {
       expect(screen.getByText(/GET \/health 200/)).toBeTruthy();
     });
+  });
+
+  it("syncs back to standard when project.networkMode is omitted on refresh and clears restart notice when stopped", async () => {
+    const offlineProject = {
+      ...sampleProject(),
+      networkMode: "offline" as const,
+    };
+    invokeMock.mockResolvedValueOnce({
+      ...sampleProject(),
+      networkMode: undefined,
+    });
+
+    const { rerender } = render(
+      <InstalledRuntimeControls
+        project={offlineProject}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const toggle = screen.getByRole("switch", {
+      name: "Offline mode for Notes Pocket",
+    });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    // External refresh switches back to standard (omitted networkMode in JSON).
+    rerender(
+      <InstalledRuntimeControls
+        project={sampleProject()}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={() => {}}
+      />,
+    );
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    // Toggling while running shows restart notice, then stopping clears it.
+    invokeMock.mockResolvedValueOnce({
+      ...sampleProject(),
+      networkMode: "offline",
+    });
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Restart this Pocket to apply the updated network mode.",
+        ),
+      ).toBeTruthy();
+    });
+
+    rerender(
+      <InstalledRuntimeControls
+        project={{ ...sampleProject(), networkMode: "offline" }}
+        running={false}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={() => {}}
+      />,
+    );
+    expect(
+      screen.queryByText(
+        "Restart this Pocket to apply the updated network mode.",
+      ),
+    ).toBeNull();
   });
 });

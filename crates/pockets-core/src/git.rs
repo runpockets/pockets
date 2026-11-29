@@ -29,14 +29,33 @@ pub(crate) fn find_git() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Runs `git -C <folder> <args>` without a terminal, pager or prompts and
-/// returns its stdout. A non-zero exit is an error carrying git's message.
+/// Runs `git -C <folder> <args>` without a terminal, pager, hooks, fsmonitor,
+/// or prompts and returns its stdout. A non-zero exit is an error carrying
+/// git's message.
 pub(crate) fn run(git: &Path, folder: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new(git)
         .arg("-C")
         .arg(folder)
-        .args(["-c", "core.quotepath=off", "-c", "color.ui=false"])
+        .args([
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "submodule.recurse=false",
+        ])
         .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("GIT_TERMINAL_PROMPT", "0")
         // Paths are file names, never pathspec patterns or magic.
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -119,14 +138,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let plain = tmp.path().join("plain");
         std::fs::create_dir(&plain).unwrap();
-        assert_eq!(work_tree_location(&git_bin, &plain), WorkTreeLocation::NotGit);
+        assert_eq!(
+            work_tree_location(&git_bin, &plain),
+            WorkTreeLocation::NotGit
+        );
 
         let parent = tmp.path().join("parent-app");
         let nested = parent.join("pocket");
         std::fs::create_dir_all(&nested).unwrap();
         run(&git_bin, &parent, &["init", "-q"]).unwrap();
 
-        assert_eq!(work_tree_location(&git_bin, &parent), WorkTreeLocation::Root);
+        assert_eq!(
+            work_tree_location(&git_bin, &parent),
+            WorkTreeLocation::Root
+        );
         assert_eq!(
             work_tree_location(&git_bin, &nested),
             WorkTreeLocation::Nested {
@@ -136,6 +161,9 @@ mod tests {
 
         // Once the nested folder has its own `.git`, it is a standalone root.
         run(&git_bin, &nested, &["init", "-q"]).unwrap();
-        assert_eq!(work_tree_location(&git_bin, &nested), WorkTreeLocation::Root);
+        assert_eq!(
+            work_tree_location(&git_bin, &nested),
+            WorkTreeLocation::Root
+        );
     }
 }

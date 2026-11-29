@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -40,11 +40,12 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
           POCKETS_VERSION: ${{ github.ref_name }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           mkdir -p release
-          for target in $(echo "${{ matrix.targets }}" | tr ',' ' '); do
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
             cargo build --release --target "$target" -p pockets-cli
-            tar -czf "release/pockets-${{ github.ref_name }}-${target}.tar.gz" \
+            tar -czf "release/pockets-${GITHUB_REF_NAME}-${target}.tar.gz" \
               -C "target/${target}/release" pockets
           done
       - uses: actions/upload-artifact@v4
@@ -78,10 +79,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: artifacts/*
 
   update-homebrew:
     needs: publish
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
       - name: Check Homebrew tap token

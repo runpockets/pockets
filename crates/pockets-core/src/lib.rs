@@ -139,8 +139,8 @@ impl AppContext {
 }
 
 /// Removes stale temporary transfer archives (`pockets-export-*`,
-/// `pockets-import-*`) left behind after a crash while leaving
-/// `pockets-restore-rollback-*` manual recovery snapshots intact.
+/// `.pockets-export-*`, `pockets-import-*`) left behind after a crash while
+/// leaving `pockets-restore-rollback-*` manual recovery snapshots intact.
 pub(crate) fn sweep_stale_staging_files(staging_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(staging_dir) else {
         return;
@@ -150,7 +150,10 @@ pub(crate) fn sweep_stale_staging_files(staging_dir: &Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("pockets-export-") || name.starts_with("pockets-import-") {
+        if name.starts_with("pockets-export-")
+            || name.starts_with(".pockets-export-")
+            || name.starts_with("pockets-import-")
+        {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -349,15 +352,21 @@ mod tests {
         }
 
         let stale_export = staging.join("pockets-export-123.tar");
+        let stale_dot_export = staging.join(".pockets-export-123-abc.tmp");
         let stale_import = staging.join("pockets-import-456.tar");
         let rollback = staging.join("pockets-restore-rollback-789.tar");
         std::fs::write(&stale_export, b"export").unwrap();
+        std::fs::write(&stale_dot_export, b"dot-export").unwrap();
         std::fs::write(&stale_import, b"import").unwrap();
         std::fs::write(&rollback, b"rollback").unwrap();
 
         sweep_stale_staging_files(&staging);
 
         assert!(!stale_export.exists(), "stale export should be swept");
+        assert!(
+            !stale_dot_export.exists(),
+            "stale hidden export temp file should be swept"
+        );
         assert!(!stale_import.exists(), "stale import should be swept");
         assert!(
             rollback.exists(),

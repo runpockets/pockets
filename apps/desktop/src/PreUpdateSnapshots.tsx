@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import type { PocketStatus } from "./CreationPanel";
 import { formatBytes } from "./formatBytes";
+import { formatVersionTag } from "./formatVersion";
 
 export interface DataSnapshot {
   id: string;
@@ -60,19 +61,36 @@ export function PreUpdateSnapshots({
   const [error, setError] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setSnapshots(null);
+    setError(null);
+    setConfirmId(null);
+    setLoading(false);
+  }, [projectId]);
 
   const loadSnapshots = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const items = await invoke<DataSnapshot[]>("list_project_data_snapshots", {
-        id: projectId,
-      });
+      const items = await invoke<DataSnapshot[]>(
+        "list_project_data_snapshots",
+        {
+          id: projectId,
+        },
+      );
+      if (loadSeqRef.current !== seq) return;
       setSnapshots(items);
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [projectId]);
 
@@ -137,7 +155,7 @@ export function PreUpdateSnapshots({
                 <div className="creation-snapshot-info">
                   <span className="creation-snapshot-label">
                     {snap.reason}
-                    {snap.version ? ` (v${snap.version})` : ""}
+                    {snap.version ? ` (${formatVersionTag(snap.version)})` : ""}
                   </span>
                   <span className="hint">
                     {formatSnapshotDate(snap.createdAtSeconds)} ·{" "}

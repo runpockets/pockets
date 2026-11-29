@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import AppUpdateModal, { type AppUpdateStatus } from "./AppUpdateModal";
 
 const mockInvoke = vi.fn();
@@ -47,7 +54,9 @@ describe("AppUpdateModal", () => {
     );
 
     expect(screen.getByText("Pockets update available")).toBeTruthy();
-    expect(screen.getByText("Version v0.1.1 is ready to install.")).toBeTruthy();
+    expect(
+      screen.getByText("Version v0.1.1 is ready to install."),
+    ).toBeTruthy();
     expect(screen.getByText("Add Pockets brand logo")).toBeTruthy();
     expect(screen.getByText("Prefer active Podman binary")).toBeTruthy();
 

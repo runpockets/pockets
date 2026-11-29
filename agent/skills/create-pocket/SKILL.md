@@ -13,7 +13,7 @@ If Pockets already created or linked the project, work in that existing source
 folder. Read `AGENTS.md` and `POCKETS.md` if present. Preserve
 its manifest `metadata.id` and make edits in place.
 
-If creating from scratch outside Pockets, use the repository tools below.
+If creating from scratch outside Pockets, use `pockets new <name>` (or `pockets init` inside an existing project folder) when the `pockets` CLI is installed. Otherwise, use the repository tools below.
 Locate the Pockets repository. Read `docs/pocket-spec.md` and the root `package.json`; do not invent commands. Run the following commands from that repository, using explicit paths for the new project:
 
 ```sh
@@ -67,13 +67,13 @@ Before running generated code, dependency installation scripts, image builds, or
 
 After code review and the required execution approval:
 
-1. Run `pockets validate` (or `pockets validate --json`) inside the Pocket folder to verify `pocket.yaml`, `Containerfile` security, and snapshot hygiene. If the `pockets` CLI is not installed yet, fall back to `npm run pocket -- validate ./my-pocket/pocket.yaml` when the repository tools are available.
+1. Run `pockets validate` (or `pockets validate --json`) inside the Pocket folder to verify `pocket.yaml`, `Containerfile` security, and snapshot hygiene. If the `pockets` CLI is not installed yet, fall back to `npm run pocket -- validate ./my-pocket/pocket.yaml` when the repository tools are available (note: `npm run pocket -- validate` checks manifest schema structure only).
 2. Run the generated project's `npm test`. Prefer 1 to 5 focused cases covering the requested behaviour, health, and persistence; reuse starter tests where appropriate.
 3. If preview or an installed Pocket fails to become ready, run `pockets logs --preview` or `pockets logs` from the linked folder to inspect runtime diagnostics before making fixes.
-3. If formatting dependencies have been approved and installed, run the project's `npm run format:check`.
-4. Fix concrete failures, not speculative future requirements. Stop and report a blocker after two materially different failed approaches.
+4. If formatting dependencies have been approved and installed, run the project's `npm run format:check`.
+5. Fix concrete failures, not speculative future requirements. Stop and report a blocker after two materially different failed approaches.
 
-Validation checks manifest structure only. It does not verify image provenance, image availability, actual image architecture, application behaviour, or safety.
+Static validation (`pockets validate` or `npm run pocket -- validate`) never executes app code and does not verify image provenance, image availability, actual runtime architecture, or application behaviour.
 
 ## Default handoff: linked development in Pockets
 
@@ -81,10 +81,10 @@ For normal use, hand the generated source project to Pockets:
 
 1. If Pockets created the project it is already linked. Otherwise choose
    **Link project** (or run `pockets link .`) and select the source folder; linking again reuses its Pocket.
-2. Choose **Develop → Start** to execute the isolated Node preview. Saved edits
+2. Open **Manage** on the Pocket card and choose **Start** in **Workspace preview** to run the isolated Node preview. Saved edits
    refresh automatically while the coding tool is active.
    Podman must already be operational and the Node preview image cached.
-3. After review choose **Build and start** for initial
+3. After review choose **Build & start** for initial
    installation or **Update** for an installed Pocket. Build/Update is an
    explicit deployment decision; external edits alone do not install anything.
 4. Installed-app **Open** manages startup, ports and readiness. Its Stop retains
@@ -112,9 +112,9 @@ Use direct builds/previews only when the user explicitly requests a developer wo
 podman build -t localhost/pockets-my-pocket:0.1.0 .
 ```
 
-The starter declares only the creation host's architecture. A local build does not establish multi-architecture support; do not add architectures without building and verifying them.
+The starter declares only the creation host's architecture by default. For pure, dependency-free Node/JS apps with no native binaries, `architectures: [arm64, amd64]` is safe and portable across Apple Silicon and Linux x86_64; if the Pocket compiles or bundles native binaries, only declare architectures you have actually verified.
 
-For an approved preview, choose a unique preview container and dedicated named volume. Publish the manifest's internal port on `127.0.0.1` with an engine-allocated host port. Use `--pull=never --cap-drop=ALL --security-opt=no-new-privileges`, then inspect `podman port` to find the URL. Do not guess ports. Wait for `/health`, test the requested feature, and stop only the preview you created. Preserve its volume unless deletion was explicitly approved.
+For an approved preview, choose a unique preview container and dedicated named volume. Publish the manifest's internal port on `127.0.0.1` with an engine-allocated host port. Use `--pull=never --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=256`, then inspect `podman port` to find the URL. Do not guess ports. Wait for `/health`, test the requested feature, and stop only the preview you created. Preserve its volume unless deletion was explicitly approved.
 
 Do not run an image build or preview merely to validate a manifest.
 
@@ -127,7 +127,7 @@ Report:
 - Commands for rebuilding and running locally, plus any retained preview resources.
 - Known limitations and required approvals.
 
-The default handoff points to **Link project → Develop → Start**, then explicit
-**Sync source → Build/Update** when ready to install. Do not ask for another
+The default handoff points to **Link project → Manage → Start** (Workspace preview), then explicit
+**Build & start** / **Update** when ready to install. Do not ask for another
 confirmation after the user chooses Build, or claim installation before it
 succeeds. Do not install/start/reconfigure the Podman VM without authorization.

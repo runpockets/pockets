@@ -1029,7 +1029,9 @@ describe("PreviewPanel title bar", () => {
     // still labelled by the same heading, now living in its title slot.
     const bar = screen.getByRole("toolbar", { name: "Preview" });
     expect(bar).toBeTruthy();
-    const heading = screen.getByRole("heading", { name: "Live Preview Workspace" });
+    const heading = screen.getByRole("heading", {
+      name: "Live Preview Workspace",
+    });
     expect(heading.id).toBe("preview-heading");
     expect(
       screen.getByRole("region", { name: "Live Preview Workspace" }),
@@ -1338,10 +1340,10 @@ describe("preview layout contract", () => {
     render(<PreviewPanel projectId={SESSION} />);
     await settleFirstRead();
 
-    expect(
-      screen.getByText("cloud-vm.tail00000.ts.net:49312"),
-    ).toBeTruthy();
-    const iframe = screen.getByTitle("Live Preview Workspace") as HTMLIFrameElement;
+    expect(screen.getByText("cloud-vm.tail00000.ts.net:49312")).toBeTruthy();
+    const iframe = screen.getByTitle(
+      "Live Preview Workspace",
+    ) as HTMLIFrameElement;
     expect(iframe.src).toBe("https://cloud-vm.tail00000.ts.net:49312/");
   });
 });

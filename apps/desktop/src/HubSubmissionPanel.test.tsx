@@ -35,13 +35,15 @@ const pendingReport: HubSubmissionReport = {
       id: "containerfile",
       label: "Containerfile security",
       status: "pass",
-      detail: "Non-root USER set; no unsafe build patterns or hardcoded secrets.",
+      detail:
+        "Non-root USER set; no unsafe build patterns or hardcoded secrets.",
     },
     {
       id: "hygiene",
       label: "Repository hygiene",
       status: "pass",
-      detail: "README.md and LICENSE present; no committed secrets or symlinks.",
+      detail:
+        "README.md and LICENSE present; no committed secrets or symlinks.",
     },
     {
       id: "github",
@@ -50,7 +52,8 @@ const pendingReport: HubSubmissionReport = {
       detail: "Using alice/habit-tracker. Click Verify GitHub repo.",
     },
   ],
-  catalogEntryJson: '{\n  "repo": "alice/habit-tracker",\n  "verified": false\n}',
+  catalogEntryJson:
+    '{\n  "repo": "alice/habit-tracker",\n  "verified": false\n}',
   prEditUrl: "https://github.com/runpockets/pockets-hub/edit/main/catalog.json",
   issueSubmitUrl:
     "https://github.com/runpockets/pockets-hub/issues/new?template=submit-pocket.yml",
@@ -82,9 +85,7 @@ describe("HubSubmissionPanel", () => {
     const summary = screen.getByText("Submit to Pockets Hub");
     fireEvent.click(summary);
 
-    expect(
-      await screen.findByText("Containerfile security"),
-    ).toBeTruthy();
+    expect(await screen.findByText("Containerfile security")).toBeTruthy();
     expect(
       (screen.getByPlaceholderText("owner/repo") as HTMLInputElement).value,
     ).toBe("alice/habit-tracker");

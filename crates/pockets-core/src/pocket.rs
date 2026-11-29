@@ -436,6 +436,13 @@ impl Target {
         }
 
         let running = entry.state.as_ref().is_some_and(|state| state.running);
+        let restarting = entry.state.as_ref().is_some_and(|state| {
+            state.restarting
+                || state
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status.eq_ignore_ascii_case("restarting"))
+        });
         let port = loopback_port(
             entry
                 .network_settings
@@ -459,6 +466,7 @@ impl Target {
         Ok(OwnedContainer {
             id: entry.id.clone(),
             running,
+            restarting,
             url,
             runtime_bindings: entry
                 .config
@@ -499,6 +507,8 @@ pub(crate) struct OwnedContainer {
     pub(crate) id: String,
     /// Whether Podman reports the container as running.
     pub(crate) running: bool,
+    /// Whether Podman reports the container as in restart backoff.
+    pub(crate) restarting: bool,
     /// Validated loopback URL when a safe mapping is reported; `None`
     /// for a stopped container (its mapping may be absent) or when the
     /// lookup did not require a mapping, as for `stop`.
@@ -554,6 +564,9 @@ pub(crate) async fn start_target(
     // configuration is never restarted. `rm` without `-v` keeps data.
     if let Some(container) = existing {
         runtime::run(bin, &["rm", &container.id]).await?;
+        if target.offline_network().is_none() && target.managed_offline_network_name().is_some() {
+            let _ = remove_offline_network(bin, target).await;
+        }
     }
 
     let scope = target.runtime_scope()?;
@@ -594,7 +607,7 @@ pub async fn stop_target(bin: &Path, target: &Target) -> Result<PocketStatus, St
     let Some(container) = lookup_owned(bin, target, false).await? else {
         return Ok(status_for(None, &name));
     };
-    if !container.running {
+    if !container.running && !container.restarting {
         return Ok(status_for(Some(container), &name));
     }
 
@@ -602,6 +615,57 @@ pub async fn stop_target(bin: &Path, target: &Target) -> Result<PocketStatus, St
 
     // Reconcile from Podman rather than assuming the stop succeeded.
     Ok(status_for(lookup_owned(bin, target, true).await?, &name))
+}
+
+/// Strips ANSI CSI/OSC escape sequences, control characters (preserving `\n`
+/// and `\t`), and Unicode bidi override/isolate characters from container logs.
+pub(crate) fn sanitize_log_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Two-byte escape sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        ) {
+            continue;
+        }
+        if !ch.is_control() || matches!(ch, '\n' | '\t') {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Reads recent combined stdout/stderr logs from an owned installed container,
@@ -659,11 +723,7 @@ pub async fn logs_target(bin: &Path, target: &Target, tail: u32) -> Result<Strin
     if !status.success() {
         return Err("Podman could not read logs for this Pocket.".to_owned());
     }
-    Ok(log
-        .text()
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect())
+    Ok(sanitize_log_text(&log.text()))
 }
 
 /// Removes the target's owned container, whether it is running or not,
@@ -795,9 +855,9 @@ pub async fn reset_volume(bin: &Path, target: &Target) -> Result<(), String> {
 fn validate_tar_backup(source: &Path) -> Result<(), String> {
     use std::io::Read;
 
-    let meta = std::fs::metadata(source)
+    let meta = std::fs::symlink_metadata(source)
         .map_err(|err| format!("Could not read the selected backup file: {err}"))?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("The selected backup path is not a regular file.".to_owned());
     }
     if meta.len() < 512 {
@@ -928,6 +988,10 @@ pub async fn restore_volume(
                     ));
                 }
             }
+        } else {
+            // No volume existed before the failed import; clean up any partially
+            // populated volume we just created.
+            let _ = remove_volume(bin, target).await;
         }
         return Err(err);
     }
@@ -995,11 +1059,29 @@ pub(crate) struct ReplacementReceipt {
 /// container definition is removed and the result is `Stopped` without
 /// launching anything: an update never starts an app the user left
 /// stopped. The data volume is never removed by any path here.
+#[cfg(test)]
 pub(crate) async fn replace_target(
     bin: &Path,
     previous: &Target,
     next: &Target,
 ) -> Result<ReplacementReceipt, String> {
+    replace_target_with_hook(bin, previous, next, || async {}).await
+}
+
+/// Same as [`replace_target`], invoking `on_quiesced` once all non-destructive
+/// preflights have succeeded and the previous container has been stopped (or
+/// confirmed stopped) so data volume writes are quiesced before starting the
+/// replacement image.
+pub(crate) async fn replace_target_with_hook<F, Fut>(
+    bin: &Path,
+    previous: &Target,
+    next: &Target,
+    on_quiesced: F,
+) -> Result<ReplacementReceipt, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     validate_replacement_pair(previous, next)?;
     let name = next.name();
 
@@ -1022,6 +1104,7 @@ pub(crate) async fn replace_target(
                 }
             }
         }
+        on_quiesced().await;
         return Ok(ReplacementReceipt {
             status: status_for(None, &name),
             was_running: false,
@@ -1059,6 +1142,10 @@ pub(crate) async fn replace_target(
     // Graceful stop, then retire the old definition; the volume stays.
     stop_target(bin, previous).await?;
     remove_target(bin, previous).await?;
+
+    // Container writes are now quiesced: capture any pre-update snapshot
+    // before the candidate image starts touching the data volume.
+    on_quiesced().await;
 
     // Start the candidate on the same port and volume, then reconcile
     // from Podman rather than trusting the run invocation.
@@ -1423,11 +1510,17 @@ async fn volume_exists(bin: &Path, target: &Target, refusal: &str) -> Result<boo
 
 #[derive(Debug, Deserialize)]
 struct OfflineNetworkInspect {
+    #[serde(alias = "Id", default)]
     id: String,
+    #[serde(alias = "Name", default)]
     name: String,
+    #[serde(alias = "Driver", default)]
     driver: String,
+    #[serde(alias = "Internal", default)]
     internal: bool,
+    #[serde(alias = "DNSEnabled", default)]
     dns_enabled: bool,
+    #[serde(alias = "Labels", default)]
     labels: Option<HashMap<String, String>>,
 }
 
@@ -1454,7 +1547,8 @@ async fn ensure_offline_network(bin: &Path, target: &Target) -> Result<(), Strin
     )
     .await;
     if let Err(err) = create {
-        if !err.to_lowercase().contains("already exists") {
+        let lower = err.to_lowercase();
+        if !lower.contains("already exists") && !lower.contains("already used") {
             return Err(format!(
                 "Could not create offline network {network_name}: {err}"
             ));
@@ -1710,8 +1804,12 @@ struct InspectEntry {
 
 #[derive(Debug, Deserialize)]
 struct InspectState {
-    #[serde(rename = "Running")]
+    #[serde(rename = "Running", default)]
     running: bool,
+    #[serde(rename = "Restarting", default)]
+    restarting: bool,
+    #[serde(rename = "Status", default)]
+    status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2703,12 +2801,19 @@ exit 0
         let err = export_volume_with_limit(&bin, &managed_target(), &dest, Some(8))
             .await
             .expect_err("oversized export must fail");
-        assert!(err.contains("exceeds the maximum supported size"), "got {err}");
+        assert!(
+            err.contains("exceeds the maximum supported size"),
+            "got {err}"
+        );
         assert!(!dest.exists());
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".pockets-export-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".pockets-export-")
+            })
             .collect();
         assert!(leftovers.is_empty(), "temp export file must be cleaned up");
 
@@ -2725,7 +2830,9 @@ exit 0
         }
 
         // Unified default limit supports archives well above the old 512 MiB cap.
-        assert!(MAX_BACKUP_ARCHIVE_BYTES > 512 * 1024 * 1024);
+        const {
+            assert!(MAX_BACKUP_ARCHIVE_BYTES > 512 * 1024 * 1024);
+        }
     }
 
     /// Idempotence for the retry path: an absent container and an absent

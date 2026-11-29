@@ -20,11 +20,10 @@ Totals cover only the listed managed pocket containers. They do not include
 the Pockets daemon's own process, the VM's Linux OS, Podman, or hypervisor
 overhead. The monitor does not sample or display whole-computer or VM usage.
 
-Podman's VM memory capacity is a separate concept: the local machine was
-configured with 2 GiB (2048 MiB) when inspected, with about 1.9 GiB usable
-inside Linux. That capacity is shared by Linux, Podman, and every container
-in that VM; it is not each pocket's usage or an exact measurement of physical
-Mac RAM occupied by the VM. Resource Monitor does not change VM configuration.
+On macOS, Podman's VM memory capacity is a separate concept (the default
+Podman machine typically has 2 GiB configured, shared by Linux, Podman, and
+every container in that VM). On Linux, rootless Podman runs natively without a
+VM. Resource Monitor does not change host or VM configuration.
 
 Missing samples are unavailable, not zero. A stopped or not-yet-created pocket
 uses zero; an ownership conflict or incomplete running sample does not.
@@ -61,6 +60,6 @@ other-pocket access.
    with an explanation. Do not shut down
    a working VM merely to run this check.
 
-Automated component tests cover refresh lifecycle with mocked IPC; native
-tests cover reconciliation and parsing. They do not by themselves verify
-the native window's visibility events or IPC rendering.
+Automated component tests cover refresh lifecycle with mocked RPC; Rust unit
+tests cover reconciliation and parsing. They do not by themselves verify live
+browser visibility events or Podman stats output end-to-end.
