@@ -85,7 +85,6 @@ pub fn read_existing_public_url() -> Option<String> {
             if let Some(exec) = line.strip_prefix("ExecStart=") {
                 if let Some((_, after)) = exec.split_once("--public-url ") {
                     let token = after
-                        .trim_start()
                         .split_whitespace()
                         .next()
                         .map(|s| s.trim_matches('"'))?;
