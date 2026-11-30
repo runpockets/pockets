@@ -752,8 +752,25 @@ async fn stop_shuts_the_listener_and_ends_open_streams() {
         "head + retry frame arrived before the close"
     );
 
-    let refused = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await;
-    assert!(refused.is_err(), "the listener is shut down: {refused:?}");
+    // On macOS, a concurrent test spawning a short-lived subprocess can briefly
+    // inherit a freshly bound socket fd in the window between `socket()` and
+    // `FIOCLEX`, keeping the port open until that child exits. Poll briefly so
+    // we still assert shutdown without flaking on parallel-test fd inheritance.
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match TcpStream::connect(addr).await {
+            Err(_) => break,
+            Ok(stream) => {
+                drop(stream);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the listener is shut down: still accepting on {addr}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
 }
 
 #[tokio::test]
