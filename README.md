@@ -4,11 +4,15 @@
   <img alt="Pockets" src="brand/pockets-wordmark-light.svg" height="44" />
 </picture>
 
-If AI coding tools democratise software creation, Pockets democratises software ownership. A home for the personal software you build.
+**A home for the personal software you build.**
 
-Build a personal web app with any coding agent or editor, and watch it live-reload in an isolated preview. When it's ready, install it locally on macOS, Linux, or a homelab with persistent storage, local secrets, backups, version history, and optional private Tailscale access from your phone — no cloud accounts, no subscriptions, and no container wrangling.
+Pockets is an open-source, local-first platform for building, running and managing personal web apps on macOS, Linux and homelabs.
 
-Installed Pockets are ordinary single-container web apps with their own data volumes: portable, local-first, and completely yours.
+Build with any coding agent or editor, preview changes in an isolated live-reloading environment, and install your apps with persistent storage, local secrets, backups, version history and optional private access from other devices via Tailscale.
+
+Each Pocket is a standalone containerised web app with its own data volume. Your code, your data, your infrastructure — without having to manage containers yourself.
+
+![Pockets dashboard showing an installed Pocket alongside its live preview workspace](docs/images/pockets-dashboard.png)
 
 ---
 
