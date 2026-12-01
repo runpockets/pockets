@@ -61,6 +61,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -69,6 +72,99 @@ jobs:
         run: |
           cd artifacts
           sha256sum pockets-* > SHA256SUMS.txt
+      - name: Generate release notes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def git(*args):
+              res = subprocess.run(["git", *args], capture_output=True, text=True)
+              return res.stdout.strip() if res.returncode == 0 else ""
+
+          prev_tag = git("describe", "--tags", "--abbrev=0", f"{tag}^")
+          tag_msg = git("tag", "-l", "--format=%(contents)", tag)
+          # Ignore boilerplate single-line "Release vX.Y.Z" tag messages
+          if re.fullmatch(r"(?i)release\s+" + re.escape(tag), tag_msg.strip()):
+              tag_msg = ""
+
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          raw_commits = git("log", "--no-merges", "--pretty=format:%h%x09%s", rev_range)
+
+          groups = [
+              ("Features", []),
+              ("Fixes", []),
+              ("Security", []),
+              ("Documentation", []),
+              ("Other Changes", []),
+          ]
+          by_name = dict(groups)
+
+          for line in raw_commits.splitlines():
+              if "\t" not in line:
+                  continue
+              sha, subject = line.split("\t", 1)
+              subject = re.sub(r"\s*\[skip ci\]\s*", " ", subject).strip()
+              m = re.match(r"^([a-zA-Z]+)(?:\([^)]*\))?!?:\s*(.+)$", subject)
+              prefix = m.group(1).lower() if m else ""
+              text = m.group(2) if m else subject
+              entry = f"- {text} ({sha})"
+              if prefix == "feat":
+                  by_name["Features"].append(entry)
+              elif prefix == "fix":
+                  by_name["Fixes"].append(entry)
+              elif prefix in ("sec", "security"):
+                  by_name["Security"].append(entry)
+              elif prefix == "docs":
+                  by_name["Documentation"].append(entry)
+              else:
+                  by_name["Other Changes"].append(entry)
+
+          lines = []
+          if tag_msg:
+              lines.append(tag_msg)
+              lines.append("")
+
+          lines.append("## What's Changed")
+          lines.append("")
+          any_items = False
+          for title, items in groups:
+              if not items:
+                  continue
+              any_items = True
+              lines.append(f"### {title}")
+              lines.extend(items)
+              lines.append("")
+          if not any_items:
+              lines.append(f"- Release {tag}")
+              lines.append("")
+
+          lines.extend([
+              "## Install or Upgrade",
+              "",
+              "**macOS (Homebrew):**",
+              "```sh",
+              "brew update && brew upgrade runpockets/tap/pockets",
+              "```",
+              "",
+              "**Linux / WSL2:**",
+              "```sh",
+              "curl -fsSL https://raw.githubusercontent.com/runpockets/pockets/main/packaging/install.sh | sh",
+              "```",
+              "",
+          ])
+
+          if prev_tag:
+              lines.append(
+                  f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}"
+              )
+
+          with open("RELEASE_NOTES.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines).rstrip() + "\n")
+          PY
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -78,7 +174,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: artifacts/*
 

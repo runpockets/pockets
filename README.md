@@ -10,7 +10,7 @@ Pockets is an open-source, local-first platform for building, running and managi
 
 Build with any coding agent or editor, preview changes in an isolated live-reloading environment, and install your apps with persistent storage, local secrets, backups, version history and optional private access from other devices via Tailscale.
 
-Each Pocket is a standalone containerised web app with its own data volume. Your code, your data, your infrastructure — without having to manage containers yourself.
+Each Pocket is a standalone containerised web app with its own data volume. Your code, your data, your infrastructure, without having to manage containers yourself.
 
 ![Pockets dashboard showing an installed Pocket alongside its live preview workspace](docs/images/pockets-dashboard.png)
 
