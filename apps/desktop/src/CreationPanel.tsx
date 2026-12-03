@@ -97,6 +97,11 @@ export interface Project {
   /** True when the linked development folder on disk differs from Pockets'
    *  saved snapshot (and therefore from the current installed build). */
   unsyncedChanges?: boolean;
+  /** True when the Pocket passes local validation and has no unadapted
+   *  placeholder files blocking Build & start. */
+  readyToBuild?: boolean;
+  /** Validation errors blocking Build & start when `readyToBuild` is false. */
+  buildBlockers?: string[];
   manifest: ProjectManifest;
   phase: "draft" | "installed";
   /** Parent lineage, stamped natively only when this draft was imported as
@@ -2758,13 +2763,28 @@ function ProjectCard({
           </section>
         )}
 
+        {!built && project.readyToBuild === false && (
+          <div className="creation-build-blockers" role="status">
+            <p className="hint">
+              <strong>Not ready to build:</strong>{" "}
+              {project.buildBlockers && project.buildBlockers.length > 0
+                ? project.buildBlockers[0]
+                : "Finish adapting this Pocket in your coding tool and run `pockets validate`."}
+            </p>
+          </div>
+        )}
+
         <div className="creation-card-actions">
           <div className="creation-card-buttons">
             {canBuild && buildPrimary && (
               <button
                 type="button"
                 className="creation-build button-primary"
-                disabled={busy || !runtimeReady}
+                disabled={
+                  busy ||
+                  !runtimeReady ||
+                  (!built && project.readyToBuild === false)
+                }
                 onClick={() => onBuild(project, !built)}
               >
                 {build?.running

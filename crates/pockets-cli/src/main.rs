@@ -1630,10 +1630,21 @@ async fn run_status(ctx: AppContext, id: Option<String>, json_output: bool) -> R
     let resolved = resolve_project_id(&ctx, id)?;
     let store = ctx.store();
     let project = store.load(&resolved)?;
-    let linked_folder = pockets_core::development::linked_folder(&store, &resolved)
+    let linked_folder_path = pockets_core::development::linked_folder(&store, &resolved)
         .ok()
-        .flatten()
-        .map(|p| p.display().to_string());
+        .flatten();
+    let linked_folder = linked_folder_path.as_ref().map(|p| p.display().to_string());
+    let validation = linked_folder_path
+        .as_deref()
+        .map(pockets_core::validate::validate_path)
+        .or_else(|| {
+            store
+                .source_path(&resolved)
+                .ok()
+                .map(|p| pockets_core::validate::validate_path(&p))
+        });
+    let ready_to_build = validation.as_ref().is_none_or(|r| r.ready_to_build);
+    let build_blockers = validation.map(|r| r.errors).unwrap_or_default();
     let view = project_lifecycle::project_status(&ctx, resolved.clone()).await?;
     if json_output {
         let payload = serde_json::json!({
@@ -1642,6 +1653,8 @@ async fn run_status(ctx: AppContext, id: Option<String>, json_output: bool) -> R
             "name": project.manifest.metadata.name,
             "version": project.manifest.metadata.version,
             "phase": project.phase,
+            "readyToBuild": ready_to_build,
+            "buildBlockers": build_blockers,
             "networkMode": project.network_mode,
             "desiredRunning": project.desired_running,
             "hasPendingChanges": project.has_pending_changes(),

@@ -943,6 +943,26 @@ pub(crate) async fn start_v2_with_runtime(
         values,
         crate::compose::CompileMode::RuntimeExecution,
     )?;
+    // Idempotent start: if all services are already running, return immediately
+    // without re-checking port availability (the running Pocket itself owns the port).
+    let current = crate::orchestrator::inspect_plan(rt, id, &plan).await?;
+    if current.status.state == PocketState::Running {
+        let ready = match &current.status.url {
+            Some(url) => health::is_ready(url, &plan.entrypoint.healthcheck).await?,
+            None => false,
+        };
+        return Ok(PocketView {
+            status: current.status,
+            ready,
+            tailscale: None,
+            services: current.services,
+        });
+    }
+    if current.status.state == PocketState::Degraded {
+        // Release any lingering container holding the Pocket's pinned port before
+        // checking port availability for a fresh coordinated start.
+        crate::orchestrator::stop_plan(rt, id, &plan).await?;
+    }
     let address = Site::Managed(&project).address(store, None)?;
     let mut service_images = installed.service_images.clone();
     if service_images.is_empty() {

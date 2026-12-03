@@ -296,7 +296,7 @@ describe("New project", () => {
     });
 
     const card = await screen.findByRole("form", {
-      name: "Pocketize folder review",
+      name: "Project folder review",
     });
     expect(screen.getByText("~/Code/personal/dabn")).toBeTruthy();
     expect(screen.getByText("Rust")).toBeTruthy();
@@ -313,7 +313,9 @@ describe("New project", () => {
     ).toBe("dabn-app");
 
     await act(async () => {
-      fireEvent.click(within(card).getByRole("button", { name: "Pocketize" }));
+      fireEvent.click(
+        within(card).getByRole("button", { name: "Create Pocket" }),
+      );
     });
     expect(native).toHaveBeenCalledWith("create_development_project", {
       parentPath: "~/Code/personal/dabn",
@@ -366,14 +368,14 @@ describe("New project", () => {
     });
 
     const card = await screen.findByRole("form", {
-      name: "Pocketize folder review",
+      name: "Project folder review",
     });
     expect(within(card).getByRole("alert").textContent).toContain(
       "managed storage",
     );
     expect(
       within(card).getByRole<HTMLButtonElement>("button", {
-        name: "Pocketize",
+        name: "Create Pocket",
       }).disabled,
     ).toBe(true);
   });
@@ -600,7 +602,7 @@ describe("New project", () => {
 
     await act(async () => {
       fireEvent.click(
-        within(preview).getByRole("button", { name: "Import & Pocketize" }),
+        within(preview).getByRole("button", { name: "Import Compose" }),
       );
     });
     expect(native).toHaveBeenCalledWith("import_github_repo", {
@@ -620,7 +622,7 @@ describe("New project", () => {
     );
   });
 
-  it("offers Set up wrapper with AI as default and Download source & Pocketize as secondary when a GitHub repo has no Compose file", async () => {
+  it("pre-selects Create wrapper with clear explanations and allows switching to Download source when a GitHub repo has no Compose file", async () => {
     const jellyfinWrapperProject = {
       ...project,
       id: "jellyfin",
@@ -679,17 +681,29 @@ describe("New project", () => {
     expect(
       within(preview).getByText("Not a Pocket yet — GitHub repository"),
     ).toBeTruthy();
-    expect(preview.textContent).toContain("no source downloaded");
+
+    const wrapperRadio = within(preview).getByRole("radio", {
+      name: /Create wrapper/i,
+    }) as HTMLInputElement;
+    const sourceRadio = within(preview).getByRole("radio", {
+      name: /Download source/i,
+    }) as HTMLInputElement;
+    expect(wrapperRadio.checked).toBe(true);
+    expect(sourceRadio.checked).toBe(false);
+    expect(preview.textContent).toContain("researches the app");
+
+    // Switching to Download source updates the single primary CTA label.
+    fireEvent.click(sourceRadio);
     expect(
-      within(preview).getByRole("button", {
-        name: "Download source",
-      }),
+      within(preview).getByRole("button", { name: "Download source" }),
     ).toBeTruthy();
 
+    // Switching back to Create wrapper submits compose_wrapper.
+    fireEvent.click(wrapperRadio);
     await act(async () => {
       fireEvent.click(
         within(preview).getByRole("button", {
-          name: "Compose wrapper",
+          name: "Create wrapper",
         }),
       );
     });
@@ -795,15 +809,13 @@ describe("New project", () => {
     const preview = await screen.findByRole("region", {
       name: "Validated Compose preview",
     });
-    expect(
-      within(preview).getByText("Compose config ready to pocketize"),
-    ).toBeTruthy();
+    expect(within(preview).getByText("Compose config ready")).toBeTruthy();
     expect(preview.textContent).toContain("jellyfin:8096");
     expect(preview.textContent).toContain("Unpinned image tags");
 
     await act(async () => {
       fireEvent.click(
-        within(preview).getByRole("button", { name: "Create & Pocketize" }),
+        within(preview).getByRole("button", { name: "Create Pocket" }),
       );
     });
     expect(native).toHaveBeenCalledWith("import_pasted_compose", {

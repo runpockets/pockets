@@ -201,7 +201,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       />,
     );
 
-    const card = screen.getByRole("region", { name: "Finish pocketizing" });
+    const card = screen.getByRole("region", { name: "Finish setup" });
     expect(card.textContent).toContain("Budget Tracker (Python)");
     expect(card.textContent).toContain("adapting the existing Dockerfile");
 
@@ -244,7 +244,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       />,
     );
 
-    const card = screen.getByRole("region", { name: "Finish pocketizing" });
+    const card = screen.getByRole("region", { name: "Finish setup" });
     expect(card.textContent).toContain("~/Code/personal/dabn (Rust)");
     expect(card.textContent).toContain("without touching the original project");
 
@@ -258,7 +258,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Dismiss pocketize prompt" }),
+      screen.getByRole("button", { name: "Dismiss setup prompt" }),
     );
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
@@ -292,7 +292,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       />,
     );
 
-    const card = screen.getByRole("region", { name: "Finish pocketizing" });
+    const card = screen.getByRole("region", { name: "Finish setup" });
     expect(card.textContent).toContain("pocket/AGENTS.md");
     expect(card.textContent).toContain("without touching your existing files");
 
@@ -323,9 +323,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       />,
     );
 
-    expect(
-      screen.queryByRole("region", { name: "Finish pocketizing" }),
-    ).toBeNull();
+    expect(screen.queryByRole("region", { name: "Finish setup" })).toBeNull();
   });
 
   it("renders Compose v1alpha2 AI prompt handoff and hides preview-only settings for v1alpha2 Pockets", () => {
@@ -356,7 +354,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       />,
     );
 
-    const card = screen.getByRole("region", { name: "Finish pocketizing" });
+    const card = screen.getByRole("region", { name: "Finish setup" });
     expect(card.textContent).toContain("adapt compose.yaml and pocket.yaml");
     expect(card.textContent).toContain("pockets.dev/v1alpha2");
     expect(card.textContent).toContain(

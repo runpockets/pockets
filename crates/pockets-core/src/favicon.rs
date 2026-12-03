@@ -254,10 +254,11 @@ fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
                     }
                 } else {
                     let end = val_part
-                        .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
                         .unwrap_or(val_part.len());
-                    if end > 0 {
-                        return Some(val_part[..end].to_owned());
+                    let raw = val_part[..end].trim_end_matches('/');
+                    if !raw.is_empty() {
+                        return Some(raw.to_owned());
                     }
                 }
             }
@@ -519,40 +520,64 @@ async fn fetch_loopback_image(
     })
 }
 
+fn is_same_loopback_port(url: &reqwest::Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+        && url.port() == Some(port)
+}
+
 async fn probe_running_pocket_favicon(port: u16) -> Option<FaviconAsset> {
     let client = reqwest::Client::builder()
         .timeout(LIVE_PROBE_TIMEOUT)
         .user_agent(format!("pockets/{APP_VERSION}"))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || !is_same_loopback_port(attempt.url(), port) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .ok()?;
     let base = format!("http://127.0.0.1:{port}");
+    let mut final_base_url: Option<reqwest::Url> = None;
 
-    // Try reading `<link rel="icon">` from the root page first.
+    // Try reading `<link rel="icon">` from the root page first (following
+    // same-port redirects such as Jellyfin's `/` -> `/web/index.html`).
     if let Ok(resp) = client.get(format!("{base}/")).send().await {
         if resp.status().is_success() {
-            let is_html = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|ct| ct.to_ascii_lowercase().contains("html"))
-                .unwrap_or(true);
-            if is_html {
-                if let Ok(bytes) = resp.bytes().await {
-                    if bytes.len() <= MAX_HTML_SCAN_BYTES {
-                        if let Ok(text) = std::str::from_utf8(&bytes) {
-                            for href in extract_icon_hrefs(text) {
-                                if href.starts_with("data:") {
-                                    if let Some(asset) = decode_data_uri(&href) {
-                                        return Some(asset);
-                                    }
-                                } else if !href.contains("://") && !href.starts_with("//") {
-                                    let rel = href.trim_start_matches('/');
-                                    if !rel.is_empty() && !rel.contains("..") {
-                                        let url = format!("{base}/{rel}");
-                                        if let Some(asset) =
-                                            fetch_loopback_image(&client, &url, rel).await
-                                        {
+            let final_url = resp.url().clone();
+            if is_same_loopback_port(&final_url, port) {
+                final_base_url = Some(final_url.clone());
+                let is_html = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|ct| ct.to_ascii_lowercase().contains("html"))
+                    .unwrap_or(true);
+                if is_html {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() <= MAX_HTML_SCAN_BYTES {
+                            if let Ok(text) = std::str::from_utf8(&bytes) {
+                                for href in extract_icon_hrefs(text) {
+                                    if href.starts_with("data:") {
+                                        if let Some(asset) = decode_data_uri(&href) {
                                             return Some(asset);
+                                        }
+                                    } else if !href.contains("://") && !href.starts_with("//") {
+                                        if let Ok(resolved) = final_url.join(&href) {
+                                            if is_same_loopback_port(&resolved, port) {
+                                                let hint = resolved.path().to_owned();
+                                                if let Some(asset) = fetch_loopback_image(
+                                                    &client,
+                                                    resolved.as_str(),
+                                                    &hint,
+                                                )
+                                                .await
+                                                {
+                                                    return Some(asset);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -576,17 +601,94 @@ async fn probe_running_pocket_favicon(port: u16) -> Option<FaviconAsset> {
         if let Some(asset) = fetch_loopback_image(&client, &url, path).await {
             return Some(asset);
         }
+        if let Some(ref redirected) = final_base_url {
+            if redirected.path() != "/" {
+                if let Ok(resolved) = redirected.join(path) {
+                    if is_same_loopback_port(&resolved, port) && resolved.as_str() != url {
+                        if let Some(asset) =
+                            fetch_loopback_image(&client, resolved.as_str(), path).await
+                        {
+                            return Some(asset);
+                        }
+                    }
+                }
+            }
+        }
     }
     None
+}
+
+fn extension_for_content_type(content_type: &str) -> Option<&'static str> {
+    match content_type {
+        "image/svg+xml" => Some("svg"),
+        "image/png" => Some("png"),
+        "image/x-icon" => Some("ico"),
+        "image/webp" => Some("webp"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn cached_favicon_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("favicon-cache")
+}
+
+fn read_cached_project_favicon(data_dir: &Path, project_id: &str) -> Option<FaviconAsset> {
+    if crate::projects::validate_project_id(project_id).is_err() {
+        return None;
+    }
+    let dir = cached_favicon_dir(data_dir);
+    for ext in ["svg", "png", "ico", "webp", "jpg", "gif"] {
+        let candidate = dir.join(format!("{project_id}.{ext}"));
+        if let Some(asset) = read_bounded_image(&candidate) {
+            return Some(asset);
+        }
+    }
+    None
+}
+
+fn write_cached_project_favicon(data_dir: &Path, project_id: &str, asset: &FaviconAsset) {
+    if crate::projects::validate_project_id(project_id).is_err() {
+        return;
+    }
+    let Some(ext) = extension_for_content_type(asset.content_type) else {
+        return;
+    };
+    let dir = cached_favicon_dir(data_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    for old_ext in ["svg", "png", "ico", "webp", "jpg", "gif"] {
+        if old_ext != ext {
+            let _ = std::fs::remove_file(dir.join(format!("{project_id}.{old_ext}")));
+        }
+    }
+    let path = dir.join(format!("{project_id}.{ext}"));
+    let tmp = dir.join(format!(".{project_id}.{ext}.tmp"));
+    if std::fs::write(&tmp, &asset.bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// Resolves the browser-tab logo for persisted project `id`, if one exists.
 pub async fn resolve_project_favicon(ctx: &AppContext, id: &str) -> Option<FaviconAsset> {
     let store = ctx.store();
+    let data_dir = ctx.data_dir().to_path_buf();
     let project_id = id.to_owned();
-    let (static_asset, pinned_port) = tokio::task::spawn_blocking(move || {
+    let (static_asset, pinned_port, cached_asset) = tokio::task::spawn_blocking(move || {
         let Ok(project) = store.load(&project_id) else {
-            return (None, None);
+            return (None, None, None);
         };
         let pinned_port = local_sites::pinned_port_for_project(&store, &project.id);
         let mut roots = Vec::new();
@@ -598,10 +700,11 @@ pub async fn resolve_project_favicon(ctx: &AppContext, id: &str) -> Option<Favic
         }
         for root in roots {
             if let Some(asset) = resolve_from_directory(&root) {
-                return (Some(asset), pinned_port);
+                return (Some(asset), pinned_port, None);
             }
         }
-        (None, pinned_port)
+        let cached = read_cached_project_favicon(&data_dir, &project.id);
+        (None, pinned_port, cached)
     })
     .await
     .ok()?;
@@ -610,9 +713,18 @@ pub async fn resolve_project_favicon(ctx: &AppContext, id: &str) -> Option<Favic
         return Some(asset);
     }
     if let Some(port) = pinned_port {
-        return probe_running_pocket_favicon(port).await;
+        if let Some(live_asset) = probe_running_pocket_favicon(port).await {
+            let cache_dir = ctx.data_dir().to_path_buf();
+            let cache_id = id.to_owned();
+            let to_store = live_asset.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                write_cached_project_favicon(&cache_dir, &cache_id, &to_store);
+            })
+            .await;
+            return Some(live_asset);
+        }
     }
-    None
+    cached_asset
 }
 
 struct CachedRemoteFavicon {
@@ -959,5 +1071,81 @@ mod tests {
                 .is_none()
         );
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn probes_relative_favicon_after_root_redirect_like_jellyfin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ico: Vec<u8> = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10];
+        let ico_clone = ico.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ico_bytes = ico_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /web/index.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/web/index.html" => {
+                            let html = r#"<!doctype html><html><head><link rel="shortcut icon" href="assets/bc8d5140.ico"></head><body>Jellyfin</body></html>"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                                html.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/web/assets/bc8d5140.ico" => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                ico_bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&ico_bytes).await;
+                        }
+                        _ => {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let asset = probe_running_pocket_favicon(port)
+            .await
+            .expect("should resolve relative favicon under /web/ after redirect");
+        assert_eq!(asset.content_type, "image/x-icon");
+        assert_eq!(asset.bytes, ico);
+        handle.abort();
+    }
+
+    #[test]
+    fn caches_and_reads_live_probed_favicon_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let id = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+        let asset = FaviconAsset {
+            bytes: vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10],
+            content_type: "image/x-icon",
+        };
+        assert!(read_cached_project_favicon(&data_dir, id).is_none());
+        write_cached_project_favicon(&data_dir, id, &asset);
+        assert_eq!(read_cached_project_favicon(&data_dir, id), Some(asset));
     }
 }

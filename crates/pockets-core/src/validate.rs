@@ -50,6 +50,7 @@ impl From<&manifest::Manifest> for ManifestSummary {
 #[serde(rename_all = "camelCase")]
 pub struct ValidationReport {
     pub ok: bool,
+    pub ready_to_build: bool,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<ManifestSummary>,
@@ -175,6 +176,11 @@ pub fn validate_path(path: &Path) -> ValidationReport {
 
     if audit_containerfile {
         if let Some(cf) = containerfile_text.as_deref() {
+            if let Err(placeholder_err) = crate::pocketize::ensure_containerfile_adapted(cf) {
+                if !errors.contains(&placeholder_err) {
+                    errors.push(placeholder_err);
+                }
+            }
             for issue in hub::audit_containerfile(cf) {
                 if !errors.contains(&issue) {
                     errors.push(issue);
@@ -202,8 +208,10 @@ pub fn validate_path(path: &Path) -> ValidationReport {
         }
     }
 
+    let ok = errors.is_empty();
     ValidationReport {
-        ok: errors.is_empty(),
+        ok,
+        ready_to_build: ok,
         path: display_path,
         manifest: manifest_summary,
         file_count,
@@ -272,6 +280,59 @@ mod tests {
             report.warnings.iter().any(|w| w.contains(".env")),
             "expected .env warning: {:?}",
             report.warnings
+        );
+    }
+
+    #[test]
+    fn ready_to_build_flips_when_placeholder_is_adapted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("pocket.yaml"),
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: jellyfin
+  name: Jellyfin
+  version: "0.1.0"
+  description: Media server.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: jellyfin
+    port: 8096
+    healthcheck: /health
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("compose.yaml"),
+            format!(
+                "{}\nservices:\n  jellyfin:\n    image: placeholder/replace-me:0.0.0\n",
+                crate::compose::PLACEHOLDER_COMPOSE_MARKER
+            ),
+        )
+        .unwrap();
+
+        let blocked = validate_path(dir.path());
+        assert!(!blocked.ready_to_build);
+        assert!(blocked
+            .errors
+            .iter()
+            .any(|e| e.contains("POCKETS-WRAPPER-PLACEHOLDER")));
+
+        std::fs::write(
+            dir.path().join("compose.yaml"),
+            "services:\n  jellyfin:\n    image: docker.io/jellyfin/jellyfin:10.10.6\n    ports:\n      - \"8096:8096\"\n",
+        )
+        .unwrap();
+
+        let ready = validate_path(dir.path());
+        assert!(
+            ready.ready_to_build,
+            "expected ready_to_build=true once adapted, got {:?}",
+            ready.errors
         );
     }
 }

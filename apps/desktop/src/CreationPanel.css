@@ -1076,3 +1076,173 @@ button.creation-lightbox-close {
   gap: 6px;
   flex: none;
 }
+
+/* ------------------------------------------------ services list (installed) */
+
+.runtime-engine-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-6);
+}
+
+.runtime-engine-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.runtime-engine-head .badge {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.runtime-engine-head .badge-running,
+.runtime-engine-head .badge-ready {
+  color: var(--ok);
+}
+
+/* ------------------------------------------- storage & permissions section */
+
+.storage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-8);
+}
+
+.storage-item {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-12) var(--space-14);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--ok);
+}
+
+.storage-item[data-granted="false"] {
+  border-left-color: var(--warn);
+}
+
+.storage-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.storage-item-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.storage-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.storage-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 0 6px;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+}
+
+.storage-tag-pending,
+.storage-tag-missing,
+.storage-tag-unavailable {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.storage-tag-ready {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.storage-item-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.storage-item-paths,
+.storage-backup-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: var(--space-12);
+  row-gap: var(--space-4);
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.storage-item-paths dt,
+.storage-backup-grid dt {
+  color: var(--text-faint);
+}
+
+.storage-item-paths dd,
+.storage-backup-grid dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.storage-item-paths code {
+  font: inherit;
+  color: var(--text);
+}
+
+.storage-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.storage-item-actions button {
+  height: 28px;
+  padding: 0 var(--space-12);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.storage-backup {
+  display: grid;
+  gap: var(--space-8);
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
+}
+
+.storage-backup-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.storage-backup-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}

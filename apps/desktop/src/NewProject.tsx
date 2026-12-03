@@ -350,6 +350,9 @@ export default function NewProject({
   const [repoPreview, setRepoPreview] = useState<GitHubRepoInspection | null>(
     null,
   );
+  const [githubImportChoice, setGithubImportChoice] = useState<
+    "compose_wrapper" | "source_snapshot"
+  >("compose_wrapper");
   const [inspectError, setInspectError] = useState<string | null>(null);
 
   const [composeYaml, setComposeYaml] = useState("");
@@ -557,7 +560,10 @@ export default function NewProject({
         "inspect_github_repo",
         { source: trimmed },
       );
-      if (mounted.current) setRepoPreview(preview);
+      if (mounted.current) {
+        setRepoPreview(preview);
+        setGithubImportChoice("compose_wrapper");
+      }
     } catch (failure) {
       if (mounted.current) setInspectError(String(failure));
     } finally {
@@ -900,16 +906,16 @@ export default function NewProject({
 
           <section
             className="new-project-section new-project-existing-section"
-            aria-label="Start from an existing Pocket"
+            aria-label="Start from an existing project"
           >
             <h2 className="new-project-subheading">
-              Or start from an existing Pocket
+              Or start from an existing project
             </h2>
 
             <div
               className="new-project-tabs"
               role="tablist"
-              aria-label="Start from an existing Pocket"
+              aria-label="Start from an existing project"
             >
               <button
                 type="button"
@@ -1164,14 +1170,88 @@ export default function NewProject({
                           ) : (
                             <>
                               No <code>pocket.yaml</code> or Compose file found.
-                              Use <strong>Compose wrapper</strong> if this app
-                              publishes a Docker image (no source downloaded),
-                              or <strong>Download source</strong> to build or
-                              customize it locally (shallow snapshot, no git
-                              history).
+                              Choose how to set this up for your coding tool:
                             </>
                           )}
                         </p>
+                        {repoPreview.mode === "source_snapshot" &&
+                          !repoPreview.composeFile &&
+                          !(
+                            repoPreview.existingProjectId && onSelectProject
+                          ) && (
+                            <div
+                              className="new-project-choice-group"
+                              role="radiogroup"
+                              aria-label="Import method"
+                            >
+                              <label
+                                className="new-project-choice"
+                                data-selected={String(
+                                  githubImportChoice === "compose_wrapper",
+                                )}
+                              >
+                                <input
+                                  type="radio"
+                                  name="github-import-choice"
+                                  value="compose_wrapper"
+                                  checked={
+                                    githubImportChoice === "compose_wrapper"
+                                  }
+                                  disabled={busy}
+                                  onChange={() =>
+                                    setGithubImportChoice("compose_wrapper")
+                                  }
+                                />
+                                <span
+                                  className="new-project-choice-indicator"
+                                  aria-hidden="true"
+                                />
+                                <span className="new-project-choice-body">
+                                  <span className="new-project-choice-title">
+                                    Create wrapper
+                                  </span>
+                                  <span className="new-project-choice-desc">
+                                    Lightweight folder only (no source code).
+                                    Your coding tool researches the app and
+                                    configures its container.
+                                  </span>
+                                </span>
+                              </label>
+                              <label
+                                className="new-project-choice"
+                                data-selected={String(
+                                  githubImportChoice === "source_snapshot",
+                                )}
+                              >
+                                <input
+                                  type="radio"
+                                  name="github-import-choice"
+                                  value="source_snapshot"
+                                  checked={
+                                    githubImportChoice === "source_snapshot"
+                                  }
+                                  disabled={busy}
+                                  onChange={() =>
+                                    setGithubImportChoice("source_snapshot")
+                                  }
+                                />
+                                <span
+                                  className="new-project-choice-indicator"
+                                  aria-hidden="true"
+                                />
+                                <span className="new-project-choice-body">
+                                  <span className="new-project-choice-title">
+                                    Download source
+                                  </span>
+                                  <span className="new-project-choice-desc">
+                                    Fetches the latest repo files (no git
+                                    history) so your coding tool can build or
+                                    customize the app locally.
+                                  </span>
+                                </span>
+                              </label>
+                            </div>
+                          )}
                         {repoPreview.services &&
                           repoPreview.services.length > 0 && (
                             <p className="new-project-hub-meta">
@@ -1191,15 +1271,7 @@ export default function NewProject({
                       </>
                     )}
 
-                    <div
-                      className={
-                        repoPreview.mode === "source_snapshot" &&
-                        !repoPreview.composeFile &&
-                        !(repoPreview.existingProjectId && onSelectProject)
-                          ? "new-project-repo-actions new-project-repo-actions-pair"
-                          : "new-project-repo-actions"
-                      }
-                    >
+                    <div className="new-project-repo-actions">
                       {repoPreview.existingProjectId && onSelectProject ? (
                         <>
                           <span className="new-project-hub-added">
@@ -1229,37 +1301,25 @@ export default function NewProject({
                         </button>
                       ) : repoPreview.mode === "source_snapshot" &&
                         !repoPreview.composeFile ? (
-                        <>
-                          <button
-                            type="button"
-                            className="button-primary"
-                            disabled={busy}
-                            onClick={() =>
-                              void importAndPocketizeGitHubRepo(
-                                repoPreview,
-                                "compose_wrapper",
-                              )
-                            }
-                          >
-                            {pullingRepo === repoPreview.slug
-                              ? "Setting up…"
-                              : "Compose wrapper"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void importAndPocketizeGitHubRepo(
-                                repoPreview,
-                                "source_snapshot",
-                              )
-                            }
-                          >
-                            {pullingRepo === repoPreview.slug
-                              ? "Importing…"
+                        <button
+                          type="button"
+                          className="button-primary new-project-action-right"
+                          disabled={busy}
+                          onClick={() =>
+                            void importAndPocketizeGitHubRepo(
+                              repoPreview,
+                              githubImportChoice,
+                            )
+                          }
+                        >
+                          {pullingRepo === repoPreview.slug
+                            ? githubImportChoice === "compose_wrapper"
+                              ? "Creating…"
+                              : "Downloading…"
+                            : githubImportChoice === "compose_wrapper"
+                              ? "Create wrapper"
                               : "Download source"}
-                          </button>
-                        </>
+                        </button>
                       ) : (
                         <button
                           type="button"
@@ -1271,7 +1331,7 @@ export default function NewProject({
                         >
                           {pullingRepo === repoPreview.slug
                             ? "Importing…"
-                            : "Import & Pocketize"}
+                            : "Import Compose"}
                         </button>
                       )}
                     </div>
@@ -1347,7 +1407,7 @@ export default function NewProject({
                         word={
                           composePreview.hasLocalBuild
                             ? "Compose config uses local build"
-                            : "Compose config ready to pocketize"
+                            : "Compose config ready"
                         }
                       />
                       <span className="new-project-repo-slug">
@@ -1421,7 +1481,7 @@ export default function NewProject({
                         disabled={busy || !composeImportValid}
                         onClick={() => void submitImportPastedCompose()}
                       >
-                        {busy ? "Creating…" : "Create & Pocketize"}
+                        {busy ? "Creating…" : "Create Pocket"}
                       </button>
                     </div>
                   </div>
@@ -1444,11 +1504,10 @@ export default function NewProject({
                 {pocketizePlan === null ? (
                   <>
                     <p className="hint">
-                      Link an existing Pocket folder, or choose any non-Pocket
-                      project to <strong>pocketize</strong> (convert) it. When
-                      pocketizing, Pockets creates a separate{" "}
-                      <code>pocket/</code> folder and never changes your
-                      existing files.
+                      Link an existing Pocket folder, or choose any local
+                      project to convert it into a Pocket. Pockets creates a
+                      separate <code>pocket/</code> folder and never changes
+                      your existing files.
                     </p>
                     <div className="new-project-folder-actions">
                       <button
@@ -1563,7 +1622,7 @@ export default function NewProject({
                     ) : (
                       <form
                         className="new-project-pocketize-body"
-                        aria-label="Pocketize folder review"
+                        aria-label="Project folder review"
                         onSubmit={(event) => {
                           event.preventDefault();
                           if (pocketizeValid) void submitPocketize();
@@ -1731,7 +1790,7 @@ export default function NewProject({
                             className="button-primary"
                             disabled={busy || !pocketizeValid}
                           >
-                            {busy ? "Pocketizing…" : "Pocketize"}
+                            {busy ? "Creating…" : "Create Pocket"}
                           </button>
                         </div>
                       </form>

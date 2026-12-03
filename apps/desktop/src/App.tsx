@@ -1215,6 +1215,7 @@ export default function App() {
                           faviconCacheKey={selectedFaviconCacheKey}
                           linked={selectedProject.developmentLinked === true}
                           isV2={selectedIsV2}
+                          readyToBuild={selectedProject.readyToBuild}
                           containerfile={selectedProject.containerfile}
                           projectFiles={selectedProject.files}
                           pocketizeSource={pocketizeSources[selectedProject.id]}

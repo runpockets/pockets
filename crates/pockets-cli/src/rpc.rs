@@ -132,7 +132,7 @@ struct SetStorageGrantArgs {
     name: String,
     service: String,
     mount_target: String,
-    host_path: std::path::PathBuf,
+    host_path: String,
     access: pockets_core::manifest::FolderAccess,
     #[serde(default)]
     workload: Option<pockets_core::manifest::WorkloadKind>,
@@ -624,7 +624,7 @@ pub async fn dispatch(
                     args.name,
                     args.service,
                     args.mount_target,
-                    args.host_path,
+                    fs_browser::expand_tilde(&args.host_path),
                     args.access,
                     args.workload,
                 )

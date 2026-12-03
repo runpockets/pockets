@@ -7,7 +7,7 @@ import PreviewNetworkSettings from "./PreviewNetworkSettings";
 import type { PreviewApiAccess } from "./useProjectPreview";
 import type { PreviewApi } from "./CreationPanel";
 import { TitleBar } from "./TitleBar";
-import { IconButton } from "./Status";
+import { IconButton, StatusPip } from "./Status";
 import {
   IconCheck,
   IconClose,
@@ -130,6 +130,7 @@ export default function ExternalWorkspace({
   faviconCacheKey,
   linked,
   isV2 = false,
+  readyToBuild,
   containerfile,
   projectFiles,
   pocketizeSource,
@@ -149,6 +150,7 @@ export default function ExternalWorkspace({
   faviconCacheKey?: string;
   linked: boolean;
   isV2?: boolean;
+  readyToBuild?: boolean;
   containerfile?: string;
   projectFiles?: string[];
   pocketizeSource?: PocketizeSourceInfo;
@@ -267,15 +269,21 @@ export default function ExternalWorkspace({
         {pocketizePrompt && (
           <section
             className="external-workspace-pocketize"
-            aria-label="Finish pocketizing"
+            aria-label="Finish setup"
           >
             <div className="external-workspace-pocketize-header">
               <h2 className="external-workspace-pocketize-title">
-                Finish pocketizing in your coding tool
+                Finish setup in your coding tool
               </h2>
+              {typeof readyToBuild === "boolean" && (
+                <StatusPip
+                  tone={readyToBuild ? "ok" : "warn"}
+                  word={readyToBuild ? "Ready to build" : "Not ready to build"}
+                />
+              )}
               {isCleanRoomPocketize && onDismissPocketizeSource && (
                 <IconButton
-                  label="Dismiss pocketize prompt"
+                  label="Dismiss setup prompt"
                   className="external-workspace-pocketize-dismiss"
                   onClick={onDismissPocketizeSource}
                 >

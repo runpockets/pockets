@@ -130,10 +130,32 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                 } else {
                     false
                 };
+                let (ready_to_build, build_blockers) =
+                    if project.phase == projects::Phase::Draft || unsynced_changes {
+                        let target = if development_linked {
+                            crate::development::linked_folder(&store, &project.id)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        }
+                        .or_else(|| store.source_path(&project.id).ok());
+                        match target {
+                            Some(dir) if dir.is_dir() => {
+                                let report = crate::validate::validate_path(&dir);
+                                (report.ready_to_build, report.errors)
+                            }
+                            _ => (true, Vec::new()),
+                        }
+                    } else {
+                        (true, Vec::new())
+                    };
                 ProjectView {
                     project,
                     development_linked,
                     unsynced_changes,
+                    ready_to_build,
+                    build_blockers,
                 }
             })
             .collect::<Vec<_>>())
@@ -150,6 +172,9 @@ pub struct ProjectView {
     pub development_linked: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unsynced_changes: bool,
+    pub ready_to_build: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_blockers: Vec<String>,
 }
 
 /// Imports one Pocket folder and returns the persisted record.

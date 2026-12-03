@@ -335,7 +335,19 @@ export function InstalledRuntimeControls({
             Storage &amp; Permissions
             <span className="creation-disclosure-meta">
               {grants
-                ? `${grants.length} host folder${grants.length === 1 ? "" : "s"}`
+                ? slots.length > 0
+                  ? `${
+                      slots.filter((slot) =>
+                        grants.some(
+                          (g) =>
+                            g.kind === slot.kind &&
+                            g.name === slot.name &&
+                            g.service === slot.service &&
+                            g.mountTarget === slot.mountTarget,
+                        ),
+                      ).length
+                    }/${slots.length} folder${slots.length === 1 ? "" : "s"} granted`
+                  : `${grants.length} host folder${grants.length === 1 ? "" : "s"}`
                 : "Managed & external storage"}
             </span>
           </summary>
@@ -347,7 +359,7 @@ export function InstalledRuntimeControls({
             )}
             {storageLoading && <p className="hint">Checking storage…</p>}
             {slots.length > 0 && (
-              <ul className="runtime-engine-list">
+              <ul className="storage-list">
                 {slots.map((slot) => {
                   const granted = (grants ?? []).find(
                     (g) =>
@@ -367,40 +379,61 @@ export function InstalledRuntimeControls({
                   return (
                     <li
                       key={`${slot.kind}-${slot.name}-${slot.service}-${slot.mountTarget}`}
-                      className="runtime-engine-row"
+                      className="storage-item"
+                      data-granted={String(Boolean(granted))}
                     >
-                      <div className="runtime-engine-head">
-                        <strong>{slot.name}</strong>
-                        <span className="badge">{slot.access}</span>
-                        {slot.required && (
-                          <span className="badge">Required</span>
-                        )}
-                        {health && (
-                          <span className={`badge badge-${health.state}`}>
-                            {health.state}
-                          </span>
-                        )}
-                        {!granted && <span className="badge">Not granted</span>}
+                      <div className="storage-item-head">
+                        <span className="storage-item-name">{slot.name}</span>
+                        <span className="storage-tags">
+                          <span className="storage-tag">{slot.access}</span>
+                          {slot.required && (
+                            <span className="storage-tag">Required</span>
+                          )}
+                          {health && (
+                            <span
+                              className={`storage-tag storage-tag-${health.state}`}
+                            >
+                              {health.state}
+                            </span>
+                          )}
+                          {!granted && (
+                            <span className="storage-tag storage-tag-pending">
+                              Not granted
+                            </span>
+                          )}
+                        </span>
                       </div>
                       {slot.description && (
-                        <p className="hint">{slot.description}</p>
+                        <p className="storage-item-desc">{slot.description}</p>
                       )}
-                      <p className="hint">
-                        {granted
-                          ? `${granted.hostPath} → ${slot.service}:${slot.mountTarget}${granted.fsType ? ` (${granted.fsType})` : ""}`
-                          : `Mounts at ${slot.service}:${slot.mountTarget}`}
-                      </p>
+                      <dl className="storage-item-paths">
+                        {granted && (
+                          <>
+                            <dt>Host</dt>
+                            <dd>
+                              <code>{granted.hostPath}</code>
+                              {granted.fsType ? ` (${granted.fsType})` : ""}
+                            </dd>
+                          </>
+                        )}
+                        <dt>Mount</dt>
+                        <dd>
+                          <code>
+                            {slot.service}:{slot.mountTarget}
+                          </code>
+                        </dd>
+                      </dl>
                       {health?.message && (
                         <p className="error" role="alert">
                           {health.message}
                         </p>
                       )}
                       {health?.warnings?.map((w, i) => (
-                        <p key={i} className="hint">
+                        <p key={i} className="storage-item-desc">
                           {w}
                         </p>
                       ))}
-                      <div className="creation-data-actions">
+                      <div className="storage-item-actions">
                         <button
                           type="button"
                           disabled={busy}
@@ -436,7 +469,7 @@ export function InstalledRuntimeControls({
               );
               if (extraGrants.length === 0) return null;
               return (
-                <ul className="runtime-engine-list">
+                <ul className="storage-list">
                   {extraGrants.map((g) => {
                     const health = healthReports.find(
                       (h) =>
@@ -447,32 +480,46 @@ export function InstalledRuntimeControls({
                     return (
                       <li
                         key={`${g.kind}-${g.name}-${g.service}-${g.mountTarget}`}
-                        className="runtime-engine-row"
+                        className="storage-item"
+                        data-granted="true"
                       >
-                        <div className="runtime-engine-head">
-                          <strong>{g.name}</strong>
-                          <span className="badge">{g.access}</span>
-                          {health && (
-                            <span className={`badge badge-${health.state}`}>
-                              {health.state}
-                            </span>
-                          )}
+                        <div className="storage-item-head">
+                          <span className="storage-item-name">{g.name}</span>
+                          <span className="storage-tags">
+                            <span className="storage-tag">{g.access}</span>
+                            {health && (
+                              <span
+                                className={`storage-tag storage-tag-${health.state}`}
+                              >
+                                {health.state}
+                              </span>
+                            )}
+                          </span>
                         </div>
-                        <p className="hint">
-                          {g.hostPath} → {g.service}:{g.mountTarget}
-                          {g.fsType ? ` (${g.fsType})` : ""}
-                        </p>
+                        <dl className="storage-item-paths">
+                          <dt>Host</dt>
+                          <dd>
+                            <code>{g.hostPath}</code>
+                            {g.fsType ? ` (${g.fsType})` : ""}
+                          </dd>
+                          <dt>Mount</dt>
+                          <dd>
+                            <code>
+                              {g.service}:{g.mountTarget}
+                            </code>
+                          </dd>
+                        </dl>
                         {health?.message && (
                           <p className="error" role="alert">
                             {health.message}
                           </p>
                         )}
                         {health?.warnings?.map((w, i) => (
-                          <p key={i} className="hint">
+                          <p key={i} className="storage-item-desc">
                             {w}
                           </p>
                         ))}
-                        <div className="creation-data-actions">
+                        <div className="storage-item-actions">
                           <button
                             type="button"
                             disabled={busy}
@@ -497,23 +544,30 @@ export function InstalledRuntimeControls({
                 </p>
               )}
             {coverage && (
-              <div className="creation-backup-coverage">
-                <p className="hint">
-                  <strong>Backup coverage:</strong> Auto:{" "}
-                  {coverage.autoVolumes.length > 0
-                    ? coverage.autoVolumes.join(", ")
-                    : "none"}
-                  {" · "}
-                  Manual:{" "}
-                  {coverage.manualVolumes.length > 0
-                    ? coverage.manualVolumes.join(", ")
-                    : "none"}
-                  {coverage.excludedVolumes.length > 0
-                    ? ` · Excluded: ${coverage.excludedVolumes.join(", ")}`
-                    : ""}
-                </p>
+              <div className="storage-backup">
+                <h4 className="storage-backup-title">Backup coverage</h4>
+                <dl className="storage-backup-grid">
+                  <dt>Auto</dt>
+                  <dd>
+                    {coverage.autoVolumes.length > 0
+                      ? coverage.autoVolumes.join(", ")
+                      : "none"}
+                  </dd>
+                  <dt>Manual</dt>
+                  <dd>
+                    {coverage.manualVolumes.length > 0
+                      ? coverage.manualVolumes.join(", ")
+                      : "none"}
+                  </dd>
+                  {coverage.excludedVolumes.length > 0 && (
+                    <>
+                      <dt>Excluded</dt>
+                      <dd>{coverage.excludedVolumes.join(", ")}</dd>
+                    </>
+                  )}
+                </dl>
                 {coverage.notes.map((note, idx) => (
-                  <p key={idx} className="hint">
+                  <p key={idx} className="storage-backup-note">
                     {note}
                   </p>
                 ))}
