@@ -10,7 +10,7 @@ import { createPortal } from "react-dom";
 import RevisionHistory from "./RevisionHistory";
 import UpstreamUpdates from "./UpstreamUpdates";
 import Versions from "./Versions";
-import { formatBytes, formatPercent } from "./formatBytes";
+import { formatBytes, formatMemoryCap, formatPercent } from "./formatBytes";
 import { useOverlay } from "./OverlayContext";
 import type { PocketUsage } from "./PocketSidebar";
 import { type PipTone } from "./Status";
@@ -130,6 +130,7 @@ export interface Project {
     provider?: string | null;
     context?: string | null;
   } | null;
+  memoryLimitBytes?: number | null;
 }
 
 function pocketLogoInitial(name: string): string {
@@ -574,9 +575,6 @@ export default function CreationPanel({
   });
   const [filterQuery, setFilterQuery] = useState("");
   const [listing, setListing] = useState(true);
-  const [importing, setImporting] = useState(false);
-  const [linking, setLinking] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
   const [activeBuild, setActiveBuild] = useState<ActiveBuild | null>(null);
   // Lifecycle status per built project, plus the one lifecycle operation
   // allowed across the panel at a time and its error.
@@ -670,8 +668,6 @@ export default function CreationPanel({
   const lifecycleRunning = lifecycle !== null;
   const busy =
     listing ||
-    importing ||
-    linking ||
     buildRunning ||
     lifecycleRunning ||
     deleting ||
@@ -919,42 +915,6 @@ export default function CreationPanel({
       return next;
     });
   }, []);
-
-  const handleImport = useCallback(async () => {
-    setImporting(true);
-    setImportError(null);
-    try {
-      // Native opens the folder picker itself; the webview never supplies a
-      // path. `null` means the user cancelled and nothing was persisted.
-      const imported = await invoke<Project | null>("import_project");
-      if (imported) {
-        // Each import persists a new record with its own id; re-importing an
-        // edited folder does not replace an earlier snapshot. A fresh list
-        // lands the new record in the right group without assuming its
-        // contents.
-        await refresh();
-      }
-    } catch (err) {
-      setImportError(errorMessage(err));
-    } finally {
-      setImporting(false);
-    }
-  }, [refresh]);
-
-  const handleLinkProject = useCallback(async () => {
-    setLinking(true);
-    setImportError(null);
-    try {
-      const linked = await invoke<Project | null>("link_development_folder", {
-        id: null,
-      });
-      if (linked) await refresh();
-    } catch (err) {
-      setImportError(errorMessage(err));
-    } finally {
-      setLinking(false);
-    }
-  }, [refresh]);
 
   /**
    * Open as one action: `start_project` starts if needed and waits for the
@@ -1788,29 +1748,6 @@ export default function CreationPanel({
             onChange={(event) => setFilterQuery(event.currentTarget.value)}
           />
         )}
-        {/* One action row beside the counts line: the quiet page actions,
-            then the primary New pocket last, all on the same line. */}
-        <div className="creation-header-actions">
-          <button type="button" onClick={handleRefreshAll} disabled={busy}>
-            {listing ? "Loading…" : "Refresh"}
-          </button>
-          <button type="button" onClick={handleImport} disabled={busy}>
-            {importing ? "Importing…" : "Import pocket"}
-          </button>
-          <button type="button" onClick={handleLinkProject} disabled={busy}>
-            {linking ? "Linking…" : "Link project"}
-          </button>
-          {onNewPocket !== undefined && (
-            <button
-              type="button"
-              className="creation-primary button-primary"
-              onClick={onNewPocket}
-            >
-              <IconPlus />
-              New pocket
-            </button>
-          )}
-        </div>
       </div>
 
       {/* Page-level build note stated once for the drafts page instead of
@@ -1831,20 +1768,6 @@ export default function CreationPanel({
           <p className="error">
             Could not load your created Pockets. {projects.message}
           </p>
-        )}
-        {importing && (
-          <p className="hint strong">
-            Choose a folder in the native picker — Pockets is importing the
-            snapshot…
-          </p>
-        )}
-        {linking && (
-          <p className="hint strong">
-            Choose your development project folder in the native picker…
-          </p>
-        )}
-        {importError && (
-          <p className="error">The source operation failed. {importError}</p>
         )}
         {/* A Build and start outlives its own card here: the build promotes the
             record, so the card is on the Live pockets page while this page is
@@ -1882,7 +1805,7 @@ export default function CreationPanel({
           </p>
         ) : (
           <p className="muted creation-empty">
-            No drafts yet. Create a new Pocket, link a project, or import one.
+            No drafts yet. Create a new Pocket to get started.
           </p>
         ))}
 
@@ -2448,6 +2371,19 @@ function ProjectCard({
     usage.memoryBytes >= 0
       ? usage.memoryBytes
       : null;
+  const usageMemoryLimit =
+    usageRunning &&
+    typeof usage.memoryLimitBytes === "number" &&
+    Number.isFinite(usage.memoryLimitBytes) &&
+    usage.memoryLimitBytes > 0
+      ? usage.memoryLimitBytes
+      : null;
+  const memoryFigure =
+    usageMemory !== null
+      ? usageMemoryLimit !== null
+        ? `${formatBytes(usageMemory)} / ${formatMemoryCap(usageMemoryLimit)}`
+        : formatBytes(usageMemory)
+      : null;
 
   const hasUsage = usageCpu !== null || usageMemory !== null;
   const usageId = `creation-usage-${id}`;
@@ -2552,9 +2488,9 @@ function ProjectCard({
             <span className="creation-card-status-figure" data-tone="warn">
               {`· CPU ${formatPercent(usageCpu)}`}
             </span>
-          ) : usageMemory !== null ? (
+          ) : memoryFigure !== null ? (
             <span className="creation-card-status-figure">
-              {`· ${formatBytes(usageMemory)}`}
+              {`· ${memoryFigure}`}
             </span>
           ) : null}
           {hasUsage && (
@@ -2573,10 +2509,10 @@ function ProjectCard({
                   <dd>{formatPercent(usageCpu)}</dd>
                 </div>
               )}
-              {usageMemory !== null && (
+              {memoryFigure !== null && (
                 <div className="creation-usage-item">
                   <dt>Memory</dt>
-                  <dd>{formatBytes(usageMemory)}</dd>
+                  <dd>{memoryFigure}</dd>
                 </div>
               )}
             </dl>

@@ -165,6 +165,8 @@ pub struct ManagedTarget {
     storage_path: String,
     /// Outbound network mode for this installed Pocket.
     network_mode: NetworkMode,
+    /// Optional owner-configured container memory ceiling in bytes.
+    memory_limit_bytes: Option<u64>,
 }
 
 impl Target {
@@ -211,6 +213,7 @@ impl Target {
             port: manifest.web.port,
             storage_path: manifest.storage.path.clone(),
             network_mode: NetworkMode::Standard,
+            memory_limit_bytes: None,
         }))
     }
 
@@ -220,6 +223,23 @@ impl Target {
             managed.network_mode = mode;
         }
         self
+    }
+
+    /// Configures an optional per-Pocket memory ceiling override in bytes.
+    pub fn with_memory_limit_bytes(mut self, bytes: Option<u64>) -> Self {
+        if let Target::Managed(ref mut managed) = self {
+            managed.memory_limit_bytes = bytes;
+        }
+        self
+    }
+
+    fn memory_limit_arg(&self) -> String {
+        match self {
+            Target::Managed(managed) if managed.memory_limit_bytes.is_some() => {
+                format!("--memory={}", managed.memory_limit_bytes.unwrap_or(0))
+            }
+            _ => format!("--memory={DEFAULT_MEMORY_LIMIT}"),
+        }
     }
 
     /// Name of the dedicated offline internal network when `NetworkMode::Offline` is active.
@@ -335,7 +355,7 @@ impl Target {
             "--label".to_owned(),
             self.ownership_label_arg(),
             "--pull=never".to_owned(),
-            format!("--memory={DEFAULT_MEMORY_LIMIT}"),
+            self.memory_limit_arg(),
             format!("--pids-limit={DEFAULT_PIDS_LIMIT}"),
             format!("--restart={DEFAULT_RESTART_POLICY}"),
         ];

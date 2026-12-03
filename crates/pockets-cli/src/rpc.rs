@@ -200,6 +200,20 @@ struct SetNetworkModeArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetMemoryLimitArgs {
+    id: String,
+    #[serde(default)]
+    memory_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetPodmanMemoryArgs {
+    memory_mib: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RestoreDataSnapshotArgs {
     id: String,
     snapshot_id: String,
@@ -376,6 +390,16 @@ pub async fn dispatch(
         }
         "enable_podman_external_drives" => {
             to_json(pockets_core::podman_volumes::enable_podman_external_drives(ctx).await?)
+        }
+        "disable_podman_external_drives" => {
+            to_json(pockets_core::podman_volumes::disable_podman_external_drives(ctx).await?)
+        }
+        "set_podman_machine_memory" => {
+            let args: SetPodmanMemoryArgs = parse_args(body)?;
+            to_json(
+                pockets_core::podman_volumes::set_podman_machine_memory(ctx, args.memory_mib)
+                    .await?,
+            )
         }
         "detect_tailscale" => to_json(pockets_core::detect_tailscale(ctx).await?),
         "pocket_status" => to_json(pockets_core::pocket_status(ctx).await?),
@@ -602,6 +626,13 @@ pub async fn dispatch(
         "set_project_network_mode" => {
             let args: SetNetworkModeArgs = parse_args(body)?;
             to_json(project_lifecycle::set_project_network_mode(ctx, args.id, args.mode).await?)
+        }
+        "set_project_memory_limit" => {
+            let args: SetMemoryLimitArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::set_project_memory_limit(ctx, args.id, args.memory_bytes)
+                    .await?,
+            )
         }
         "list_project_data_snapshots" => {
             let args: IdArg = parse_args(body)?;

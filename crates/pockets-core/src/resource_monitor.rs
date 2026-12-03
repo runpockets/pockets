@@ -90,6 +90,8 @@ pub struct ServiceUsage {
     pub state: MonitorState,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 /// Usage of one monitored Pocket: the bundled Hello (`id:
@@ -102,6 +104,10 @@ pub struct PocketUsage {
     pub state: MonitorState,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<crate::engine::EngineKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<ServiceUsage>,
 }
@@ -381,6 +387,7 @@ async fn reconcile_with_runtime(
                         StatsSample {
                             cpu_percent: st.cpu_percent,
                             memory_bytes: st.memory_bytes,
+                            memory_limit_bytes: st.memory_limit_bytes,
                         },
                     )
                 })
@@ -447,6 +454,8 @@ fn classify(
                     state: MonitorState::Stopped,
                     cpu_percent: Some(0.0),
                     memory_bytes: Some(0),
+                    memory_limit_bytes: None,
+                    engine: Some(target.engine),
                     services: Vec::new(),
                 });
                 continue;
@@ -466,6 +475,7 @@ fn classify(
                             state: MonitorState::Running,
                             cpu_percent: None,
                             memory_bytes: None,
+                            memory_limit_bytes: None,
                         });
                     }
                     "exited" | "stopped" => {
@@ -474,6 +484,7 @@ fn classify(
                             state: MonitorState::Stopped,
                             cpu_percent: Some(0.0),
                             memory_bytes: Some(0),
+                            memory_limit_bytes: None,
                         });
                     }
                     _ => {
@@ -482,6 +493,7 @@ fn classify(
                             state: MonitorState::Unavailable,
                             cpu_percent: None,
                             memory_bytes: None,
+                            memory_limit_bytes: None,
                         });
                     }
                 }
@@ -496,6 +508,8 @@ fn classify(
                 },
                 cpu_percent: if any_running { None } else { Some(0.0) },
                 memory_bytes: if any_running { None } else { Some(0) },
+                memory_limit_bytes: None,
+                engine: Some(target.engine),
                 services: svc_usages,
             });
             continue;
@@ -510,6 +524,8 @@ fn classify(
                 state: MonitorState::Stopped,
                 cpu_percent: Some(0.0),
                 memory_bytes: Some(0),
+                memory_limit_bytes: None,
+                engine: Some(target.engine),
                 services: Vec::new(),
             });
             continue;
@@ -547,6 +563,8 @@ fn classify(
                     state: MonitorState::Running,
                     cpu_percent: None,
                     memory_bytes: None,
+                    memory_limit_bytes: None,
+                    engine: Some(target.engine),
                     services: Vec::new(),
                 });
             }
@@ -556,6 +574,8 @@ fn classify(
                 state: MonitorState::Stopped,
                 cpu_percent: Some(0.0),
                 memory_bytes: Some(0),
+                memory_limit_bytes: None,
+                engine: Some(target.engine),
                 services: Vec::new(),
             }),
             other => {
@@ -578,6 +598,7 @@ fn classify(
 struct StatsSample {
     cpu_percent: Option<f64>,
     memory_bytes: Option<u64>,
+    memory_limit_bytes: Option<u64>,
 }
 
 /// Live metrics for exactly the owned running containers, matched by full
@@ -645,6 +666,7 @@ fn apply_stats_samples(
         let pocket = &mut usage[index];
         let mut cpu_sum = Some(0.0_f64);
         let mut mem_sum = Some(0_u64);
+        let mut mem_limit_sum = Some(0_u64);
         let mut running_svc_pos = 0usize;
 
         for id in ids {
@@ -656,6 +678,7 @@ fn apply_stats_samples(
                 ));
                 cpu_sum = None;
                 mem_sum = None;
+                mem_limit_sum = None;
                 continue;
             };
             while running_svc_pos < pocket.services.len()
@@ -666,6 +689,7 @@ fn apply_stats_samples(
             if let Some(svc_row) = pocket.services.get_mut(running_svc_pos) {
                 svc_row.cpu_percent = sample.cpu_percent;
                 svc_row.memory_bytes = sample.memory_bytes;
+                svc_row.memory_limit_bytes = sample.memory_limit_bytes;
                 running_svc_pos += 1;
             }
 
@@ -693,9 +717,14 @@ fn apply_stats_samples(
                 }
                 _ => mem_sum = None,
             }
+            match (mem_limit_sum, sample.memory_limit_bytes) {
+                (Some(acc), Some(v)) if v > 0 => mem_limit_sum = acc.checked_add(v),
+                _ => mem_limit_sum = None,
+            }
         }
         pocket.cpu_percent = cpu_sum;
         pocket.memory_bytes = mem_sum;
+        pocket.memory_limit_bytes = mem_limit_sum.filter(|&v| v > 0);
     }
 }
 
@@ -728,6 +757,11 @@ fn parse_stats_rows(stdout: &[u8]) -> Result<HashMap<String, StatsSample>, Strin
                 .get("MemUsage")
                 .and_then(serde_json::Value::as_f64)
                 .and_then(sane_bytes_f64),
+            memory_limit_bytes: value
+                .get("MemLimit")
+                .and_then(serde_json::Value::as_f64)
+                .and_then(sane_bytes_f64)
+                .filter(|&v| v > 0),
         };
         samples.insert(id.to_owned(), sample);
     }
@@ -803,6 +837,8 @@ fn unavailable(target: &PocketTarget) -> PocketUsage {
         state: MonitorState::Unavailable,
         cpu_percent: None,
         memory_bytes: None,
+        memory_limit_bytes: None,
+        engine: Some(target.engine),
         services: Vec::new(),
     }
 }
@@ -1099,7 +1135,8 @@ mod tests {
             samples["abc"],
             StatsSample {
                 cpu_percent: None,
-                memory_bytes: None
+                memory_bytes: None,
+                memory_limit_bytes: None,
             }
         );
     }
@@ -1114,6 +1151,8 @@ mod tests {
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: None,
+                memory_limit_bytes: None,
+                engine: None,
                 services: Vec::new(),
             },
             PocketUsage {
@@ -1122,6 +1161,8 @@ mod tests {
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: None,
+                memory_limit_bytes: None,
+                engine: None,
                 services: Vec::new(),
             },
         ];
@@ -1133,6 +1174,7 @@ mod tests {
             StatsSample {
                 cpu_percent: None,
                 memory_bytes: Some(123),
+                memory_limit_bytes: Some(512 * 1024 * 1024),
             },
         );
 
@@ -1140,8 +1182,10 @@ mod tests {
 
         assert_eq!(usage[0].cpu_percent, None);
         assert_eq!(usage[0].memory_bytes, Some(123));
+        assert_eq!(usage[0].memory_limit_bytes, Some(512 * 1024 * 1024));
         assert_eq!(usage[1].cpu_percent, None);
         assert_eq!(usage[1].memory_bytes, None);
+        assert_eq!(usage[1].memory_limit_bytes, None);
         assert_eq!(warnings.len(), 2, "one per missing fact, got {warnings:?}");
     }
 
@@ -1153,6 +1197,8 @@ mod tests {
             state,
             cpu_percent: cpu,
             memory_bytes: mem,
+            memory_limit_bytes: None,
+            engine: None,
             services: Vec::new(),
         };
 
@@ -1188,6 +1234,8 @@ mod tests {
             state: MonitorState::Running,
             cpu_percent: cpu,
             memory_bytes: mem,
+            memory_limit_bytes: None,
+            engine: None,
             services: Vec::new(),
         };
 
@@ -1224,6 +1272,8 @@ mod tests {
             state: MonitorState::Running,
             cpu_percent: Some(2.0),
             memory_bytes: Some(1024),
+            memory_limit_bytes: None,
+            engine: None,
             services: Vec::new(),
         };
 
@@ -1262,6 +1312,8 @@ mod tests {
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: Some(7),
+                memory_limit_bytes: None,
+                engine: None,
                 services: Vec::new(),
             }],
             totals: Totals {

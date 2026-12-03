@@ -56,12 +56,18 @@ import { useProjectPreview } from "./useProjectPreview";
 import ResourceMonitor from "./ResourceMonitor";
 import { TailscaleStatusPanel, type TailscaleReport } from "./TailscaleShare";
 import { usePocketRoute } from "./usePocketRoute";
-import { IconButton, Segmented } from "./Status";
-import { IconPanelLeft, IconPanelRight } from "./Icons";
+import { IconButton, Segmented, StatusPip } from "./Status";
+import {
+  IconAlertTriangle,
+  IconPanelLeft,
+  IconPanelRight,
+  IconReload,
+} from "./Icons";
 import { TitleBar } from "./TitleBar";
 import { ColumnDivider } from "./ColumnDivider";
 import { FullscreenProvider, useFullscreen } from "./useFullscreen";
 import { OverlayProvider } from "./OverlayContext";
+import { formatMemoryCap } from "./formatBytes";
 import { formatVersionTag } from "./formatVersion";
 import {
   CHAT_MIN_WIDTH,
@@ -1045,6 +1051,96 @@ export default function App() {
     />
   );
 
+  // Track which container engines have installed Pockets so the Runtime panel
+  // only warns about a second running VM when Pockets doesn't actually use it.
+  const installedEngines = useMemo(() => {
+    const engines = new Set<EngineKind>();
+    for (const p of catalog.projects) {
+      if (p.builtImageId !== null) {
+        engines.add(p.runtimeBinding?.engine ?? "podman");
+      }
+    }
+    return engines;
+  }, [catalog.projects]);
+
+  // Compute sidebar CPU/RAM denominators from the engine(s) that actually have
+  // running Pockets (falling back to the active/default runtime when none are
+  // running or legacy snapshots omit per-Pocket engine tags).
+  const sidebarCapacity = useMemo(() => {
+    const fallbackCpu =
+      runtimeOverview?.active.capabilities.cpuCores ??
+      (detection.status === "ready" && detection.value.state === "ready"
+        ? (detection.value.cpuCores ?? null)
+        : null);
+    const fallbackMem =
+      runtimeOverview?.active.capabilities.memoryBytes ??
+      (detection.status === "ready" && detection.value.state === "ready"
+        ? (detection.value.memoryBytes ?? null)
+        : null);
+    const fallbackEngine =
+      runtimeOverview?.defaultEngine ??
+      (detection.status === "ready" ? (detection.value.engine ?? null) : null);
+    const fallbackScope = fallbackEngine
+      ? formatEngineLabel(fallbackEngine)
+      : null;
+
+    const runningEngines = new Set<EngineKind>();
+    for (const entry of Object.values(usageByProject)) {
+      if (entry.state === "running" && entry.engine) {
+        runningEngines.add(entry.engine);
+      }
+    }
+    if (runningEngines.size === 0 || !runtimeOverview) {
+      return {
+        cpuCores: fallbackCpu,
+        memoryLimitBytes: fallbackMem,
+        memoryLimitScope: fallbackScope,
+      };
+    }
+
+    const matched = runtimeOverview.engines.filter(
+      (eng) => eng.state === "ready" && runningEngines.has(eng.engine),
+    );
+    if (matched.length === 0) {
+      return {
+        cpuCores: fallbackCpu,
+        memoryLimitBytes: fallbackMem,
+        memoryLimitScope: fallbackScope,
+      };
+    }
+    if (matched.length === 1) {
+      const only = matched[0];
+      return {
+        cpuCores: only.capabilities.cpuCores ?? fallbackCpu,
+        memoryLimitBytes: only.capabilities.memoryBytes ?? fallbackMem,
+        memoryLimitScope: formatEngineLabel(only.engine),
+      };
+    }
+
+    // Running Pockets span both Podman and Docker simultaneously: sum both
+    // ready engines' capacities so the sidebar meter matches the combined usage.
+    const allHaveMem = matched.every(
+      (e) =>
+        typeof e.capabilities.memoryBytes === "number" &&
+        Number.isFinite(e.capabilities.memoryBytes) &&
+        e.capabilities.memoryBytes > 0,
+    );
+    const allHaveCpu = matched.every(
+      (e) =>
+        typeof e.capabilities.cpuCores === "number" &&
+        e.capabilities.cpuCores > 0,
+    );
+    return {
+      cpuCores: allHaveCpu
+        ? matched.reduce((sum, e) => sum + (e.capabilities.cpuCores ?? 0), 0)
+        : fallbackCpu,
+      memoryLimitBytes: allHaveMem
+        ? matched.reduce((sum, e) => sum + (e.capabilities.memoryBytes ?? 0), 0)
+        : null,
+      memoryLimitScope: "Podman + Docker",
+    };
+  }, [usageByProject, runtimeOverview, detection]);
+
   return (
     <OverlayProvider value={overlayApi}>
       <FullscreenProvider value={fullscreen}>
@@ -1094,17 +1190,14 @@ export default function App() {
                     onToggleCollapsed={toggleSidebar}
                     hostLabel="pockets.local"
                     runningCount={knownStatuses > 0 ? runningPockets : null}
-                    cpuCores={
-                      detection.status === "ready" &&
-                      detection.value.state === "ready"
-                        ? (detection.value.cpuCores ?? null)
-                        : null
-                    }
+                    cpuCores={sidebarCapacity.cpuCores}
                     hostCpuCores={
                       detection.status === "ready"
                         ? (detection.value.hostCpuCores ?? null)
                         : null
                     }
+                    memoryLimitBytes={sidebarCapacity.memoryLimitBytes}
+                    memoryLimitScope={sidebarCapacity.memoryLimitScope}
                     runtimeReady={
                       detection.status === "ready"
                         ? detection.value.state === "ready"
@@ -1115,8 +1208,6 @@ export default function App() {
                       refreshingRuntime ||
                       runtimeAutoPolling
                     }
-                    themeMode={themeMode}
-                    onChangeThemeMode={changeThemeMode}
                     onResourceSnapshot={applyResourceSnapshot}
                     appUpdate={appUpdate}
                     onOpenAppUpdate={() => setUpdateModalOpen(true)}
@@ -1405,6 +1496,7 @@ export default function App() {
                               <RuntimePanel
                                 detection={detection}
                                 overview={runtimeOverview}
+                                installedEngines={installedEngines}
                                 refreshing={refreshingRuntime}
                                 switching={switchingRuntime}
                                 busy={busy || switchingRuntime}
@@ -1501,9 +1593,55 @@ function formatGib(bytes?: number | null): string | null {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB RAM`;
 }
 
+const DUAL_VM_WARNING_DISMISSED_KEY = "pockets:runtime-dual-vm-dismissed";
+
+function loadDualVmWarningDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(DUAL_VM_WARNING_DISMISSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveDualVmWarningDismissed(): void {
+  try {
+    window.localStorage.setItem(DUAL_VM_WARNING_DISMISSED_KEY, "1");
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
+}
+
+function formatRuntimeMeta(
+  provider: string | null | undefined,
+  activeLabel: string,
+  version: string | null | undefined,
+): string {
+  const parts: string[] = [];
+  const rawProvider = (provider ?? activeLabel).trim();
+  const parenMatch = /^(.+?)\s*\((.+)\)$/.exec(rawProvider);
+  if (parenMatch) {
+    parts.push(parenMatch[1].trim(), parenMatch[2].trim());
+  } else if (rawProvider) {
+    parts.push(rawProvider);
+  }
+  if (version && version.trim()) {
+    parts.push(version.trim());
+  }
+  return parts.join(" · ");
+}
+
+function isDualVmWarning(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("both podman and docker") &&
+    lower.includes("virtual machines")
+  );
+}
+
 function RuntimePanel({
   detection,
   overview,
+  installedEngines,
   refreshing,
   switching,
   busy,
@@ -1514,6 +1652,7 @@ function RuntimePanel({
 }: {
   detection: LoadState<DetectionReport>;
   overview: RuntimeOverview | null;
+  installedEngines: Set<EngineKind>;
   refreshing: boolean;
   switching: boolean;
   busy: boolean;
@@ -1536,39 +1675,119 @@ function RuntimePanel({
     podmanEngine?.state === "ready"
       ? podmanEngine.capabilities.externalDrivesShared
       : null;
+  const podmanUsableBytes =
+    podmanEngine?.state === "ready" && podmanEngine.capabilities.vmIsolated
+      ? (podmanEngine.capabilities.memoryBytes ?? null)
+      : null;
+  const podmanVmMemoryMib =
+    podmanUsableBytes && podmanUsableBytes > 0
+      ? Math.max(
+          1024,
+          Math.round(podmanUsableBytes / (1024 * 1024 * 1024)) * 1024,
+        )
+      : null;
+  const [selectedPodmanMemMib, setSelectedPodmanMemMib] = useState<
+    number | null
+  >(null);
+  const [resizingPodmanMem, setResizingPodmanMem] = useState(false);
+  const [podmanMemError, setPodmanMemError] = useState<string | null>(null);
+  const [podmanMemStatus, setPodmanMemStatus] = useState<string | null>(null);
+  const [dualVmDismissed, setDualVmDismissed] = useState<boolean>(() =>
+    loadDualVmWarningDismissed(),
+  );
+
+  const effectivePodmanMemMib = selectedPodmanMemMib ?? podmanVmMemoryMib;
+  const podmanMemChanged =
+    podmanVmMemoryMib !== null &&
+    effectivePodmanMemMib !== null &&
+    effectivePodmanMemMib !== podmanVmMemoryMib;
+
+  const handleResizePodmanMemory = async () => {
+    if (
+      resizingPodmanMem ||
+      effectivePodmanMemMib === null ||
+      effectivePodmanMemMib === podmanVmMemoryMib
+    ) {
+      return;
+    }
+    setResizingPodmanMem(true);
+    setPodmanMemError(null);
+    setPodmanMemStatus(null);
+    try {
+      await invoke<RuntimeOverview>("set_podman_machine_memory", {
+        memoryMib: effectivePodmanMemMib,
+      });
+      setPodmanMemStatus(
+        `Podman VM memory updated to ${effectivePodmanMemMib / 1024} GiB.`,
+      );
+      setSelectedPodmanMemMib(null);
+      onExternalDrivesEnabled();
+    } catch (err) {
+      setPodmanMemError(errorMessage(err));
+    } finally {
+      setResizingPodmanMem(false);
+    }
+  };
+
+  const allWarnings = overview?.warnings ?? [];
+  const hasDualVmWarning = allWarnings.some(isDualVmWarning);
+  const otherWarnings = allWarnings.filter((w) => !isDualVmWarning(w));
+  const otherEngine: EngineKind =
+    activeEngine === "podman" ? "docker" : "podman";
+  const showDualVmBanner =
+    hasDualVmWarning && !dualVmDismissed && !installedEngines.has(otherEngine);
+  const dualVmBannerCopy =
+    activeEngine === "podman"
+      ? "Docker Desktop is also running. Two container VMs at once use extra memory, so quit Docker if you don't need it."
+      : "Podman Machine is also running. Two container VMs at once use extra memory, so stop Podman if you don't need it.";
+
+  const podmanMemorySubtitle = (() => {
+    if (podmanVmMemoryMib === null) return null;
+    const configuredLabel = `${podmanVmMemoryMib / 1024} GiB`;
+    const usableLabel =
+      podmanUsableBytes !== null ? formatMemoryCap(podmanUsableBytes) : null;
+    if (usableLabel && usableLabel !== configuredLabel) {
+      return `Shared by Podman Pockets. ${configuredLabel} set, ${usableLabel} usable.`;
+    }
+    return `Shared by Podman Pockets. ${configuredLabel} available.`;
+  })();
 
   return (
-    <section className="card" aria-labelledby="runtime-heading">
-      <div className="card-top">
+    <section className="card runtime-card" aria-labelledby="runtime-heading">
+      <div className="runtime-head">
         <h2 id="runtime-heading" className="visually-hidden">
           Container runtime
         </h2>
         <div
-          className="runtime-status"
+          className="runtime-head-status"
           aria-live="polite"
           aria-busy={refreshing}
         >
           {detection.status === "loading" && (
-            <p className="muted">Checking container runtime…</p>
+            <span className="muted">Checking container runtime…</span>
           )}
           {detection.status === "error" && (
-            <p className="error">
+            <span className="error">
               Could not check the runtime. {detection.message}
-            </p>
+            </span>
           )}
           {detection.status === "ready" && (
-            <p>
-              <span className={`badge badge-${detection.value.state}`}>
-                {STATE_LABELS[detection.value.state]}
-              </span>{" "}
-              <span className="muted">
-                {detection.value.provider ?? activeLabel}
-                {detection.value.version ? ` ${detection.value.version}` : ""}
+            <>
+              <StatusPip
+                tone={detection.value.state === "ready" ? "ok" : "warn"}
+                word={STATE_LABELS[detection.value.state]}
+              />
+              <span className="runtime-head-meta">
+                {formatRuntimeMeta(
+                  detection.value.provider,
+                  activeLabel,
+                  detection.value.version,
+                )}
               </span>
-            </p>
+            </>
           )}
         </div>
-        <div className="actions">
+        <div className="runtime-head-actions">
           {canBootstrap && (
             <button
               type="button"
@@ -1579,95 +1798,197 @@ function RuntimePanel({
               {refreshing ? "Starting…" : "Start Podman"}
             </button>
           )}
-          <button type="button" onClick={onRefresh} disabled={busy}>
-            {refreshing ? "Checking…" : "Refresh"}
+          <button
+            type="button"
+            className="runtime-refresh-button"
+            onClick={onRefresh}
+            disabled={busy}
+          >
+            <IconReload size={13} />
+            <span>{refreshing ? "Checking…" : "Refresh"}</span>
           </button>
         </div>
       </div>
-      {overview && overview.warnings && overview.warnings.length > 0 && (
-        <div className="muted" role="note" style={{ marginTop: "0.5rem" }}>
-          {overview.warnings.map((w, idx) => (
-            <p key={idx}>{w}</p>
-          ))}
+
+      {showDualVmBanner && (
+        <div className="runtime-warning-banner" role="note">
+          <div className="runtime-warning-content">
+            <IconAlertTriangle size={14} className="runtime-warning-icon" />
+            <span>{dualVmBannerCopy}</span>
+          </div>
+          <button
+            type="button"
+            className="runtime-warning-dismiss"
+            onClick={() => {
+              setDualVmDismissed(true);
+              saveDualVmWarningDismissed();
+            }}
+          >
+            Dismiss
+          </button>
         </div>
       )}
+
+      {otherWarnings.length > 0 && (
+        <div className="runtime-warning-banner" role="note">
+          <div className="runtime-warning-content">
+            <IconAlertTriangle size={14} className="runtime-warning-icon" />
+            <span>{otherWarnings.join(" ")}</span>
+          </div>
+        </div>
+      )}
+
       {podmanExternalDrivesShared !== null &&
         podmanExternalDrivesShared !== undefined && (
           <ExternalDrivesControl
             externalDrivesShared={podmanExternalDrivesShared}
             mode="settings"
-            disabled={busy}
+            disabled={busy || resizingPodmanMem}
             onEnabled={onExternalDrivesEnabled}
           />
         )}
-      {detection.status === "ready" && (
-        <details className="card-details">
-          <summary>detail</summary>
-          <p className="muted">{detection.value.message}</p>
-          {overview && overview.engines.length > 0 && (
-            <div
-              style={{ marginTop: "0.75rem", display: "grid", gap: "0.5rem" }}
-            >
-              {overview.engines.map((eng) => {
-                const isDefault = overview.defaultEngine === eng.engine;
-                const mem = formatGib(eng.capabilities.memoryBytes);
-                const cpus = eng.capabilities.cpuCores
-                  ? `${eng.capabilities.cpuCores} CPUs`
-                  : null;
-                const isolation =
-                  eng.capabilities.rootless === true
-                    ? "Rootless"
-                    : eng.capabilities.rootless === false
-                      ? "Rootful"
-                      : null;
-                const secrets =
-                  eng.capabilities.secretsMode === "nativeEngineSecrets"
-                    ? "Native engine secrets"
-                    : "Ephemeral 0600 env-file";
-                const meta = [cpus, mem, isolation, secrets]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <div
-                    key={eng.engine}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "0.5rem",
-                    }}
-                  >
-                    <div>
-                      <strong>{formatEngineLabel(eng.engine)}</strong>{" "}
-                      <span className={`badge badge-${eng.state}`}>
-                        {STATE_LABELS[eng.state]}
-                      </span>
-                      {isDefault && (
-                        <span className="muted">
-                          {" "}
-                          (default for new Pockets)
-                        </span>
-                      )}
-                      {meta && (
-                        <div className="muted" style={{ fontSize: "0.8rem" }}>
-                          {meta}
-                        </div>
-                      )}
-                    </div>
-                    {!isDefault && eng.state !== "missing" && (
-                      <button
-                        type="button"
-                        onClick={() => onSelectDefault(eng.engine)}
-                        disabled={busy || switching}
-                      >
-                        {switching ? "Switching…" : "Use as default"}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+
+      {podmanVmMemoryMib !== null && effectivePodmanMemMib !== null && (
+        <div className="runtime-setting-row">
+          <div className="runtime-setting-main">
+            <div className="runtime-setting-copy">
+              <span className="runtime-setting-title">Podman memory</span>
+              {podmanMemorySubtitle && (
+                <p className="runtime-setting-desc">{podmanMemorySubtitle}</p>
+              )}
+            </div>
+            <div className="runtime-setting-control">
+              <select
+                className="runtime-select"
+                aria-label="Podman VM memory"
+                value={String(effectivePodmanMemMib)}
+                disabled={busy || resizingPodmanMem}
+                onChange={(e) => {
+                  setPodmanMemStatus(null);
+                  setPodmanMemError(null);
+                  setSelectedPodmanMemMib(Number(e.target.value));
+                }}
+              >
+                {[2048, 4096, 6144, 8192, 12288, 16384].map((mib) => (
+                  <option key={mib} value={String(mib)}>
+                    {mib / 1024} GiB
+                  </option>
+                ))}
+                {![2048, 4096, 6144, 8192, 12288, 16384].includes(
+                  effectivePodmanMemMib,
+                ) && (
+                  <option value={String(effectivePodmanMemMib)}>
+                    {Math.round((effectivePodmanMemMib / 1024) * 10) / 10} GiB
+                  </option>
+                )}
+              </select>
+            </div>
+          </div>
+          {podmanMemChanged && (
+            <div className="runtime-setting-feedback">
+              <p className="runtime-setting-desc">
+                Applying restarts the Podman VM in place without losing any
+                Pocket data.
+              </p>
+              <div className="runtime-setting-actions">
+                <button
+                  type="button"
+                  className="button-primary"
+                  disabled={busy || resizingPodmanMem}
+                  onClick={() => void handleResizePodmanMemory()}
+                >
+                  {resizingPodmanMem
+                    ? "Restarting VM…"
+                    : `Apply ${effectivePodmanMemMib / 1024} GiB`}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || resizingPodmanMem}
+                  onClick={() => {
+                    setSelectedPodmanMemMib(null);
+                    setPodmanMemError(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           )}
+          {podmanMemStatus && (
+            <div className="runtime-setting-feedback">
+              <p className="runtime-setting-desc" role="status">
+                {podmanMemStatus}
+              </p>
+            </div>
+          )}
+          {podmanMemError && (
+            <div className="runtime-setting-feedback">
+              <p className="error" role="alert">
+                {podmanMemError}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {detection.status === "ready" && (
+        <details className="runtime-details">
+          <summary>Technical details</summary>
+          <div className="runtime-details-body">
+            <p className="muted">{detection.value.message}</p>
+            {overview && overview.engines.length > 0 && (
+              <div className="runtime-engine-list">
+                {overview.engines.map((eng) => {
+                  const isDefault = overview.defaultEngine === eng.engine;
+                  const mem = formatGib(eng.capabilities.memoryBytes);
+                  const cpus = eng.capabilities.cpuCores
+                    ? `${eng.capabilities.cpuCores} CPUs`
+                    : null;
+                  const isolation =
+                    eng.capabilities.rootless === true
+                      ? "Rootless"
+                      : eng.capabilities.rootless === false
+                        ? "Rootful"
+                        : null;
+                  const secrets =
+                    eng.capabilities.secretsMode === "nativeEngineSecrets"
+                      ? "Native engine secrets"
+                      : "Ephemeral 0600 env-file";
+                  const meta = [cpus, mem, isolation, secrets]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <div key={eng.engine} className="runtime-engine-item">
+                      <div>
+                        <strong>{formatEngineLabel(eng.engine)}</strong>{" "}
+                        <span className={`badge badge-${eng.state}`}>
+                          {STATE_LABELS[eng.state]}
+                        </span>
+                        {isDefault && (
+                          <span className="muted">
+                            {" "}
+                            (default for new Pockets)
+                          </span>
+                        )}
+                        {meta && (
+                          <div className="runtime-engine-meta">{meta}</div>
+                        )}
+                      </div>
+                      {!isDefault && eng.state !== "missing" && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectDefault(eng.engine)}
+                          disabled={busy || switching}
+                        >
+                          {switching ? "Switching…" : "Use as default"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </details>
       )}
     </section>

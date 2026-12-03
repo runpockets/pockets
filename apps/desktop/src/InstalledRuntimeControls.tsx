@@ -46,6 +46,24 @@ interface BackupCoverageReport {
   notes: string[];
 }
 
+const MEMORY_LIMIT_PRESETS: Array<{ label: string; bytes: number }> = [
+  { label: "512 MiB", bytes: 512 * 1024 * 1024 },
+  { label: "1 GiB", bytes: 1024 * 1024 * 1024 },
+  { label: "2 GiB", bytes: 2 * 1024 * 1024 * 1024 },
+  { label: "4 GiB", bytes: 4 * 1024 * 1024 * 1024 },
+  { label: "6 GiB", bytes: 6 * 1024 * 1024 * 1024 },
+  { label: "8 GiB", bytes: 8 * 1024 * 1024 * 1024 },
+  { label: "12 GiB", bytes: 12 * 1024 * 1024 * 1024 },
+  { label: "16 GiB", bytes: 16 * 1024 * 1024 * 1024 },
+];
+
+function formatMemoryLimit(bytes: number): string {
+  const gib = bytes / (1024 * 1024 * 1024);
+  if (Number.isInteger(gib) && gib >= 1) return `${gib} GiB`;
+  const mib = Math.round(bytes / (1024 * 1024));
+  return `${mib} MiB`;
+}
+
 function errorMessage(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
@@ -94,6 +112,14 @@ export function InstalledRuntimeControls({
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [restartNotice, setRestartNotice] = useState(false);
 
+  const serverMemoryBytes = project.memoryLimitBytes ?? null;
+  const [pendingMemoryBytes, setPendingMemoryBytes] = useState<
+    number | null | undefined
+  >(undefined);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [memoryRestartNotice, setMemoryRestartNotice] = useState(false);
+
   const [logs, setLogs] = useState<string | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
@@ -132,11 +158,23 @@ export function InstalledRuntimeControls({
     }
   }, [pendingMode, serverMode]);
 
+  useEffect(() => {
+    if (
+      pendingMemoryBytes !== undefined &&
+      serverMemoryBytes === pendingMemoryBytes
+    ) {
+      setPendingMemoryBytes(undefined);
+    }
+  }, [pendingMemoryBytes, serverMemoryBytes]);
+
   // Reset per-project UI state when switching Pockets.
   useEffect(() => {
     setPendingMode(null);
     setNetworkError(null);
     setRestartNotice(false);
+    setPendingMemoryBytes(undefined);
+    setMemoryError(null);
+    setMemoryRestartNotice(false);
     setLogs(null);
     setLogsError(null);
     setLogsCopied(false);
@@ -163,16 +201,50 @@ export function InstalledRuntimeControls({
     };
   }, [project.id]);
 
-  // Once the Pocket is stopped, updated network mode and folder mounts take effect on next start.
+  // Once the Pocket is stopped, updated network mode, memory limits, and folder mounts take effect on next start.
   useEffect(() => {
     if (!running) {
       setRestartNotice(false);
+      setMemoryRestartNotice(false);
       setStorageRestartNotice(false);
     }
   }, [running]);
 
   const effectiveMode = pendingMode ?? serverMode;
   const isOffline = effectiveMode === "offline";
+  const effectiveMemoryBytes =
+    pendingMemoryBytes !== undefined ? pendingMemoryBytes : serverMemoryBytes;
+
+  const handleChangeMemoryLimit = useCallback(
+    async (rawValue: string) => {
+      if (memoryBusy || busy) return;
+      const nextBytes = rawValue === "" ? null : Number(rawValue);
+      if (
+        nextBytes !== null &&
+        (!Number.isFinite(nextBytes) || nextBytes <= 0)
+      ) {
+        return;
+      }
+      setMemoryBusy(true);
+      setMemoryError(null);
+      setPendingMemoryBytes(nextBytes);
+      try {
+        const updated = await invoke<Project>("set_project_memory_limit", {
+          id: project.id,
+          memoryBytes: nextBytes,
+        });
+        setPendingMemoryBytes(updated?.memoryLimitBytes ?? nextBytes);
+        setMemoryRestartNotice(running);
+        onUpdated();
+      } catch (err) {
+        setPendingMemoryBytes(undefined);
+        setMemoryError(errorMessage(err));
+      } finally {
+        setMemoryBusy(false);
+      }
+    },
+    [busy, memoryBusy, onUpdated, project.id, running],
+  );
 
   const handleToggleOffline = useCallback(async () => {
     if (networkBusy || busy) return;
@@ -934,6 +1006,69 @@ export function InstalledRuntimeControls({
           </div>
         </details>
       )}
+
+      <details className="creation-resources">
+        <summary className="section-disclosure">
+          Resources
+          <span className="creation-disclosure-meta">
+            {effectiveMemoryBytes !== null
+              ? `${formatMemoryLimit(effectiveMemoryBytes)} limit`
+              : isV2
+                ? "App default"
+                : "Default (512 MiB)"}
+          </span>
+        </summary>
+        <div className="creation-tailscale-body">
+          <div className="creation-tailscale-row">
+            <div className="creation-tailscale-label">
+              <span>Memory limit</span>
+              <p className="hint">
+                Upper RAM ceiling per container (does not reserve RAM while
+                idle). Increase if this Pocket needs more headroom for media
+                scanning, transcoding, or large workloads.
+              </p>
+            </div>
+            <select
+              className="resource-limit-select"
+              aria-label={`Memory limit for ${project.manifest.metadata.name}`}
+              value={
+                effectiveMemoryBytes === null
+                  ? ""
+                  : String(effectiveMemoryBytes)
+              }
+              disabled={busy || memoryBusy}
+              onChange={(e) => void handleChangeMemoryLimit(e.target.value)}
+            >
+              <option value="">
+                {isV2 ? "App default" : "Default (512 MiB)"}
+              </option>
+              {MEMORY_LIMIT_PRESETS.map((opt) => (
+                <option key={opt.bytes} value={String(opt.bytes)}>
+                  {opt.label}
+                </option>
+              ))}
+              {effectiveMemoryBytes !== null &&
+                !MEMORY_LIMIT_PRESETS.some(
+                  (opt) => opt.bytes === effectiveMemoryBytes,
+                ) && (
+                  <option value={String(effectiveMemoryBytes)}>
+                    {formatMemoryLimit(effectiveMemoryBytes)}
+                  </option>
+                )}
+            </select>
+          </div>
+          {memoryRestartNotice && (
+            <p className="hint" role="status">
+              Restart this Pocket to apply the updated memory limit.
+            </p>
+          )}
+          {memoryError && (
+            <p className="error" role="alert">
+              {memoryError}
+            </p>
+          )}
+        </div>
+      </details>
 
       <details className="creation-network">
         <summary className="section-disclosure">

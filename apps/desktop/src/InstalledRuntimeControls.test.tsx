@@ -872,4 +872,72 @@ describe("InstalledRuntimeControls", () => {
       expect(screen.getByText("jellyfin:/mnt/movies")).toBeTruthy();
     });
   });
+
+  it("lets the owner override a Pocket's container memory limit under Resources", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-mem",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+    });
+
+    const onUpdated = vi.fn();
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "set_project_memory_limit") {
+          return Promise.resolve({
+            ...project,
+            memoryLimitBytes: args?.memoryBytes ?? null,
+          });
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={onUpdated}
+      />,
+    );
+
+    const resourcesDetails = container.querySelector(
+      "details.creation-resources",
+    ) as HTMLDetailsElement;
+    expect(resourcesDetails).toBeTruthy();
+    resourcesDetails.open = true;
+
+    const select = screen.getByLabelText("Memory limit for Jellyfin");
+    fireEvent.change(select, {
+      target: { value: String(4 * 1024 * 1024 * 1024) },
+    });
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_project_memory_limit", {
+        id: project.id,
+        memoryBytes: 4 * 1024 * 1024 * 1024,
+      });
+      expect(screen.getByText("4 GiB limit")).toBeTruthy();
+      expect(
+        screen.getByText(
+          /Restart this Pocket to apply the updated memory limit/i,
+        ),
+      ).toBeTruthy();
+      expect(onUpdated).toHaveBeenCalled();
+    });
+  });
 });

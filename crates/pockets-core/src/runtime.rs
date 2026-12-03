@@ -259,9 +259,53 @@ pub async fn detect_runtime() -> DetectionReport {
     report
 }
 
-/// Ensures the local Podman engine is initialized and started when a Podman
-/// machine VM is required (macOS), then returns a fresh detection report. On
-/// Linux, Podman runs natively without a VM so this probes directly.
+/// Best-effort detection of host physical RAM in bytes (for sizing new VMs
+/// and capping user-requested Podman VM memory safely below host RAM).
+pub(crate) fn host_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                return kb.checked_mul(1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Recommends a default Podman VM memory size in MiB for brand-new macOS VMs:
+/// 4096 MiB on Macs with >= 16 GiB physical RAM (avoiding cramped 2 GiB defaults
+/// for real self-hosted Compose apps), leaving Podman's default on smaller Macs.
+pub(crate) fn recommended_podman_vm_memory_mib(host_bytes: Option<u64>) -> Option<u64> {
+    let bytes = host_bytes?;
+    const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
+    if bytes >= SIXTEEN_GIB {
+        Some(4096)
+    } else {
+        None
+    }
+}
+
 /// Builds the `-v <src>:<dst>` arguments for `podman machine init` on macOS.
 ///
 /// Passing `-v` to `podman machine init` replaces Podman's default mount array,
@@ -345,10 +389,16 @@ pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) 
 
         if !has_machine {
             // Initial machine setup may download a ~500MB VM image on first run.
+            let recommended_mem_str =
+                recommended_podman_vm_memory_mib(host_memory_bytes()).map(|m| m.to_string());
             let init_res = if share_volumes_consent {
                 let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok());
                 let vol_args = macos_podman_init_volume_args(home.as_deref(), true);
                 let mut full_args: Vec<&str> = vec!["machine", "init"];
+                if let Some(ref mem) = recommended_mem_str {
+                    full_args.push("--memory");
+                    full_args.push(mem.as_str());
+                }
                 full_args.extend(vol_args.iter().map(String::as_str));
                 let with_volumes =
                     run_detached_with_timeout(&bin, &full_args, Duration::from_secs(300)).await;
@@ -364,8 +414,12 @@ pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) 
                     }
                 }
             } else {
-                run_detached_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300))
-                    .await
+                let mut args: Vec<&str> = vec!["machine", "init"];
+                if let Some(ref mem) = recommended_mem_str {
+                    args.push("--memory");
+                    args.push(mem.as_str());
+                }
+                run_detached_with_timeout(&bin, &args, Duration::from_secs(300)).await
             };
             if let Err(err) = init_res {
                 return DetectionReport {

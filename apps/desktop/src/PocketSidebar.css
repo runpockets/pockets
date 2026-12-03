@@ -317,6 +317,23 @@
   text-overflow: ellipsis;
 }
 
+/* No count or status beside it (e.g. runtime stopped): centre the host name
+   so it lines up with the centred version row below. */
+.pocket-sidebar-host-label:only-child {
+  margin-inline: auto;
+}
+
+/* Runtime check in progress: a dim square pulsing where the status pip will
+   land, plus one short word — no amber spinner, no wrapping. */
+.pocket-sidebar-host-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+
 /* Only two meters ever exist and only with real `resource_snapshot`
    numbers: CPU (row + 4px bar) and absolute Memory (row only). Framed as one
    cohesive inset block so the CPU track reads as part of the meter rather
@@ -324,9 +341,9 @@
 .pocket-sidebar-meters {
   display: flex;
   flex-direction: column;
-  gap: var(--space-8);
+  gap: var(--space-10);
   margin: 0 var(--space-10);
-  padding: var(--space-8) var(--space-10);
+  padding: var(--space-10);
   border: 1px solid var(--border);
   background: var(--bg);
 }
@@ -337,26 +354,49 @@
   gap: 5px;
 }
 
+/* The sidebar is narrow: label and value must never wrap mid-word
+   ("Memor/y"). The label keeps its width; the value truncates if needed. */
 .pocket-sidebar-meter-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-8);
   min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 .pocket-sidebar-meter-label {
+  flex: none;
   color: var(--text-dim);
 }
 
 .pocket-sidebar-meter-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
   color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Byte counts behind the memory percent, right-aligned under the bar. */
+.pocket-sidebar-meter-detail {
+  font-size: 11px;
+  line-height: 1.3;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
   font-variant-numeric: tabular-nums;
 }
 
 .pocket-sidebar-meter-bar {
   height: 4px;
   background: var(--selected);
+  overflow: hidden;
 }
 
 .pocket-sidebar-meter-fill {
@@ -365,12 +405,14 @@
   background: var(--text-dim);
 }
 
-.pocket-sidebar-meter-cpu {
+.pocket-sidebar-meter-cpu,
+.pocket-sidebar-meter-memory {
   position: relative;
   cursor: help;
 }
 
-.pocket-sidebar-meter-cpu:focus-visible {
+.pocket-sidebar-meter-cpu:focus-visible,
+.pocket-sidebar-meter-memory:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -397,39 +439,14 @@
 }
 
 .pocket-sidebar-meter-cpu:hover .pocket-sidebar-tooltip,
-.pocket-sidebar-meter-cpu:focus-visible .pocket-sidebar-tooltip {
+.pocket-sidebar-meter-cpu:focus-visible .pocket-sidebar-tooltip,
+.pocket-sidebar-meter-memory:hover .pocket-sidebar-tooltip,
+.pocket-sidebar-meter-memory:focus-visible .pocket-sidebar-tooltip {
   display: flex;
 }
 
 .pocket-sidebar-tooltip-detail {
   color: var(--text-dim);
-}
-
-.pocket-sidebar-theme {
-  display: flex;
-  align-items: center;
-  gap: var(--space-8);
-  width: 100%;
-  min-height: 32px;
-  padding: var(--space-6) var(--space-10);
-  border: 0;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 12px;
-}
-
-.pocket-sidebar-theme:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--selected) 50%, var(--chrome));
-  color: var(--text);
-}
-
-.pocket-sidebar-theme svg {
-  flex: none;
-}
-
-.pocket-sidebar-theme-value {
-  margin-left: auto;
-  color: var(--text-2);
 }
 
 .pocket-sidebar-version {
@@ -438,11 +455,11 @@
   justify-content: center;
   gap: var(--space-6);
   width: calc(100% + var(--space-10) * 2);
-  margin: 0 calc(var(--space-10) * -1) calc(var(--space-10) * -1);
-  min-height: 28px;
-  padding: var(--space-8) var(--space-10);
+  margin: calc(var(--space-8) * -1) calc(var(--space-10) * -1)
+    calc(var(--space-10) * -1);
+  min-height: 0;
+  padding: var(--space-12) var(--space-10);
   border: 0;
-  border-top: 1px solid var(--border);
   background: transparent;
   color: var(--text-dim);
   font-size: 10.5px;

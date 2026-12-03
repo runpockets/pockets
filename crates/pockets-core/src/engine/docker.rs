@@ -1050,16 +1050,20 @@ pub(crate) fn parse_docker_stats(stdout: &[u8]) -> Result<HashMap<String, Contai
             .get("CPUPerc")
             .and_then(serde_json::Value::as_str)
             .and_then(parse_percent_string);
-        let memory_bytes = value
-            .get("MemUsage")
-            .and_then(serde_json::Value::as_str)
+        let mem_usage_raw = value.get("MemUsage").and_then(serde_json::Value::as_str);
+        let memory_bytes = mem_usage_raw
             .and_then(|s| s.split('/').next())
             .and_then(parse_human_bytes);
+        let memory_limit_bytes = mem_usage_raw
+            .and_then(|s| s.split('/').nth(1))
+            .and_then(parse_human_bytes)
+            .filter(|&v| v > 0);
         samples.insert(
             id.to_owned(),
             ContainerStats {
                 cpu_percent,
                 memory_bytes,
+                memory_limit_bytes,
             },
         );
     }
@@ -1221,6 +1225,7 @@ mod tests {
         let sample = stats.get(id).unwrap();
         assert_eq!(sample.cpu_percent, Some(12.5));
         assert_eq!(sample.memory_bytes, Some((25.5 * 1024.0 * 1024.0) as u64));
+        assert_eq!(sample.memory_limit_bytes, Some(512 * 1024 * 1024));
         assert_eq!(
             parse_human_bytes("1.5GiB"),
             Some((1.5 * 1024.0 * 1024.0 * 1024.0) as u64)

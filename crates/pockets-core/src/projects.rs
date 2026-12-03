@@ -209,6 +209,11 @@ pub struct Project {
     /// this field default to Podman via [`Project::effective_runtime_binding`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
+    /// Optional owner-configured container memory ceiling in bytes, overriding
+    /// the manifest / Compose default (`16 MiB ..= 16 GiB`). `None` uses the
+    /// manifest / Compose limit (or Pockets' default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 impl Project {
@@ -239,6 +244,7 @@ impl Project {
             network_mode: NetworkMode::Standard,
             desired_running: false,
             runtime_binding: None,
+            memory_limit_bytes: None,
         })
     }
 

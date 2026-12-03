@@ -316,61 +316,20 @@ describe("CreationPanel import flow", () => {
     expect(update.className).toContain("button-primary");
   });
 
-  it("links a development folder through the native picker and refreshes without building", async () => {
-    let connected = false;
-    invokeMock.mockImplementation(async (command) => {
-      if (command === "list_projects") return connected ? [DRAFT] : [];
-      if (command === "link_development_folder") {
-        connected = true;
-        return DRAFT;
-      }
-      if (command === "pocket_thumb") return null;
-      throw new Error(`Unexpected command: ${command}`);
-    });
-    render(<CreationPanel runtimeReady={false} page="drafts" />);
-    await screen.findByText(/No drafts yet/);
-    fireEvent.click(screen.getByRole("button", { name: "Link project" }));
-    expect(await screen.findByText("Notes Pocket")).toBeTruthy();
-    expect(invokeMock).toHaveBeenCalledWith("link_development_folder", {
-      id: null,
-    });
-    expect(
-      invokeMock.mock.calls.some(
-        ([command]) =>
-          command === "build_project" || command === "start_project",
-      ),
-    ).toBe(false);
-  });
-
-  it("starts the native picker without a path and treats cancel as no-op", async () => {
+  it("keeps the catalog header minimal without redundant toolbar buttons", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "list_projects") return [];
-      // Native owns the folder picker; `null` is the user cancelling it.
-      // Only the import picker stays nullable — builds never cancel.
-      if (cmd === "import_project") return null;
       throw new Error(`Unexpected command: ${cmd}`);
     });
-
-    // An import lands a draft record, so the picker lives in reach of the
-    // page that lists drafts.
-    render(<CreationPanel runtimeReady={true} page="drafts" />);
+    render(
+      <CreationPanel runtimeReady={true} page="drafts" onNewPocket={vi.fn()} />,
+    );
     await screen.findByText(/No drafts yet/);
 
-    // v2 renamed the toolbar action "Add created Pocket" → "Import pocket";
-    // the picker flow itself is unchanged.
-    fireEvent.click(screen.getByRole("button", { name: "Import pocket" }));
-
-    // Exact argument list: the webview never sends a path to native.
-    expect(invokeMock).toHaveBeenCalledWith("import_project");
-
-    // A cancel is not a failure: still the empty state, no error text, no
-    // phantom cards.
-    expect(await screen.findByText(/No drafts yet/)).toBeTruthy();
-    expect(screen.queryByText(/import failed/i)).toBeNull();
-    expect(screen.queryByText(/Could not load/i)).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Technical details" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Import pocket" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link project" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New pocket" })).toBeNull();
   });
 });
 
@@ -1245,19 +1204,6 @@ describe("CreationPanel catalog publication", () => {
         buildingProjectId: null,
       }),
     );
-
-    // Import: a confirmed native import reaches the catalog through the
-    // refetch, like everything else. v2 renamed the toolbar button to
-    // "Import pocket". The record native writes is a draft, so the panel is
-    // moved back to the page that lists drafts.
-    showPage("drafts");
-    fireEvent.click(screen.getByRole("button", { name: "Import pocket" }));
-    await waitFor(() =>
-      expect(latest()).toMatchObject({
-        projects: [expect.objectContaining({ id: "p-9", phase: "draft" })],
-        loading: false,
-      }),
-    );
   });
 });
 
@@ -1350,7 +1296,7 @@ describe("CreationPanel new pocket cell", () => {
     // v2's heading is a plain page title — the count lives in the subtitle.
     const title = await screen.findByRole("heading", { name: "Drafts" });
     expect(title.tagName).toBe("H2");
-    expect(screen.getByRole("button", { name: "New pocket" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New pocket" })).toBeNull();
 
     // The dashed cell is the page's one grid's last cell — after the real
     // draft card — and the installed record is not rendered here at all
@@ -1411,7 +1357,7 @@ describe("CreationPanel new pocket cell", () => {
     );
     await screen.findByRole("article", { name: "Timer Pocket" });
     expect(container.querySelector(".creation-new")).toBeNull();
-    expect(screen.getByRole("button", { name: "New pocket" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New pocket" })).toBeNull();
     expect(screen.queryByRole("article", { name: "Notes Pocket" })).toBeNull();
 
     // An empty live page is the same: the honest empty line and no grid at
@@ -1686,7 +1632,7 @@ describe("CreationPanel page modes", () => {
     rerender(<CreationPanel runtimeReady={true} page="drafts" />);
     const drafts = await screen.findByText(/No drafts yet/);
     expect(drafts.textContent).toBe(
-      "No drafts yet. Create a new Pocket, link a project, or import one.",
+      "No drafts yet. Create a new Pocket to get started.",
     );
     expect(container.querySelector(".creation-subtitle")).toBeNull();
     expect(screen.queryByText(/No live Pockets yet/)).toBeNull();
@@ -1761,6 +1707,45 @@ describe("CreationPanel page modes", () => {
     expect(
       within(within(card).getByRole("tooltip", { hidden: true })).getByText(
         "64.0 MiB",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("shows container memory limit beside memory usage on running cards when reported", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [INSTALLED];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        return {
+          state: "running",
+          ready: true,
+          url: "http://pocket-p2.localhost:18789",
+          message: "running",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        usageByProject={{
+          [INSTALLED.id]: {
+            id: INSTALLED.id,
+            name: "Timer Pocket",
+            state: "running",
+            cpuPercent: 1.2,
+            memoryBytes: 64 * 1024 * 1024,
+            memoryLimitBytes: 2 * 1024 * 1024 * 1024,
+          },
+        }}
+      />,
+    );
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    expect(await within(card).findByText("· 64.0 MiB / 2 GiB")).toBeTruthy();
+    expect(
+      within(within(card).getByRole("tooltip", { hidden: true })).getByText(
+        "64.0 MiB / 2 GiB",
       ),
     ).toBeTruthy();
   });

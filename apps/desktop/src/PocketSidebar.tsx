@@ -2,19 +2,15 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "./api";
 import type { AppUpdateStatus } from "./AppUpdateModal";
 import type { PocketCatalog } from "./CreationPanel";
-import { formatBytes, formatPercent } from "./formatBytes";
+import { formatBytes, formatMemoryCap, formatPercent } from "./formatBytes";
 import { groupByLineage } from "./projectLineage";
-import type { ThemeMode } from "./theme";
 import {
   IconChevronDown,
   IconDraft,
   IconGrid,
-  IconMonitor,
-  IconMoon,
   IconPanelLeft,
   IconPlus,
   IconPocketsMark,
-  IconSun,
 } from "./Icons";
 import { IconButton, Spinner, StatusPip, type PipTone } from "./Status";
 import { TitleBar } from "./TitleBar";
@@ -54,16 +50,18 @@ export interface PocketSidebarProps {
   /** Logical CPU count on the host computer (from `detect_runtime`), used
    *  alongside `cpuCores` when Podman runs in a VM with fewer cores. */
   hostCpuCores?: number | null;
+  /** Total RAM in bytes available to the active container engine(s), used to
+   *  contextualize the sidebar Memory meter with a denominator and fill bar. */
+  memoryLimitBytes?: number | null;
+  /** Human-readable scope for `memoryLimitBytes` in the Memory tooltip (e.g.
+   *  "Podman", "Docker", or "Podman + Docker"). */
+  memoryLimitScope?: string | null;
   /** Whether the container runtime has settled to ready (`false` renders
    *  "Runtime not ready" instead of "Checking" for installed Pockets). */
   runtimeReady?: boolean;
   /** True while the initial runtime probe or automatic startup recovery poll
    *  is actively running; surfaces a compact spinner in the sidebar footer. */
   runtimeLoading?: boolean;
-  /** Optional theme mode control surfaced in the sidebar footer so appearance
-   *  is reachable without leaving the workspace. */
-  themeMode?: ThemeMode;
-  onChangeThemeMode?: (mode: ThemeMode) => void;
   /** Optional listener receiving the latest `resource_snapshot` from this
    *  column's existing poll so other views can reuse per-Pocket metrics
    *  without issuing duplicate native `podman stats` calls. */
@@ -81,6 +79,8 @@ export interface PocketUsage {
   state: "running" | "stopped" | "unavailable";
   cpuPercent: number | null;
   memoryBytes: number | null;
+  memoryLimitBytes?: number | null;
+  engine?: "podman" | "docker";
 }
 
 /**
@@ -222,18 +222,6 @@ function barWidth(value: number): number {
   return Math.min(100, Math.max(0, Math.round(value * 10) / 10));
 }
 
-const THEME_CYCLE: Record<ThemeMode, ThemeMode> = {
-  system: "light",
-  light: "dark",
-  dark: "system",
-};
-
-const THEME_LABELS: Record<ThemeMode, string> = {
-  system: "System",
-  light: "Light",
-  dark: "Dark",
-};
-
 /**
  * The 248px pockets column of the v3 shell (pockets-design-update-v3.md §3):
  * a shared `TitleBar` row (sidebar toggle leading, New pocket trailing — the
@@ -258,10 +246,10 @@ export default function PocketSidebar({
   runningCount,
   cpuCores,
   hostCpuCores,
+  memoryLimitBytes,
+  memoryLimitScope = null,
   runtimeReady = true,
   runtimeLoading = false,
-  themeMode,
-  onChangeThemeMode,
   onResourceSnapshot,
   appUpdate,
   onOpenAppUpdate,
@@ -563,20 +551,31 @@ export default function PocketSidebar({
           the column does. What stays honest-only is the meters block below:
           the CPU and Memory meters can show nothing but `resource_snapshot`
           totals — no storage meter and no host disk percentage (the backend
-          deliberately samples no host data, resource_monitor.rs); no memory
-          percentage or bar — the snapshot carries absolute bytes and no
-          honest denominator; and no ":port" text anywhere — manifest.rs
+          deliberately samples no host data, resource_monitor.rs); a memory
+          percentage and bar only when App supplies the engine's real memory
+          limit as the denominator (otherwise absolute bytes only); and no
+          ":port" text anywhere — manifest.rs
           documents that a manifest never supplies a host port. Without a
           trustworthy sample (or outside Tauri) the meters stay absent. */}
       <div className="pocket-sidebar-footer">
         <div className="pocket-sidebar-host">
           <span className="pocket-sidebar-host-label">{hostLabel}</span>
-          {runtimeLoading ? (
-            <span className="status-line-item" role="status">
-              <Spinner />
-              {runtimeReady === false
-                ? "Starting runtime…"
-                : "Checking runtime…"}
+          {/* Background re-checks keep the last known count on screen; the
+              quiet pulse only shows while there is nothing to show yet (or
+              the runtime itself is starting). */}
+          {runtimeLoading &&
+          (runningCount === null || runtimeReady === false) ? (
+            <span
+              className="pocket-sidebar-host-loading"
+              role="status"
+              aria-label={
+                runtimeReady === false
+                  ? "Starting runtime…"
+                  : "Checking runtime…"
+              }
+            >
+              <span className="working-dot" aria-hidden="true" />
+              {runtimeReady === false ? "Starting…" : "Checking…"}
             </span>
           ) : runningCount !== null && runningCount > 0 ? (
             <StatusPip tone="ok" word={`${runningCount} running`} />
@@ -617,41 +616,72 @@ export default function PocketSidebar({
                 </div>
               </div>
             )}
-            {memory !== null && (
-              // Absolute amount only: a memory bar would need a total the
-              // snapshot does not carry.
-              <div className="pocket-sidebar-meter">
-                <div className="pocket-sidebar-meter-row">
-                  <span className="pocket-sidebar-meter-label">Memory</span>
-                  <span className="pocket-sidebar-meter-value">
-                    {formatBytes(memory)}
-                  </span>
-                </div>
-              </div>
-            )}
+            {memory !== null &&
+              (() => {
+                const totalMem =
+                  typeof memoryLimitBytes === "number" &&
+                  Number.isFinite(memoryLimitBytes) &&
+                  memoryLimitBytes > 0
+                    ? memoryLimitBytes
+                    : null;
+                const memPercent =
+                  totalMem !== null ? (memory / totalMem) * 100 : null;
+                return (
+                  <div
+                    className={
+                      totalMem !== null
+                        ? "pocket-sidebar-meter pocket-sidebar-meter-memory"
+                        : "pocket-sidebar-meter"
+                    }
+                    tabIndex={totalMem !== null ? 0 : undefined}
+                    aria-describedby={
+                      totalMem !== null
+                        ? "pocket-sidebar-memory-tooltip"
+                        : undefined
+                    }
+                  >
+                    <div className="pocket-sidebar-meter-row">
+                      <span className="pocket-sidebar-meter-label">Memory</span>
+                      <span className="pocket-sidebar-meter-value">
+                        {memPercent !== null
+                          ? formatPercent(memPercent)
+                          : formatBytes(memory)}
+                      </span>
+                    </div>
+                    {memPercent !== null && totalMem !== null && (
+                      <>
+                        <div
+                          className="pocket-sidebar-meter-bar"
+                          aria-hidden="true"
+                        >
+                          <span
+                            className="pocket-sidebar-meter-fill"
+                            style={{ width: `${barWidth(memPercent)}%` }}
+                          />
+                        </div>
+                        <span className="pocket-sidebar-meter-detail">
+                          {`${formatBytes(memory)} / ${formatMemoryCap(totalMem)}`}
+                        </span>
+                      </>
+                    )}
+                    {totalMem !== null && memPercent !== null && (
+                      <div
+                        id="pocket-sidebar-memory-tooltip"
+                        role="tooltip"
+                        className="pocket-sidebar-tooltip"
+                      >
+                        <span>
+                          {`${formatBytes(memory)} used by Pockets (${formatPercent(memPercent)}).`}
+                        </span>
+                        <span className="pocket-sidebar-tooltip-detail">
+                          {`${formatMemoryCap(totalMem)} total available to ${memoryLimitScope ?? "the container runtime"}.`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
           </div>
-        )}
-
-        {themeMode !== undefined && onChangeThemeMode !== undefined && (
-          <button
-            type="button"
-            className="pocket-sidebar-theme"
-            aria-label={`Theme: ${THEME_LABELS[themeMode]}. Switch to ${THEME_LABELS[THEME_CYCLE[themeMode]]}`}
-            title={`Switch theme to ${THEME_LABELS[THEME_CYCLE[themeMode]]}`}
-            onClick={() => onChangeThemeMode(THEME_CYCLE[themeMode])}
-          >
-            {themeMode === "light" ? (
-              <IconSun size={14} />
-            ) : themeMode === "dark" ? (
-              <IconMoon size={14} />
-            ) : (
-              <IconMonitor size={14} />
-            )}
-            <span className="pocket-sidebar-theme-label">Theme</span>
-            <span className="pocket-sidebar-theme-value">
-              {THEME_LABELS[themeMode]}
-            </span>
-          </button>
         )}
 
         {appUpdate && onOpenAppUpdate && (

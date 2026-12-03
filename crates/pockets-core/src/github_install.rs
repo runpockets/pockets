@@ -1540,7 +1540,9 @@ fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
          in this folder: (1) look up its official published container image and recommended Docker \
          Compose configuration (check README.md here or the project's docs); (2) replace the \
          placeholder compose.yaml (removing the # POCKETS-WRAPPER-PLACEHOLDER header) with a \
-         pinned release image tag and non-root user where supported; (3) configure \
+         pinned release image tag, non-root user where supported, and a realistic `mem_limit` \
+         sized to the workload (e.g. 512m-1g for light apps, 2g-4g for media servers/databases, \
+         4g-8g for ML/indexing; range 16m-16g); (3) configure \
          compose.entrypoint (service, port, healthcheck), compose.volumeBindings (small config/DB \
          as type: managed + backupPolicy: auto; caches as backupPolicy: exclude), \
          compose.externalFolderBindings for any user media or library folders (defaulting to \

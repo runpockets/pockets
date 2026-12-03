@@ -864,3 +864,258 @@ code {
   border: 1px solid var(--border);
   padding: 0 4px;
 }
+
+/* ----------------------------------------------------- container runtime */
+
+.runtime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.runtime-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  padding-bottom: var(--space-14);
+}
+
+.runtime-head-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  min-width: 0;
+  font-size: 13px;
+}
+
+.runtime-head-status .status-line-item {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.runtime-head-meta {
+  color: var(--text-dim);
+  font-size: 12.5px;
+}
+
+.runtime-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.runtime-refresh-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.runtime-refresh-button:hover:not(:disabled) {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.runtime-warning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  margin-bottom: var(--space-16);
+  padding: var(--space-10) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.runtime-warning-content {
+  display: flex;
+  align-items: center;
+  gap: var(--space-10);
+  min-width: 0;
+}
+
+.runtime-warning-icon {
+  flex: none;
+  color: var(--warn);
+}
+
+.runtime-warning-dismiss {
+  flex: none;
+  padding: 2px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.runtime-warning-dismiss:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+.runtime-setting-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+  padding: var(--space-14) 0;
+  border-top: 1px solid var(--border);
+}
+
+.runtime-setting-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-16);
+}
+
+.runtime-setting-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.runtime-setting-title {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.runtime-setting-desc {
+  margin: 0;
+  color: var(--text-dim);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.runtime-setting-desc code {
+  font-size: 11.5px;
+}
+
+.runtime-setting-control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: none;
+}
+
+/* Sharp square toggle switch matching Pockets' 0px radius aesthetic. */
+.runtime-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 18px;
+  padding: 2px;
+  border: 1px solid var(--border-input);
+  background: var(--selected);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.runtime-switch[data-checked="true"] {
+  border-color: color-mix(in srgb, var(--ok) 65%, var(--border));
+  background: color-mix(in srgb, var(--ok) 58%, var(--bg));
+}
+
+.runtime-switch:hover:not(:disabled) {
+  background: var(--segment-active);
+}
+
+.runtime-switch[data-checked="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ok) 68%, var(--bg));
+}
+
+.runtime-switch-thumb {
+  display: block;
+  width: 12px;
+  height: 12px;
+  background: var(--text-dim);
+  transform: translateX(0);
+  transition:
+    transform 120ms ease,
+    background-color 120ms ease;
+}
+
+.runtime-switch[data-checked="true"] .runtime-switch-thumb {
+  background: white;
+  transform: translateX(16px);
+}
+
+.runtime-select {
+  min-width: 92px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.runtime-setting-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding-top: var(--space-4);
+}
+
+.runtime-setting-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.runtime-details {
+  margin-top: 0;
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
+}
+
+.runtime-details > summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  user-select: none;
+}
+
+.runtime-details > summary:hover {
+  color: var(--text);
+}
+
+.runtime-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+  margin-top: var(--space-10);
+}
+
+.runtime-engine-list {
+  display: grid;
+  gap: var(--space-8);
+}
+
+.runtime-engine-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-10);
+}
+
+.runtime-engine-meta {
+  color: var(--text-dim);
+  font-size: 12px;
+}

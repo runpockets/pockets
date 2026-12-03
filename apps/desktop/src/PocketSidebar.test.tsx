@@ -784,6 +784,36 @@ describe("PocketSidebar footer meters", () => {
     expect(screen.queryByText(/Memory.*%/)).toBeNull();
   });
 
+  it("shows memory against engine total with a meter bar when memoryLimitBytes is provided", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    asTauri();
+    invokeMock.mockImplementation(async () =>
+      resourceSnapshotFixture({
+        cpuPercent: 0.5,
+        memoryBytes: 512 * 1024 * 1024,
+      }),
+    );
+    const { container } = renderSidebar(makeCatalog(), {
+      memoryLimitBytes: 4 * 1024 * 1024 * 1024,
+      memoryLimitScope: "Podman + Docker",
+    });
+    await settle();
+
+    // Percent on the main row (like CPU); bytes on the detail line below.
+    expect(screen.getByText("12.5%")).toBeTruthy();
+    expect(screen.getByText("512.0 MiB / 4 GiB").className).toBe(
+      "pocket-sidebar-meter-detail",
+    );
+    const fills = meterFills(container);
+    expect(fills).toHaveLength(2);
+    expect((fills[1] as HTMLElement).style.width).toBe("12.5%");
+    const tooltipText =
+      container.querySelector("#pocket-sidebar-memory-tooltip")?.textContent ??
+      "";
+    expect(tooltipText).toContain("4 GiB");
+    expect(tooltipText).toContain("Podman + Docker");
+  });
+
   it("omits a meter whose field the backend reported as null", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     asTauri();
@@ -816,26 +846,18 @@ describe("PocketSidebar footer meters", () => {
     ).toHaveLength(0);
   });
 
-  it("formats kilobyte-scale memory with KiB instead of raw bytes and supports theme cycling", async () => {
+  it("formats kilobyte-scale memory with KiB instead of raw bytes", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     asTauri();
     invokeMock.mockImplementation(async () =>
       resourceSnapshotFixture({ cpuPercent: null, memoryBytes: 512 * 1024 }),
     );
-    const onChangeThemeMode = vi.fn();
-    renderSidebar(makeCatalog(), {
-      themeMode: "system",
-      onChangeThemeMode,
-    });
+    renderSidebar(makeCatalog());
     await settle();
 
     expect(screen.getByText("512.0 KiB")).toBeTruthy();
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Theme: System. Switch to Light",
-      }),
-    );
-    expect(onChangeThemeMode).toHaveBeenCalledWith("light");
+    // Theme lives in Settings; the sidebar footer carries no theme switch.
+    expect(screen.queryByRole("button", { name: /Theme/ })).toBeNull();
   });
 
   it("shows no meter and no fabricated value when the command rejects", async () => {
@@ -993,33 +1015,54 @@ describe("PocketSidebar footer host row", () => {
     expect(screen.getByText("0 running")).toBeTruthy();
   });
 
-  it("shows a loading spinner in the footer while checking or starting the runtime", () => {
+  it("shows a quiet pulse in the footer while checking or starting the runtime", () => {
     const { container, rerender } = renderSidebar(makeCatalog(), {
       runtimeLoading: true,
       runtimeReady: true,
     });
     expect(
-      container.querySelector(".pocket-sidebar-host .spinner"),
+      container.querySelector(".pocket-sidebar-host .working-dot"),
     ).toBeTruthy();
-    expect(screen.getByText("Checking runtime…")).toBeTruthy();
+    expect(container.querySelector(".pocket-sidebar-host .spinner")).toBeNull();
+    expect(
+      screen.getByRole("status", { name: "Checking runtime…" }).textContent,
+    ).toBe("Checking…");
+
+    const base = {
+      catalog: makeCatalog(),
+      selectedProjectId: null,
+      onSelectProject: () => {},
+      onNewPocket: () => {},
+      page: "live" as const,
+      onShowLive: () => {},
+      onShowDrafts: () => {},
+      onToggleCollapsed: () => {},
+      hostLabel: "pockets.local",
+    };
 
     rerender(
       <PocketSidebar
-        catalog={makeCatalog()}
-        selectedProjectId={null}
-        onSelectProject={() => {}}
-        onNewPocket={() => {}}
-        page="live"
-        onShowLive={() => {}}
-        onShowDrafts={() => {}}
-        onToggleCollapsed={() => {}}
-        hostLabel="pockets.local"
+        {...base}
         runningCount={null}
         runtimeLoading={true}
         runtimeReady={false}
       />,
     );
-    expect(screen.getByText("Starting runtime…")).toBeTruthy();
+    expect(
+      screen.getByRole("status", { name: "Starting runtime…" }).textContent,
+    ).toBe("Starting…");
+
+    // A background re-check keeps the last known count instead of flashing.
+    rerender(
+      <PocketSidebar
+        {...base}
+        runningCount={2}
+        runtimeLoading={true}
+        runtimeReady={true}
+      />,
+    );
+    expect(screen.getByText("2 running")).toBeTruthy();
+    expect(screen.queryByText("Checking…")).toBeNull();
   });
 
   it("renders outside Tauri, where only the meters are absent", () => {

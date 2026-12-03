@@ -15,8 +15,13 @@ use crate::manifest::{
     ManifestV2, RestartPolicy, VolumeType, WorkloadKind,
 };
 
-pub const DEFAULT_SERVICE_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
-pub const DEFAULT_SERVICE_PIDS_LIMIT: u32 = 256;
+/// Default per-service cgroup memory ceiling when a Compose file or v2 manifest
+/// does not declare an explicit `mem_limit` / `resources.memory`. Cgroup memory
+/// limits are ceilings (not pre-allocated RAM), so 2 GiB avoids OOM kills on
+/// real self-hosted apps (e.g. Jellyfin, Nextcloud, Paperless) while still
+/// bounding runaway leaks.
+pub const DEFAULT_SERVICE_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_SERVICE_PIDS_LIMIT: u32 = 512;
 pub const DEFAULT_STOP_GRACE_SECS: u32 = 5;
 pub const DEFAULT_DATABASE_STOP_GRACE_SECS: u32 = 15;
 

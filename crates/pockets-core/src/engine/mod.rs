@@ -496,6 +496,7 @@ impl ContainerSummary {
 pub struct ContainerStats {
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
+    pub memory_limit_bytes: Option<u64>,
 }
 
 /// Normalized network inspection result.

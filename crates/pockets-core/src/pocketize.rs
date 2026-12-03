@@ -324,11 +324,13 @@ pub fn build_ai_prompt(
              as type: managed + backupPolicy: auto; large media/uploads as type: user-selected + \
              backupPolicy: manual or exclude; caches as backupPolicy: exclude); (3) replace any \
              raw host bind mounts with abstract compose.externalFolderBindings (defaulting to \
-             access: read-only, never hardcoding local host paths); (4) declare required settings \
-             and secrets under runtimeVariables (never committing .env values) and remove any \
-             disallowed directives (privileged, network_mode: host, engine sockets); (5) run \
-             `pockets validate`, keep metadata.id unchanged, and record a one-line summary in \
-             POCKETS_CHANGES.md when done."
+             access: read-only, never hardcoding local host paths); (4) set an appropriate \
+             `mem_limit` per service in the Compose file for its workload (e.g. 512m-1g for light \
+             web apps, 2g-4g for media servers/databases, 4g-8g for ML/indexing; range 16m-16g); \
+             (5) declare required settings and secrets under runtimeVariables (never committing \
+             .env values) and remove any disallowed directives (privileged, network_mode: host, \
+             engine sockets); (6) run `pockets validate`, keep metadata.id unchanged, and record \
+             a one-line summary in POCKETS_CHANGES.md when done."
         );
     }
     let stack_clause = match detected_stack {

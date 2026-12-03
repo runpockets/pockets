@@ -749,11 +749,17 @@ pub(crate) fn parse_podman_stats(stdout: &[u8]) -> Result<HashMap<String, Contai
             .and_then(serde_json::Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0 && *v < u64::MAX as f64)
             .map(|v| v.round() as u64);
+        let memory_limit_bytes = value
+            .get("MemLimit")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < u64::MAX as f64)
+            .map(|v| v.round() as u64);
         samples.insert(
             id.to_owned(),
             ContainerStats {
                 cpu_percent,
                 memory_bytes,
+                memory_limit_bytes,
             },
         );
     }
@@ -915,5 +921,18 @@ mod tests {
 
         let with = b"a2a0 /Users virtiofs rw 0 0\n9999 /Volumes virtiofs rw 0 0\n";
         assert!(proc_mounts_shares_volumes(with));
+    }
+
+    #[test]
+    fn parses_podman_stats_mem_usage_and_limit() {
+        let id = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let raw = format!(
+            r#"{{"ContainerID":"{id}","CPU":3.25,"MemUsage":57430016,"MemLimit":2147483648}}"#
+        );
+        let stats = parse_podman_stats(raw.as_bytes()).unwrap();
+        let sample = stats.get(id).unwrap();
+        assert_eq!(sample.cpu_percent, Some(3.25));
+        assert_eq!(sample.memory_bytes, Some(57_430_016));
+        assert_eq!(sample.memory_limit_bytes, Some(2 * 1024 * 1024 * 1024));
     }
 }

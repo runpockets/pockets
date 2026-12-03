@@ -347,6 +347,32 @@ pub async fn set_project_network_mode(
     Ok(project)
 }
 
+const MIN_POCKET_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_POCKET_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Updates the owner-configured container memory ceiling override for an
+/// installed Pocket (`None` restores the manifest / Compose default).
+pub async fn set_project_memory_limit(
+    ctx: &AppContext,
+    id: String,
+    memory_bytes: Option<u64>,
+) -> Result<Project, String> {
+    if let Some(bytes) = memory_bytes {
+        if !(MIN_POCKET_MEMORY_BYTES..=MAX_POCKET_MEMORY_BYTES).contains(&bytes) {
+            return Err(
+                "Memory limit must be between 16 MiB and 16 GiB (or cleared to use the Pocket default)."
+                    .to_owned(),
+            );
+        }
+    }
+    let _serializing = ctx.controller.lifecycle_guard().await;
+    let store = ctx.store();
+    let mut project = store.load(&id)?;
+    project.memory_limit_bytes = memory_bytes;
+    store.save(&project)?;
+    Ok(project)
+}
+
 /// Best-effort startup recovery: starts installed Pockets that were left
 /// running before a daemon, VM, or host restart across all ready engines.
 pub async fn reconcile_desired_running(ctx: &AppContext) {
@@ -1179,12 +1205,17 @@ pub(crate) async fn start_v2_with_runtime(
         .as_ref()
         .ok_or_else(|| build_first_message(&project))?;
     let snapshot_dir = store.source_path(id)?;
-    let plan = compile_installed_plan(
+    let mut plan = compile_installed_plan(
         store,
         &project,
         values,
         crate::compose::CompileMode::RuntimeExecution,
     )?;
+    if let Some(override_bytes) = project.memory_limit_bytes {
+        for svc in plan.services.values_mut() {
+            svc.resources.memory_bytes = override_bytes;
+        }
+    }
     // Idempotent start: if all services are already running, return immediately
     // without re-checking port availability (the running Pocket itself owns the port).
     let current = crate::orchestrator::inspect_plan(rt, id, &plan).await?;
@@ -1480,7 +1511,8 @@ fn set_desired_running(store: &Store, id: &str, desired_running: bool) -> Result
 fn managed_target(project: &Project, image_id: &str) -> Result<Target, String> {
     Ok(
         Target::managed(project.installed_manifest(), &project.id, image_id)?
-            .with_network_mode(project.network_mode),
+            .with_network_mode(project.network_mode)
+            .with_memory_limit_bytes(project.memory_limit_bytes),
     )
 }
 

@@ -118,6 +118,13 @@ configuration as a side effect of edits.
   `user-selected`, with `backupPolicy: auto | manual | exclude | external`) and
   optional `externalFolders` (`read-only` by default); Pockets binds real host
   folders locally only after explicit user approval.
+- Set a realistic `mem_limit` (or `deploy.resources.limits.memory`) per service
+  in `compose.yaml` — or `resources.memory` in native `v1alpha2` `pocket.yaml` —
+  sized to the app's actual workload (for example `512m`–`1g` for lightweight
+  web/API services, `2g`–`4g` for media servers, databases, or full stacks, and
+  `4g`–`8g` for ML/indexing workloads; supported range `16m`–`16g`, defaulting
+  to `2g` when omitted). Cgroup memory limits are upper ceilings, not reserved
+  RAM.
 
 The README documents optional local/container commands. Report the changes,
 checks performed and any runtime limitations when handing back to the user.

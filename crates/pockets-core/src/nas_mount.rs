@@ -581,6 +581,34 @@ pub async fn unmount_network_share(rt: &ContainerRuntime, mount_path: &Path) {
     }
 }
 
+/// Best-effort unmount of all Pockets CIFS/SMB mounts under `/run/pockets-nas/`
+/// inside the Podman VM before stopping or restarting the VM (prevents Linux
+/// systemd shutdown from stalling for 60–90s on active CIFS mounts).
+pub async fn unmount_all_network_shares(podman_bin: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let script = r#"
+set -u
+findmnt -rn -o TARGET 2>/dev/null | while IFS= read -r target; do
+  case "$target" in
+    /run/pockets-nas/*) sudo -n umount -l "$target" >/dev/null 2>&1 || true ;;
+  esac
+done
+"#;
+    let remote_cmd = build_podman_ssh_script_command(script, "pockets-nas-umount-all", &[]);
+    if let Ok(mut child) = Command::new(podman_bin)
+        .args(["machine", "ssh", "--", &remote_cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -27,10 +27,13 @@ use crate::builder::{self, BuildProgressHandle};
 use crate::compose::{self, CompileMode};
 use crate::engine::{self, EngineKind, PocketRuntimeBinding, RuntimeOverview};
 use crate::manifest::{BackupPolicy, VolumeType};
+use crate::nas_mount;
 use crate::orchestrator;
-use crate::pocket::{self, Target};
+use crate::pocket::{self, PocketState, Target};
 use crate::projects::Project;
 use crate::runtime;
+use crate::runtime_settings::Environment;
+use crate::storage_grants::{GrantKind, StorageGrantStore};
 use crate::AppContext;
 
 /// Read-only preview returned before recreating a macOS Podman VM to share `/Volumes`.
@@ -47,6 +50,10 @@ pub struct PodmanExternalDrivesPlan {
     /// Display names of installed Podman Pockets whose managed volumes & images
     /// will be automatically backed up and restored.
     pub migrated_pockets: Vec<String>,
+    /// Display names of installed Podman Pockets that currently have a host
+    /// folder grant under `/Volumes` (relevant when disabling `/Volumes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes_grant_pockets: Vec<String>,
     /// Names of non-Pockets containers detected in the Podman VM.
     pub other_containers: Vec<String>,
     /// Names of non-Pockets volumes detected in the Podman VM.
@@ -77,6 +84,8 @@ pub(crate) struct PodmanMachineSettings {
 struct RawMachineInspect {
     #[serde(rename = "Name", default)]
     name: String,
+    #[serde(rename = "State", default)]
+    state: String,
     #[serde(rename = "Resources", default)]
     resources: Option<RawMachineResources>,
     #[serde(rename = "Rootful", default)]
@@ -134,6 +143,7 @@ pub(crate) fn parse_podman_machine_inspect(
 pub(crate) fn build_podman_reinit_args(
     settings: &PodmanMachineSettings,
     home: Option<&str>,
+    share_volumes: bool,
 ) -> Vec<String> {
     let mut args = vec!["machine".to_owned(), "init".to_owned()];
     if let Some(cpus) = settings.cpus {
@@ -154,7 +164,7 @@ pub(crate) fn build_podman_reinit_args(
     if let Some(umn) = settings.user_mode_networking {
         args.push(format!("--user-mode-networking={umn}"));
     }
-    args.extend(runtime::macos_podman_init_volume_args(home, true));
+    args.extend(runtime::macos_podman_init_volume_args(home, share_volumes));
     args.push(settings.name.clone());
     args
 }
@@ -183,6 +193,7 @@ pub async fn inspect_podman_external_drives_plan(
             already_enabled: false,
             machine_name: None,
             migrated_pockets: Vec::new(),
+            volumes_grant_pockets: Vec::new(),
             other_containers: Vec::new(),
             other_volumes: Vec::new(),
         });
@@ -194,6 +205,7 @@ pub async fn inspect_podman_external_drives_plan(
             already_enabled: false,
             machine_name: None,
             migrated_pockets: Vec::new(),
+            volumes_grant_pockets: Vec::new(),
             other_containers: Vec::new(),
             other_volumes: Vec::new(),
         });
@@ -206,7 +218,26 @@ pub async fn inspect_podman_external_drives_plan(
     let already_enabled = detection.capabilities.external_drives_shared == Some(true);
 
     let store = ctx.store();
-    let migrated_pockets = installed_podman_projects(store.list()?)
+    let grant_store = StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    let podman_projects = installed_podman_projects(store.list()?);
+    let mut volumes_grant_pockets = Vec::new();
+    for project in &podman_projects {
+        let mut uses_volumes = false;
+        for env in [Environment::Installed, Environment::Preview] {
+            if let Ok(grants) = grant_store.load(&project.id, env) {
+                if grants.iter().any(|g| {
+                    g.kind != GrantKind::NetworkShare && g.host_path.starts_with("/Volumes")
+                }) {
+                    uses_volumes = true;
+                    break;
+                }
+            }
+        }
+        if uses_volumes {
+            volumes_grant_pockets.push(project.manifest.metadata.name.clone());
+        }
+    }
+    let migrated_pockets = podman_projects
         .into_iter()
         .map(|p| p.manifest.metadata.name)
         .collect();
@@ -218,6 +249,7 @@ pub async fn inspect_podman_external_drives_plan(
         already_enabled,
         machine_name,
         migrated_pockets,
+        volumes_grant_pockets,
         other_containers: inventory.other_containers,
         other_volumes: inventory.other_volumes,
     })
@@ -240,12 +272,190 @@ pub async fn enable_podman_external_drives(
     }
 
     #[cfg(target_os = "macos")]
-    enable_podman_external_drives_macos(ctx).await
+    reconfigure_podman_external_drives_macos(ctx, true).await
+}
+
+/// Safely disables `/Volumes` sharing on the macOS Podman Machine by backing up
+/// all installed Podman Pockets' managed volumes, recreating the Podman VM
+/// without `/Volumes` (preserving CPU, memory, disk, and rootful settings),
+/// re-binding/rebuilding their images, and restoring every backup.
+pub async fn disable_podman_external_drives(
+    ctx: &AppContext,
+) -> Result<EnableExternalDrivesResult, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctx;
+        return Err(
+            "Disabling /Volumes on Podman Machine is only applicable on macOS Podman Machine."
+                .to_owned(),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    reconfigure_podman_external_drives_macos(ctx, false).await
 }
 
 #[cfg(target_os = "macos")]
-async fn enable_podman_external_drives_macos(
+async fn is_podman_machine_stopped(podman_bin: &Path, machine_name: &str) -> bool {
+    let Ok(out) = runtime::run_with_timeout(
+        podman_bin,
+        &["machine", "inspect", machine_name],
+        Duration::from_secs(10),
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(entries) = serde_json::from_slice::<Vec<RawMachineInspect>>(&out.stdout) else {
+        return false;
+    };
+    entries
+        .iter()
+        .find(|e| e.name == machine_name)
+        .or_else(|| entries.first())
+        .is_some_and(|e| e.state.eq_ignore_ascii_case("stopped"))
+}
+
+/// Stops any active Podman previews and running installed Pockets cleanly before
+/// stopping or restarting the Podman VM. Returns the project IDs of installed
+/// Pockets that were running so callers can bring them back up automatically.
+#[cfg(target_os = "macos")]
+async fn stop_running_podman_pockets(
     ctx: &AppContext,
+    rt: &engine::ContainerRuntime,
+) -> Vec<String> {
+    let mut previously_running = Vec::new();
+    let store = ctx.store();
+    let Ok(all_projects) = store.list() else {
+        return previously_running;
+    };
+    for project in &all_projects {
+        let _ = crate::project_preview::stop_owned(ctx, &project.id).await;
+    }
+
+    for project in installed_podman_projects(all_projects) {
+        let is_running = if project.installed_manifest().is_v2() {
+            let Ok(snapshot_dir) = store.source_path(&project.id) else {
+                continue;
+            };
+            let Ok(plan) = compose::compile_app_plan(
+                project.installed_manifest(),
+                &snapshot_dir,
+                &BTreeMap::new(),
+                CompileMode::StaticValidation,
+            ) else {
+                continue;
+            };
+            let was_running = orchestrator::inspect_plan(rt, &project.id, &plan)
+                .await
+                .is_ok_and(|s| s.status.state == PocketState::Running);
+            if was_running {
+                let _ = orchestrator::stop_plan(rt, &project.id, &plan).await;
+            }
+            was_running
+        } else if let Some(image_id) = project.built_image_id.as_deref() {
+            let Ok(target) = Target::managed(project.installed_manifest(), &project.id, image_id)
+                .map(|t| t.with_network_mode(project.network_mode))
+            else {
+                continue;
+            };
+            let was_running = pocket::inspect_target_with_runtime(rt, &target)
+                .await
+                .is_ok_and(|s| s.state == PocketState::Running);
+            if was_running {
+                let _ = pocket::stop_target_with_runtime(rt, &target).await;
+            }
+            was_running
+        } else {
+            false
+        };
+        if is_running {
+            previously_running.push(project.id);
+        }
+    }
+    previously_running
+}
+
+/// Unmounts any Pockets CIFS/SMB mounts inside the Podman VM and stops the VM
+/// gracefully, tolerating an already-stopped VM or a stop that finishes right
+/// as the timeout fires.
+#[cfg(target_os = "macos")]
+async fn stop_podman_machine_gracefully(
+    podman_bin: &Path,
+    machine_name: &str,
+) -> Result<(), String> {
+    if is_podman_machine_stopped(podman_bin, machine_name).await {
+        return Ok(());
+    }
+    // Unmount active CIFS/SMB shares first so Linux systemd shutdown inside the
+    // Podman VM never stalls waiting for network mounts to drain.
+    nas_mount::unmount_all_network_shares(podman_bin).await;
+
+    match runtime::run_detached_with_timeout(
+        podman_bin,
+        &["machine", "stop", machine_name],
+        Duration::from_secs(120),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("not running")
+                || lower.contains("already stopped")
+                || is_podman_machine_stopped(podman_bin, machine_name).await
+            {
+                return Ok(());
+            }
+            Err(format!(
+                "Could not stop Podman machine {machine_name:?}: {err}"
+            ))
+        }
+    }
+}
+
+/// Locates an initialized local Podman machine even when the VM is currently
+/// stopped (so VM memory resizing can recover cleanly after a stop/retry).
+#[cfg(target_os = "macos")]
+async fn discover_stopped_podman_machine() -> Option<(PathBuf, String)> {
+    #[derive(Deserialize)]
+    struct MachineListEntry {
+        #[serde(rename = "Name", default)]
+        name: String,
+        #[serde(rename = "Default", default)]
+        default: bool,
+    }
+    for bin in runtime::find_all_podman() {
+        let Ok(out) = runtime::run_with_timeout(
+            &bin,
+            &["machine", "ls", "--format", "json"],
+            Duration::from_secs(10),
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok(entries) = serde_json::from_slice::<Vec<MachineListEntry>>(&out.stdout) else {
+            continue;
+        };
+        let chosen = entries
+            .iter()
+            .find(|e| e.default && !e.name.trim().is_empty())
+            .or_else(|| entries.iter().find(|e| !e.name.trim().is_empty()));
+        if let Some(entry) = chosen {
+            let clean = entry.name.trim().trim_end_matches('*').to_owned();
+            if !clean.is_empty() {
+                return Some((bin, clean));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+async fn reconfigure_podman_external_drives_macos(
+    ctx: &AppContext,
+    share_volumes: bool,
 ) -> Result<EnableExternalDrivesResult, String> {
     let _settings_guard = ctx.runtime_settings.0.lock().await;
     let _lifecycle_guard = ctx.controller.lifecycle_guard().await;
@@ -258,10 +468,11 @@ async fn enable_podman_external_drives_macos(
 
     engine::invalidate_engine_probe_cache();
     let (rt, detection) = engine::resolve_runtime(EngineKind::Podman).await?;
-    if detection.capabilities.external_drives_shared == Some(true) {
+    let currently_enabled = detection.capabilities.external_drives_shared == Some(true);
+    if currently_enabled == share_volumes {
         let overview = engine::detect_overview(ctx.data_dir()).await;
         return Ok(EnableExternalDrivesResult {
-            already_enabled: true,
+            already_enabled: share_volumes,
             overview,
             migrated_pockets: Vec::new(),
             warnings: Vec::new(),
@@ -438,13 +649,9 @@ async fn enable_podman_external_drives_macos(
         });
     }
 
-    // Phase 2: Stop, remove, re-initialize with `/Volumes:/Volumes`, and start Podman VM.
-    let _ = runtime::run_detached_with_timeout(
-        &podman_bin,
-        &["machine", "stop", &machine_settings.name],
-        Duration::from_secs(60),
-    )
-    .await;
+    // Phase 2: Stop cleanly (unmounting CIFS shares first), remove, re-initialize
+    // with or without `/Volumes:/Volumes`, and start Podman VM.
+    let _ = stop_podman_machine_gracefully(&podman_bin, &machine_settings.name).await;
     runtime::run_detached_with_timeout(
         &podman_bin,
         &["machine", "rm", "-f", &machine_settings.name],
@@ -460,13 +667,19 @@ async fn enable_podman_external_drives_macos(
     })?;
 
     let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok());
-    let init_args_owned = build_podman_reinit_args(&machine_settings, home.as_deref());
+    let init_args_owned =
+        build_podman_reinit_args(&machine_settings, home.as_deref(), share_volumes);
     let init_args: Vec<&str> = init_args_owned.iter().map(String::as_str).collect();
+    let mode_label = if share_volumes {
+        "with /Volumes"
+    } else {
+        "without /Volumes"
+    };
     runtime::run_detached_with_timeout(&podman_bin, &init_args, Duration::from_secs(300))
         .await
         .map_err(|e| {
             format!(
-                "Could not initialize Podman machine with /Volumes: {e}. Your backups are safely preserved at {}.",
+                "Could not initialize Podman machine {mode_label}: {e}. Your backups are safely preserved at {}.",
                 migration_dir.display()
             )
         })?;
@@ -479,7 +692,7 @@ async fn enable_podman_external_drives_macos(
     .await
     .map_err(|e| {
         format!(
-            "Podman machine was recreated with /Volumes, but failed to start: {e}. Your backups are safely preserved at {}.",
+            "Podman machine was recreated {mode_label}, but failed to start: {e}. Your backups are safely preserved at {}.",
             migration_dir.display()
         )
     })?;
@@ -689,6 +902,131 @@ async fn enable_podman_external_drives_macos(
     })
 }
 
+const MIN_PODMAN_VM_MEMORY_MIB: u64 = 1024;
+const MAX_PODMAN_VM_MEMORY_MIB: u64 = 16384;
+
+/// Validates a requested macOS Podman VM memory allocation in MiB against both
+/// Pockets' safe bounds (1 GiB ..= 16 GiB) and host physical RAM (at most 75%).
+pub(crate) fn validate_podman_vm_memory_mib(
+    memory_mib: u64,
+    host_memory_bytes: Option<u64>,
+) -> Result<(), String> {
+    if !(MIN_PODMAN_VM_MEMORY_MIB..=MAX_PODMAN_VM_MEMORY_MIB).contains(&memory_mib) {
+        return Err(format!(
+            "Podman VM memory must be between 1 GiB (1024 MiB) and 16 GiB (16384 MiB); got {memory_mib} MiB."
+        ));
+    }
+    if let Some(host_bytes) = host_memory_bytes {
+        let max_safe_mib = ((host_bytes / (1024 * 1024)) * 3) / 4;
+        if max_safe_mib >= MIN_PODMAN_VM_MEMORY_MIB && memory_mib > max_safe_mib {
+            let host_gib = host_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let max_gib = max_safe_mib as f64 / 1024.0;
+            return Err(format!(
+                "Requested VM memory ({:.1} GiB) exceeds 75% of this Mac's {:.0} GiB RAM. Choose at most {:.1} GiB.",
+                memory_mib as f64 / 1024.0,
+                host_gib,
+                max_gib
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resizes the active macOS Podman Machine's RAM via `podman machine set --memory`
+/// (restarting the VM in place without recreating it or losing any Pocket data).
+pub async fn set_podman_machine_memory(
+    ctx: &AppContext,
+    memory_mib: u64,
+) -> Result<RuntimeOverview, String> {
+    validate_podman_vm_memory_mib(memory_mib, runtime::host_memory_bytes())?;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctx;
+        return Err(
+            "Podman VM memory resizing is only applicable on macOS Podman Machine; Linux Podman shares host RAM directly."
+                .to_owned(),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let settings_guard = ctx.runtime_settings.0.lock().await;
+        let lifecycle_guard = ctx.controller.lifecycle_guard().await;
+        let Some(build_guard) = ctx.build_jobs.try_claim() else {
+            return Err(
+                "Cannot resize Podman VM memory while a build or update is in progress. Wait for it to finish and try again."
+                    .to_owned(),
+            );
+        };
+
+        engine::invalidate_engine_probe_cache();
+        let (podman_bin, machine_name, previously_running) =
+            match engine::resolve_runtime(EngineKind::Podman).await {
+                Ok((rt, detection)) => {
+                    let identity = detection.identity.as_ref().ok_or_else(|| {
+                        "Podman did not report an active local machine identity.".to_owned()
+                    })?;
+                    let machine_name = identity.context.clone().ok_or_else(|| {
+                        "Could not determine the active Podman machine name.".to_owned()
+                    })?;
+                    let podman_bin = identity.binary_path.clone();
+                    // Stop running Pockets and previews first so open container handles
+                    // and CIFS mounts don't stall `podman machine stop`.
+                    let running_ids = stop_running_podman_pockets(ctx, &rt).await;
+                    (podman_bin, machine_name, running_ids)
+                }
+                Err(resolve_err) => {
+                    // Recover cleanly when the Podman VM is already stopped (e.g. after
+                    // a previous timeout or manual stop).
+                    let (podman_bin, machine_name) =
+                        discover_stopped_podman_machine().await.ok_or(resolve_err)?;
+                    (podman_bin, machine_name, Vec::new())
+                }
+            };
+
+        stop_podman_machine_gracefully(&podman_bin, &machine_name).await?;
+
+        let mem_str = memory_mib.to_string();
+        let set_res = runtime::run_with_timeout(
+            &podman_bin,
+            &["machine", "set", "--memory", &mem_str, &machine_name],
+            Duration::from_secs(30),
+        )
+        .await;
+
+        // Always attempt to start the machine back up even if `set` failed.
+        let start_res = runtime::run_detached_with_timeout(
+            &podman_bin,
+            &["machine", "start", &machine_name],
+            Duration::from_secs(120),
+        )
+        .await;
+
+        if let Err(err) = set_res {
+            return Err(format!(
+                "Could not update Podman machine memory to {memory_mib} MiB: {err}"
+            ));
+        }
+        start_res.map_err(|e| {
+            format!("Updated Podman machine memory to {memory_mib} MiB, but restarting the VM failed: {e}")
+        })?;
+
+        engine::invalidate_engine_probe_cache();
+        drop(build_guard);
+        drop(lifecycle_guard);
+        drop(settings_guard);
+
+        // Automatically bring back any Pockets that were running before the VM
+        // restart (which also re-mounts their NAS shares cleanly).
+        for id in previously_running {
+            let _ = crate::project_lifecycle::start_project(ctx, id).await;
+        }
+
+        Ok(engine::detect_overview(ctx.data_dir()).await)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,7 +1050,7 @@ mod tests {
         assert!(!settings.rootful);
         assert_eq!(settings.user_mode_networking, Some(true));
 
-        let args = build_podman_reinit_args(&settings, Some("/Users/alice"));
+        let args = build_podman_reinit_args(&settings, Some("/Users/alice"), true);
         assert!(args.windows(2).any(|w| w == ["--cpus", "9"]));
         assert!(args.windows(2).any(|w| w == ["--memory", "2048"]));
         assert!(args.windows(2).any(|w| w == ["--disk-size", "100"]));
@@ -730,5 +1068,23 @@ mod tests {
             args.last().map(String::as_str),
             Some("podman-machine-default")
         );
+
+        let args_without = build_podman_reinit_args(&settings, Some("/Users/alice"), false);
+        assert!(args_without
+            .windows(2)
+            .any(|w| w == ["-v", "/Users:/Users"]));
+        assert!(!args_without
+            .windows(2)
+            .any(|w| w == ["-v", "/Volumes:/Volumes"]));
+    }
+
+    #[test]
+    fn validate_podman_vm_memory_mib_enforces_bounds_and_host_cap() {
+        let host_16g = Some(16 * 1024 * 1024 * 1024);
+        assert!(validate_podman_vm_memory_mib(4096, host_16g).is_ok());
+        assert!(validate_podman_vm_memory_mib(12288, host_16g).is_ok());
+        assert!(validate_podman_vm_memory_mib(16384, host_16g).is_err());
+        assert!(validate_podman_vm_memory_mib(512, host_16g).is_err());
+        assert!(validate_podman_vm_memory_mib(32768, Some(64 * 1024 * 1024 * 1024)).is_err());
     }
 }
