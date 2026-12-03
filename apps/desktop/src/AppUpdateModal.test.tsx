@@ -68,6 +68,32 @@ describe("AppUpdateModal", () => {
     });
   });
 
+  it("renders inline bold and code formatting in release notes without raw markdown", () => {
+    const { container } = render(
+      <AppUpdateModal
+        open
+        status={{
+          ...UPDATE_AVAILABLE,
+          notes: [
+            "**Docker Support**: Run `compose.yaml` apps (`pockets.dev/v1alpha2`) alongside Podman.",
+          ],
+        }}
+        checking={false}
+        onClose={vi.fn()}
+        onRecheck={vi.fn()}
+      />,
+    );
+
+    const strong = container.querySelector(".app-update-notes-list strong");
+    expect(strong?.textContent).toBe("Docker Support");
+    const codes = Array.from(
+      container.querySelectorAll(".app-update-notes-list code"),
+    ).map((el) => el.textContent);
+    expect(codes).toEqual(["compose.yaml", "pockets.dev/v1alpha2"]);
+    expect(container.textContent).not.toContain("**");
+    expect(container.textContent).not.toContain("`");
+  });
+
   it("shows manual command for development builds without auto-update button", () => {
     render(
       <AppUpdateModal

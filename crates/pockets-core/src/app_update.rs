@@ -390,12 +390,9 @@ pub(crate) fn extract_release_notes(body: &str) -> Vec<String> {
             Some(idx) => content[..idx].trim(),
             None => content.trim(),
         };
-        let cleaned = cleaned
-            .trim_start_matches("**")
-            .trim_end_matches("**")
-            .trim();
+        let plain_prefix = cleaned.trim_start_matches("**");
         if cleaned.is_empty()
-            || cleaned.starts_with("Full Changelog:")
+            || plain_prefix.starts_with("Full Changelog:")
             || cleaned.starts_with("http://")
             || cleaned.starts_with("https://")
         {
@@ -770,12 +767,14 @@ mod tests {
     fn extracts_clean_release_note_bullets() {
         let body = "## What's Changed\n\
             * Add Pockets brand logo by @thetoasteth in https://github.com/runpockets/pockets/pull/1\n\
+            - **Docker Support**: Run `compose.yaml` apps alongside Podman\n\
             - Prefer active Podman binary across installs\n\
             **Full Changelog**: https://github.com/runpockets/pockets/compare/v0.1.0...v0.1.1\n";
         assert_eq!(
             extract_release_notes(body),
             vec![
                 "Add Pockets brand logo".to_owned(),
+                "**Docker Support**: Run `compose.yaml` apps alongside Podman".to_owned(),
                 "Prefer active Podman binary across installs".to_owned(),
             ]
         );
