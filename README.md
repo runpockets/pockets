@@ -67,9 +67,9 @@ WSL2 automatically forwards `localhost` ports to Windows, so `http://pockets.loc
 
 ## How It Works
 
-### 1. Create, Pocketize, or link a Pocket
+### 1. Create, Pocketize, or wrap a Pocket
 
-Choose **New pocket** in the dashboard (or run `pockets new "My App"`, `pockets init` in an existing project folder, or `pockets link .` from your terminal). Pockets scaffolds a standalone starter (or non-destructively Pocketizes an existing folder) with `pocket.yaml`, `Containerfile`, tests, and `AGENTS.md` pointing your coding agent (Claude Code, Cursor, Codex, etc.) at the Pocket runtime contract in `POCKETS.md`. You can also pull ready-made Pockets directly from the Pockets Hub or any public GitHub Pocket repository.
+Choose **New pocket** in the dashboard (or run `pockets new "My App"`, `pockets init` in an existing project folder, or `pockets link .` from your terminal). Pockets scaffolds a standalone starter (or non-destructively Pocketizes an existing folder) with `pocket.yaml`, `Containerfile`, tests, and `AGENTS.md` pointing your coding tool (Claude Code, Cursor, Codex, etc.) at the Pocket runtime contract in `POCKETS.md`. You can also pull ready-made Pockets from Pockets Hub, paste a Docker Compose snippet, or wrap any public GitHub repository as a `pockets.dev/v1alpha2` Compose Pocket — with optional upstream release watching and one-click AI upgrade prompts when new releases ship.
 
 ### 2. Develop with Live Preview
 

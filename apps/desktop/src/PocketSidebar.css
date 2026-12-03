@@ -449,16 +449,22 @@
   color: var(--text-dim);
 }
 
-.pocket-sidebar-version {
+.pocket-sidebar-bottom {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: 0 var(--space-10);
+}
+
+.pocket-sidebar-version {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
   gap: var(--space-6);
-  width: calc(100% + var(--space-10) * 2);
-  margin: calc(var(--space-8) * -1) calc(var(--space-10) * -1)
-    calc(var(--space-10) * -1);
-  min-height: 0;
-  padding: var(--space-12) var(--space-10);
+  min-height: 24px;
+  padding: var(--space-4) var(--space-6);
+  margin-left: calc(var(--space-6) * -1);
   border: 0;
   background: transparent;
   color: var(--text-dim);
@@ -468,6 +474,27 @@
 }
 
 .pocket-sidebar-version:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--selected) 50%, var(--chrome));
+  color: var(--text);
+}
+
+.pocket-sidebar-theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  margin-right: calc(var(--space-4) * -1);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex: none;
+}
+
+.pocket-sidebar-theme-toggle:hover {
   background: color-mix(in srgb, var(--selected) 50%, var(--chrome));
   color: var(--text);
 }

@@ -130,6 +130,10 @@ export default function ExternalWorkspace({
   faviconCacheKey,
   linked,
   isV2 = false,
+  installedRunning = false,
+  previewRunning = false,
+  onRestartInstalled,
+  onRestartPreview,
   readyToBuild,
   containerfile,
   projectFiles,
@@ -150,6 +154,10 @@ export default function ExternalWorkspace({
   faviconCacheKey?: string;
   linked: boolean;
   isV2?: boolean;
+  installedRunning?: boolean;
+  previewRunning?: boolean;
+  onRestartInstalled?: () => Promise<void>;
+  onRestartPreview?: () => Promise<void>;
   readyToBuild?: boolean;
   containerfile?: string;
   projectFiles?: string[];
@@ -447,6 +455,11 @@ export default function ExternalWorkspace({
             projectId={projectId}
             disabled={building}
             defaultEnvironment={linked && !isV2 ? "preview" : "installed"}
+            showPreview={!isV2}
+            installedRunning={installedRunning}
+            previewRunning={previewRunning}
+            onRestartInstalled={onRestartInstalled}
+            onRestartPreview={onRestartPreview}
           />
           <HubSubmissionPanel projectId={projectId} />
         </div>

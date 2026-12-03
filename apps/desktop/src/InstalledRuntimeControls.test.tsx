@@ -317,11 +317,11 @@ describe("InstalledRuntimeControls", () => {
         id: project.id,
       });
     });
-    expect(screen.getByText(/\/Users\/alice\/Photos/)).toBeTruthy();
+    expect(screen.getByText(/~\/Photos/)).toBeTruthy();
     expect(screen.getByText(/db_data/)).toBeTruthy();
 
     // Revoking a grant invokes revoke_storage_grant with scoped parameters.
-    fireEvent.click(screen.getByRole("button", { name: "Revoke access" }));
+    fireEvent.click(screen.getByRole("button", { name: "Revoke photos" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("revoke_storage_grant", {
         id: project.id,
@@ -450,10 +450,10 @@ describe("InstalledRuntimeControls", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Your movies library")).toBeTruthy();
-      expect(screen.getByText("Not granted")).toBeTruthy();
+      expect(screen.getByText(/Required · not set/)).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Set movies" }));
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("set_storage_grant", {
@@ -472,7 +472,7 @@ describe("InstalledRuntimeControls", () => {
     await waitFor(() => {
       expect(screen.getByText(/\/Volumes\/Media\/Movies/)).toBeTruthy();
       expect(
-        screen.getByRole("button", { name: "Change folder…" }),
+        screen.getByRole("button", { name: "Change movies" }),
       ).toBeTruthy();
     });
   });
@@ -538,13 +538,16 @@ describe("InstalledRuntimeControls", () => {
             notes: [],
           });
         }
+        if (cmd === "pick_storage_folder") {
+          return Promise.resolve("/Users/alice/Pictures/Family");
+        }
         if (cmd === "add_storage_grant") {
           extraGrants.push({
             kind: "external-folder",
-            name: "movies",
+            name: "family",
             service: args?.service ?? "jellyfin",
-            mountTarget: "/mnt/movies",
-            hostPath: "/Volumes/SSD/Movies",
+            mountTarget: "/mnt/family",
+            hostPath: args?.hostPath ?? "/Users/alice/Pictures/Family",
             access: args?.access ?? "read-only",
           });
           return Promise.resolve({
@@ -574,27 +577,37 @@ describe("InstalledRuntimeControls", () => {
     fireEvent(storageDetails, new Event("toggle"));
 
     await waitFor(() => {
-      expect(screen.getByText(/\/Users\/alice\/Movies/)).toBeTruthy();
+      expect(screen.getByText("~/Movies")).toBeTruthy();
       expect(
-        screen.getByRole("button", { name: "+ Add folder…" }),
+        screen.getByRole("button", { name: "+ Add a folder" }),
       ).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ Add folder…" }));
+    // Step 1: Pick folder first; access level is chosen inline afterwards.
+    fireEvent.click(screen.getByRole("button", { name: "+ Add a folder" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("~/Pictures/Family")).toBeTruthy();
+      expect(screen.getByText("→ /mnt/family")).toBeTruthy();
+      expect(
+        screen.getByText("The app can read files but never change them."),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Grant" }));
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("add_storage_grant", {
         id: project.id,
         environment: "installed",
+        hostPath: "/Users/alice/Pictures/Family",
         service: "jellyfin",
         access: "read-only",
       });
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/\/Volumes\/SSD\/Movies/)).toBeTruthy();
-      expect(screen.getByText("jellyfin:/mnt/movies")).toBeTruthy();
-      expect(screen.getByText("1/1 + 1 extra")).toBeTruthy();
+      expect(screen.getByText("2 folders · all connected")).toBeTruthy();
       expect(
         screen.getByText(/Restart this Pocket to apply the updated folder/i),
       ).toBeTruthy();
@@ -838,11 +851,11 @@ describe("InstalledRuntimeControls", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByRole("button", { name: "+ Add NAS share…" }),
+        screen.getByRole("button", { name: "+ Add a NAS share" }),
       ).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ Add NAS share…" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Add a NAS share" }));
     fireEvent.change(screen.getByLabelText("SMB share path"), {
       target: { value: "smb://nas.local/Plex_/Movies" },
     });
@@ -852,7 +865,7 @@ describe("InstalledRuntimeControls", () => {
     fireEvent.change(screen.getByLabelText("NAS password"), {
       target: { value: "secret123" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Connect & add" }));
+    fireEvent.click(screen.getByRole("button", { name: "Grant" }));
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("add_nas_storage_grant", {
@@ -867,9 +880,145 @@ describe("InstalledRuntimeControls", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("NAS (SMB)")).toBeTruthy();
-      expect(screen.getByText("//nas.local/Plex_/Movies")).toBeTruthy();
-      expect(screen.getByText("jellyfin:/mnt/movies")).toBeTruthy();
+      expect(screen.getByText("//nas.local/Plex_/Movies · ryan")).toBeTruthy();
+      expect(screen.getByText(/→ \/mnt\/movies/)).toBeTruthy();
+    });
+  });
+
+  it("shows amber attention header and Reconnect button when a NAS share is offline", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-offline-nas",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+      runtimeBinding: {
+        engine: "podman",
+        provider: "podman-machine-libkrun",
+      },
+    });
+
+    let nasOnline = false;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_storage_slots") {
+        return Promise.resolve([
+          {
+            kind: "external-folder",
+            name: "media",
+            service: "jellyfin",
+            mountTarget: "/media",
+            access: "read-only",
+            required: false,
+            description: "Media library folder",
+          },
+        ]);
+      }
+      if (cmd === "list_storage_grants") {
+        return Promise.resolve([
+          {
+            kind: "external-folder",
+            name: "media",
+            service: "jellyfin",
+            mountTarget: "/media",
+            hostPath: "/Users/alice/Movies",
+            access: "read-only",
+          },
+          {
+            kind: "network-share",
+            name: "plex",
+            service: "jellyfin",
+            mountTarget: "/mnt/plex",
+            hostPath: "/run/pockets-nas/proj/plex",
+            access: "read-only",
+            shareUrl: "//192.168.50.34/Plex_",
+            shareUsername: "toast",
+          },
+        ]);
+      }
+      if (cmd === "check_storage_health") {
+        return Promise.resolve([
+          {
+            name: "media",
+            service: "jellyfin",
+            mountTarget: "/media",
+            hostPath: "/Users/alice/Movies",
+            state: "ready",
+          },
+          {
+            name: "plex",
+            service: "jellyfin",
+            mountTarget: "/mnt/plex",
+            hostPath: "/run/pockets-nas/proj/plex",
+            state: nasOnline ? "ready" : "disconnected",
+          },
+        ]);
+      }
+      if (cmd === "reconnect_nas_storage_grant") {
+        nasOnline = true;
+        return Promise.resolve({
+          name: "plex",
+          service: "jellyfin",
+          mountTarget: "/mnt/plex",
+          hostPath: "/run/pockets-nas/proj/plex",
+          state: "ready",
+        });
+      }
+      if (cmd === "project_backup_coverage") {
+        return Promise.resolve({
+          autoVolumes: ["config"],
+          manualVolumes: [],
+          excludedVolumes: [],
+          externalFolders: ["media"],
+          hasDatabaseWorkload: false,
+          notes: [],
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      expect(screen.getByText("2 folders · 1 needs attention")).toBeTruthy();
+      expect(screen.getByText("Can't reach share")).toBeTruthy();
+      expect(screen.getByText("//192.168.50.34/Plex_ · toast")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect plex" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("reconnect_nas_storage_grant", {
+        id: project.id,
+        environment: "installed",
+        name: "plex",
+        service: "jellyfin",
+        mountTarget: "/mnt/plex",
+      });
+      expect(screen.getByText("2 folders · all connected")).toBeTruthy();
     });
   });
 
@@ -919,6 +1068,9 @@ describe("InstalledRuntimeControls", () => {
       "details.creation-resources",
     ) as HTMLDetailsElement;
     expect(resourcesDetails).toBeTruthy();
+    expect(screen.getAllByText("App default (2 GiB)").length).toBeGreaterThan(
+      0,
+    );
     resourcesDetails.open = true;
 
     const select = screen.getByLabelText("Memory limit for Jellyfin");

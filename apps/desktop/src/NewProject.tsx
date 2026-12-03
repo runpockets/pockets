@@ -353,6 +353,7 @@ export default function NewProject({
   const [githubImportChoice, setGithubImportChoice] = useState<
     "compose_wrapper" | "source_snapshot"
   >("compose_wrapper");
+  const [watchGithubUpstream, setWatchGithubUpstream] = useState(true);
   const [inspectError, setInspectError] = useState<string | null>(null);
 
   const [composeYaml, setComposeYaml] = useState("");
@@ -563,6 +564,7 @@ export default function NewProject({
       if (mounted.current) {
         setRepoPreview(preview);
         setGithubImportChoice("compose_wrapper");
+        setWatchGithubUpstream(true);
       }
     } catch (failure) {
       if (mounted.current) setInspectError(String(failure));
@@ -610,6 +612,7 @@ export default function NewProject({
         name: inspection.suggestedName,
         id: inspection.suggestedId,
         folderName: inspection.suggestedId,
+        watchUpstream: watchGithubUpstream,
       };
       if (strategy !== "auto") {
         payload.strategy = strategy;
@@ -1268,6 +1271,30 @@ export default function NewProject({
                               ))}
                             </ul>
                           )}
+                        {!(
+                          repoPreview.existingProjectId && onSelectProject
+                        ) && (
+                          <label className="new-project-watch-option">
+                            <input
+                              type="checkbox"
+                              checked={watchGithubUpstream}
+                              disabled={busy}
+                              onChange={(event) =>
+                                setWatchGithubUpstream(event.target.checked)
+                              }
+                            />
+                            <span className="new-project-watch-body">
+                              <span className="new-project-watch-title">
+                                Watch upstream repository for updates
+                              </span>
+                              <span className="new-project-watch-desc">
+                                Checks <code>{repoPreview.slug}</code> for new
+                                releases and commits. Upgrading requires your
+                                coding tool to review and apply changes.
+                              </span>
+                            </span>
+                          </label>
+                        )}
                       </>
                     )}
 

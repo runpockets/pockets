@@ -1,20 +1,30 @@
-//! Upstream Git update checking and safe pulling for linked Pockets.
+//! Upstream update checking for linked Pockets.
 //!
-//! Any linked Pocket whose folder is a Git repository with an `origin` remote
-//! (including every Pocket pulled from Pockets Hub or `pockets add`) can check
-//! for upstream updates and pull them safely:
+//! Supports two modes:
 //!
-//! - **Unmodified clone** (`behind > 0`, `ahead == 0`, clean working tree):
-//!   fast-forwards cleanly with `git merge --ff-only`, validates the incoming
-//!   `pocket.yaml`, `Containerfile`, storage mount path, and full snapshot, and
-//!   syncs Pockets' working source without touching the running container.
-//! - **Customized / remixed clone** (`ahead > 0` or uncommitted local edits):
-//!   never silently overwrites local work. Reports `UpstreamState::Diverged`
-//!   so the user can either merge `origin/<branch>` in their coding tool or
-//!   explicitly choose `PullMode::ReplaceWithUpstream` (which requires a clean
-//!   working tree and saves a `pockets-backup-<sha>` branch before resetting).
+//! 1. **Git-tracked Pocket repositories** (`mode: Git`): any linked Pocket whose
+//!    folder is a standalone Git repository with an `origin` remote (including
+//!    every Pocket pulled from Pockets Hub or `pockets add`) can check for
+//!    upstream updates and pull them safely:
+//!    - **Unmodified clone** (`behind > 0`, `ahead == 0`, clean working tree):
+//!      fast-forwards cleanly with `git merge --ff-only`, validates the incoming
+//!      `pocket.yaml`, `Containerfile`, storage mount path, and full snapshot,
+//!      and syncs Pockets' working source without touching the running container.
+//!    - **Customized / remixed clone** (`ahead > 0` or uncommitted local edits):
+//!      never silently overwrites local work. Reports `UpstreamState::Diverged`
+//!      so the user can either merge `origin/<branch>` in their coding tool or
+//!      explicitly choose `PullMode::ReplaceWithUpstream` (which requires a clean
+//!      working tree and saves a `pockets-backup-<sha>` branch before resetting).
+//!
+//! 2. **Watched upstream GitHub repositories** (`mode: Watch`): for wrapped or
+//!    pocketized non-Pocket apps (such as a Jellyfin Compose wrapper), Pockets
+//!    watches a public `owner/repo` on GitHub for new releases, tags, or commits
+//!    via the public GitHub API. Because the Pocket is an adapted wrapper rather
+//!    than a direct Git clone of a Pocket repo, Pockets never auto-pulls it —
+//!    upgrading requires the user's coding tool (AI) to review and apply changes.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,28 +34,51 @@ use tokio::process::Command;
 
 use crate::development;
 use crate::git;
+use crate::github_install::{self, GitHubRepo};
 use crate::hub::parse_git_remote_github_repo;
 use crate::manifest;
-use crate::projects::Project;
+use crate::projects::{Project, Store};
 use crate::source;
 use crate::AppContext;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const WATCH_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const FETCH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_NOTES: usize = 10;
 const MAX_NOTE_CHARS: usize = 200;
 const MAX_ROOT_FILE_BYTES: usize = 128 * 1024;
+const MAX_GITHUB_API_BYTES: usize = 512 * 1024;
+const WATCH_FILE: &str = "upstream_watch.json";
+const MAX_WATCH_BYTES: u64 = 64 * 1024;
+const GITHUB_API_BASE: &str = "https://api.github.com";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpstreamMode {
+    /// Linked standalone Git repository with an `origin` remote.
+    Git,
+    /// Watched public GitHub repository (wrapped / adapted non-Pocket app).
+    Watch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WatchedRefKind {
+    Release,
+    Tag,
+    Commit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpstreamState {
     /// Not linked to a local folder, or the folder is unavailable.
     Unlinked,
-    /// Linked folder is not a git repo, has no `origin` remote, or no upstream ref.
+    /// Linked folder is not a git repo, has no `origin` remote, and is not watching an upstream repo.
     NoRemote,
-    /// Remote has no commits newer than the local branch.
+    /// Remote has no updates newer than the local Pocket.
     UpToDate,
-    /// Remote has new commits and the local repo can fast-forward cleanly.
+    /// Remote has new commits/releases available.
     UpdateAvailable,
     /// Remote has new commits, and the user has uncommitted changes or local commits.
     Diverged,
@@ -66,6 +99,8 @@ pub enum PullMode {
 pub struct UpstreamStatus {
     pub state: UpstreamState,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<UpstreamMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_url: Option<String>,
@@ -84,6 +119,16 @@ pub struct UpstreamStatus {
     pub current_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watched_ref_kind: Option<WatchedRefKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +139,7 @@ impl UpstreamStatus {
     fn empty(state: UpstreamState) -> Self {
         Self {
             state,
+            mode: None,
             repo: None,
             repo_url: None,
             branch: None,
@@ -105,9 +151,58 @@ impl UpstreamStatus {
             local_dirty: false,
             current_version: None,
             upstream_version: None,
+            watched_ref_kind: None,
+            baseline_ref: None,
+            latest_ref: None,
+            release_name: None,
+            release_url: None,
             notes: Vec::new(),
             fetch_error: None,
         }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CachedUpstreamLatest {
+    kind: WatchedRefKind,
+    ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    short_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WatchedUpstream {
+    version: u8,
+    project_id: String,
+    owner: String,
+    repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    seed_on_first_fetch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_latest: Option<CachedUpstreamLatest>,
+}
+
+impl WatchedUpstream {
+    fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    fn html_url(&self) -> String {
+        format!("https://github.com/{}/{}", self.owner, self.repo)
     }
 }
 
@@ -492,6 +587,7 @@ fn inspect_local_upstream(
 
     Ok(UpstreamStatus {
         state,
+        mode: Some(UpstreamMode::Git),
         repo,
         repo_url,
         branch,
@@ -503,56 +599,548 @@ fn inspect_local_upstream(
         local_dirty,
         current_version,
         upstream_version,
+        watched_ref_kind: None,
+        baseline_ref: None,
+        latest_ref: None,
+        release_name: None,
+        release_url: None,
         notes,
         fetch_error,
     })
 }
 
-/// Checks whether a linked Pocket's upstream Git remote has newer commits.
-///
-/// Uses a 5-minute per-folder cooldown for `git fetch` unless `force` is true,
-/// while always inspecting local `HEAD`, dirty state, and ahead/behind counts
-/// fresh so edits in the user's coding tool show up immediately.
-pub async fn check_project_upstream(
-    ctx: &AppContext,
-    project_id: &str,
-    force: bool,
-) -> Result<UpstreamStatus, String> {
-    let store = ctx.store();
-    let pid = project_id.to_owned();
-    let (project, folder, git_bin, has_origin) = tokio::task::spawn_blocking(move || {
-        let project = store.load(&pid)?;
-        let Some(folder) = development::linked_folder(&store, &project.id)? else {
-            return Ok::<_, String>((project, None, None, false));
-        };
-        if !folder.is_dir() {
-            return Ok((project, None, None, false));
-        }
-        let Some(git_bin) = git::find_git() else {
-            return Ok((project, Some(folder), None, false));
-        };
-        let has_origin = is_standalone_git_root(&git_bin, &folder)
-            && git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"])
-                .is_ok_and(|u| !u.is_empty());
-        Ok((project, Some(folder), Some(git_bin), has_origin))
-    })
-    .await
-    .map_err(|_| "Checking upstream updates was interrupted.".to_owned())??;
+static WATCH_COOLDOWNS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
-    let Some(folder) = folder else {
-        return Ok(UpstreamStatus::empty(UpstreamState::Unlinked));
+fn watch_cooldowns() -> &'static Mutex<HashMap<String, Instant>> {
+    WATCH_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn watch_cooldown_key(project_id: &str, slug: &str) -> String {
+    format!("{project_id}::{slug}")
+}
+
+fn should_fetch_watch(key: &str, force: bool) -> bool {
+    if force {
+        return true;
+    }
+    let guard = watch_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(key) {
+        Some(at) => at.elapsed() >= FETCH_COOLDOWN,
+        None => true,
+    }
+}
+
+fn mark_watch_fetched(key: &str) {
+    let mut guard = watch_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key.to_owned(), Instant::now());
+}
+
+fn clear_watch_cooldown(project_id: &str) {
+    let mut guard = watch_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = format!("{project_id}::");
+    guard.retain(|k, _| !k.starts_with(&prefix));
+}
+
+fn watch_metadata_path(store: &Store, id: &str) -> Result<PathBuf, String> {
+    store.load(id)?;
+    Ok(store.source_path(id)?.with_file_name(WATCH_FILE))
+}
+
+fn read_watch(store: &Store, id: &str) -> Result<Option<WatchedUpstream>, String> {
+    let path = watch_metadata_path(store, id)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "The upstream watch record could not be read: {error}"
+            ));
+        }
     };
-    let Some(git_bin) = git_bin else {
-        return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_WATCH_BYTES
+    {
+        return Err("The upstream watch record must be a bounded regular file.".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_WATCH_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("The upstream watch record could not be read: {error}"))?;
+    if bytes.len() as u64 > MAX_WATCH_BYTES {
+        return Err("The upstream watch record is too large.".into());
+    }
+    let watch: WatchedUpstream = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("The upstream watch record is invalid: {error}"))?;
+    if watch.version != 1 || watch.project_id != id {
+        return Err("The upstream watch record has an unsupported version or project.".into());
+    }
+    github_install::parse_github_repo(&watch.slug())
+        .map_err(|_| "The upstream watch record contains an invalid repository.".to_owned())?;
+    Ok(Some(watch))
+}
+
+fn write_watch(store: &Store, watch: &WatchedUpstream) -> Result<(), String> {
+    // Refuse corrupt/symlinked metadata rather than overwriting it.
+    let _ = read_watch(store, &watch.project_id)?;
+    let path = watch_metadata_path(store, &watch.project_id)?;
+    let staging = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let bytes = serde_json::to_vec_pretty(watch).map_err(|error| error.to_string())?;
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&staging)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&staging, &path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(staging);
+        return Err(format!(
+            "The upstream watch record could not be saved: {error}"
+        ));
+    }
+    Ok(())
+}
+
+fn delete_watch(store: &Store, id: &str) -> Result<(), String> {
+    let path = watch_metadata_path(store, id)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "The upstream watch record could not be checked: {error}"
+            ));
+        }
     };
-    if !has_origin {
-        return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("The upstream watch record is not a regular file.".into());
+    }
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("Could not remove the upstream watch record: {error}"))
+}
+
+fn normalize_version_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.trim_start_matches(['v', 'V']);
+    if stripped.is_empty() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+fn sanitize_github_html_url(raw: Option<String>) -> Option<String> {
+    raw.map(|u| u.trim().to_owned()).filter(|u| {
+        u.starts_with("https://github.com/")
+            && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+    })
+}
+
+fn parse_release_notes(body: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut in_fence = false;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#')
+            || line.starts_with("---")
+            || line.starts_with("***")
+            || line.starts_with("<!--")
+            || line.starts_with("http://")
+            || line.starts_with("https://")
+        {
+            continue;
+        }
+        let cleaned = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+            .unwrap_or(line)
+            .trim();
+        if cleaned.is_empty() || cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            continue;
+        }
+        notes.push(truncate_note(cleaned));
+        if notes.len() >= MAX_NOTES {
+            break;
+        }
+    }
+    notes
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseResp {
+    tag_name: Option<String>,
+    name: Option<String>,
+    html_url: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubTagCommit {
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubTagResp {
+    name: Option<String>,
+    commit: Option<GitHubTagCommit>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitDetail {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitResp {
+    sha: Option<String>,
+    html_url: Option<String>,
+    commit: Option<GitHubCommitDetail>,
+}
+
+async fn fetch_github_upstream_latest(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<CachedUpstreamLatest, String> {
+    let client = github_install::http_client(WATCH_FETCH_TIMEOUT)?;
+    let slug = format!("{owner}/{repo}");
+
+    // 1. Try latest GitHub Release first (most upstream apps publish releases).
+    let release_url = format!("{api_base}/repos/{owner}/{repo}/releases/latest");
+    let rel_resp = client
+        .get(&release_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|err| format!("Could not reach GitHub while checking {slug}: {err}"))?;
+
+    if rel_resp.status().is_success() {
+        let bytes = github_install::read_response_bounded(
+            rel_resp,
+            MAX_GITHUB_API_BYTES,
+            "GitHub release response exceeds maximum size.",
+            "Could not read GitHub release response",
+        )
+        .await?;
+        let release: GitHubReleaseResp = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("Could not parse GitHub release metadata: {err}"))?;
+        if let Some(tag) = release
+            .tag_name
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+        {
+            let release_name = release
+                .name
+                .map(|n| n.trim().to_owned())
+                .filter(|n| !n.is_empty() && n != &tag);
+            let html_url = sanitize_github_html_url(release.html_url).or_else(|| {
+                Some(format!(
+                    "https://github.com/{owner}/{repo}/releases/tag/{tag}"
+                ))
+            });
+            let notes = release
+                .body
+                .as_deref()
+                .map(parse_release_notes)
+                .unwrap_or_default();
+            return Ok(CachedUpstreamLatest {
+                kind: WatchedRefKind::Release,
+                ref_id: tag,
+                release_name,
+                release_url: html_url,
+                short_commit: None,
+                notes,
+            });
+        }
+    } else if rel_resp.status() == reqwest::StatusCode::FORBIDDEN
+        || rel_resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(
+            "GitHub API rate limit reached while checking upstream; try again later.".into(),
+        );
+    } else if rel_resp.status() != reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "GitHub returned HTTP {} while checking {slug}.",
+            rel_resp.status().as_u16()
+        ));
     }
 
-    let fetch_error = if should_fetch(&folder, force) {
-        match run_git_fetch(&git_bin, &folder).await {
-            Ok(()) => {
-                mark_fetched(&folder);
+    // 2. Fallback to most recent Git tag for repos that tag releases without GitHub Releases.
+    let tags_url = format!("{api_base}/repos/{owner}/{repo}/tags?per_page=1");
+    let tags_resp = client
+        .get(&tags_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|err| format!("Could not reach GitHub while checking tags for {slug}: {err}"))?;
+
+    if tags_resp.status().is_success() {
+        let bytes = github_install::read_response_bounded(
+            tags_resp,
+            MAX_GITHUB_API_BYTES,
+            "GitHub tags response exceeds maximum size.",
+            "Could not read GitHub tags response",
+        )
+        .await?;
+        if let Ok(tags) = serde_json::from_slice::<Vec<GitHubTagResp>>(&bytes) {
+            if let Some(first) = tags.into_iter().next() {
+                if let Some(tag) = first
+                    .name
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+                {
+                    let short_commit = first
+                        .commit
+                        .and_then(|c| c.sha)
+                        .map(|s| short_sha(s.trim()))
+                        .filter(|s| !s.is_empty());
+                    return Ok(CachedUpstreamLatest {
+                        kind: WatchedRefKind::Tag,
+                        ref_id: tag.clone(),
+                        release_name: None,
+                        release_url: Some(format!(
+                            "https://github.com/{owner}/{repo}/releases/tag/{tag}"
+                        )),
+                        short_commit,
+                        notes: Vec::new(),
+                    });
+                }
+            }
+        }
+    } else if tags_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "Repository {slug} was not found on GitHub (or is private)."
+        ));
+    } else if tags_resp.status() == reqwest::StatusCode::FORBIDDEN
+        || tags_resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(
+            "GitHub API rate limit reached while checking upstream; try again later.".into(),
+        );
+    }
+
+    // 3. Fallback to latest commits on the default branch.
+    let commits_url = format!("{api_base}/repos/{owner}/{repo}/commits?per_page={MAX_NOTES}");
+    let commits_resp = client
+        .get(&commits_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|err| {
+            format!("Could not reach GitHub while checking commits for {slug}: {err}")
+        })?;
+
+    if commits_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "Repository {slug} was not found on GitHub (or is private)."
+        ));
+    }
+    if commits_resp.status() == reqwest::StatusCode::FORBIDDEN
+        || commits_resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(
+            "GitHub API rate limit reached while checking upstream; try again later.".into(),
+        );
+    }
+    if !commits_resp.status().is_success() {
+        return Err(format!(
+            "GitHub returned HTTP {} while checking commits for {slug}.",
+            commits_resp.status().as_u16()
+        ));
+    }
+
+    let bytes = github_install::read_response_bounded(
+        commits_resp,
+        MAX_GITHUB_API_BYTES,
+        "GitHub commits response exceeds maximum size.",
+        "Could not read GitHub commits response",
+    )
+    .await?;
+    let commits: Vec<GitHubCommitResp> = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("Could not parse GitHub commit metadata: {err}"))?;
+    let Some(head) = commits.first() else {
+        return Err(format!(
+            "Repository {slug} has no releases, tags, or commits."
+        ));
+    };
+    let sha = head
+        .sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Repository {slug} returned an empty commit SHA."))?
+        .to_owned();
+    let short = short_sha(&sha);
+    let release_url = sanitize_github_html_url(head.html_url.clone())
+        .or_else(|| Some(format!("https://github.com/{owner}/{repo}/commits")));
+    let notes: Vec<String> = commits
+        .iter()
+        .filter_map(|c| {
+            c.commit
+                .as_ref()
+                .and_then(|d| d.message.as_deref())
+                .and_then(|m| m.lines().next())
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(truncate_note)
+        })
+        .take(MAX_NOTES)
+        .collect();
+
+    Ok(CachedUpstreamLatest {
+        kind: WatchedRefKind::Commit,
+        ref_id: sha,
+        release_name: None,
+        release_url,
+        short_commit: Some(short),
+        notes,
+    })
+}
+
+fn evaluate_watched_status(
+    store: &Store,
+    project: &Project,
+    watch: &mut WatchedUpstream,
+    fetch_error: Option<String>,
+    persist_if_changed: bool,
+) -> Result<UpstreamStatus, String> {
+    let mut dirty = false;
+    let current_version = Some(project.manifest.metadata.version.clone());
+
+    let Some(latest) = watch.cached_latest.clone() else {
+        return Ok(UpstreamStatus {
+            state: UpstreamState::UpToDate,
+            mode: Some(UpstreamMode::Watch),
+            repo: Some(watch.slug()),
+            repo_url: Some(watch.html_url()),
+            current_version,
+            baseline_ref: watch.baseline_ref.clone(),
+            fetch_error,
+            ..UpstreamStatus::empty(UpstreamState::UpToDate)
+        });
+    };
+
+    if watch.seed_on_first_fetch && watch.baseline_ref.is_none() {
+        watch.baseline_ref = Some(latest.ref_id.clone());
+        watch.seed_on_first_fetch = false;
+        dirty = true;
+    }
+
+    let version_matches = matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag)
+        && normalize_version_str(&project.manifest.metadata.version)
+            == normalize_version_str(&latest.ref_id);
+
+    let baseline_matches = watch.baseline_ref.as_deref() == Some(latest.ref_id.as_str());
+
+    if !baseline_matches && version_matches {
+        watch.baseline_ref = Some(latest.ref_id.clone());
+        dirty = true;
+    }
+
+    if persist_if_changed && dirty {
+        let _ = write_watch(store, watch);
+    }
+
+    let up_to_date = baseline_matches || version_matches;
+    let state = if up_to_date {
+        UpstreamState::UpToDate
+    } else {
+        UpstreamState::UpdateAvailable
+    };
+
+    let (upstream_version, upstream_commit, latest_ref) = match latest.kind {
+        WatchedRefKind::Release | WatchedRefKind::Tag => (
+            Some(latest.ref_id.clone()),
+            latest.short_commit.clone(),
+            Some(latest.ref_id.clone()),
+        ),
+        WatchedRefKind::Commit => {
+            let short = latest
+                .short_commit
+                .clone()
+                .unwrap_or_else(|| short_sha(&latest.ref_id));
+            (None, Some(short.clone()), Some(short))
+        }
+    };
+
+    let baseline_display = watch.baseline_ref.as_deref().map(|b| {
+        if latest.kind == WatchedRefKind::Commit && b.len() > 7 {
+            short_sha(b)
+        } else {
+            b.to_owned()
+        }
+    });
+
+    Ok(UpstreamStatus {
+        state,
+        mode: Some(UpstreamMode::Watch),
+        repo: Some(watch.slug()),
+        repo_url: Some(watch.html_url()),
+        branch: None,
+        upstream_ref: None,
+        local_commit: if latest.kind == WatchedRefKind::Commit {
+            baseline_display.clone()
+        } else {
+            None
+        },
+        upstream_commit,
+        ahead: 0,
+        behind: if state == UpstreamState::UpdateAvailable {
+            1
+        } else {
+            0
+        },
+        local_dirty: false,
+        current_version,
+        upstream_version,
+        watched_ref_kind: Some(latest.kind),
+        baseline_ref: baseline_display,
+        latest_ref,
+        release_name: latest.release_name,
+        release_url: latest.release_url,
+        notes: if state == UpstreamState::UpdateAvailable {
+            latest.notes
+        } else {
+            Vec::new()
+        },
+        fetch_error,
+    })
+}
+
+async fn check_watched_upstream_from_api_base(
+    ctx: &AppContext,
+    project: Project,
+    mut watch: WatchedUpstream,
+    force: bool,
+    api_base: &str,
+) -> Result<UpstreamStatus, String> {
+    let key = watch_cooldown_key(&project.id, &watch.slug());
+    let mut updated_cache = false;
+    let fetch_error = if should_fetch_watch(&key, force) || watch.cached_latest.is_none() {
+        match fetch_github_upstream_latest(api_base, &watch.owner, &watch.repo).await {
+            Ok(latest) => {
+                mark_watch_fetched(&key);
+                if watch.cached_latest.as_ref() != Some(&latest) {
+                    watch.cached_latest = Some(latest);
+                    updated_cache = true;
+                }
                 None
             }
             Err(err) => Some(err),
@@ -561,11 +1149,202 @@ pub async fn check_project_upstream(
         None
     };
 
+    let store = ctx.store();
     tokio::task::spawn_blocking(move || {
-        inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
+        if updated_cache {
+            let _ = write_watch(&store, &watch);
+        }
+        evaluate_watched_status(&store, &project, &mut watch, fetch_error, true)
     })
     .await
-    .map_err(|_| "Reading upstream status was interrupted.".to_owned())?
+    .map_err(|_| "Reading watched upstream status was interrupted.".to_owned())?
+}
+
+/// Best-effort helper invoked during `import_github_repo` when the user opts
+/// into watching the upstream GitHub repository.
+pub(crate) async fn seed_watch_from_api_base(
+    ctx: &AppContext,
+    project_id: &str,
+    repo: &GitHubRepo,
+    api_base: &str,
+) -> Result<UpstreamStatus, String> {
+    watch_project_upstream_from_api_base(ctx, project_id, &repo.display_slug(), true, api_base)
+        .await
+}
+
+/// Configures a Pocket to watch a public GitHub repository for upstream
+/// releases, tags, or commits.
+pub async fn watch_project_upstream(
+    ctx: &AppContext,
+    project_id: &str,
+    source: &str,
+) -> Result<UpstreamStatus, String> {
+    watch_project_upstream_from_api_base(ctx, project_id, source, false, GITHUB_API_BASE).await
+}
+
+async fn watch_project_upstream_from_api_base(
+    ctx: &AppContext,
+    project_id: &str,
+    source: &str,
+    seed_current: bool,
+    api_base: &str,
+) -> Result<UpstreamStatus, String> {
+    let repo = github_install::parse_github_repo(source)?;
+    let store = ctx.store();
+    let pid = project_id.to_owned();
+    let project = tokio::task::spawn_blocking(move || store.load(&pid))
+        .await
+        .map_err(|_| "Loading the Pocket was interrupted.".to_owned())??;
+
+    let fetched = fetch_github_upstream_latest(api_base, &repo.owner, &repo.repo).await;
+    let (latest, fetch_error) = match fetched {
+        Ok(latest) => {
+            mark_watch_fetched(&watch_cooldown_key(&project.id, &repo.display_slug()));
+            (Some(latest), None)
+        }
+        Err(err) if !seed_current => return Err(err),
+        Err(err) => (None, Some(err)),
+    };
+
+    let (baseline_ref, seed_on_first_fetch) = match (&latest, seed_current) {
+        (Some(latest), true) => (Some(latest.ref_id.clone()), false),
+        (None, true) => (None, true),
+        (Some(latest), false) => {
+            let manifest_ver = project.manifest.metadata.version.trim();
+            let has_real_version = !manifest_ver.is_empty() && manifest_ver != "0.1.0";
+            let is_versioned_ref =
+                matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag);
+            let version_differs = is_versioned_ref
+                && has_real_version
+                && normalize_version_str(manifest_ver) != normalize_version_str(&latest.ref_id);
+            if version_differs {
+                (None, false)
+            } else {
+                (Some(latest.ref_id.clone()), false)
+            }
+        }
+        (None, false) => (None, false),
+    };
+
+    let mut watch = WatchedUpstream {
+        version: 1,
+        project_id: project.id.clone(),
+        owner: repo.owner.clone(),
+        repo: repo.repo.clone(),
+        baseline_ref,
+        seed_on_first_fetch,
+        cached_latest: latest,
+    };
+
+    let store = ctx.store();
+    tokio::task::spawn_blocking(move || {
+        write_watch(&store, &watch)?;
+        evaluate_watched_status(&store, &project, &mut watch, fetch_error, false)
+    })
+    .await
+    .map_err(|_| "Saving the upstream watch was interrupted.".to_owned())?
+}
+
+/// Removes any watched upstream GitHub repository from a Pocket.
+pub fn unwatch_project_upstream(ctx: &AppContext, project_id: &str) -> Result<(), String> {
+    clear_watch_cooldown(project_id);
+    delete_watch(&ctx.store(), project_id)
+}
+
+/// Marks the currently cached upstream release/tag/commit as applied so the
+/// Pocket returns to `UpToDate` (useful when the user upgraded via their coding
+/// tool without changing `metadata.version` in `pocket.yaml`).
+pub fn acknowledge_project_upstream(
+    ctx: &AppContext,
+    project_id: &str,
+) -> Result<UpstreamStatus, String> {
+    let store = ctx.store();
+    let project = store.load(project_id)?;
+    let mut watch = read_watch(&store, &project.id)?
+        .ok_or("This Pocket is not watching an upstream repository.")?;
+    if let Some(latest) = &watch.cached_latest {
+        watch.baseline_ref = Some(latest.ref_id.clone());
+        watch.seed_on_first_fetch = false;
+        write_watch(&store, &watch)?;
+    }
+    evaluate_watched_status(&store, &project, &mut watch, None, false)
+}
+
+/// Checks whether a Pocket's upstream Git remote or watched GitHub repository
+/// has newer updates.
+///
+/// Uses a 5-minute cooldown for remote checks unless `force` is true, while
+/// always inspecting local state fresh so edits in the user's coding tool show
+/// up immediately.
+pub async fn check_project_upstream(
+    ctx: &AppContext,
+    project_id: &str,
+    force: bool,
+) -> Result<UpstreamStatus, String> {
+    check_project_upstream_from_api_base(ctx, project_id, force, GITHUB_API_BASE).await
+}
+
+async fn check_project_upstream_from_api_base(
+    ctx: &AppContext,
+    project_id: &str,
+    force: bool,
+    api_base: &str,
+) -> Result<UpstreamStatus, String> {
+    let store = ctx.store();
+    let pid = project_id.to_owned();
+    let (project, folder, git_bin, has_origin, watched) = tokio::task::spawn_blocking(move || {
+        let project = store.load(&pid)?;
+        let watched = read_watch(&store, &project.id)?;
+        let Some(folder) = development::linked_folder(&store, &project.id)? else {
+            return Ok::<_, String>((project, None, None, false, watched));
+        };
+        if !folder.is_dir() {
+            return Ok((project, None, None, false, watched));
+        }
+        let Some(git_bin) = git::find_git() else {
+            return Ok((project, Some(folder), None, false, watched));
+        };
+        let has_origin = is_standalone_git_root(&git_bin, &folder)
+            && git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"])
+                .is_ok_and(|u| !u.is_empty());
+        Ok((project, Some(folder), Some(git_bin), has_origin, watched))
+    })
+    .await
+    .map_err(|_| "Checking upstream updates was interrupted.".to_owned())??;
+
+    let is_linked = folder.is_some();
+
+    if has_origin {
+        if let (Some(folder), Some(git_bin)) = (folder, git_bin) {
+            let fetch_error = if should_fetch(&folder, force) {
+                match run_git_fetch(&git_bin, &folder).await {
+                    Ok(()) => {
+                        mark_fetched(&folder);
+                        None
+                    }
+                    Err(err) => Some(err),
+                }
+            } else {
+                None
+            };
+
+            return tokio::task::spawn_blocking(move || {
+                inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
+            })
+            .await
+            .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
+        }
+    }
+
+    if let Some(watch) = watched {
+        return check_watched_upstream_from_api_base(ctx, project, watch, force, api_base).await;
+    }
+
+    if !is_linked {
+        return Ok(UpstreamStatus::empty(UpstreamState::Unlinked));
+    }
+
+    Ok(UpstreamStatus::empty(UpstreamState::NoRemote))
 }
 
 fn validate_upstream_tree(
@@ -582,6 +1361,32 @@ fn validate_upstream_tree(
         format!("The upstream update does not support this computer's architecture: {err}")
     })?;
     source::enforce_storage_pinned(project, &upstream_manifest)?;
+
+    if !upstream_manifest.requires_root_containerfile() {
+        if let Some(compose) = upstream_manifest
+            .v2
+            .as_ref()
+            .and_then(|v2| v2.compose.as_ref())
+        {
+            let compose_text =
+                git_show_text(git_bin, folder, &format!("{upstream_ref}:{}", compose.file))
+                    .ok_or_else(|| {
+                        format!(
+                            "The upstream update is missing {} declared in pocket.yaml.",
+                            compose.file
+                        )
+                    })?;
+            if compose_text.trim().is_empty() {
+                return Err(format!(
+                    "The upstream update has an empty {}.",
+                    compose.file
+                ));
+            }
+            crate::compose::parse_bounded_yaml_str(&compose_text, &compose.file)
+                .map_err(|err| format!("The upstream {} is invalid: {err}", compose.file))?;
+        }
+        return Ok(());
+    }
 
     let containerfile = git_show_text(git_bin, folder, &format!("{upstream_ref}:Containerfile"))
         .ok_or("The upstream update is missing Containerfile at the root.")?;
@@ -669,6 +1474,12 @@ pub async fn pull_project_upstream(
                 ));
             }
             git::WorkTreeLocation::NotGit => {
+                if read_watch(&store, &project.id)?.is_some() {
+                    return Err(
+                        "Watched upstream repositories cannot be pulled automatically. Upgrade this Pocket in your coding tool, then click Update."
+                            .into(),
+                    );
+                }
                 return Err("This Pocket's folder is not a Git repository.".into());
             }
         }
@@ -1142,5 +1953,190 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("subfolder 'pocket/'"), "{err}");
+    }
+
+    async fn spawn_mock_github_api(
+        routes: std::sync::Arc<std::sync::Mutex<Vec<(String, u16, String)>>>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let (status, body) = {
+                        let guard = routes.lock().unwrap();
+                        guard
+                            .iter()
+                            .find(|(route, _, _)| *route == path)
+                            .map(|(_, s, b)| (*s, b.clone()))
+                            .unwrap_or((404, "{\"message\":\"Not Found\"}".to_owned()))
+                    };
+                    let reason = match status {
+                        200 => "OK",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn setup_local_wrapper_project(
+        version: &str,
+    ) -> (tempfile::TempDir, AppContext, PathBuf, Project) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("jellyfin");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(dir.join("pocket.yaml"), manifest_yaml(version, "/data")).unwrap();
+        std::fs::write(dir.join("Containerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(dir.join("server.js"), "console.log('hi');\n").unwrap();
+        let ctx = AppContext::new(data_dir);
+        let project = development::link(&ctx.store(), None, &dir).expect("link");
+        (tmp, ctx, dir, project)
+    }
+
+    #[tokio::test]
+    async fn watched_upstream_tracks_releases_version_sync_and_acknowledge() {
+        let (_tmp, ctx, dir, project) = setup_local_wrapper_project("10.10.6");
+        let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            "/repos/jellyfin/jellyfin/releases/latest".to_owned(),
+            200,
+            r###"{"tag_name":"v10.10.7","name":"Jellyfin 10.10.7","html_url":"https://github.com/jellyfin/jellyfin/releases/tag/v10.10.7","body":"## Highlights\n- Fix HLS transcoding\n- Security patch"}"###.to_owned(),
+        )]));
+        let api_base = spawn_mock_github_api(routes.clone()).await;
+
+        // Attaching watch to an existing Pocket with version 10.10.6 when v10.10.7 is live
+        // immediately surfaces the newer release.
+        let status = watch_project_upstream_from_api_base(
+            &ctx,
+            &project.id,
+            "https://github.com/jellyfin/jellyfin",
+            false,
+            &api_base,
+        )
+        .await
+        .expect("watch");
+        assert_eq!(status.state, UpstreamState::UpdateAvailable);
+        assert_eq!(status.mode, Some(UpstreamMode::Watch));
+        assert_eq!(status.repo.as_deref(), Some("jellyfin/jellyfin"));
+        assert_eq!(status.upstream_version.as_deref(), Some("v10.10.7"));
+        assert_eq!(status.watched_ref_kind, Some(WatchedRefKind::Release));
+        assert_eq!(status.release_name.as_deref(), Some("Jellyfin 10.10.7"));
+        assert_eq!(
+            status.notes,
+            vec![
+                "Fix HLS transcoding".to_owned(),
+                "Security patch".to_owned()
+            ]
+        );
+
+        // Pulling automatically must refuse with a clear coding-tool message.
+        let pull_err = pull_project_upstream(&ctx, &project.id, PullMode::FastForward)
+            .await
+            .unwrap_err();
+        assert!(pull_err.contains("coding tool"), "{pull_err}");
+
+        // When the coding tool bumps pocket.yaml version to 10.10.7 and Pockets syncs,
+        // re-checking flips automatically to UpToDate.
+        std::fs::write(dir.join("pocket.yaml"), manifest_yaml("10.10.7", "/data")).unwrap();
+        development::sync(&ctx.store(), &project.id).expect("sync");
+
+        let synced_status =
+            check_project_upstream_from_api_base(&ctx, &project.id, false, &api_base)
+                .await
+                .expect("recheck after sync");
+        assert_eq!(synced_status.state, UpstreamState::UpToDate);
+        assert_eq!(synced_status.baseline_ref.as_deref(), Some("v10.10.7"));
+
+        // When upstream ships v10.10.8, a forced check surfaces UpdateAvailable.
+        routes.lock().unwrap()[0].2 =
+            r#"{"tag_name":"v10.10.8","name":"Jellyfin 10.10.8","html_url":"https://github.com/jellyfin/jellyfin/releases/tag/v10.10.8","body":"- Better subtitles"}"#
+                .to_owned();
+        let next_status = check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
+            .await
+            .expect("check v10.10.8");
+        assert_eq!(next_status.state, UpstreamState::UpdateAvailable);
+        assert_eq!(next_status.upstream_version.as_deref(), Some("v10.10.8"));
+        assert_eq!(next_status.notes, vec!["Better subtitles".to_owned()]);
+
+        // User can also acknowledge without changing pocket.yaml version.
+        let acked = acknowledge_project_upstream(&ctx, &project.id).expect("ack");
+        assert_eq!(acked.state, UpstreamState::UpToDate);
+        assert_eq!(acked.baseline_ref.as_deref(), Some("v10.10.8"));
+
+        // Unwatching returns the Pocket to NoRemote.
+        unwatch_project_upstream(&ctx, &project.id).expect("unwatch");
+        let after_unwatch =
+            check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
+                .await
+                .expect("check after unwatch");
+        assert_eq!(after_unwatch.state, UpstreamState::NoRemote);
+    }
+
+    #[tokio::test]
+    async fn watched_upstream_seeds_on_import_and_falls_back_to_commits() {
+        let (_tmp, ctx, _dir, project) = setup_local_wrapper_project("0.1.0");
+        let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            (
+                "/repos/acme/media-app/tags?per_page=1".to_owned(),
+                200,
+                "[]".to_owned(),
+            ),
+            (
+                "/repos/acme/media-app/commits?per_page=10".to_owned(),
+                200,
+                r#"[{"sha":"1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","html_url":"https://github.com/acme/media-app/commit/1111111","commit":{"message":"Initial commit\n\nDetails"}}]"#.to_owned(),
+            ),
+        ]));
+        let api_base = spawn_mock_github_api(routes.clone()).await;
+
+        let seeded = watch_project_upstream_from_api_base(
+            &ctx,
+            &project.id,
+            "acme/media-app",
+            true,
+            &api_base,
+        )
+        .await
+        .expect("seed watch");
+        assert_eq!(seeded.state, UpstreamState::UpToDate);
+        assert_eq!(seeded.watched_ref_kind, Some(WatchedRefKind::Commit));
+        assert_eq!(seeded.latest_ref.as_deref(), Some("1111111"));
+
+        // New commit pushed upstream.
+        routes.lock().unwrap()[1].2 =
+            r#"[{"sha":"2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","html_url":"https://github.com/acme/media-app/commit/2222222","commit":{"message":"Fix memory leak"}}]"#.to_owned();
+        let updated = check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
+            .await
+            .expect("check commit update");
+        assert_eq!(updated.state, UpstreamState::UpdateAvailable);
+        assert_eq!(updated.latest_ref.as_deref(), Some("2222222"));
+        assert_eq!(updated.baseline_ref.as_deref(), Some("1111111"));
+        assert_eq!(updated.notes, vec!["Fix memory leak".to_owned()]);
     }
 }

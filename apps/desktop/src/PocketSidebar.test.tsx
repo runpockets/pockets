@@ -618,6 +618,56 @@ describe("PocketSidebar callbacks and states", () => {
     expect(props.onToggleCollapsed).toHaveBeenCalledTimes(1);
   });
 
+  it("renders a right-aligned light/dark theme toggle beside the left-aligned version in the footer", () => {
+    const onToggleTheme = vi.fn();
+    const onOpenAppUpdate = vi.fn();
+    const appUpdate = {
+      currentVersion: "0.5.0",
+      latestVersion: "0.5.0",
+      updateAvailable: false,
+      releaseUrl: null,
+      notes: [],
+      publishedAt: null,
+      installMethod: "homebrew" as const,
+      canAutoUpdate: true,
+      manualCommand: "brew upgrade runpockets/tap/pockets",
+      error: null,
+    };
+    const { rerender, props, container } = renderSidebar(makeCatalog(), {
+      resolvedTheme: "dark",
+      onToggleTheme,
+      appUpdate,
+      onOpenAppUpdate,
+    });
+
+    const bottomRow = container.querySelector(".pocket-sidebar-bottom");
+    expect(bottomRow).not.toBeNull();
+    const versionBtn = screen.getByRole("button", { name: /Pockets v0\.5\.0/ });
+    const toLight = screen.getByRole("button", {
+      name: "Switch to light mode",
+    });
+    expect(bottomRow?.firstElementChild).toBe(versionBtn);
+    expect(bottomRow?.lastElementChild).toBe(toLight);
+    fireEvent.click(toLight);
+    expect(onToggleTheme).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <PocketSidebar
+        {...props}
+        resolvedTheme="light"
+        onToggleTheme={onToggleTheme}
+        appUpdate={appUpdate}
+        onOpenAppUpdate={onOpenAppUpdate}
+      />,
+    );
+    const toDark = screen.getByRole("button", { name: "Switch to dark mode" });
+    expect(
+      container.querySelector(".pocket-sidebar-bottom")?.lastElementChild,
+    ).toBe(toDark);
+    fireEvent.click(toDark);
+    expect(onToggleTheme).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the empty state and keeps the data-loading flag honest", () => {
     renderSidebar(makeCatalog());
     expect(screen.getByText(/None yet — create or link a pocket/)).toBeTruthy();

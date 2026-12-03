@@ -7,8 +7,9 @@ Each Pocket lives in its own independent GitHub repository. This repository only
 ## Submitting a Pocket
 
 1. Make sure your public GitHub repository has:
-   - A valid `pocket.yaml` (`pockets.dev/v1alpha1`) with a real description (not the starter placeholder), declared `previewApis`, and declared `runtimeVariables`.
-   - A root `Containerfile` ending with a non-root `USER` (no `USER root`, no `curl | sh`, no `ADD http(s)://`, no hardcoded `ENV` secrets).
+   - A valid `pocket.yaml` (`pockets.dev/v1alpha1` or `pockets.dev/v1alpha2`) with a real description (not the starter placeholder), declared `previewApis` (if used), and declared `runtimeVariables`.
+   - For single-container `v1alpha1` Pockets (or `v1alpha2` services using `build:`): a `Containerfile` ending with a non-root `USER` (no `USER root`, no `curl | sh`, no `ADD http(s)://`, no hardcoded `ENV` secrets).
+   - For `v1alpha2` Compose Pockets: a sandbox-safe `compose.yaml` (no `privileged: true`, no host namespace sharing, no raw host bind mounts or `devices`, no container engine sockets, and only allowlisted `cap_add`). No root `Containerfile` is required.
    - Root `README.md` and `LICENSE` files, no symlinks, and no committed `.env`/credential files.
 2. You can test your folder locally with:
    ```sh
@@ -21,7 +22,6 @@ Each Pocket lives in its own independent GitHub repository. This repository only
      "verified": false
    }
    ```
-   Or submit via the **Submit a Pocket** issue form.
 
 Automated CI validates every pull request against the strict validator in `scripts/validate-catalog.mjs` before maintainer review.
 

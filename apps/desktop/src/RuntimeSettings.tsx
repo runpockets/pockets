@@ -25,32 +25,64 @@ type Change =
   | { action: "set"; name: string; kind: Kind; value: string; replace: boolean }
   | { action: "remove"; name: string };
 type Draft =
+  | { mode: "add" }
   | { mode: "replace"; variable: Variable }
   | { mode: "setDeclared"; declared: DeclaredVariable }
   | { mode: "prefill"; name: string };
 type SummaryCounts = {
   savedCount: number;
+  totalCount: number;
+  declaredCount: number;
   missingRequired: number;
 };
+
+function formatSummaryCount(summary: SummaryCounts): string {
+  if (summary.savedCount === 0) return "None set";
+  if (summary.declaredCount > 0) {
+    return `${summary.savedCount} of ${summary.totalCount} set`;
+  }
+  return `${summary.savedCount} set`;
+}
 
 export default function RuntimeSettings({
   projectId,
   disabled,
   defaultEnvironment = "preview",
+  showPreview = true,
+  installedRunning = false,
+  previewRunning = false,
+  onRestartInstalled,
+  onRestartPreview,
 }: {
   projectId: string;
   disabled: boolean;
   defaultEnvironment?: Environment;
+  showPreview?: boolean;
+  installedRunning?: boolean;
+  previewRunning?: boolean;
+  onRestartInstalled?: () => Promise<void>;
+  onRestartPreview?: () => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const [environment, setEnvironment] =
-    useState<Environment>(defaultEnvironment);
+  const [environment, setEnvironment] = useState<Environment>(
+    showPreview ? defaultEnvironment : "installed",
+  );
   const [busy, setBusy] = useState(false);
   const [summary, setSummary] = useState<SummaryCounts | null>(null);
 
+  const effectiveEnvironment: Environment = showPreview
+    ? environment
+    : "installed";
+  const targetRunning =
+    effectiveEnvironment === "installed" ? installedRunning : previewRunning;
+  const onRestart =
+    effectiveEnvironment === "installed"
+      ? onRestartInstalled
+      : onRestartPreview;
+
   useEffect(() => {
     setSummary(null);
-  }, [projectId, environment]);
+  }, [projectId, effectiveEnvironment]);
 
   return (
     <details
@@ -67,44 +99,37 @@ export default function RuntimeSettings({
         )}
         {summary && (
           <span className="runtime-settings-count">
-            {summary.savedCount} saved
+            {formatSummaryCount(summary)}
           </span>
         )}
       </summary>
       {open && (
         <div className="runtime-settings">
-          <p className="hint">
-            Preview and Installed app have separate values. Changes take effect
-            on the next start — stop and start the{" "}
-            {environment === "installed" ? "installed app" : "preview"} to apply
-            them (no rebuild needed).
-          </p>
-          {environment === "preview" && (
-            <p className="hint">
-              Start the preview from Pockets to use these values. Preview code
-              can read them during live reload — use development credentials.
-            </p>
+          {showPreview && (
+            <div className="runtime-settings-env">
+              <span className="runtime-settings-label">Environment</span>
+              <Segmented
+                ariaLabel="Environment"
+                value={effectiveEnvironment}
+                onChange={(id) => {
+                  if (!busy && (id === "preview" || id === "installed")) {
+                    setEnvironment(id);
+                  }
+                }}
+                items={[
+                  { id: "preview", label: "Preview" },
+                  { id: "installed", label: "Installed app" },
+                ]}
+              />
+            </div>
           )}
-          <div className="runtime-settings-field">
-            <span className="runtime-settings-label">Environment</span>
-            <Segmented
-              ariaLabel="Environment"
-              value={environment}
-              onChange={(id) => {
-                if (!busy && (id === "preview" || id === "installed")) {
-                  setEnvironment(id);
-                }
-              }}
-              items={[
-                { id: "preview", label: "Preview" },
-                { id: "installed", label: "Installed app" },
-              ]}
-            />
-          </div>
           <Variables
-            key={`${projectId}/${environment}`}
+            key={`${projectId}/${effectiveEnvironment}`}
             projectId={projectId}
-            environment={environment}
+            environment={effectiveEnvironment}
+            showPreview={showPreview}
+            running={targetRunning}
+            onRestart={onRestart}
             disabled={disabled || busy}
             setBusy={setBusy}
             onSummary={setSummary}
@@ -118,12 +143,18 @@ export default function RuntimeSettings({
 function Variables({
   projectId,
   environment,
+  showPreview,
+  running,
+  onRestart,
   disabled,
   setBusy,
   onSummary,
 }: {
   projectId: string;
   environment: Environment;
+  showPreview: boolean;
+  running: boolean;
+  onRestart?: () => Promise<void>;
   disabled: boolean;
   setBusy: (busy: boolean) => void;
   onSummary: (summary: SummaryCounts) => void;
@@ -133,20 +164,31 @@ function Variables({
   );
   const [attempt, retry] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [dirtyAction, setDirtyAction] = useState<"saved" | "removed" | null>(
+    null,
+  );
+  const [restarting, setRestarting] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [kind, setKind] = useState<Kind>("secret");
   const [formVersion, resetForm] = useState(0);
+  const nameInputRef = useRef<HTMLInputElement>(null);
   const valueInputRef = useRef<HTMLInputElement>(null);
 
   function applySnapshot(result: RuntimeSettingsSnapshot) {
     setSnapshot(result);
+    const declaredList = result.declared ?? [];
+    const declaredNames = new Set(declaredList.map((d) => d.name));
     const savedNames = new Set(result.variables.map((v) => v.name));
-    const missingRequired = (result.declared ?? []).filter(
+    const manualCount = result.variables.filter(
+      (v) => !declaredNames.has(v.name),
+    ).length;
+    const missingRequired = declaredList.filter(
       (decl) => decl.required && !savedNames.has(decl.name),
     ).length;
     onSummary({
       savedCount: result.variables.length,
+      totalCount: declaredList.length + manualCount,
+      declaredCount: declaredList.length,
       missingRequired,
     });
   }
@@ -174,13 +216,17 @@ function Variables({
   const detected = snapshot?.detected ?? [];
 
   useEffect(() => {
-    if (draft !== null) {
+    if (!draft) return;
+    if (draft.mode === "add") {
+      nameInputRef.current?.focus();
+    } else {
       valueInputRef.current?.focus();
     }
   }, [draft, formVersion]);
 
   function startDraft(next: Draft | null) {
     setDraft(next);
+    setError(null);
     if (next?.mode === "replace") {
       setKind(next.variable.kind);
     } else if (next?.mode === "setDeclared") {
@@ -194,7 +240,6 @@ function Variables({
   async function changeVariable(change: Change) {
     setBusy(true);
     setError(null);
-    setNotice(null);
     try {
       const result = await invoke<RuntimeSettingsSnapshot>(
         "change_project_runtime_settings",
@@ -216,16 +261,34 @@ function Variables({
       if (change.action === "set" || change.name === draftName) {
         startDraft(null);
       }
-      const envLabel =
-        environment === "installed" ? "installed app" : "preview";
-      setNotice(
-        change.action === "set"
-          ? `Variable saved. Stop and start the ${envLabel} to apply changes.`
-          : `Variable removed. Stop and start the ${envLabel} to apply changes.`,
-      );
+      setDirtyAction(change.action === "set" ? "saved" : "removed");
     } catch (failure) {
       setError(String(failure));
     } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRestart() {
+    if (disabled || restarting) return;
+    setRestarting(true);
+    setBusy(true);
+    setError(null);
+    try {
+      if (onRestart) {
+        await onRestart();
+      } else if (environment === "installed") {
+        await invoke("stop_project", { id: projectId });
+        await invoke("start_project", { id: projectId });
+      } else {
+        await invoke("project_preview_stop", { projectId });
+        await invoke("project_preview_start", { projectId });
+      }
+      setDirtyAction(null);
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setRestarting(false);
       setBusy(false);
     }
   }
@@ -270,23 +333,17 @@ function Variables({
         : null;
   const defaultName =
     lockedName ?? (draft?.mode === "prefill" ? draft.name : undefined);
-  const submitLabel =
-    draft?.mode === "replace"
-      ? "Save replacement"
-      : draft?.mode === "setDeclared"
-        ? "Save variable"
-        : "Add variable";
+  const isEditingExisting =
+    draft?.mode === "replace" || draft?.mode === "setDeclared";
+  const submitLabel = isEditingExisting ? "Save" : "Add";
+  const envNoun = environment === "installed" ? "app" : "preview";
+  const hasRows = declared.length > 0 || manualVariables.length > 0;
 
   return (
     <>
       {error && (
         <p className="error" role="alert">
           {error}
-        </p>
-      )}
-      {notice && (
-        <p className="runtime-settings-status" role="status">
-          {notice}
         </p>
       )}
       {variables === null ? (
@@ -301,7 +358,7 @@ function Variables({
         )
       ) : (
         <>
-          {declared.length > 0 || manualVariables.length > 0 ? (
+          {hasRows && (
             <ul className="runtime-variables">
               {declared.map((decl) => {
                 const saved = savedByName.get(decl.name);
@@ -309,54 +366,54 @@ function Variables({
                   <li key={decl.name} className="runtime-variable-row">
                     <div className="runtime-variable-info">
                       <div className="runtime-variable-meta">
-                        <code>{decl.name}</code>
+                        <code className="runtime-variable-name">
+                          {decl.name}
+                        </code>
                         <span
                           className={
-                            decl.required
-                              ? "runtime-variable-tag runtime-variable-tag-required"
-                              : "runtime-variable-tag"
+                            decl.required && !saved
+                              ? "runtime-variable-kind runtime-variable-kind-required"
+                              : "runtime-variable-kind"
                           }
                         >
-                          {decl.required ? "Required" : "Optional"}
+                          {decl.required ? "required" : "optional"}
                         </span>
-                        {saved ? (
-                          saved.kind === "secret" ? (
-                            <span className="hint">Secret saved</span>
-                          ) : (
-                            <span className="runtime-variable-value">
-                              = <code>{saved.value}</code>
-                            </span>
-                          )
-                        ) : (
-                          <span
-                            className={
-                              decl.required
-                                ? "runtime-variable-missing"
-                                : "hint"
-                            }
-                          >
-                            Not set
-                          </span>
-                        )}
                       </div>
                       <p className="runtime-variable-purpose">{decl.purpose}</p>
                     </div>
-                    <div className="actions">
+                    <div className="runtime-variable-right">
                       {saved ? (
                         <>
+                          {saved.kind === "secret" ? (
+                            <span
+                              className="runtime-variable-secret"
+                              aria-label="Secret saved"
+                            >
+                              ••••••••
+                            </span>
+                          ) : (
+                            <code
+                              className="runtime-variable-value"
+                              title={saved.value}
+                            >
+                              {saved.value}
+                            </code>
+                          )}
                           <button
                             type="button"
-                            aria-label={`Replace ${decl.name}`}
+                            className="runtime-variable-link"
+                            aria-label={`Edit ${decl.name}`}
                             disabled={disabled}
                             onClick={() =>
                               startDraft({ mode: "replace", variable: saved })
                             }
                           >
-                            Replace
+                            Edit
                           </button>
                           <button
                             type="button"
-                            aria-label={`Remove ${decl.name}`}
+                            className="runtime-variable-link"
+                            aria-label={`Clear ${decl.name}`}
                             disabled={disabled}
                             onClick={() =>
                               void changeVariable({
@@ -365,20 +422,35 @@ function Variables({
                               })
                             }
                           >
-                            Remove
+                            Clear
                           </button>
                         </>
                       ) : (
-                        <button
-                          type="button"
-                          aria-label={`Set ${decl.name}`}
-                          disabled={disabled}
-                          onClick={() =>
-                            startDraft({ mode: "setDeclared", declared: decl })
-                          }
-                        >
-                          Set
-                        </button>
+                        <>
+                          <span
+                            className={
+                              decl.required
+                                ? "runtime-variable-missing"
+                                : "runtime-variable-unset"
+                            }
+                          >
+                            Not set
+                          </span>
+                          <button
+                            type="button"
+                            className="runtime-variable-set-btn"
+                            aria-label={`Set ${decl.name}`}
+                            disabled={disabled}
+                            onClick={() =>
+                              startDraft({
+                                mode: "setDeclared",
+                                declared: decl,
+                              })
+                            }
+                          >
+                            Set
+                          </button>
+                        </>
                       )}
                     </div>
                   </li>
@@ -388,32 +460,42 @@ function Variables({
                 <li key={variable.name} className="runtime-variable-row">
                   <div className="runtime-variable-info">
                     <div className="runtime-variable-meta">
-                      <code>{variable.name}</code>
-                      {variable.kind === "secret" ? (
-                        <span className="hint">Secret saved</span>
-                      ) : (
-                        <span className="runtime-variable-value">
-                          = <code>{variable.value}</code>
-                        </span>
-                      )}
-                      {declared.length > 0 && (
-                        <span className="runtime-variable-tag">
-                          Added manually
-                        </span>
+                      <code className="runtime-variable-name">
+                        {variable.name}
+                      </code>
+                      {variable.kind === "secret" && (
+                        <span className="runtime-variable-kind">secret</span>
                       )}
                     </div>
                   </div>
-                  <div className="actions">
+                  <div className="runtime-variable-right">
+                    {variable.kind === "secret" ? (
+                      <span
+                        className="runtime-variable-secret"
+                        aria-label="Secret saved"
+                      >
+                        ••••••••
+                      </span>
+                    ) : (
+                      <code
+                        className="runtime-variable-value"
+                        title={variable.value}
+                      >
+                        {variable.value}
+                      </code>
+                    )}
                     <button
                       type="button"
-                      aria-label={`Replace ${variable.name}`}
+                      className="runtime-variable-link"
+                      aria-label={`Edit ${variable.name}`}
                       disabled={disabled}
                       onClick={() => startDraft({ mode: "replace", variable })}
                     >
-                      Replace
+                      Edit
                     </button>
                     <button
                       type="button"
+                      className="runtime-variable-link"
                       aria-label={`Remove ${variable.name}`}
                       disabled={disabled}
                       onClick={() =>
@@ -429,14 +511,11 @@ function Variables({
                 </li>
               ))}
             </ul>
-          ) : (
-            <p className="hint">No variables saved for this environment.</p>
           )}
+
           {suggestions.length > 0 && (
-            <div className="runtime-settings-field">
-              <span className="runtime-settings-label">
-                Detected in source (not declared in <code>pocket.yaml</code>)
-              </span>
+            <div className="runtime-detected-row">
+              <span className="runtime-settings-label">Detected in source</span>
               <div
                 className="runtime-detected-list"
                 role="group"
@@ -457,78 +536,116 @@ function Variables({
               </div>
             </div>
           )}
-          <form
-            key={formVersion}
-            className="runtime-variable-form"
-            autoComplete="off"
-            onSubmit={save}
-          >
-            <label>
-              Variable name
-              <input
-                name="name"
-                required
-                maxLength={128}
-                placeholder="PRICING_API_KEY"
-                defaultValue={defaultName}
-                readOnly={lockedName !== null}
-                disabled={disabled}
-              />
-            </label>
-            <div className="runtime-settings-field">
-              <span className="runtime-settings-label">Type</span>
-              <Segmented
-                ariaLabel="Type"
-                value={kind}
-                onChange={(id) => {
-                  if (!disabled && (id === "secret" || id === "plain")) {
-                    setKind(id);
-                  }
-                }}
-                items={[
-                  { id: "secret", label: "Secret" },
-                  { id: "plain", label: "Plain text" },
-                ]}
-              />
-            </div>
-            <label>
-              {kind === "secret" ? "Secret value" : "Value"}
-              <input
-                ref={valueInputRef}
-                key={kind}
-                name="value"
-                type={kind === "secret" ? "password" : "text"}
-                required={kind === "secret"}
-                maxLength={4096}
-                disabled={disabled}
-                defaultValue={
-                  kind === "plain" &&
-                  draft?.mode === "replace" &&
-                  draft.variable.kind === "plain"
-                    ? draft.variable.value
-                    : undefined
-                }
-              />
-            </label>
-            <div className="actions">
-              <button
-                type="submit"
-                className="button-primary"
-                disabled={disabled}
-              >
-                {submitLabel}
-              </button>
-              {lockedName !== null && (
-                <button
-                  type="button"
+
+          {draft !== null ? (
+            <form
+              key={formVersion}
+              className="runtime-variable-form"
+              autoComplete="off"
+              onSubmit={save}
+            >
+              <div className="runtime-variable-inputs">
+                <input
+                  ref={nameInputRef}
+                  name="name"
+                  aria-label="Variable name"
+                  placeholder="NAME"
+                  required
+                  maxLength={128}
+                  defaultValue={defaultName}
+                  readOnly={lockedName !== null}
                   disabled={disabled}
-                  onClick={() => startDraft(null)}
-                >
-                  Cancel
-                </button>
-              )}
+                />
+                <input
+                  ref={valueInputRef}
+                  key={kind}
+                  name="value"
+                  aria-label={kind === "secret" ? "Secret value" : "Value"}
+                  placeholder="Value"
+                  type={kind === "secret" ? "password" : "text"}
+                  required={kind === "secret"}
+                  maxLength={4096}
+                  disabled={disabled}
+                  defaultValue={
+                    kind === "plain" &&
+                    draft.mode === "replace" &&
+                    draft.variable.kind === "plain"
+                      ? draft.variable.value
+                      : undefined
+                  }
+                />
+              </div>
+              <div className="runtime-variable-form-footer">
+                <label className="runtime-secret-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={kind === "secret"}
+                    disabled={disabled}
+                    onChange={(event) =>
+                      setKind(event.target.checked ? "secret" : "plain")
+                    }
+                  />
+                  <span>Secret — hide the value after saving</span>
+                </label>
+                <div className="runtime-variable-form-actions">
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => startDraft(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="button-primary"
+                    disabled={disabled}
+                  >
+                    {submitLabel}
+                  </button>
+                </div>
+              </div>
+            </form>
+          ) : (
+            <div className="runtime-add-row">
+              <button
+                type="button"
+                className="runtime-add-trigger"
+                disabled={disabled}
+                onClick={() => startDraft({ mode: "add" })}
+              >
+                + Add a variable
+              </button>
             </div>
-          </form>
+          )}
+
+          {dirtyAction !== null && running ? (
+            <div className="runtime-restart-banner" role="status">
+              <span className="runtime-restart-text">
+                <span className="runtime-restart-pip" aria-hidden="true" />
+                <span>
+                  {dirtyAction === "saved" ? "Saved." : "Removed."} Restart the{" "}
+                  {envNoun} to use the new values.
+                  {environment === "installed" ? " No rebuild needed." : ""}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="runtime-restart-btn"
+                disabled={disabled || restarting}
+                onClick={() => void handleRestart()}
+              >
+                {restarting ? "Restarting…" : "Restart"}
+              </button>
+            </div>
+          ) : (
+            <p className="runtime-settings-foot" role="status">
+              {dirtyAction !== null
+                ? `${dirtyAction === "saved" ? "Saved." : "Removed."} Values apply the next time the ${envNoun} starts.${environment === "installed" ? " No rebuild needed." : ""}`
+                : showPreview && environment === "preview"
+                  ? "Preview and Installed app have separate values. Preview code reads these during live reload."
+                  : `Values apply the next time the ${envNoun} starts.${environment === "installed" ? " No rebuild needed." : ""}`}
+            </p>
+          )}
         </>
       )}
     </>

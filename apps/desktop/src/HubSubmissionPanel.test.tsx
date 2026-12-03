@@ -55,8 +55,6 @@ const pendingReport: HubSubmissionReport = {
   catalogEntryJson:
     '{\n  "repo": "alice/habit-tracker",\n  "verified": false\n}',
   prEditUrl: "https://github.com/runpockets/pockets-hub/edit/main/catalog.json",
-  issueSubmitUrl:
-    "https://github.com/runpockets/pockets-hub/issues/new?template=submit-pocket.yml",
 };
 
 describe("HubSubmissionPanel", () => {

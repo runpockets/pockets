@@ -131,6 +131,8 @@ export interface Project {
     context?: string | null;
   } | null;
   memoryLimitBytes?: number | null;
+  defaultMemoryLimitBytes?: number | null;
+  defaultMemoryLimitMaxBytes?: number | null;
 }
 
 function pocketLogoInitial(name: string): string {

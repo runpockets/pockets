@@ -95,6 +95,26 @@ export function IconFolderOpen(props: IconProps) {
   );
 }
 
+/** Closed folder outline for granted host folders. */
+export function IconFolder(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+    </svg>
+  );
+}
+
+/** Stacked drive/NAS outline for SMB network share mounts. */
+export function IconNas(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="3" y="4" width="18" height="6.5" rx="1.5" />
+      <rect x="3" y="13.5" width="18" height="6.5" rx="1.5" />
+      <path d="M7 7.25h.01M7 16.75h.01" />
+    </svg>
+  );
+}
+
 export function IconCopy(props: IconProps) {
   return (
     <svg {...svgProps(props)}>

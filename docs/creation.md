@@ -25,10 +25,13 @@ installation and updates without needing a model connection for this workflow.
 3. Use **Open folder** or **Copy folder path** beside the linked path. Open the
    folder as your coding tool’s workspace. The starter’s `AGENTS.md` points to
    the runtime requirements in `POCKETS.md`.
-4. Choose **Start** in the preview pane. Saved source edits refresh automatically
+4. **Or start from an existing Pocket → GitHub** lets you pull any public Pocket repository directly, or wrap/import any non-Pocket GitHub repository (`Create wrapper`, `Import Compose`, or `Download source`).
+   - When importing a non-Pocket repository, you can leave **Watch upstream repository for updates** checked (or add a watched GitHub repo later under **Updates → Watch upstream** on any linked Pocket without a Git `origin`).
+   - Watched repositories track new GitHub releases, tags, and commits. Because wrapped Pockets are adapted rather than direct Git clones of a Pocket repo, Pockets does not auto-pull them — when a new release appears, click **Copy AI upgrade prompt** to have your coding tool review and apply the upgrade, then click **Update** in Pockets.
+5. Choose **Start** in the preview pane. Saved source edits refresh automatically
    while you iterate in your coding tool. Preview data is separate and
    disposable; preview Stop discards it and keeps the preview stopped.
-5. Choose **Build & start** for the first installation or **Update** for an
+6. Choose **Build & start** for the first installation or **Update** for an
    installed app (Pockets automatically syncs your linked folder before
    building, or you can click **Sync source** first to review changes). These
    are explicit deployment actions; editing source never deploys. Before

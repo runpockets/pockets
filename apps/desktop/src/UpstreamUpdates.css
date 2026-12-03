@@ -83,6 +83,25 @@
   padding: 0 var(--space-10);
 }
 
+.upstream-watch-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  align-items: center;
+}
+
+.upstream-watch-form input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  height: 28px;
+}
+
+.upstream-watch-form button {
+  flex: none;
+  height: 28px;
+  padding: 0 var(--space-10);
+}
+
 .upstream-confirm {
   display: grid;
   gap: var(--space-10);

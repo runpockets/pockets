@@ -306,6 +306,15 @@ export async function invoke<T = unknown>(
     }) as Promise<T>;
   }
 
+  if (command === "pick_storage_folder") {
+    return pickFolder({
+      title: "Choose a folder to add",
+      description:
+        "Pick a folder on this computer. You'll choose read-only or read & write access next.",
+      confirmLabel: "Choose folder",
+    }) as Promise<T>;
+  }
+
   if (command === "inspect_pocketize_folder" && !args?.folderPath) {
     const folderPath = await pickFolder({
       title: "Choose project folder",

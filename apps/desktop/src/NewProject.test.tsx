@@ -610,6 +610,7 @@ describe("New project", () => {
       name: "Audiobookshelf",
       id: "audiobookshelf",
       folderName: "audiobookshelf",
+      watchUpstream: true,
     });
     expect(onCreated).toHaveBeenCalledWith(
       { ...importedProject, developmentLinked: true },
@@ -692,13 +693,19 @@ describe("New project", () => {
     expect(sourceRadio.checked).toBe(false);
     expect(preview.textContent).toContain("researches the app");
 
+    const watchCheckbox = within(preview).getByRole("checkbox", {
+      name: /Watch upstream repository for updates/i,
+    }) as HTMLInputElement;
+    expect(watchCheckbox.checked).toBe(true);
+    expect(preview.textContent).toContain("requires your coding tool");
+
     // Switching to Download source updates the single primary CTA label.
     fireEvent.click(sourceRadio);
     expect(
       within(preview).getByRole("button", { name: "Download source" }),
     ).toBeTruthy();
 
-    // Switching back to Create wrapper submits compose_wrapper.
+    // Switching back to Create wrapper submits compose_wrapper (with watchUpstream).
     fireEvent.click(wrapperRadio);
     await act(async () => {
       fireEvent.click(
@@ -713,6 +720,7 @@ describe("New project", () => {
       id: "jellyfin",
       folderName: "jellyfin",
       strategy: "compose_wrapper",
+      watchUpstream: true,
     });
     expect(onCreated).toHaveBeenCalledWith(
       { ...jellyfinWrapperProject, developmentLinked: true },

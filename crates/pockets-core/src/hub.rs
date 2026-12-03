@@ -379,7 +379,6 @@ pub struct HubSubmissionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_entry_json: Option<String>,
     pub pr_edit_url: String,
-    pub issue_submit_url: String,
 }
 
 const EXCLUDED_AUDIT_DIRS: &[&str] = &[
@@ -719,20 +718,6 @@ fn format_version_tag(version: &str) -> String {
     }
 }
 
-fn url_encode_query(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push_str("%20"),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 /// Evaluates whether a local Pocket meets all strict Pockets Hub submission
 /// requirements, optionally verifying the pushed public GitHub repository.
 pub async fn check_hub_submission(
@@ -826,50 +811,116 @@ pub async fn check_hub_submission(
         });
     }
 
-    // 2. Containerfile & hygiene checks on blocking pool
+    // 2. Containerfile / Compose security & hygiene checks on blocking pool
     let audit_root_clone = audit_root.clone();
     let fallback_cf = project.containerfile.clone();
-    let (cf_issues, hygiene_issues) = tokio::task::spawn_blocking(move || {
+    let manifest_for_audit = project.manifest.clone();
+    let requires_root_cf = project.manifest.requires_root_containerfile();
+    let is_compose = project
+        .manifest
+        .v2
+        .as_ref()
+        .is_some_and(|v2| v2.compose.is_some());
+    let (security_issues, hygiene_issues) = tokio::task::spawn_blocking(move || {
         use std::io::Read;
 
-        let cf_path = audit_root_clone.join("Containerfile");
-        let cf_text = std::fs::symlink_metadata(&cf_path)
-            .ok()
-            .filter(|meta| !meta.file_type().is_symlink() && meta.is_file())
-            .and_then(|_| std::fs::File::open(&cf_path).ok())
-            .and_then(|file| {
-                let mut buf = Vec::new();
-                file.take((128 * 1024 + 1) as u64)
-                    .read_to_end(&mut buf)
-                    .ok()?;
-                (buf.len() <= 128 * 1024).then_some(buf)
-            })
-            .and_then(|buf| String::from_utf8(buf).ok())
-            .unwrap_or(fallback_cf);
-        let cf_issues = audit_containerfile(&cf_text);
+        let security_issues = if requires_root_cf {
+            let cf_path = audit_root_clone.join("Containerfile");
+            let cf_text = std::fs::symlink_metadata(&cf_path)
+                .ok()
+                .filter(|meta| !meta.file_type().is_symlink() && meta.is_file())
+                .and_then(|_| std::fs::File::open(&cf_path).ok())
+                .and_then(|file| {
+                    let mut buf = Vec::new();
+                    file.take((128 * 1024 + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    (buf.len() <= 128 * 1024).then_some(buf)
+                })
+                .and_then(|buf| String::from_utf8(buf).ok())
+                .unwrap_or(fallback_cf);
+            audit_containerfile(&cf_text)
+        } else {
+            let mut issues = Vec::new();
+            match crate::compose::compile_app_plan(
+                &manifest_for_audit,
+                &audit_root_clone,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            ) {
+                Ok(plan) => {
+                    for (svc_name, svc) in &plan.services {
+                        if let crate::app_plan::ServiceImageSource::LocalBuild {
+                            context,
+                            containerfile,
+                            ..
+                        } = &svc.source
+                        {
+                            let ctx_rel = context.trim_start_matches("./").trim_end_matches('/');
+                            let ctx_dir = if ctx_rel.is_empty() || ctx_rel == "." {
+                                audit_root_clone.clone()
+                            } else {
+                                audit_root_clone.join(ctx_rel)
+                            };
+                            let cf_name = containerfile.as_deref().unwrap_or("Containerfile");
+                            let cf_path = ctx_dir.join(cf_name);
+                            match std::fs::read_to_string(&cf_path) {
+                                Ok(text) => {
+                                    for issue in audit_containerfile(&text) {
+                                        issues.push(format!("Service '{svc_name}': {issue}"));
+                                    }
+                                }
+                                Err(_) => issues.push(format!(
+                                    "Service '{svc_name}' is missing {cf_name} in build context '{context}'."
+                                )),
+                            }
+                        }
+                    }
+                }
+                Err(err) => issues.push(err),
+            }
+            issues
+        };
         let hygiene_issues = if audit_root_clone.is_dir() {
             audit_directory_hygiene(&audit_root_clone)
         } else {
             vec!["Source folder is unavailable on disk.".into()]
         };
-        (cf_issues, hygiene_issues)
+        (security_issues, hygiene_issues)
     })
     .await
     .map_err(|_| "Auditing Pocket files was interrupted.".to_owned())?;
 
-    if cf_issues.is_empty() {
+    let (security_label, security_pass_detail) = if requires_root_cf {
+        (
+            "Containerfile security",
+            "Non-root USER set; no unsafe build patterns or hardcoded secrets.",
+        )
+    } else if is_compose {
+        (
+            "Compose security",
+            "Compose configuration passes Pockets sandbox security rules.",
+        )
+    } else {
+        (
+            "Container security",
+            "Service configuration passes Pockets sandbox security rules.",
+        )
+    };
+
+    if security_issues.is_empty() {
         checks.push(SubmissionCheck {
             id: "containerfile".into(),
-            label: "Containerfile security".into(),
+            label: security_label.into(),
             status: "pass".into(),
-            detail: "Non-root USER set; no unsafe build patterns or hardcoded secrets.".into(),
+            detail: security_pass_detail.into(),
         });
     } else {
         checks.push(SubmissionCheck {
             id: "containerfile".into(),
-            label: "Containerfile security".into(),
+            label: security_label.into(),
             status: "fail".into(),
-            detail: cf_issues.join(" "),
+            detail: security_issues.join(" "),
         });
     }
 
@@ -897,7 +948,7 @@ pub async fn check_hub_submission(
         None => {
             let detail = match nested_in_parent_prefix.as_deref() {
                 Some(prefix) => format!(
-                    "This Pocket lives in '{prefix}/' inside a parent Git repo. Publish only this Pocket folder to its own public GitHub repository (owner/repo) with pocket.yaml at the root, then enter it above."
+                    "Enter the standalone public GitHub repository (owner/repo) you published this '{prefix}/' folder to."
                 ),
                 None => "Enter your public GitHub repository (owner/repo) after pushing this Pocket."
                     .into(),
@@ -966,13 +1017,34 @@ pub async fn check_hub_submission(
                                 });
                             } else {
                                 remote_verified = true;
+                                let asset_summary = if remote_manifest.requires_root_containerfile()
+                                {
+                                    format!(
+                                        "pocket.yaml {} + Containerfile",
+                                        format_version_tag(&remote_manifest.metadata.version)
+                                    )
+                                } else if let Some(compose) = remote_manifest
+                                    .v2
+                                    .as_ref()
+                                    .and_then(|v2| v2.compose.as_ref())
+                                {
+                                    format!(
+                                        "pocket.yaml {} + {}",
+                                        format_version_tag(&remote_manifest.metadata.version),
+                                        compose.file
+                                    )
+                                } else {
+                                    format!(
+                                        "pocket.yaml {}",
+                                        format_version_tag(&remote_manifest.metadata.version)
+                                    )
+                                };
                                 checks.push(SubmissionCheck {
                                     id: "github".into(),
                                     label: "Public GitHub repository".into(),
                                     status: "pass".into(),
                                     detail: format!(
-                                        "Verified public repo {slug} (pocket.yaml {} + Containerfile).",
-                                        format_version_tag(&remote_manifest.metadata.version)
+                                        "Verified public repo {slug} ({asset_summary})."
                                     ),
                                 });
                             }
@@ -998,35 +1070,6 @@ pub async fn check_hub_submission(
                 }
             }
         }
-    }
-
-    if let Some(ref prefix) = nested_in_parent_prefix {
-        let standalone_check = if remote_verified {
-            let slug = resolved_repo.as_deref().unwrap_or("your repository");
-            SubmissionCheck {
-                id: "standalone".into(),
-                label: "Standalone Pocket repository".into(),
-                status: "pass".into(),
-                detail: format!(
-                    "Verified standalone repository {slug} separate from parent folder '{prefix}/'."
-                ),
-            }
-        } else {
-            let parent_clause = match parent_repo.as_deref() {
-                Some(parent) => format!(" of parent repository {parent}"),
-                None => " of a parent Git repository".into(),
-            };
-            SubmissionCheck {
-                id: "standalone".into(),
-                label: "Standalone Pocket repository".into(),
-                status: "warn".into(),
-                detail: format!(
-                    "This Pocket lives inside '{prefix}/'{parent_clause}. Publish only this Pocket folder to its own GitHub repository so users only pull the Pocket version, not the original project."
-                ),
-            }
-        };
-        let insert_idx = checks.len().saturating_sub(1);
-        checks.insert(insert_idx, standalone_check);
     }
 
     // 4. Check whether already listed in Pockets Hub
@@ -1061,18 +1104,6 @@ pub async fn check_hub_submission(
     });
 
     let pr_edit_url = format!("{HUB_REPO_URL}/edit/main/catalog.json");
-    let title = format!("Submit Pocket: {}", project.manifest.metadata.name);
-    let mut issue_submit_url = format!(
-        "{HUB_REPO_URL}/issues/new?template=submit-pocket.yml&title={}",
-        url_encode_query(&title)
-    );
-    if let Some(ref slug) = resolved_repo {
-        issue_submit_url.push_str(&format!("&repo={}", url_encode_query(slug)));
-    }
-    issue_submit_url.push_str(&format!(
-        "&summary={}",
-        url_encode_query(&project.manifest.metadata.description)
-    ));
 
     Ok(HubSubmissionReport {
         project_id: project.id,
@@ -1088,7 +1119,6 @@ pub async fn check_hub_submission(
         checks,
         catalog_entry_json,
         pr_edit_url,
-        issue_submit_url,
     })
 }
 
@@ -1370,7 +1400,7 @@ storage:
         let ctx = AppContext::new(data_dir);
         let project = development::link(&ctx.store(), None, &pocket_dir).expect("link nested");
 
-        // Without repo override: does NOT auto-fill the parent repo, includes standalone guidance.
+        // Without repo override: does NOT auto-fill the parent repo, includes concise guidance on github check without a duplicate standalone check.
         let initial = check_hub_submission(&ctx, &project.id, None, false)
             .await
             .expect("check");
@@ -1379,10 +1409,14 @@ storage:
         assert_eq!(initial.nested_in_parent_prefix.as_deref(), Some("pocket"));
         assert_eq!(initial.parent_repo.as_deref(), Some("alice/existing-app"));
         assert!(!initial.ready_to_submit);
-        assert!(initial
+        assert!(initial.checks.iter().all(|c| c.id != "standalone"));
+        let initial_gh = initial
             .checks
             .iter()
-            .any(|c| c.id == "standalone" && c.status == "warn"));
+            .find(|c| c.id == "github")
+            .expect("github check");
+        assert_eq!(initial_gh.status, "fail");
+        assert!(initial_gh.detail.contains("pocket/"));
 
         // Manually entering the parent repo is explicitly rejected and emits no catalog snippet.
         let parent_attempt =
@@ -1449,5 +1483,73 @@ storage:
             "sha256sum must not false-positive as shell pipe: {:?}",
             audit_containerfile(benign_sha)
         );
+    }
+
+    #[tokio::test]
+    async fn check_hub_submission_audits_v1alpha2_compose_pocket_without_root_containerfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pocket_dir = tmp.path().join("jellyfin-pocket");
+        let data_dir = tmp.path().join("pockets-data");
+        std::fs::create_dir_all(&pocket_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        std::fs::write(
+            pocket_dir.join("pocket.yaml"),
+            include_str!("../tests/fixtures/compose/jellyfin/pocket.yaml"),
+        )
+        .unwrap();
+        std::fs::write(
+            pocket_dir.join("compose.yaml"),
+            include_str!("../tests/fixtures/compose/jellyfin/compose.yaml"),
+        )
+        .unwrap();
+        std::fs::write(pocket_dir.join("README.md"), "# Jellyfin Pocket\n").unwrap();
+        std::fs::write(pocket_dir.join("LICENSE"), "GPL-2.0\n").unwrap();
+
+        let ctx = AppContext::new(data_dir);
+        let project = development::link(&ctx.store(), None, &pocket_dir).expect("link jellyfin");
+
+        let report = check_hub_submission(
+            &ctx,
+            &project.id,
+            Some("alice/jellyfin-pocket".into()),
+            false,
+        )
+        .await
+        .expect("check compose submission");
+
+        let sec_check = report
+            .checks
+            .iter()
+            .find(|c| c.id == "containerfile")
+            .expect("security check");
+        assert_eq!(sec_check.label, "Compose security");
+        assert_eq!(sec_check.status, "pass", "detail: {}", sec_check.detail);
+        assert!(report.ready_to_submit, "checks: {:?}", report.checks);
+
+        // Unsafe Compose directive (privileged: true) must fail Compose security.
+        let unsafe_compose = include_str!("../tests/fixtures/compose/jellyfin/compose.yaml")
+            .replace(
+                "    restart: unless-stopped",
+                "    restart: unless-stopped\n    privileged: true",
+            );
+        std::fs::write(pocket_dir.join("compose.yaml"), unsafe_compose).unwrap();
+
+        let bad_report = check_hub_submission(
+            &ctx,
+            &project.id,
+            Some("alice/jellyfin-pocket".into()),
+            false,
+        )
+        .await
+        .expect("check unsafe compose");
+        let bad_sec = bad_report
+            .checks
+            .iter()
+            .find(|c| c.id == "containerfile")
+            .expect("security check");
+        assert_eq!(bad_sec.status, "fail");
+        assert!(bad_sec.detail.contains("privileged"), "{}", bad_sec.detail);
+        assert!(!bad_report.ready_to_submit);
     }
 }

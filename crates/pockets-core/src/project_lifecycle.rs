@@ -1018,6 +1018,39 @@ pub async fn add_project_nas_grant(
     Ok(SetStorageGrantResult { grant, health })
 }
 
+/// Re-mounts an existing SMB/CIFS NAS share grant inside the Podman VM using
+/// its saved credentials and returns its refreshed health report.
+pub async fn reconnect_project_nas_grant(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+    name: String,
+    service: String,
+    mount_target: String,
+) -> Result<crate::storage_monitor::GrantHealthReport, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    let grants = grant_store.load(&id, environment)?;
+    let grant = grants
+        .into_iter()
+        .find(|g| {
+            g.kind == crate::storage_grants::GrantKind::NetworkShare
+                && g.name == name
+                && g.service == service
+                && g.mount_target == mount_target
+        })
+        .ok_or_else(|| format!("NAS share grant '{name}' was not found."))?;
+
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let cred_store = crate::nas_mount::NasCredentialStore::new(ctx.data_dir().to_path_buf());
+    let creds = cred_store.get(&id, environment, &grant.name)?;
+    crate::nas_mount::ensure_network_share_mounted(&rt, &grant, &creds).await?;
+
+    let mounts = crate::storage_monitor::read_active_mounts();
+    Ok(crate::storage_monitor::verify_grant_full(&rt, &grant, &mounts).await)
+}
+
 /// Revokes a single storage grant (never deletes or alters user host files).
 pub async fn revoke_project_storage_grant(
     ctx: &AppContext,

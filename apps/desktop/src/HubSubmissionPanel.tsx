@@ -25,7 +25,6 @@ export interface HubSubmissionReport {
   checks: SubmissionCheck[];
   catalogEntryJson?: string | null;
   prEditUrl: string;
-  issueSubmitUrl: string;
 }
 
 function checkTone(status: string): PipTone {
@@ -305,13 +304,6 @@ export default function HubSubmissionPanel({
                   onClick={() => openExternal(report.prEditUrl)}
                 >
                   Open PR on GitHub <IconExternalLink size={12} />
-                </button>
-                <button
-                  type="button"
-                  disabled={!canOpenPr}
-                  onClick={() => openExternal(report.issueSubmitUrl)}
-                >
-                  Submit via Issue form <IconExternalLink size={12} />
                 </button>
               </div>
               {!canOpenPr && (

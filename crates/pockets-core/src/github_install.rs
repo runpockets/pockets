@@ -1547,7 +1547,8 @@ fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
          as type: managed + backupPolicy: auto; caches as backupPolicy: exclude), \
          compose.externalFolderBindings for any user media or library folders (defaulting to \
          access: read-only, never hardcoding host paths), and runtimeVariables for required \
-         settings/secrets; (4) run `pockets validate`, keep metadata.id unchanged, and record a \
+         settings/secrets; (4) set metadata.version in pocket.yaml to the pinned upstream release \
+         version, keep metadata.id unchanged, run `pockets validate`, and record a \
          one-line summary in POCKETS_CHANGES.md when done."
     )
 }
@@ -1571,6 +1572,7 @@ pub async fn import_github_repo(
     id: Option<String>,
     folder_name: Option<String>,
     strategy: GitHubImportStrategy,
+    watch_upstream: bool,
 ) -> Result<crate::pocketize::PocketizeResult, String> {
     let repo = parse_github_repo(source)?;
     let clone_url = repo.clone_url();
@@ -1585,6 +1587,7 @@ pub async fn import_github_repo(
         id,
         folder_name,
         strategy,
+        watch_upstream,
     )
     .await
 }
@@ -1645,6 +1648,7 @@ async fn import_github_repo_from_bases(
     id: Option<String>,
     folder_name: Option<String>,
     strategy: GitHubImportStrategy,
+    watch_upstream: bool,
 ) -> Result<crate::pocketize::PocketizeResult, String> {
     let (inspection, found_compose) =
         inspect_github_repo_from_bases(ctx, raw_base, api_base, source).await?;
@@ -1850,6 +1854,25 @@ async fn import_github_repo_from_bases(
         Ok(mut result) => {
             if use_wrapper {
                 result.ai_prompt = build_ai_wrapper_prompt(&final_name, &inspection.repo_url);
+            }
+            if watch_upstream {
+                let repo_ref = GitHubRepo {
+                    owner: inspection.owner.clone(),
+                    repo: inspection.repo.clone(),
+                };
+                if let Err(err) = crate::upstream::seed_watch_from_api_base(
+                    ctx,
+                    &result.project.id,
+                    &repo_ref,
+                    api_base,
+                )
+                .await
+                {
+                    eprintln!(
+                        "pockets: could not initialize upstream watch for {}: {err}",
+                        result.project.id
+                    );
+                }
             }
             Ok(result)
         }
@@ -2288,6 +2311,7 @@ services:
             None,
             None,
             GitHubImportStrategy::Auto,
+            false,
         )
         .await
         .expect("compose-config import must succeed without running git");
@@ -2374,6 +2398,7 @@ services:
             None,
             None,
             GitHubImportStrategy::Auto,
+            false,
         )
         .await
         .expect("source-snapshot import must succeed");
@@ -2485,6 +2510,11 @@ services:
                 200,
                 "# Jellyfin\nOfficial docs at https://jellyfin.org/docs\n",
             ),
+            (
+                "/repos/jellyfin/jellyfin/releases/latest",
+                200,
+                r#"{"tag_name":"v10.10.7","name":"Jellyfin 10.10.7","html_url":"https://github.com/jellyfin/jellyfin/releases/tag/v10.10.7","body":"- Bug fixes"}"#,
+            ),
         ])
         .await;
 
@@ -2503,6 +2533,7 @@ services:
             None,
             None,
             GitHubImportStrategy::ComposeWrapper,
+            true,
         )
         .await
         .expect("compose wrapper setup must succeed without running git");
@@ -2517,6 +2548,18 @@ services:
             .ai_prompt
             .contains("https://github.com/jellyfin/jellyfin"));
         assert!(result.ai_prompt.contains("POCKETS-WRAPPER-PLACEHOLDER"));
+
+        // Opting into upstream watch seeds the watch record at the current upstream release.
+        let watch_status = crate::upstream::check_project_upstream(&ctx, &result.project.id, false)
+            .await
+            .expect("watched upstream status");
+        assert_eq!(watch_status.state, crate::upstream::UpstreamState::UpToDate);
+        assert_eq!(
+            watch_status.mode,
+            Some(crate::upstream::UpstreamMode::Watch)
+        );
+        assert_eq!(watch_status.repo.as_deref(), Some("jellyfin/jellyfin"));
+        assert_eq!(watch_status.latest_ref.as_deref(), Some("v10.10.7"));
 
         // Building/compiling an unadapted wrapper placeholder must fail with clear guidance.
         let err = crate::compose::compile_compose_app_plan(

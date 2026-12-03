@@ -150,12 +150,43 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     } else {
                         (true, Vec::new())
                     };
+                let (default_memory_limit_bytes, default_memory_limit_max_bytes) =
+                    if project.installed_manifest().is_v2() {
+                        let range = store
+                            .source_path(&project.id)
+                            .ok()
+                            .and_then(|dir| {
+                                crate::compose::compile_app_plan(
+                                    project.installed_manifest(),
+                                    &dir,
+                                    &Default::default(),
+                                    crate::compose::CompileMode::StaticValidation,
+                                )
+                                .ok()
+                            })
+                            .and_then(|plan| {
+                                let mut iter =
+                                    plan.services.values().map(|s| s.resources.memory_bytes);
+                                let first = iter.next()?;
+                                let (min_b, max_b) =
+                                    iter.fold((first, first), |(lo, hi), b| (lo.min(b), hi.max(b)));
+                                Some((min_b, (max_b != min_b).then_some(max_b)))
+                            });
+                        match range {
+                            Some((min_b, max_b)) => (Some(min_b), max_b),
+                            None => (Some(crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES), None),
+                        }
+                    } else {
+                        (Some(512 * 1024 * 1024), None)
+                    };
                 ProjectView {
                     project,
                     development_linked,
                     unsynced_changes,
                     ready_to_build,
                     build_blockers,
+                    default_memory_limit_bytes,
+                    default_memory_limit_max_bytes,
                 }
             })
             .collect::<Vec<_>>())
@@ -175,6 +206,10 @@ pub struct ProjectView {
     pub ready_to_build: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_memory_limit_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_memory_limit_max_bytes: Option<u64>,
 }
 
 /// Imports one Pocket folder and returns the persisted record.

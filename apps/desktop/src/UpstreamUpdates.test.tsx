@@ -10,6 +10,7 @@ import {
 import { invoke } from "./api";
 import UpstreamUpdates, {
   buildAgentMergePrompt,
+  buildAgentUpgradePrompt,
   formatUpstreamDelta,
   type UpstreamPullResult,
   type UpstreamStatus,
@@ -66,12 +67,36 @@ describe("UpstreamUpdates helpers", () => {
   it("builds a clear agent merge prompt referencing the upstream ref", () => {
     expect(buildAgentMergePrompt(UPDATE_AVAILABLE)).toContain("origin/main");
   });
+
+  it("formats watched upstream deltas and builds an AI upgrade prompt", () => {
+    const watchedRelease: UpstreamStatus = {
+      state: "updateAvailable",
+      mode: "watch",
+      repo: "jellyfin/jellyfin",
+      repoUrl: "https://github.com/jellyfin/jellyfin",
+      ahead: 0,
+      behind: 1,
+      localDirty: false,
+      currentVersion: "10.10.6",
+      upstreamVersion: "v10.10.7",
+      watchedRefKind: "release",
+      latestRef: "v10.10.7",
+      releaseUrl: "https://github.com/jellyfin/jellyfin/releases/tag/v10.10.7",
+      notes: ["Fix transcoding"],
+    };
+    expect(formatUpstreamDelta(watchedRelease)).toBe("v10.10.6 → v10.10.7");
+    const prompt = buildAgentUpgradePrompt(watchedRelease);
+    expect(prompt).toContain("jellyfin/jellyfin");
+    expect(prompt).toContain("v10.10.7");
+    expect(prompt).toContain("compose.yaml");
+    expect(prompt).toContain("pockets validate");
+  });
 });
 
 describe("UpstreamUpdates", () => {
-  it("renders nothing for projects with no git remote", async () => {
+  it("renders nothing for unlinked projects", async () => {
     invokeMock.mockResolvedValue({
-      state: "noRemote",
+      state: "unlinked",
       ahead: 0,
       behind: 0,
       localDirty: false,
@@ -87,6 +112,103 @@ describe("UpstreamUpdates", () => {
       }),
     );
     expect(container.firstChild).toBeNull();
+  });
+
+  it("lets linked projects with no git remote watch a public GitHub repo", async () => {
+    const watchedStatus: UpstreamStatus = {
+      state: "updateAvailable",
+      mode: "watch",
+      repo: "jellyfin/jellyfin",
+      repoUrl: "https://github.com/jellyfin/jellyfin",
+      ahead: 0,
+      behind: 1,
+      localDirty: false,
+      currentVersion: "10.10.6",
+      upstreamVersion: "v10.10.7",
+      watchedRefKind: "release",
+      latestRef: "v10.10.7",
+      releaseUrl: "https://github.com/jellyfin/jellyfin/releases/tag/v10.10.7",
+      notes: ["Fix HLS playback"],
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "check_project_upstream") {
+        return {
+          state: "noRemote",
+          ahead: 0,
+          behind: 0,
+          localDirty: false,
+        } satisfies UpstreamStatus;
+      }
+      if (command === "watch_project_upstream") {
+        return watchedStatus;
+      }
+      if (command === "acknowledge_project_upstream") {
+        return {
+          ...watchedStatus,
+          state: "upToDate",
+          behind: 0,
+          baselineRef: "v10.10.7",
+          notes: [],
+        } satisfies UpstreamStatus;
+      }
+      if (command === "unwatch_project_upstream") {
+        return null;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    render(<UpstreamUpdates projectId="p-1" built workingDigest="d-1" />);
+
+    const summary = await screen.findByText("Watch upstream");
+    const details = summary.closest("details")!;
+    expect(details.open).toBe(false);
+
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+
+    const input = screen.getByLabelText("Upstream GitHub repository");
+    fireEvent.change(input, { target: { value: "jellyfin/jellyfin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Watch repo" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("watch_project_upstream", {
+        id: "p-1",
+        source: "jellyfin/jellyfin",
+      }),
+    );
+
+    const copyBtn = await screen.findByRole("button", {
+      name: "Copy AI upgrade prompt",
+    });
+    expect(screen.getByText(/requires your coding tool/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Pull update" })).toBeNull();
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0][0]).toContain("jellyfin/jellyfin");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark as upgraded" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("acknowledge_project_upstream", {
+        id: "p-1",
+      }),
+    );
+    expect(
+      await screen.findByText(/jellyfin\/jellyfin · Up to date/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop watching" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("unwatch_project_upstream", {
+        id: "p-1",
+      }),
+    );
+    expect(await screen.findByText("Watch upstream")).toBeTruthy();
   });
 
   it("auto-opens when an update is available and fast-forwards on Pull update", async () => {

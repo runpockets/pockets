@@ -79,8 +79,10 @@ import {
 import {
   applyTheme,
   loadThemeMode,
+  resolveTheme,
   saveThemeMode,
   watchSystemTheme,
+  type ResolvedTheme,
   type ThemeMode,
 } from "./theme";
 
@@ -309,15 +311,21 @@ export default function App() {
   // persisted. Both switch by changing the data-theme attribute only — no
   // reload, and nothing hard-codes a hex value.
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveTheme(themeMode),
+  );
   useEffect(() => {
-    applyTheme(themeMode);
+    setResolvedTheme(applyTheme(themeMode));
     if (themeMode !== "system") return;
-    return watchSystemTheme(() => applyTheme("system"));
+    return watchSystemTheme(() => setResolvedTheme(applyTheme("system")));
   }, [themeMode]);
   const changeThemeMode = useCallback((mode: ThemeMode) => {
     saveThemeMode(mode);
     setThemeMode(mode);
   }, []);
+  const toggleTheme = useCallback(() => {
+    changeThemeMode(resolvedTheme === "dark" ? "light" : "dark");
+  }, [changeThemeMode, resolvedTheme]);
   const isWorkspace = route.page === "workspace";
   // The two catalog pages ("Live pockets", "Drafts") share the shell
   // plumbing below (mounted-but-hidden panel, secondary management); which
@@ -1188,6 +1196,8 @@ export default function App() {
                     onShowLive={showLivePockets}
                     onShowDrafts={showDrafts}
                     onToggleCollapsed={toggleSidebar}
+                    resolvedTheme={resolvedTheme}
+                    onToggleTheme={toggleTheme}
                     hostLabel="pockets.local"
                     runningCount={knownStatuses > 0 ? runningPockets : null}
                     cpuCores={sidebarCapacity.cpuCores}
@@ -1308,6 +1318,28 @@ export default function App() {
                           faviconCacheKey={selectedFaviconCacheKey}
                           linked={selectedProject.developmentLinked === true}
                           isV2={selectedIsV2}
+                          installedRunning={selectedRunning}
+                          previewRunning={
+                            preview.status?.state === "ready" ||
+                            preview.status?.state === "updating"
+                          }
+                          onRestartInstalled={async () => {
+                            await invoke("stop_project", {
+                              id: selectedProject.id,
+                            });
+                            await invoke("start_project", {
+                              id: selectedProject.id,
+                            });
+                            setRefreshKey((value) => value + 1);
+                          }}
+                          onRestartPreview={async () => {
+                            await invoke("project_preview_stop", {
+                              projectId: selectedProject.id,
+                            });
+                            await invoke("project_preview_start", {
+                              projectId: selectedProject.id,
+                            });
+                          }}
                           readyToBuild={selectedProject.readyToBuild}
                           containerfile={selectedProject.containerfile}
                           projectFiles={selectedProject.files}

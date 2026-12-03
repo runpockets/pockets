@@ -391,20 +391,25 @@
   line-height: 1.45;
 }
 
-.runtime-settings,
-.runtime-variable-form {
-  display: grid;
-  gap: var(--space-8);
-}
-
 .runtime-settings {
+  display: grid;
+  gap: var(--space-10);
   padding: var(--space-12) var(--space-16);
 }
 
-.runtime-settings-field {
-  display: grid;
-  justify-items: start;
-  gap: var(--space-6);
+.runtime-settings-details .runtime-settings {
+  gap: 0;
+  padding: 0 var(--space-16) var(--space-12);
+}
+
+.runtime-settings-env {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-10) 0;
+  border-bottom: 1px solid var(--border);
 }
 
 .runtime-settings-label {
@@ -418,11 +423,6 @@
   color: var(--text-2);
 }
 
-.runtime-variable-form input,
-.runtime-variable-form select {
-  min-width: 0;
-}
-
 .runtime-settings > label,
 .runtime-settings > button {
   justify-self: start;
@@ -434,51 +434,54 @@
   list-style: none;
   padding: 0;
   margin: 0;
-  border: 1px solid var(--border);
-  background: var(--bg);
 }
 
 .runtime-variables li {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: flex-start;
-  gap: var(--space-8);
-  padding: var(--space-8) var(--space-10);
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-12) 0;
+  border-bottom: 1px solid var(--border);
   overflow-wrap: anywhere;
 }
 
-.runtime-variables li + li {
-  border-top: 1px solid var(--border);
-}
-
-.runtime-variables .actions {
-  margin-top: 0;
-  flex: none;
-}
-
 .runtime-variable-info {
-  flex: 1;
+  flex: 1 1 12rem;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .runtime-variable-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--space-6);
+  gap: var(--space-8);
   min-width: 0;
 }
 
-.runtime-variable-value {
-  color: var(--text-2);
+.runtime-variable-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.runtime-variable-kind {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.runtime-variable-kind-required {
+  color: var(--warn);
 }
 
 .runtime-variable-purpose {
-  margin: var(--space-2) 0 0;
+  margin: 0;
   font-family: var(--font-sans);
   font-size-adjust: 0.55;
   font-size: 12px;
@@ -486,22 +489,67 @@
   color: var(--text-dim);
 }
 
-.runtime-variable-tag {
-  font-size: 11px;
-  color: var(--text-dim);
-  border: 1px solid var(--border);
-  padding: 0 5px;
-  line-height: 1.5;
+.runtime-variable-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-10);
+  flex: none;
+  margin-left: auto;
 }
 
-.runtime-variable-tag-required {
-  color: var(--text-2);
-  border-color: var(--border-strong);
+.runtime-variable-value {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--text);
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-variable-secret {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  color: var(--text-dim);
+}
+
+.runtime-variable-unset {
+  font-size: 12px;
+  color: var(--text-dim);
 }
 
 .runtime-variable-missing {
   font-size: 12px;
   color: var(--warn);
+}
+
+.runtime-variable-set-btn {
+  height: 28px;
+  padding: 0 var(--space-12);
+  font-size: 12px;
+}
+
+.runtime-variable-link {
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.runtime-variable-link:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.runtime-detected-row {
+  display: grid;
+  gap: var(--space-6);
+  padding: var(--space-10) 0;
+  border-bottom: 1px solid var(--border);
 }
 
 .runtime-detected-list {
@@ -530,4 +578,126 @@
   padding: 0;
   border: 0;
   background: none;
+}
+
+.runtime-add-row {
+  padding: var(--space-12) 0 var(--space-8);
+}
+
+.runtime-add-trigger {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.runtime-add-trigger:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.runtime-variable-form {
+  display: grid;
+  gap: var(--space-10);
+  padding: var(--space-12) 0;
+}
+
+.runtime-variable-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-8);
+}
+
+.runtime-variable-inputs input {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.runtime-variable-inputs input[readonly] {
+  color: var(--text-dim);
+  background: var(--surface);
+}
+
+.runtime-variable-form-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10);
+}
+
+.runtime-settings label.runtime-secret-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.runtime-secret-checkbox input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--text);
+}
+
+.runtime-variable-form-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  margin-left: auto;
+}
+
+.runtime-variable-form-actions button {
+  height: 28px;
+  padding: 0 var(--space-12);
+  font-size: 12px;
+}
+
+.runtime-settings-foot {
+  margin: 0;
+  padding-top: var(--space-4);
+  font-family: var(--font-sans);
+  font-size-adjust: 0.55;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.runtime-restart-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10);
+  margin-top: var(--space-6);
+  padding: var(--space-10) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.runtime-restart-text {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.runtime-restart-pip {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--warn);
+}
+
+.runtime-restart-btn {
+  height: 28px;
+  padding: 0 var(--space-12);
+  font-size: 12px;
+  flex: none;
 }

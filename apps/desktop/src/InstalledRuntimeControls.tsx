@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import type { Project, ServiceStatusView } from "./CreationPanel";
 import { ExternalDrivesControl } from "./ExternalDrivesControl";
+import { IconFolder, IconNas } from "./Icons";
+import { Segmented } from "./Status";
 
 interface StorageGrant {
   kind: "user-selected-volume" | "external-folder" | "network-share";
@@ -70,6 +72,64 @@ function errorMessage(err: unknown): string {
   return "Something went wrong.";
 }
 
+function abbreviateHostPath(raw: string): string {
+  const macMatch = /^\/Users\/[^/]+(\/.*)?$/.exec(raw);
+  if (macMatch) return `~${macMatch[1] ?? ""}`;
+  const linuxMatch = /^\/home\/[^/]+(\/.*)?$/.exec(raw);
+  if (linuxMatch) return `~${linuxMatch[1] ?? ""}`;
+  return raw;
+}
+
+function predictExtraMountTarget(
+  hostPath: string,
+  usedMounts: Set<string>,
+): string {
+  const trimmed = hostPath.replace(/\/+$/, "");
+  const leaf = trimmed.split("/").pop() ?? "";
+  const slug =
+    leaf
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "folder";
+  let candidate = `/mnt/${slug}`;
+  let idx = 2;
+  while (usedMounts.has(candidate) && idx < 100) {
+    candidate = `/mnt/${slug}-${idx}`;
+    idx += 1;
+  }
+  return candidate;
+}
+
+function formatAccessLabel(access: string): string {
+  return access === "read-write" || access === "rw"
+    ? "Read & write"
+    : "Read-only";
+}
+
+function accessExplanation(access: "read-only" | "read-write"): string {
+  return access === "read-write"
+    ? "The app can read, edit, and delete files in this folder."
+    : "The app can read files but never change them.";
+}
+
+function isUnhealthyState(state?: string | null): boolean {
+  return (
+    state === "disconnected" ||
+    state === "permission-denied" ||
+    state === "vm-not-shared"
+  );
+}
+
+function unhealthyStatusText(kind: string, state: string): string {
+  if (kind === "network-share" && state === "disconnected") {
+    return "Can't reach share";
+  }
+  if (state === "disconnected") return "Folder unavailable";
+  if (state === "permission-denied") return "Permission denied";
+  if (state === "vm-not-shared") return "Drive not shared with VM";
+  return state;
+}
+
 interface InstalledRuntimeControlsProps {
   project: Project;
   running: boolean;
@@ -135,6 +195,10 @@ export function InstalledRuntimeControls({
     "read-only" | "read-write"
   >("read-only");
   const [newFolderService, setNewFolderService] = useState<string>("");
+  const [pendingFolderPath, setPendingFolderPath] = useState<string | null>(
+    null,
+  );
+  const [reconnectingKey, setReconnectingKey] = useState<string | null>(null);
   const [nasFormOpen, setNasFormOpen] = useState(false);
   const [nasShareUrl, setNasShareUrl] = useState("");
   const [nasUsername, setNasUsername] = useState("");
@@ -188,6 +252,8 @@ export function InstalledRuntimeControls({
     setStorageRestartNotice(false);
     setNewFolderAccess("read-only");
     setNewFolderService("");
+    setPendingFolderPath(null);
+    setReconnectingKey(null);
     setNasFormOpen(false);
     setNasShareUrl("");
     setNasUsername("");
@@ -214,6 +280,17 @@ export function InstalledRuntimeControls({
   const isOffline = effectiveMode === "offline";
   const effectiveMemoryBytes =
     pendingMemoryBytes !== undefined ? pendingMemoryBytes : serverMemoryBytes;
+  const defaultMemoryLabel = (() => {
+    const baseBytes = project.defaultMemoryLimitBytes ?? null;
+    const maxBytes = project.defaultMemoryLimitMaxBytes ?? null;
+    if (baseBytes !== null && baseBytes > 0) {
+      if (maxBytes !== null && maxBytes > baseBytes) {
+        return `App default (${formatMemoryLimit(baseBytes)}–${formatMemoryLimit(maxBytes)})`;
+      }
+      return `${isV2 ? "App default" : "Default"} (${formatMemoryLimit(baseBytes)})`;
+    }
+    return isV2 ? "App default (2 GiB)" : "Default (512 MiB)";
+  })();
 
   const handleChangeMemoryLimit = useCallback(
     async (rawValue: string) => {
@@ -400,7 +477,21 @@ export function InstalledRuntimeControls({
     [loadStorageDetails, onUpdated, project.id, running],
   );
 
-  const handleAddExtraFolder = useCallback(async () => {
+  const handlePickExtraFolder = useCallback(async () => {
+    setStorageError(null);
+    setNasFormOpen(false);
+    try {
+      const picked = await invoke<string | null>("pick_storage_folder");
+      if (!picked) return;
+      setNewFolderAccess("read-only");
+      setPendingFolderPath(picked);
+    } catch (err) {
+      setStorageError(errorMessage(err));
+    }
+  }, []);
+
+  const handleConfirmExtraFolder = useCallback(async () => {
+    if (!pendingFolderPath) return;
     setStorageError(null);
     setStorageBusy(true);
     try {
@@ -409,13 +500,15 @@ export function InstalledRuntimeControls({
       const args: Record<string, unknown> = {
         id: project.id,
         environment: "installed",
+        hostPath: pendingFolderPath,
         access: newFolderAccess,
       };
       if (targetService) {
         args.service = targetService;
       }
       const result = await invoke<unknown>("add_storage_grant", args);
-      if (result === null) return; // User cancelled folder picker.
+      if (result === null) return;
+      setPendingFolderPath(null);
       if (running) setStorageRestartNotice(true);
       await loadStorageDetails();
       onUpdated();
@@ -430,9 +523,36 @@ export function InstalledRuntimeControls({
     newFolderAccess,
     newFolderService,
     onUpdated,
+    pendingFolderPath,
     project.id,
     running,
   ]);
+
+  const handleReconnectNasGrant = useCallback(
+    async (grant: StorageGrant) => {
+      const key = `${grant.kind}-${grant.name}-${grant.service}-${grant.mountTarget}`;
+      setStorageError(null);
+      setStorageBusy(true);
+      setReconnectingKey(key);
+      try {
+        await invoke<GrantHealthReport>("reconnect_nas_storage_grant", {
+          id: project.id,
+          environment: "installed",
+          name: grant.name,
+          service: grant.service,
+          mountTarget: grant.mountTarget,
+        });
+        await loadStorageDetails();
+        onUpdated();
+      } catch (err) {
+        setStorageError(errorMessage(err));
+      } finally {
+        setReconnectingKey(null);
+        setStorageBusy(false);
+      }
+    },
+    [loadStorageDetails, onUpdated, project.id],
+  );
 
   const handleAddNasShare = useCallback(
     async (event: React.FormEvent) => {
@@ -557,455 +677,626 @@ export function InstalledRuntimeControls({
         </details>
       )}
 
-      {isV2 && (
-        <details
-          className="creation-storage"
-          onToggle={(event) => {
-            if (
-              event.currentTarget.open &&
-              grants === null &&
-              !storageLoading
-            ) {
-              void loadStorageDetails();
+      {isV2 &&
+        (() => {
+          const matchedExtraGrants = (grants ?? []).filter(
+            (g) =>
+              !slots.some(
+                (s) =>
+                  s.kind === g.kind &&
+                  s.name === g.name &&
+                  s.service === g.service &&
+                  s.mountTarget === g.mountTarget,
+              ),
+          );
+          const findHealth = (
+            name: string,
+            service: string,
+            mountTarget: string,
+          ) =>
+            healthReports.find(
+              (h) =>
+                h.name === name &&
+                h.service === service &&
+                h.mountTarget === mountTarget,
+            );
+          const slotMatches = slots.map((slot) => {
+            const granted = (grants ?? []).find(
+              (g) =>
+                g.kind === slot.kind &&
+                g.name === slot.name &&
+                g.service === slot.service &&
+                g.mountTarget === slot.mountTarget,
+            );
+            const health = granted
+              ? findHealth(granted.name, granted.service, granted.mountTarget)
+              : undefined;
+            return { slot, granted, health };
+          });
+          const extraMatches = matchedExtraGrants.map((grant) => ({
+            grant,
+            health: findHealth(grant.name, grant.service, grant.mountTarget),
+          }));
+
+          const grantedCount = grants?.length ?? 0;
+          const ungrantedRequiredCount = slotMatches.filter(
+            (m) => !m.granted && m.slot.required,
+          ).length;
+          const unhealthyCount =
+            slotMatches.filter(
+              (m) => m.granted && isUnhealthyState(m.health?.state),
+            ).length +
+            extraMatches.filter((m) => isUnhealthyState(m.health?.state))
+              .length;
+          const attentionCount = unhealthyCount + ungrantedRequiredCount;
+          const totalDisplayCount = grantedCount + ungrantedRequiredCount;
+
+          let headerMeta = "Managed & external storage";
+          if (grants !== null) {
+            if (attentionCount > 0) {
+              const folderWord = totalDisplayCount === 1 ? "folder" : "folders";
+              headerMeta = `${totalDisplayCount} ${folderWord} · ${attentionCount} needs attention`;
+            } else if (grantedCount > 0) {
+              const folderWord = grantedCount === 1 ? "folder" : "folders";
+              const connectedWord =
+                grantedCount === 1 ? "connected" : "all connected";
+              headerMeta = `${grantedCount} ${folderWord} · ${connectedWord}`;
+            } else if (slots.length > 0) {
+              headerMeta = "None set";
+            } else {
+              headerMeta = "No folders";
             }
-          }}
-        >
-          <summary className="section-disclosure">
-            Storage &amp; Permissions
-            <span className="creation-disclosure-meta">
-              {grants
-                ? (() => {
-                    const extraCount = grants.filter(
-                      (g) =>
-                        !slots.some(
-                          (s) =>
-                            s.kind === g.kind &&
-                            s.name === g.name &&
-                            s.service === g.service &&
-                            s.mountTarget === g.mountTarget,
-                        ),
-                    ).length;
-                    if (slots.length > 0) {
-                      const grantedSlots = slots.filter((slot) =>
-                        grants.some(
-                          (g) =>
-                            g.kind === slot.kind &&
-                            g.name === slot.name &&
-                            g.service === slot.service &&
-                            g.mountTarget === slot.mountTarget,
-                        ),
-                      ).length;
-                      if (extraCount > 0) {
-                        return `${grantedSlots}/${slots.length} + ${extraCount} extra`;
-                      }
-                      return `${grantedSlots}/${slots.length} folder${slots.length === 1 ? "" : "s"} granted`;
-                    }
-                    return `${grants.length} host folder${grants.length === 1 ? "" : "s"}`;
-                  })()
-                : "Managed & external storage"}
-            </span>
-          </summary>
-          <div className="creation-tailscale-body">
-            {storageError && (
-              <p className="error" role="alert">
-                {storageError}
-              </p>
-            )}
-            {storageLoading && <p className="hint">Checking storage…</p>}
-            {slots.length > 0 && (
-              <ul className="storage-list">
-                {slots.map((slot) => {
-                  const granted = (grants ?? []).find(
-                    (g) =>
-                      g.kind === slot.kind &&
-                      g.name === slot.name &&
-                      g.service === slot.service &&
-                      g.mountTarget === slot.mountTarget,
-                  );
-                  const health = granted
-                    ? healthReports.find(
-                        (h) =>
-                          h.name === granted.name &&
-                          h.service === granted.service &&
-                          h.mountTarget === granted.mountTarget,
-                      )
-                    : undefined;
-                  return (
-                    <li
-                      key={`${slot.kind}-${slot.name}-${slot.service}-${slot.mountTarget}`}
-                      className="storage-item"
-                      data-granted={String(Boolean(granted))}
-                      data-health={
-                        health?.state ?? (granted ? "ready" : "pending")
-                      }
-                    >
-                      <div className="storage-item-head">
-                        <span className="storage-item-name">{slot.name}</span>
-                        <span className="storage-tags">
-                          <span className="storage-tag">{slot.access}</span>
-                          {slot.required && (
-                            <span className="storage-tag">Required</span>
-                          )}
-                          {health && (
-                            <span
-                              className={`storage-tag storage-tag-${health.state}`}
-                            >
-                              {health.state}
-                            </span>
-                          )}
-                          {!granted && (
-                            <span className="storage-tag storage-tag-pending">
-                              Not granted
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                      {slot.description && (
-                        <p className="storage-item-desc">{slot.description}</p>
-                      )}
-                      <dl className="storage-item-paths">
-                        {granted && (
-                          <>
-                            <dt>Host</dt>
-                            <dd>
-                              <code>{granted.hostPath}</code>
-                              {granted.fsType ? ` (${granted.fsType})` : ""}
-                            </dd>
-                          </>
-                        )}
-                        <dt>Mount</dt>
-                        <dd>
-                          <code>
-                            {slot.service}:{slot.mountTarget}
-                          </code>
-                        </dd>
-                      </dl>
-                      {health?.message && (
-                        <p className="error" role="alert">
-                          {health.message}
-                        </p>
-                      )}
-                      {health?.warnings?.map((w, i) => (
-                        <p key={i} className="storage-item-desc">
-                          {w}
-                        </p>
-                      ))}
-                      <div className="storage-item-actions">
-                        <button
-                          type="button"
-                          disabled={busy || storageBusy}
-                          onClick={() => void handleGrantSlot(slot)}
+          }
+
+          const usedMounts = new Set<string>([
+            ...slots.map((s) => s.mountTarget),
+            ...(grants ?? []).map((g) => g.mountTarget),
+          ]);
+          const pendingMountTarget = pendingFolderPath
+            ? predictExtraMountTarget(pendingFolderPath, usedMounts)
+            : null;
+          const formatTarget = (service: string, mountTarget: string) =>
+            hasMultipleServices ? `${service}:${mountTarget}` : mountTarget;
+
+          return (
+            <details
+              className="creation-storage"
+              onToggle={(event) => {
+                if (
+                  event.currentTarget.open &&
+                  grants === null &&
+                  !storageLoading
+                ) {
+                  void loadStorageDetails();
+                }
+              }}
+            >
+              <summary className="section-disclosure">
+                Storage &amp; permissions
+                <span
+                  className={
+                    attentionCount > 0
+                      ? "creation-disclosure-meta storage-meta-warn"
+                      : "creation-disclosure-meta"
+                  }
+                >
+                  {headerMeta}
+                </span>
+              </summary>
+              <div className="storage-body">
+                {storageError && (
+                  <p className="error" role="alert">
+                    {storageError}
+                  </p>
+                )}
+                {storageLoading && <p className="hint">Checking storage…</p>}
+
+                {(slotMatches.length > 0 || extraMatches.length > 0) && (
+                  <ul className="storage-list">
+                    {slotMatches.map(({ slot, granted, health }) => {
+                      const unhealthy =
+                        Boolean(granted) && isUnhealthyState(health?.state);
+                      const healthState =
+                        health?.state ?? (granted ? "ready" : "pending");
+                      return (
+                        <li
+                          key={`${slot.kind}-${slot.name}-${slot.service}-${slot.mountTarget}`}
+                          className="storage-item"
+                          data-granted={String(Boolean(granted))}
+                          data-health={healthState}
                         >
-                          {granted ? "Change folder…" : "Choose folder…"}
-                        </button>
-                        {granted && (
-                          <button
-                            type="button"
-                            disabled={busy || storageBusy}
-                            onClick={() => void handleRevokeGrant(granted)}
-                          >
-                            Revoke access
-                          </button>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {(() => {
-              const extraGrants = (grants ?? []).filter(
-                (g) =>
-                  !slots.some(
-                    (s) =>
-                      s.kind === g.kind &&
-                      s.name === g.name &&
-                      s.service === g.service &&
-                      s.mountTarget === g.mountTarget,
-                  ),
-              );
-              if (extraGrants.length === 0) return null;
-              return (
-                <ul className="storage-list">
-                  {extraGrants.map((g) => {
-                    const health = healthReports.find(
-                      (h) =>
-                        h.name === g.name &&
-                        h.service === g.service &&
-                        h.mountTarget === g.mountTarget,
-                    );
-                    return (
-                      <li
-                        key={`${g.kind}-${g.name}-${g.service}-${g.mountTarget}`}
-                        className="storage-item"
-                        data-granted="true"
-                        data-health={health?.state ?? "ready"}
-                      >
-                        <div className="storage-item-head">
-                          <span className="storage-item-name">{g.name}</span>
-                          <span className="storage-tags">
-                            {g.kind === "network-share" && (
-                              <span className="storage-tag">NAS (SMB)</span>
-                            )}
-                            <span className="storage-tag">{g.access}</span>
-                            {health && (
-                              <span
-                                className={`storage-tag storage-tag-${health.state}`}
-                              >
-                                {health.state}
+                          <span className="storage-item-icon">
+                            <IconFolder size={15} />
+                          </span>
+                          <div className="storage-item-main">
+                            <div className="storage-item-head">
+                              <span className="storage-item-name">
+                                {slot.name}
                               </span>
+                              <span className="storage-item-access">
+                                {formatAccessLabel(slot.access)}
+                              </span>
+                              {granted ? (
+                                unhealthy && health ? (
+                                  <span className="storage-item-warn">
+                                    <span
+                                      className="storage-pip-warn"
+                                      aria-hidden="true"
+                                    />
+                                    {unhealthyStatusText(
+                                      slot.kind,
+                                      health.state,
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="storage-pip-ok"
+                                    aria-label="Connected"
+                                    title="Connected"
+                                  />
+                                )
+                              ) : slot.required ? (
+                                <span className="storage-item-warn">
+                                  <span
+                                    className="storage-pip-warn"
+                                    aria-hidden="true"
+                                  />
+                                  Required · not set
+                                </span>
+                              ) : (
+                                <span className="storage-item-access">
+                                  Not set
+                                </span>
+                              )}
+                            </div>
+                            {slot.description && (
+                              <p className="storage-item-desc">
+                                {slot.description}
+                              </p>
+                            )}
+                            <p className="storage-item-mapping">
+                              {granted ? (
+                                <>
+                                  <span
+                                    className="storage-mapping-src"
+                                    title={granted.hostPath}
+                                  >
+                                    {abbreviateHostPath(granted.hostPath)}
+                                  </span>
+                                  <span className="storage-mapping-dst">
+                                    {" "}
+                                    →{" "}
+                                    {formatTarget(
+                                      slot.service,
+                                      slot.mountTarget,
+                                    )}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="storage-mapping-dst">
+                                  →{" "}
+                                  {formatTarget(slot.service, slot.mountTarget)}
+                                </span>
+                              )}
+                            </p>
+                            {unhealthy && health?.message && (
+                              <p className="storage-item-alert" role="alert">
+                                {health.message}
+                              </p>
+                            )}
+                            {health?.warnings?.map((w, i) => (
+                              <p key={i} className="storage-item-desc">
+                                {w}
+                              </p>
+                            ))}
+                          </div>
+                          <div className="storage-item-actions">
+                            {granted ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="storage-action-link"
+                                  aria-label={`Change ${slot.name}`}
+                                  disabled={busy || storageBusy}
+                                  onClick={() => void handleGrantSlot(slot)}
+                                >
+                                  Change
+                                </button>
+                                <button
+                                  type="button"
+                                  className="storage-action-link"
+                                  aria-label={`Revoke ${slot.name}`}
+                                  disabled={busy || storageBusy}
+                                  onClick={() =>
+                                    void handleRevokeGrant(granted)
+                                  }
+                                >
+                                  Revoke
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="storage-action-btn"
+                                aria-label={`Set ${slot.name}`}
+                                disabled={busy || storageBusy}
+                                onClick={() => void handleGrantSlot(slot)}
+                              >
+                                Set
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+
+                    {extraMatches.map(({ grant, health }) => {
+                      const isNas = grant.kind === "network-share";
+                      const unhealthy = isUnhealthyState(health?.state);
+                      const healthState = health?.state ?? "ready";
+                      const rowKey = `${grant.kind}-${grant.name}-${grant.service}-${grant.mountTarget}`;
+                      const reconnecting = reconnectingKey === rowKey;
+                      const sourceText = isNas
+                        ? `${grant.shareUrl ?? grant.hostPath}${grant.shareUsername ? ` · ${grant.shareUsername}` : ""}`
+                        : abbreviateHostPath(grant.hostPath);
+                      return (
+                        <li
+                          key={rowKey}
+                          className="storage-item"
+                          data-granted="true"
+                          data-health={healthState}
+                        >
+                          <span className="storage-item-icon">
+                            {isNas ? (
+                              <IconNas size={15} />
+                            ) : (
+                              <IconFolder size={15} />
                             )}
                           </span>
-                        </div>
-                        <dl className="storage-item-paths">
-                          {g.kind === "network-share" ? (
-                            <>
-                              <dt>Share</dt>
-                              <dd>
-                                <code>{g.shareUrl ?? g.hostPath}</code>
-                                {g.shareUsername
-                                  ? ` (${g.shareUsername})`
-                                  : " (guest)"}
-                              </dd>
-                            </>
-                          ) : (
-                            <>
-                              <dt>Host</dt>
-                              <dd>
-                                <code>{g.hostPath}</code>
-                                {g.fsType ? ` (${g.fsType})` : ""}
-                              </dd>
-                            </>
-                          )}
-                          <dt>Mount</dt>
-                          <dd>
-                            <code>
-                              {g.service}:{g.mountTarget}
-                            </code>
-                          </dd>
-                        </dl>
-                        {health?.message && (
-                          <p className="error" role="alert">
-                            {health.message}
-                          </p>
-                        )}
-                        {health?.warnings?.map((w, i) => (
-                          <p key={i} className="storage-item-desc">
-                            {w}
-                          </p>
-                        ))}
-                        <div className="storage-item-actions">
-                          {g.kind !== "network-share" && (
+                          <div className="storage-item-main">
+                            <div className="storage-item-head">
+                              <span className="storage-item-name">
+                                {grant.name}
+                              </span>
+                              <span className="storage-item-access">
+                                {formatAccessLabel(grant.access)}
+                              </span>
+                              {unhealthy && health ? (
+                                <span className="storage-item-warn">
+                                  <span
+                                    className="storage-pip-warn"
+                                    aria-hidden="true"
+                                  />
+                                  {unhealthyStatusText(
+                                    grant.kind,
+                                    health.state,
+                                  )}
+                                </span>
+                              ) : (
+                                <span
+                                  className="storage-pip-ok"
+                                  aria-label="Connected"
+                                  title="Connected"
+                                />
+                              )}
+                            </div>
+                            <p className="storage-item-mapping">
+                              <span
+                                className="storage-mapping-src"
+                                title={
+                                  isNas
+                                    ? (grant.shareUrl ?? grant.hostPath)
+                                    : grant.hostPath
+                                }
+                              >
+                                {sourceText}
+                              </span>
+                              <span className="storage-mapping-dst">
+                                {" "}
+                                →{" "}
+                                {formatTarget(grant.service, grant.mountTarget)}
+                              </span>
+                            </p>
+                            {unhealthy &&
+                              health?.message &&
+                              !(isNas && health.state === "disconnected") && (
+                                <p className="storage-item-alert" role="alert">
+                                  {health.message}
+                                </p>
+                              )}
+                            {health?.warnings?.map((w, i) => (
+                              <p key={i} className="storage-item-desc">
+                                {w}
+                              </p>
+                            ))}
+                          </div>
+                          <div className="storage-item-actions">
+                            {isNas && unhealthy && (
+                              <button
+                                type="button"
+                                className="storage-action-btn"
+                                aria-label={`Reconnect ${grant.name}`}
+                                disabled={busy || storageBusy}
+                                onClick={() =>
+                                  void handleReconnectNasGrant(grant)
+                                }
+                              >
+                                {reconnecting ? "Reconnecting…" : "Reconnect"}
+                              </button>
+                            )}
+                            {!isNas && (
+                              <button
+                                type="button"
+                                className="storage-action-link"
+                                aria-label={`Change ${grant.name}`}
+                                disabled={busy || storageBusy}
+                                onClick={() => void handleChangeGrant(grant)}
+                              >
+                                Change
+                              </button>
+                            )}
                             <button
                               type="button"
+                              className="storage-action-link"
+                              aria-label={`Revoke ${grant.name}`}
                               disabled={busy || storageBusy}
-                              onClick={() => void handleChangeGrant(g)}
+                              onClick={() => void handleRevokeGrant(grant)}
                             >
-                              Change folder…
+                              Revoke
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={busy || storageBusy}
-                            onClick={() => void handleRevokeGrant(g)}
-                          >
-                            Revoke access
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              );
-            })()}
-            {grants &&
-              grants.length === 0 &&
-              slots.length === 0 &&
-              !storageLoading && (
-                <p className="hint">
-                  No host folders are currently granted to this Pocket.
-                </p>
-              )}
-            {grants !== null && (
-              <div className="storage-add-row">
-                <span className="storage-add-label">
-                  Grant another host folder
-                </span>
-                <span className="storage-add-controls">
-                  <select
-                    aria-label="Access mode for additional folder"
-                    value={newFolderAccess}
-                    disabled={busy || storageBusy}
-                    onChange={(e) =>
-                      setNewFolderAccess(
-                        e.target.value === "read-write"
-                          ? "read-write"
-                          : "read-only",
-                      )
-                    }
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                {grants !== null && pendingFolderPath !== null && (
+                  <div className="storage-pending-grant">
+                    <div className="storage-pending-head">
+                      <span className="storage-pending-left">
+                        <span className="storage-item-icon">
+                          <IconFolder size={15} />
+                        </span>
+                        <span
+                          className="storage-pending-path"
+                          title={pendingFolderPath}
+                        >
+                          {abbreviateHostPath(pendingFolderPath)}
+                        </span>
+                      </span>
+                      <span className="storage-pending-target">
+                        →{" "}
+                        {formatTarget(
+                          newFolderService || defaultExtraService || "app",
+                          pendingMountTarget ?? "/mnt/folder",
+                        )}
+                      </span>
+                    </div>
+                    <div className="storage-pending-controls">
+                      <Segmented
+                        ariaLabel="Access level"
+                        value={newFolderAccess}
+                        onChange={(id) => {
+                          if (
+                            !busy &&
+                            !storageBusy &&
+                            (id === "read-only" || id === "read-write")
+                          ) {
+                            setNewFolderAccess(id);
+                          }
+                        }}
+                        items={[
+                          { id: "read-only", label: "Read-only" },
+                          { id: "read-write", label: "Read & write" },
+                        ]}
+                      />
+                      <span className="storage-access-explain">
+                        {accessExplanation(newFolderAccess)}
+                      </span>
+                      {hasMultipleServices && (
+                        <select
+                          className="storage-service-select"
+                          aria-label="Target service for additional folder"
+                          value={newFolderService || defaultExtraService}
+                          disabled={busy || storageBusy}
+                          onChange={(e) => setNewFolderService(e.target.value)}
+                        >
+                          {serviceList.map((svc) => (
+                            <option key={svc.name} value={svc.name}>
+                              {svc.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="storage-pending-actions">
+                        <button
+                          type="button"
+                          disabled={storageBusy}
+                          onClick={() => setPendingFolderPath(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="button-primary"
+                          disabled={busy || storageBusy}
+                          onClick={() => void handleConfirmExtraFolder()}
+                        >
+                          {storageBusy ? "Granting…" : "Grant"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {grants !== null && !isDocker && nasFormOpen && (
+                  <form
+                    className="storage-nas-form"
+                    onSubmit={(e) => void handleAddNasShare(e)}
                   >
-                    <option value="read-only">read-only</option>
-                    <option value="read-write">read-write</option>
-                  </select>
-                  {hasMultipleServices && (
-                    <select
-                      aria-label="Target service for additional folder"
-                      value={newFolderService || defaultExtraService}
-                      disabled={busy || storageBusy}
-                      onChange={(e) => setNewFolderService(e.target.value)}
-                    >
-                      {serviceList.map((svc) => (
-                        <option key={svc.name} value={svc.name}>
-                          {svc.name}
-                        </option>
-                      ))}
-                    </select>
+                    <label className="storage-nas-field">
+                      <span>SMB share path</span>
+                      <input
+                        type="text"
+                        required
+                        aria-label="SMB share path"
+                        placeholder="smb://"
+                        value={nasShareUrl}
+                        disabled={busy || storageBusy}
+                        onChange={(e) => setNasShareUrl(e.target.value)}
+                      />
+                    </label>
+                    <div className="storage-nas-creds">
+                      <label className="storage-nas-field">
+                        <span>Username (optional)</span>
+                        <input
+                          type="text"
+                          aria-label="NAS username"
+                          placeholder="Leave blank for guest"
+                          autoComplete="username"
+                          value={nasUsername}
+                          disabled={busy || storageBusy}
+                          onChange={(e) => setNasUsername(e.target.value)}
+                        />
+                      </label>
+                      <label className="storage-nas-field">
+                        <span>Password (optional)</span>
+                        <input
+                          type="password"
+                          aria-label="NAS password"
+                          placeholder="Optional"
+                          autoComplete="current-password"
+                          value={nasPassword}
+                          disabled={busy || storageBusy}
+                          onChange={(e) => setNasPassword(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="storage-pending-controls">
+                      <Segmented
+                        ariaLabel="Access level"
+                        value={newFolderAccess}
+                        onChange={(id) => {
+                          if (
+                            !busy &&
+                            !storageBusy &&
+                            (id === "read-only" || id === "read-write")
+                          ) {
+                            setNewFolderAccess(id);
+                          }
+                        }}
+                        items={[
+                          { id: "read-only", label: "Read-only" },
+                          { id: "read-write", label: "Read & write" },
+                        ]}
+                      />
+                      <span className="storage-access-explain">
+                        {accessExplanation(newFolderAccess)}
+                      </span>
+                      <div className="storage-pending-actions">
+                        <button
+                          type="button"
+                          disabled={nasConnecting}
+                          onClick={() => {
+                            setNasFormOpen(false);
+                            setNasPassword("");
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="button-primary"
+                          disabled={busy || storageBusy || !nasShareUrl.trim()}
+                        >
+                          {nasConnecting ? "Connecting…" : "Grant"}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+
+                {grants !== null &&
+                  pendingFolderPath === null &&
+                  !nasFormOpen && (
+                    <div className="storage-add-links">
+                      <button
+                        type="button"
+                        className="storage-add-link"
+                        disabled={busy || storageBusy}
+                        onClick={() => void handlePickExtraFolder()}
+                      >
+                        + Add a folder
+                      </button>
+                      {!isDocker && (
+                        <button
+                          type="button"
+                          className="storage-add-link"
+                          disabled={busy || storageBusy}
+                          onClick={() => {
+                            setStorageError(null);
+                            setNewFolderAccess("read-only");
+                            setNasFormOpen(true);
+                          }}
+                        >
+                          + Add a NAS share
+                        </button>
+                      )}
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    disabled={busy || storageBusy}
-                    onClick={() => void handleAddExtraFolder()}
-                  >
-                    + Add folder…
-                  </button>
-                  {!isDocker && (
-                    <button
-                      type="button"
-                      disabled={busy || storageBusy}
-                      onClick={() => {
-                        setStorageError(null);
-                        setNasFormOpen((open) => !open);
-                      }}
-                    >
-                      + Add NAS share…
-                    </button>
-                  )}
-                </span>
-              </div>
-            )}
-            {grants !== null && !isDocker && nasFormOpen && (
-              <form
-                className="storage-nas-form"
-                onSubmit={(e) => void handleAddNasShare(e)}
-              >
-                <div className="storage-nas-head">
-                  <span className="storage-item-name">Connect NAS (SMB)</span>
-                  <span className="storage-tag">{newFolderAccess}</span>
-                </div>
-                <p className="storage-item-desc">
-                  Mounts the SMB share directly inside the Podman VM. Your
-                  password is stored locally with owner-only permissions and
-                  never written to <code>pocket.yaml</code>.
-                </p>
-                <label className="storage-nas-field">
-                  <span>SMB share path</span>
-                  <input
-                    type="text"
-                    required
-                    aria-label="SMB share path"
-                    placeholder="smb://nas.local/Plex_/Movies"
-                    value={nasShareUrl}
-                    disabled={busy || storageBusy}
-                    onChange={(e) => setNasShareUrl(e.target.value)}
-                  />
-                </label>
-                <div className="storage-nas-creds">
-                  <label className="storage-nas-field">
-                    <span>Username (optional)</span>
-                    <input
-                      type="text"
-                      aria-label="NAS username"
-                      placeholder="Leave blank for guest"
-                      autoComplete="username"
-                      value={nasUsername}
-                      disabled={busy || storageBusy}
-                      onChange={(e) => setNasUsername(e.target.value)}
-                    />
-                  </label>
-                  <label className="storage-nas-field">
-                    <span>Password (optional)</span>
-                    <input
-                      type="password"
-                      aria-label="NAS password"
-                      placeholder="Optional"
-                      autoComplete="current-password"
-                      value={nasPassword}
-                      disabled={busy || storageBusy}
-                      onChange={(e) => setNasPassword(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="storage-item-actions">
-                  <button
-                    type="submit"
-                    className="button-primary"
-                    disabled={busy || storageBusy || !nasShareUrl.trim()}
-                  >
-                    {nasConnecting ? "Connecting…" : "Connect & add"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={nasConnecting}
-                    onClick={() => {
-                      setNasFormOpen(false);
-                      setNasPassword("");
-                    }}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
-            )}
-            {storageRestartNotice && (
-              <p className="hint" role="status">
-                Restart this Pocket to apply the updated folder mounts inside
-                the running container.
-              </p>
-            )}
-            {!isDocker && podmanExternalDrivesShared !== null && (
-              <ExternalDrivesControl
-                externalDrivesShared={podmanExternalDrivesShared}
-                mode="storage"
-                disabled={busy || storageBusy}
-                onEnabled={() => {
-                  void loadStorageDetails();
-                  onUpdated();
-                }}
-              />
-            )}
-            {coverage && (
-              <div className="storage-backup">
-                <h4 className="storage-backup-title">Backup coverage</h4>
-                <dl className="storage-backup-grid">
-                  <dt>Auto</dt>
-                  <dd>
-                    {coverage.autoVolumes.length > 0
-                      ? coverage.autoVolumes.join(", ")
-                      : "none"}
-                  </dd>
-                  <dt>Manual</dt>
-                  <dd>
-                    {coverage.manualVolumes.length > 0
-                      ? coverage.manualVolumes.join(", ")
-                      : "none"}
-                  </dd>
-                  {coverage.excludedVolumes.length > 0 && (
-                    <>
-                      <dt>Excluded</dt>
-                      <dd>{coverage.excludedVolumes.join(", ")}</dd>
-                    </>
-                  )}
-                </dl>
-                {coverage.notes.map((note, idx) => (
-                  <p key={idx} className="storage-backup-note">
-                    {note}
+
+                {storageRestartNotice && (
+                  <p className="hint" role="status">
+                    Restart this Pocket to apply the updated folder mounts
+                    inside the running container.
                   </p>
-                ))}
+                )}
+                {!isDocker && podmanExternalDrivesShared !== null && (
+                  <ExternalDrivesControl
+                    externalDrivesShared={podmanExternalDrivesShared}
+                    mode="storage"
+                    disabled={busy || storageBusy}
+                    onEnabled={() => {
+                      void loadStorageDetails();
+                      onUpdated();
+                    }}
+                  />
+                )}
+                {coverage && (
+                  <div className="storage-backup">
+                    <h4 className="storage-backup-title">Backup coverage</h4>
+                    <dl className="storage-backup-grid">
+                      <dt>Auto</dt>
+                      <dd>
+                        {coverage.autoVolumes.length > 0
+                          ? coverage.autoVolumes.join(", ")
+                          : "none"}
+                      </dd>
+                      <dt>Manual</dt>
+                      <dd>
+                        {coverage.manualVolumes.length > 0
+                          ? coverage.manualVolumes.join(", ")
+                          : "none"}
+                      </dd>
+                      {coverage.excludedVolumes.length > 0 && (
+                        <>
+                          <dt>Excluded</dt>
+                          <dd>{coverage.excludedVolumes.join(", ")}</dd>
+                        </>
+                      )}
+                    </dl>
+                    {coverage.notes.map((note, idx) => (
+                      <p key={idx} className="storage-backup-note">
+                        {note}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        </details>
-      )}
+            </details>
+          );
+        })()}
 
       <details className="creation-resources">
         <summary className="section-disclosure">
@@ -1013,9 +1304,7 @@ export function InstalledRuntimeControls({
           <span className="creation-disclosure-meta">
             {effectiveMemoryBytes !== null
               ? `${formatMemoryLimit(effectiveMemoryBytes)} limit`
-              : isV2
-                ? "App default"
-                : "Default (512 MiB)"}
+              : defaultMemoryLabel}
           </span>
         </summary>
         <div className="creation-tailscale-body">
@@ -1039,9 +1328,7 @@ export function InstalledRuntimeControls({
               disabled={busy || memoryBusy}
               onChange={(e) => void handleChangeMemoryLimit(e.target.value)}
             >
-              <option value="">
-                {isV2 ? "App default" : "Default (512 MiB)"}
-              </option>
+              <option value="">{defaultMemoryLabel}</option>
               {MEMORY_LIMIT_PRESETS.map((opt) => (
                 <option key={opt.bytes} value={String(opt.bytes)}>
                   {opt.label}

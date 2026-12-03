@@ -183,6 +183,16 @@ struct RevokeStorageGrantArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ReconnectNasGrantArgs {
+    id: String,
+    environment: runtime_settings::Environment,
+    name: String,
+    service: String,
+    mount_target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProjectLogsArgs {
     id: String,
     #[serde(default)]
@@ -261,6 +271,8 @@ struct ImportGitHubRepoArgs {
     folder_name: Option<String>,
     #[serde(default)]
     strategy: github_install::GitHubImportStrategy,
+    #[serde(default)]
+    watch_upstream: bool,
 }
 
 #[derive(Deserialize)]
@@ -305,6 +317,13 @@ struct CheckUpstreamArgs {
     id: String,
     #[serde(default)]
     force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchUpstreamArgs {
+    id: String,
+    source: String,
 }
 
 fn default_pull_mode() -> upstream::PullMode {
@@ -730,6 +749,20 @@ pub async fn dispatch(
                 .await?,
             )
         }
+        "reconnect_nas_storage_grant" => {
+            let args: ReconnectNasGrantArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::reconnect_project_nas_grant(
+                    ctx,
+                    args.id,
+                    args.environment,
+                    args.name,
+                    args.service,
+                    args.mount_target,
+                )
+                .await?,
+            )
+        }
         "revoke_storage_grant" => {
             let args: RevokeStorageGrantArgs = parse_args(body)?;
             to_json(
@@ -800,6 +833,7 @@ pub async fn dispatch(
                     args.id,
                     args.folder_name,
                     args.strategy,
+                    args.watch_upstream,
                 )
                 .await?,
             )
@@ -833,6 +867,31 @@ pub async fn dispatch(
         "pull_project_upstream" => {
             let args: PullUpstreamArgs = parse_args(body)?;
             to_json(upstream::pull_project_upstream(ctx, &args.id, args.mode).await?)
+        }
+
+        "watch_project_upstream" => {
+            let args: WatchUpstreamArgs = parse_args(body)?;
+            to_json(upstream::watch_project_upstream(ctx, &args.id, &args.source).await?)
+        }
+
+        "unwatch_project_upstream" => {
+            let args: IdArg = parse_args(body)?;
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || upstream::unwatch_project_upstream(&ctx, &args.id))
+                .await
+                .map_err(|_| "Stopping upstream watch was interrupted.".to_owned())??;
+            Ok(json!(null))
+        }
+
+        "acknowledge_project_upstream" => {
+            let args: IdArg = parse_args(body)?;
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || {
+                upstream::acknowledge_project_upstream(&ctx, &args.id)
+            })
+            .await
+            .map_err(|_| "Acknowledging upstream update was interrupted.".to_owned())??
+            .pipe(to_json)
         }
 
         "browse_directory" => {

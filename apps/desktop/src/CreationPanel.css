@@ -1108,37 +1108,51 @@ button.creation-lightbox-close {
 
 /* ------------------------------------------- storage & permissions section */
 
+.storage-meta-warn {
+  color: var(--warn);
+}
+
+.storage-body {
+  display: grid;
+  gap: 0;
+  padding: 0 1.15rem 1rem;
+}
+
 .storage-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: grid;
-  gap: var(--space-8);
+  gap: 0;
 }
 
 .storage-item {
   display: grid;
-  gap: var(--space-8);
-  padding: var(--space-12) var(--space-14);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--ok);
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  column-gap: var(--space-10);
+  row-gap: var(--space-4);
+  padding: var(--space-12) 0;
+  border-bottom: 1px solid var(--border);
 }
 
-.storage-item[data-granted="false"] {
-  border-left-color: var(--warn);
+.storage-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  padding-top: 2px;
 }
 
-.storage-item[data-health="disconnected"],
-.storage-item[data-health="permission-denied"],
-.storage-item[data-health="vm-not-shared"] {
-  border-left-color: var(--danger);
+.storage-item-main {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
 }
 
 .storage-item-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-8);
 }
@@ -1150,145 +1164,194 @@ button.creation-lightbox-close {
   color: var(--text);
 }
 
-.storage-tags {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: var(--space-4);
-}
-
-.storage-tag {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.4;
-  padding: 0 6px;
+.storage-item-access {
+  font-family: var(--font-sans);
+  font-size: 12px;
   color: var(--text-dim);
-  border: 1px solid var(--border);
 }
 
-.storage-tag-pending,
-.storage-tag-missing,
-.storage-tag-unavailable {
+.storage-pip-ok {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--ok);
+}
+
+.storage-pip-warn {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--warn);
+}
+
+.storage-item-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
-}
-
-.storage-tag-disconnected,
-.storage-tag-permission-denied,
-.storage-tag-vm-not-shared {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
-}
-
-.storage-tag-ready {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
 }
 
 .storage-item-desc {
   margin: 0;
+  font-family: var(--font-sans);
   font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-2);
+  line-height: 1.45;
+  color: var(--text-dim);
 }
 
-.storage-item-paths,
-.storage-backup-grid {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  column-gap: var(--space-12);
-  row-gap: var(--space-4);
+.storage-item-mapping {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.storage-item-paths dt,
-.storage-backup-grid dt {
-  color: var(--text-faint);
-}
-
-.storage-item-paths dd,
-.storage-backup-grid dd {
-  margin: 0;
-  min-width: 0;
-  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
-/* Paths read as plain mono text — the global boxed `code` chip is too noisy
-   inside an already-bordered tile. */
-.storage-item-paths code {
-  font: inherit;
+.storage-mapping-src {
   color: var(--text);
-  background: none;
-  border: 0;
-  padding: 0;
+}
+
+.storage-mapping-dst {
+  color: var(--text-dim);
+}
+
+.storage-item-alert {
+  margin: var(--space-2) 0 0;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--warn);
 }
 
 .storage-item-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-6);
-  justify-content: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-10);
+  flex: none;
+  padding-top: 1px;
 }
 
-.storage-item-actions button,
-.storage-add-controls select,
-.storage-add-controls button {
-  box-sizing: border-box;
-  height: 26px;
-  padding: 0 var(--space-10);
+.storage-action-link {
+  padding: 2px 4px;
+  border: 0;
+  background: none;
   font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1;
+  color: var(--text-dim);
   white-space: nowrap;
 }
 
-/* Matches the folder tiles' width; dashed border marks it as an empty slot. */
-.storage-add-row {
+.storage-action-link:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.storage-action-btn {
+  height: 28px;
+  padding: 0 var(--space-12);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.storage-add-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-16);
+  padding: var(--space-12) 0 var(--space-4);
+}
+
+.storage-add-link {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.storage-add-link:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.storage-pending-grant,
+.storage-nas-form {
+  display: grid;
+  gap: var(--space-10);
+  padding: var(--space-12) 0 var(--space-6);
+}
+
+.storage-pending-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-8) var(--space-12);
-  padding: var(--space-10) var(--space-14);
-  border: 1px dashed var(--border-input);
+  gap: var(--space-8);
 }
 
-.storage-add-label {
+.storage-pending-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.storage-pending-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.storage-pending-target {
+  font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-dim);
 }
 
-.storage-add-controls {
-  display: inline-flex;
+.storage-pending-controls {
+  display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-10);
+}
+
+.storage-access-explain {
+  flex: 1 1 12rem;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-dim);
+}
+
+.storage-service-select {
+  height: 28px;
+  padding: 0 var(--space-8);
+  background: var(--bg);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.storage-pending-actions {
+  display: inline-flex;
+  align-items: center;
   gap: var(--space-6);
   margin-left: auto;
 }
 
-.storage-add-controls select {
-  padding-right: var(--space-6);
-  background: var(--bg);
-  color: var(--text-2);
-  border: 1px solid var(--border);
-}
-
-.storage-nas-form {
-  display: grid;
-  gap: var(--space-8);
-  padding: var(--space-12) var(--space-14);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--info);
-}
-
-.storage-nas-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-8);
+.storage-pending-actions button {
+  height: 28px;
+  padding: 0 var(--space-12);
+  font-size: 12px;
 }
 
 .storage-nas-creds {
@@ -1319,8 +1382,31 @@ button.creation-lightbox-close {
 .storage-backup {
   display: grid;
   gap: var(--space-8);
+  margin-top: var(--space-10);
   padding-top: var(--space-12);
   border-top: 1px solid var(--border);
+}
+
+.storage-backup-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: var(--space-12);
+  row-gap: var(--space-4);
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.storage-backup-grid dt {
+  color: var(--text-faint);
+}
+
+.storage-backup-grid dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
 }
 
 .storage-backup-title {

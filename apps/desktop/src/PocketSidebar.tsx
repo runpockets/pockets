@@ -8,9 +8,11 @@ import {
   IconChevronDown,
   IconDraft,
   IconGrid,
+  IconMoon,
   IconPanelLeft,
   IconPlus,
   IconPocketsMark,
+  IconSun,
 } from "./Icons";
 import { IconButton, Spinner, StatusPip, type PipTone } from "./Status";
 import { TitleBar } from "./TitleBar";
@@ -39,6 +41,10 @@ export interface PocketSidebarProps {
   /** Collapse the column: the toggle now lives in this column's title row,
    *  because the AppNav rail is gone (v3 §1.2, §3). */
   onToggleCollapsed: () => void;
+  /** Currently applied theme ("light" | "dark") and quick toggle handler for
+   *  the sun/moon icon button in the sidebar footer. */
+  resolvedTheme?: "light" | "dark";
+  onToggleTheme?: () => void;
   /** The footer's host word (v3 §3.5), App-supplied like the count below. */
   hostLabel: string;
   /** Trustworthy running-pocket count moved here from App unchanged; `null`
@@ -242,6 +248,8 @@ export default function PocketSidebar({
   onShowLive,
   onShowDrafts,
   onToggleCollapsed,
+  resolvedTheme,
+  onToggleTheme,
   hostLabel,
   runningCount,
   cpuCores,
@@ -684,36 +692,65 @@ export default function PocketSidebar({
           </div>
         )}
 
-        {appUpdate && onOpenAppUpdate && (
-          <button
-            type="button"
-            className="pocket-sidebar-version"
-            data-update={appUpdate.updateAvailable ? "true" : undefined}
-            data-version-state={
-              !appUpdate.updateAvailable && !appUpdate.error
-                ? "current"
-                : "update"
-            }
-            aria-label={
-              appUpdate.updateAvailable && appUpdate.latestVersion
-                ? `Pockets v${appUpdate.currentVersion} — update to v${appUpdate.latestVersion} available`
-                : `Pockets v${appUpdate.currentVersion} — check for updates`
-            }
-            title={
-              appUpdate.updateAvailable && appUpdate.latestVersion
-                ? `Update to v${appUpdate.latestVersion} available`
-                : "Check for Pockets updates"
-            }
-            onClick={onOpenAppUpdate}
-          >
-            <span className="pocket-sidebar-version-label">Version</span>
-            <span className="pocket-sidebar-version-value">
-              {`v${appUpdate.currentVersion}`}
-              {appUpdate.updateAvailable && (
-                <span className="pocket-sidebar-version-badge">(update)</span>
-              )}
-            </span>
-          </button>
+        {((appUpdate && onOpenAppUpdate) || onToggleTheme) && (
+          <div className="pocket-sidebar-bottom">
+            {appUpdate && onOpenAppUpdate && (
+              <button
+                type="button"
+                className="pocket-sidebar-version"
+                data-update={appUpdate.updateAvailable ? "true" : undefined}
+                data-version-state={
+                  !appUpdate.updateAvailable && !appUpdate.error
+                    ? "current"
+                    : "update"
+                }
+                aria-label={
+                  appUpdate.updateAvailable && appUpdate.latestVersion
+                    ? `Pockets v${appUpdate.currentVersion} — update to v${appUpdate.latestVersion} available`
+                    : `Pockets v${appUpdate.currentVersion} — check for updates`
+                }
+                title={
+                  appUpdate.updateAvailable && appUpdate.latestVersion
+                    ? `Update to v${appUpdate.latestVersion} available`
+                    : "Check for Pockets updates"
+                }
+                onClick={onOpenAppUpdate}
+              >
+                <span className="pocket-sidebar-version-label">Version</span>
+                <span className="pocket-sidebar-version-value">
+                  {`v${appUpdate.currentVersion}`}
+                  {appUpdate.updateAvailable && (
+                    <span className="pocket-sidebar-version-badge">
+                      (update)
+                    </span>
+                  )}
+                </span>
+              </button>
+            )}
+            {onToggleTheme && (
+              <button
+                type="button"
+                className="pocket-sidebar-theme-toggle"
+                aria-label={
+                  resolvedTheme === "light"
+                    ? "Switch to dark mode"
+                    : "Switch to light mode"
+                }
+                title={
+                  resolvedTheme === "light"
+                    ? "Switch to dark mode"
+                    : "Switch to light mode"
+                }
+                onClick={onToggleTheme}
+              >
+                {resolvedTheme === "light" ? (
+                  <IconMoon size={14} />
+                ) : (
+                  <IconSun size={14} />
+                )}
+              </button>
+            )}
+          </div>
         )}
       </div>
     </nav>
