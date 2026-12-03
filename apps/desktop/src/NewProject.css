@@ -310,6 +310,60 @@
   font-size: 12px;
   color: var(--text-dim);
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.new-project-compose-form {
+  display: grid;
+  gap: var(--space-8);
+  max-width: 42rem;
+}
+
+.new-project-compose-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-10) var(--space-12);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  resize: vertical;
+  min-height: 8.5rem;
+}
+
+.new-project-compose-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.new-project-compose-bar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.new-project-compose-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: var(--space-10);
+  padding-top: var(--space-4);
+}
+
+.new-project-compose-field {
+  display: grid;
+  gap: var(--space-4);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.new-project-compose-field input {
+  padding: var(--space-6) var(--space-8);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
 }
 
 .new-project-repo-link {

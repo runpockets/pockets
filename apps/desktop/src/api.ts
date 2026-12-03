@@ -252,7 +252,10 @@ export async function invoke<T = unknown>(
     return rpcCall<T>(command, { ...args, parentPath });
   }
 
-  if (command === "import_github_repo" && !args?.destParent) {
+  if (
+    (command === "import_github_repo" || command === "import_pasted_compose") &&
+    !args?.destParent
+  ) {
     const folderName =
       typeof args?.folderName === "string" && args.folderName.trim() !== ""
         ? args.folderName.trim()

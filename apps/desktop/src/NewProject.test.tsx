@@ -620,29 +620,54 @@ describe("New project", () => {
     );
   });
 
-  it("explains shallow snapshot import (no git history) for source/build GitHub repos", async () => {
+  it("offers Set up wrapper with AI as default and Download source & Pocketize as secondary when a GitHub repo has no Compose file", async () => {
+    const jellyfinWrapperProject = {
+      ...project,
+      id: "jellyfin",
+      manifest: {
+        ...project.manifest,
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          ...project.manifest.metadata,
+          id: "jellyfin",
+          name: "Jellyfin",
+        },
+        v2: {
+          compatibility: { architectures: ["arm64", "amd64"] },
+          compose: { file: "compose.yaml" },
+        },
+      },
+    };
     stubInvoke({
       inspect_github_repo: () => ({
         mode: "source_snapshot",
-        owner: "example",
-        repo: "custom-app",
-        slug: "example/custom-app",
-        repoUrl: "https://github.com/example/custom-app",
-        suggestedName: "Custom App",
-        suggestedId: "custom-app",
+        owner: "jellyfin",
+        repo: "jellyfin",
+        slug: "jellyfin/jellyfin",
+        repoUrl: "https://github.com/jellyfin/jellyfin",
+        suggestedName: "Jellyfin",
+        suggestedId: "jellyfin",
         hostSupported: true,
-        detectedStack: "Docker",
-        hasDockerfile: true,
+        detectedStack: null,
+        hasDockerfile: false,
         adaptationNotes: [
-          "Found Dockerfile — your coding agent will adapt it into a non-root Containerfile.",
+          "No pocket.yaml or Compose file found — your coding agent will configure Containerfile and pocket.yaml.",
         ],
       }),
+      import_github_repo: () => ({
+        project: jellyfinWrapperProject,
+        filesAdded: ["pocket.yaml", "POCKETS.md"],
+        filesUpdated: [],
+        existingFilesKept: ["compose.yaml"],
+        aiPrompt:
+          "Read POCKETS.md and set up Jellyfin (https://github.com/jellyfin/jellyfin) as a pockets.dev/v1alpha2 Compose Pocket.",
+      }),
     });
-    renderForm();
+    const { onCreated } = renderForm();
 
     fireEvent.click(screen.getByRole("tab", { name: "GitHub" }));
     fireEvent.change(screen.getByLabelText("GitHub repository"), {
-      target: { value: "example/custom-app" },
+      target: { value: "jellyfin/jellyfin" },
     });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
@@ -652,13 +677,40 @@ describe("New project", () => {
       name: "Validated repository preview",
     });
     expect(
-      within(preview).getByText("Not a Pocket yet — Docker repository"),
+      within(preview).getByText("Not a Pocket yet — GitHub repository"),
     ).toBeTruthy();
-    expect(preview.textContent).toContain("shallow snapshot");
-    expect(preview.textContent).toContain("no git history");
+    expect(preview.textContent).toContain("no source code downloaded");
     expect(
-      within(preview).getByRole("button", { name: "Import & Pocketize" }),
+      within(preview).getByRole("button", {
+        name: "Download source & Pocketize",
+      }),
     ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(
+        within(preview).getByRole("button", {
+          name: "Set up wrapper with AI",
+        }),
+      );
+    });
+    expect(native).toHaveBeenCalledWith("import_github_repo", {
+      source: "jellyfin/jellyfin",
+      name: "Jellyfin",
+      id: "jellyfin",
+      folderName: "jellyfin",
+      strategy: "compose_wrapper",
+    });
+    expect(onCreated).toHaveBeenCalledWith(
+      { ...jellyfinWrapperProject, developmentLinked: true },
+      expect.objectContaining({
+        githubRepo: "jellyfin/jellyfin",
+        importMode: "compose_config",
+        composeFile: "compose.yaml",
+        aiPrompt: expect.stringContaining(
+          "https://github.com/jellyfin/jellyfin",
+        ),
+      }),
+    );
   });
 
   it("shows a validation error for an invalid GitHub repo and clears it on edit", async () => {
@@ -684,5 +736,89 @@ describe("New project", () => {
 
     fireEvent.change(input, { target: { value: "runpockets/coinkiwi" } });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("inspects a pasted Compose snippet on the Paste Compose tab and creates a v1alpha2 Pocket", async () => {
+    const jellyfinProject = {
+      ...project,
+      id: "jellyfin",
+      manifest: {
+        ...project.manifest,
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          ...project.manifest.metadata,
+          id: "jellyfin",
+          name: "Jellyfin",
+        },
+        v2: {
+          compatibility: { architectures: ["arm64", "amd64"] },
+          compose: { file: "compose.yaml" },
+        },
+      },
+    };
+    const snippet =
+      "services:\n  jellyfin:\n    image: jellyfin/jellyfin:latest\n    ports:\n      - 8096:8096\n";
+    stubInvoke({
+      inspect_pasted_compose: () => ({
+        suggestedName: "Jellyfin",
+        suggestedId: "jellyfin",
+        entryService: "jellyfin",
+        entryPort: 8096,
+        services: ["jellyfin"],
+        hasLocalBuild: false,
+        adaptationNotes: [
+          "Unpinned image tags (jellyfin/jellyfin:latest) should be pinned to an explicit release version.",
+        ],
+      }),
+      import_pasted_compose: () => ({
+        project: jellyfinProject,
+        filesAdded: ["pocket.yaml", "POCKETS.md"],
+        filesUpdated: [],
+        existingFilesKept: ["compose.yaml"],
+        aiPrompt:
+          "Read POCKETS.md and walk me through adapting Jellyfin as a pockets.dev/v1alpha2 Pocket.",
+      }),
+    });
+    const { onCreated } = renderForm();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Paste Compose" }));
+    fireEvent.change(screen.getByLabelText("Docker Compose YAML"), {
+      target: { value: snippet },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check Compose" }));
+    });
+
+    expect(native).toHaveBeenCalledWith("inspect_pasted_compose", {
+      composeYaml: snippet,
+    });
+    const preview = await screen.findByRole("region", {
+      name: "Validated Compose preview",
+    });
+    expect(
+      within(preview).getByText("Compose config ready to pocketize"),
+    ).toBeTruthy();
+    expect(preview.textContent).toContain("jellyfin:8096");
+    expect(preview.textContent).toContain("Unpinned image tags");
+
+    await act(async () => {
+      fireEvent.click(
+        within(preview).getByRole("button", { name: "Create & Pocketize" }),
+      );
+    });
+    expect(native).toHaveBeenCalledWith("import_pasted_compose", {
+      composeYaml: snippet,
+      name: "Jellyfin",
+      id: "jellyfin",
+      folderName: "jellyfin",
+    });
+    expect(onCreated).toHaveBeenCalledWith(
+      { ...jellyfinProject, developmentLinked: true },
+      expect.objectContaining({
+        importMode: "compose_config",
+        composeFile: "compose.yaml",
+        aiPrompt: expect.stringContaining("v1alpha2"),
+      }),
+    );
   });
 });

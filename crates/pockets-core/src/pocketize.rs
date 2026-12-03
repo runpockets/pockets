@@ -195,14 +195,11 @@ fn detect_compose_file(dir: &Path) -> Option<&'static str> {
     None
 }
 
-/// Inspects an upstream Compose file (best effort) to guess the primary HTTP
-/// service name and container port for `pocket.yaml` scaffolding.
-fn infer_compose_entrypoint(dir: &Path, compose_file: &str) -> (String, u16) {
+/// Inspects an upstream Compose YAML string (best effort) to guess the primary
+/// HTTP service name and container port for `pocket.yaml` scaffolding.
+pub(crate) fn infer_compose_entrypoint_from_str(raw: &str, label: &str) -> (String, u16) {
     let fallback = ("app".to_owned(), 8080);
-    let Ok(raw) = std::fs::read_to_string(dir.join(compose_file)) else {
-        return fallback;
-    };
-    let Ok(val) = crate::compose::parse_bounded_yaml_str(&raw, compose_file) else {
+    let Ok(val) = crate::compose::parse_bounded_yaml_str(raw, label) else {
         return fallback;
     };
     let Some(services) = val
@@ -241,6 +238,15 @@ fn infer_compose_entrypoint(dir: &Path, compose_file: &str) -> (String, u16) {
         }
     }
     (best_service.unwrap_or_else(|| "app".to_owned()), best_port)
+}
+
+/// Inspects an upstream Compose file (best effort) to guess the primary HTTP
+/// service name and container port for `pocket.yaml` scaffolding.
+fn infer_compose_entrypoint(dir: &Path, compose_file: &str) -> (String, u16) {
+    let Ok(raw) = std::fs::read_to_string(dir.join(compose_file)) else {
+        return ("app".to_owned(), 8080);
+    };
+    infer_compose_entrypoint_from_str(&raw, compose_file)
 }
 
 fn render_compose_pocket_yaml(

@@ -87,6 +87,16 @@ interface PocketizeResultPayload {
   aiPrompt: string;
 }
 
+export interface ComposePasteInspection {
+  suggestedName: string;
+  suggestedId: string;
+  entryService: string;
+  entryPort: number;
+  services: string[];
+  hasLocalBuild: boolean;
+  adaptationNotes?: string[];
+}
+
 export interface PocketizeInspection {
   folderName: string;
   folderPath: string;
@@ -145,7 +155,7 @@ function hostRuntimeNote(): string {
     : "Runs on this computer with Podman";
 }
 
-type ExistingTab = "hub" | "github" | "folder";
+type ExistingTab = "hub" | "github" | "compose" | "folder";
 
 function capabilitySummary(
   runtimeVariables?: RuntimeVariable[],
@@ -341,6 +351,15 @@ export default function NewProject({
     null,
   );
   const [inspectError, setInspectError] = useState<string | null>(null);
+
+  const [composeYaml, setComposeYaml] = useState("");
+  const [composeInspecting, setComposeInspecting] = useState(false);
+  const [composePreview, setComposePreview] =
+    useState<ComposePasteInspection | null>(null);
+  const [composeName, setComposeName] = useState("");
+  const [composeId, setComposeId] = useState("");
+  const [composeCustomId, setComposeCustomId] = useState(false);
+  const [composeError, setComposeError] = useState<string | null>(null);
 
   const [pocketizePlan, setPocketizePlan] =
     useState<PocketizeInspection | null>(null);
@@ -571,21 +590,27 @@ export default function NewProject({
 
   async function importAndPocketizeGitHubRepo(
     inspection: GitHubRepoInspection,
+    strategy: "auto" | "compose_wrapper" | "source_snapshot" = "auto",
   ) {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
     setPullingRepo(inspection.slug);
     setError(null);
+    const isWrapper = strategy === "compose_wrapper";
     try {
+      const payload: Record<string, unknown> = {
+        source: inspection.slug,
+        name: inspection.suggestedName,
+        id: inspection.suggestedId,
+        folderName: inspection.suggestedId,
+      };
+      if (strategy !== "auto") {
+        payload.strategy = strategy;
+      }
       const result = await invoke<PocketizeResultPayload | null>(
         "import_github_repo",
-        {
-          source: inspection.slug,
-          name: inspection.suggestedName,
-          id: inspection.suggestedId,
-          folderName: inspection.suggestedId,
-        },
+        payload,
       );
       if (result !== null) {
         onCreated(
@@ -593,15 +618,19 @@ export default function NewProject({
           {
             folderPath: inspection.slug,
             folderName: inspection.suggestedId,
-            detectedStack: inspection.detectedStack ?? null,
+            detectedStack: isWrapper
+              ? "Compose"
+              : (inspection.detectedStack ?? null),
             targetSubfolder: null,
             aiPrompt: result.aiPrompt,
             githubRepo: inspection.slug,
             importMode:
-              inspection.mode === "compose_config"
+              isWrapper || inspection.mode === "compose_config"
                 ? "compose_config"
                 : "source_snapshot",
-            composeFile: inspection.composeFile ?? null,
+            composeFile: isWrapper
+              ? "compose.yaml"
+              : (inspection.composeFile ?? null),
           },
         );
       }
@@ -613,6 +642,73 @@ export default function NewProject({
         setBusy(false);
         setPullingRepo(null);
       }
+    }
+  }
+
+  async function inspectPastedCompose() {
+    const trimmed = composeYaml.trim();
+    if (inFlight.current || composeInspecting || trimmed === "") return;
+    setComposeInspecting(true);
+    setComposeError(null);
+    setComposePreview(null);
+    setError(null);
+    try {
+      const inspection = await invoke<ComposePasteInspection>(
+        "inspect_pasted_compose",
+        { composeYaml },
+      );
+      if (mounted.current) {
+        setComposePreview(inspection);
+        setComposeName(inspection.suggestedName);
+        setComposeId(inspection.suggestedId);
+        setComposeCustomId(false);
+      }
+    } catch (failure) {
+      if (mounted.current) setComposeError(String(failure));
+    } finally {
+      if (mounted.current) setComposeInspecting(false);
+    }
+  }
+
+  async function submitImportPastedCompose() {
+    if (inFlight.current || composePreview === null) return;
+    const trimmedName = composeName.trim();
+    if (!trimmedName || !FOLDER_RE.test(composeId) || composeId.length > 63) {
+      return;
+    }
+    inFlight.current = true;
+    setBusy(true);
+    setComposeError(null);
+    setError(null);
+    try {
+      const result = await invoke<PocketizeResultPayload | null>(
+        "import_pasted_compose",
+        {
+          composeYaml,
+          name: trimmedName,
+          id: composeId,
+          folderName: composeId,
+        },
+      );
+      if (result !== null) {
+        onCreated(
+          { ...result.project, developmentLinked: true },
+          {
+            folderPath: composeId,
+            folderName: composeId,
+            detectedStack: "Compose",
+            targetSubfolder: null,
+            aiPrompt: result.aiPrompt,
+            importMode: "compose_config",
+            composeFile: "compose.yaml",
+          },
+        );
+      }
+    } catch (failure) {
+      if (mounted.current) setComposeError(String(failure));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(false);
     }
   }
 
@@ -630,6 +726,13 @@ export default function NewProject({
     (pocketizeId.length > 0 ||
       pocketizeCustomId ||
       pocketizeName.trim() !== "");
+  const composeIdValid = FOLDER_RE.test(composeId) && composeId.length <= 63;
+  const composeImportValid =
+    composePreview !== null &&
+    composeName.trim() !== "" &&
+    composeName.length <= 80 &&
+    composeIdValid;
+
   const pocketizeValid =
     pocketizePlan !== null &&
     pocketizePlan.blockers.length === 0 &&
@@ -829,6 +932,17 @@ export default function NewProject({
                 onClick={() => setExistingTab("github")}
               >
                 GitHub
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="new-project-tab-compose"
+                aria-selected={existingTab === "compose"}
+                aria-controls="new-project-panel-compose"
+                className="new-project-tab"
+                onClick={() => setExistingTab("compose")}
+              >
+                Paste Compose
               </button>
               <button
                 type="button"
@@ -1041,11 +1155,19 @@ export default function NewProject({
                               scaffolds a draft <code>pocket.yaml</code> for
                               your coding tool to adapt.
                             </>
-                          ) : (
+                          ) : repoPreview.composeFile ? (
                             <>
                               Downloads a shallow snapshot of the latest files
                               (no git history) into a new folder and scaffolds
                               Pocket files for your coding tool to adapt.
+                            </>
+                          ) : (
+                            <>
+                              No <code>pocket.yaml</code> or Compose file found
+                              in this repo. Set up a lightweight Compose wrapper
+                              with your coding tool (no source code downloaded),
+                              or download a shallow snapshot (no git history) to
+                              build or customize from source.
                             </>
                           )}
                         </p>
@@ -1094,6 +1216,39 @@ export default function NewProject({
                             ? "Pulling…"
                             : "Pull Pocket"}
                         </button>
+                      ) : repoPreview.mode === "source_snapshot" &&
+                        !repoPreview.composeFile ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void importAndPocketizeGitHubRepo(
+                                repoPreview,
+                                "source_snapshot",
+                              )
+                            }
+                          >
+                            {pullingRepo === repoPreview.slug
+                              ? "Importing…"
+                              : "Download source & Pocketize"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button-primary new-project-action-right"
+                            disabled={busy}
+                            onClick={() =>
+                              void importAndPocketizeGitHubRepo(
+                                repoPreview,
+                                "compose_wrapper",
+                              )
+                            }
+                          >
+                            {pullingRepo === repoPreview.slug
+                              ? "Setting up…"
+                              : "Set up wrapper with AI"}
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -1108,6 +1263,155 @@ export default function NewProject({
                             : "Import & Pocketize"}
                         </button>
                       )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {existingTab === "compose" && (
+              <div
+                role="tabpanel"
+                id="new-project-panel-compose"
+                aria-labelledby="new-project-tab-compose"
+                className="new-project-tabpanel"
+              >
+                <p className="hint">
+                  Paste a <code>compose.yaml</code> or{" "}
+                  <code>docker-compose.yml</code> snippet from any app&rsquo;s
+                  docs. Pockets inspects it and scaffolds a draft{" "}
+                  <code>pocket.yaml</code> for your coding tool to adapt.
+                </p>
+                <form
+                  className="new-project-compose-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void inspectPastedCompose();
+                  }}
+                  aria-busy={composeInspecting || busy}
+                >
+                  <textarea
+                    className="new-project-compose-textarea"
+                    value={composeYaml}
+                    disabled={busy || composeInspecting}
+                    aria-label="Docker Compose YAML"
+                    rows={8}
+                    spellCheck={false}
+                    onChange={(event) => {
+                      setComposeYaml(event.target.value);
+                      setComposePreview(null);
+                      setComposeError(null);
+                    }}
+                    placeholder={
+                      "services:\n  jellyfin:\n    image: docker.io/jellyfin/jellyfin:10.10.6\n    ports:\n      - 8096:8096"
+                    }
+                  />
+                  <div className="new-project-compose-bar">
+                    <button
+                      type="submit"
+                      disabled={
+                        busy || composeInspecting || composeYaml.trim() === ""
+                      }
+                    >
+                      {composeInspecting ? "Checking…" : "Check Compose"}
+                    </button>
+                  </div>
+                </form>
+
+                {composeError && (
+                  <p role="alert" className="error">
+                    {composeError}
+                  </p>
+                )}
+
+                {composePreview && (
+                  <div
+                    className="new-project-repo-preview"
+                    role="region"
+                    aria-label="Validated Compose preview"
+                  >
+                    <div className="new-project-repo-status">
+                      <StatusPip
+                        tone={composePreview.hasLocalBuild ? "warn" : "ok"}
+                        word={
+                          composePreview.hasLocalBuild
+                            ? "Compose config uses local build"
+                            : "Compose config ready to pocketize"
+                        }
+                      />
+                      <span className="new-project-repo-slug">
+                        {composePreview.entryService}:{composePreview.entryPort}
+                      </span>
+                    </div>
+
+                    <p className="new-project-hub-meta">
+                      Services: {composePreview.services.join(", ")}
+                    </p>
+
+                    {composePreview.hasLocalBuild && (
+                      <p className="hint">
+                        This snippet uses <code>build:</code> without local
+                        source files. Swap to a published <code>image:</code> or
+                        use the GitHub tab if the repo builds from source.
+                      </p>
+                    )}
+
+                    {composePreview.adaptationNotes &&
+                      composePreview.adaptationNotes.length > 0 && (
+                        <ul className="new-project-repo-notes">
+                          {composePreview.adaptationNotes.map((note) => (
+                            <li key={note}>{note}</li>
+                          ))}
+                        </ul>
+                      )}
+
+                    <div className="new-project-compose-fields">
+                      <label className="new-project-compose-field">
+                        <span>Pocket name</span>
+                        <input
+                          type="text"
+                          value={composeName}
+                          disabled={busy}
+                          maxLength={80}
+                          onChange={(event) => {
+                            const next = event.target.value;
+                            setComposeName(next);
+                            if (!composeCustomId) {
+                              setComposeId(slugFromName(next));
+                            }
+                          }}
+                        />
+                      </label>
+                      <label className="new-project-compose-field">
+                        <span>Folder &amp; ID</span>
+                        <input
+                          type="text"
+                          value={composeId}
+                          disabled={busy}
+                          maxLength={63}
+                          onChange={(event) => {
+                            setComposeCustomId(true);
+                            setComposeId(event.target.value);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {!composeIdValid && (
+                      <p className="error">
+                        Use lowercase letters, numbers, and single hyphens (for
+                        example, jellyfin).
+                      </p>
+                    )}
+
+                    <div className="new-project-repo-actions">
+                      <button
+                        type="button"
+                        className="button-primary new-project-action-right"
+                        disabled={busy || !composeImportValid}
+                        onClick={() => void submitImportPastedCompose()}
+                      >
+                        {busy ? "Creating…" : "Create & Pocketize"}
+                      </button>
                     </div>
                   </div>
                 )}

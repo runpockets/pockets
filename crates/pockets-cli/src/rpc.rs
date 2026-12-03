@@ -213,6 +213,27 @@ struct ImportGitHubRepoArgs {
     id: Option<String>,
     #[serde(default)]
     folder_name: Option<String>,
+    #[serde(default)]
+    strategy: github_install::GitHubImportStrategy,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectPastedComposeArgs {
+    compose_yaml: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPastedComposeArgs {
+    compose_yaml: String,
+    dest_parent: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    folder_name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -675,6 +696,27 @@ pub async fn dispatch(
                 github_install::import_github_repo(
                     ctx,
                     &args.source,
+                    fs_browser::expand_tilde(&args.dest_parent),
+                    args.name,
+                    args.id,
+                    args.folder_name,
+                    args.strategy,
+                )
+                .await?,
+            )
+        }
+
+        "inspect_pasted_compose" => {
+            let args: InspectPastedComposeArgs = parse_args(body)?;
+            to_json(github_install::inspect_pasted_compose(&args.compose_yaml)?)
+        }
+
+        "import_pasted_compose" => {
+            let args: ImportPastedComposeArgs = parse_args(body)?;
+            to_json(
+                github_install::import_pasted_compose(
+                    ctx,
+                    &args.compose_yaml,
                     fs_browser::expand_tilde(&args.dest_parent),
                     args.name,
                     args.id,
