@@ -604,21 +604,6 @@ export default function App() {
     selectedProject?.developmentLinked && !selectedIsV2
       ? selectedProject.id
       : null;
-  const lastAutoCollapsedProjectRef = useRef<string | null>(null);
-  useEffect(() => {
-    const id = selectedProject?.id ?? null;
-    if (!selectedIsV2 || id === null) {
-      lastAutoCollapsedProjectRef.current = null;
-      return;
-    }
-    if (lastAutoCollapsedProjectRef.current === id) return;
-    lastAutoCollapsedProjectRef.current = id;
-    setLayout((current) =>
-      current.previewCollapsed
-        ? current
-        : { ...current, previewCollapsed: true },
-    );
-  }, [selectedProject?.id, selectedIsV2]);
   const preview = useProjectPreview(previewProjectId);
   const previewRevisionRef = useRef<{
     projectId: string | null;

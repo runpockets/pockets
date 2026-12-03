@@ -689,7 +689,7 @@ describe("New project", () => {
     await act(async () => {
       fireEvent.click(
         within(preview).getByRole("button", {
-          name: "Set up wrapper with AI",
+          name: "Set up wrapper with AI (recommended)",
         }),
       );
     });

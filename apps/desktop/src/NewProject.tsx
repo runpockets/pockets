@@ -1246,7 +1246,7 @@ export default function NewProject({
                           >
                             {pullingRepo === repoPreview.slug
                               ? "Setting up…"
-                              : "Set up wrapper with AI"}
+                              : "Set up wrapper with AI (recommended)"}
                           </button>
                         </>
                       ) : (
