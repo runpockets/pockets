@@ -285,10 +285,10 @@ pub async fn enable_podman_external_drives(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = ctx;
-        return Err(
+        Err(
             "Enabling /Volumes on Podman Machine is only needed on macOS; Linux Podman can mount host directories directly."
                 .to_owned(),
-        );
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -305,10 +305,10 @@ pub async fn disable_podman_external_drives(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = ctx;
-        return Err(
+        Err(
             "Disabling /Volumes on Podman Machine is only applicable on macOS Podman Machine."
                 .to_owned(),
-        );
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -963,10 +963,10 @@ pub async fn set_podman_machine_memory(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = ctx;
-        return Err(
+        Err(
             "Podman VM memory resizing is only applicable on macOS Podman Machine; Linux Podman shares host RAM directly."
                 .to_owned(),
-        );
+        )
     }
 
     #[cfg(target_os = "macos")]

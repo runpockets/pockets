@@ -103,6 +103,7 @@ pub(crate) fn parse_proc_mounts(text: &str) -> Vec<ActiveMount> {
 
 /// Parses macOS `/sbin/mount` output:
 /// `<dev> on <mountpoint> (<fstype>, <opt1>, ...)`
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_mount_output(text: &str) -> Vec<ActiveMount> {
     let mut out = Vec::new();
     for line in text.lines() {

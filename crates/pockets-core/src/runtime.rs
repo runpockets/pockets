@@ -1128,4 +1128,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&first_dir);
         let _ = std::fs::remove_dir_all(&second_dir);
     }
+
+    #[test]
+    fn recommended_podman_vm_memory_scales_for_16gb_hosts() {
+        assert_eq!(recommended_podman_vm_memory_mib(None), None);
+        assert_eq!(
+            recommended_podman_vm_memory_mib(Some(8 * 1024 * 1024 * 1024)),
+            None
+        );
+        assert_eq!(
+            recommended_podman_vm_memory_mib(Some(16 * 1024 * 1024 * 1024)),
+            Some(4096)
+        );
+        assert_eq!(
+            recommended_podman_vm_memory_mib(Some(32 * 1024 * 1024 * 1024)),
+            Some(4096)
+        );
+    }
 }
