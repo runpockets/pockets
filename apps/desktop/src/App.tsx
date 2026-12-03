@@ -593,9 +593,32 @@ export default function App() {
   const catalogTrustworthy = !catalog.loading && catalog.error === null;
   const knownMissing =
     routeProjectId !== null && catalogTrustworthy && selectedProject === null;
-  const previewProjectId = selectedProject?.developmentLinked
-    ? selectedProject.id
+  const selectedIsV2 =
+    selectedProject?.manifest.apiVersion === "pockets.dev/v1alpha2";
+  const previewUnavailableReason = selectedIsV2
+    ? selectedProject?.manifest.v2?.compose
+      ? "Live Preview is for building single-file web apps. Compose Pockets run directly via Build & start."
+      : "Live Preview is for building single-file web apps. Multi-service Pockets run directly via Build & start."
     : null;
+  const previewProjectId =
+    selectedProject?.developmentLinked && !selectedIsV2
+      ? selectedProject.id
+      : null;
+  const lastAutoCollapsedProjectRef = useRef<string | null>(null);
+  useEffect(() => {
+    const id = selectedProject?.id ?? null;
+    if (!selectedIsV2 || id === null) {
+      lastAutoCollapsedProjectRef.current = null;
+      return;
+    }
+    if (lastAutoCollapsedProjectRef.current === id) return;
+    lastAutoCollapsedProjectRef.current = id;
+    setLayout((current) =>
+      current.previewCollapsed
+        ? current
+        : { ...current, previewCollapsed: true },
+    );
+  }, [selectedProject?.id, selectedIsV2]);
   const preview = useProjectPreview(previewProjectId);
   const previewRevisionRef = useRef<{
     projectId: string | null;
@@ -1206,6 +1229,7 @@ export default function App() {
                           projectName={selectedProject.manifest.metadata.name}
                           faviconCacheKey={selectedFaviconCacheKey}
                           linked={selectedProject.developmentLinked === true}
+                          isV2={selectedIsV2}
                           containerfile={selectedProject.containerfile}
                           projectFiles={selectedProject.files}
                           pocketizeSource={pocketizeSources[selectedProject.id]}
@@ -1281,6 +1305,9 @@ export default function App() {
                             <PreviewPanel
                               preview={preview}
                               newProject={routeProjectId === null}
+                              previewUnavailableReason={
+                                previewUnavailableReason
+                              }
                               onBounds={handlePreviewBounds}
                               onTogglePreview={togglePreview}
                               overlayOpen={paneHidden}

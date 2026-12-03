@@ -65,6 +65,16 @@ export interface ProjectManifest {
   };
   previewApis?: PreviewApi[];
   runtimeVariables?: RuntimeVariable[];
+  v2?: {
+    compatibility?: {
+      architectures?: string[];
+      runtimePreference?: string;
+      requiredRuntime?: string;
+    };
+    compose?: {
+      file: string;
+    };
+  };
 }
 
 /**

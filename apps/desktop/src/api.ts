@@ -252,6 +252,22 @@ export async function invoke<T = unknown>(
     return rpcCall<T>(command, { ...args, parentPath });
   }
 
+  if (command === "import_github_repo" && !args?.destParent) {
+    const folderName =
+      typeof args?.folderName === "string" && args.folderName.trim() !== ""
+        ? args.folderName.trim()
+        : undefined;
+    const destParent = await pickFolder({
+      title: "Choose destination folder",
+      description:
+        "Choose a parent folder where Pockets will create the new Pocket folder.",
+      confirmLabel: "Import here",
+      createSubfolder: folderName,
+    });
+    if (destParent === null) return null as T;
+    return rpcCall<T>(command, { ...args, destParent });
+  }
+
   if (command === "export_development_project" && !args?.parentPath) {
     const parentPath = await pickFolder({
       title: "Export saved source",

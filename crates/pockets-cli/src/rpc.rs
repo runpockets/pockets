@@ -202,6 +202,19 @@ struct InspectGitHubArgs {
     source: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportGitHubRepoArgs {
+    source: String,
+    dest_parent: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    folder_name: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ListHubArgs {
@@ -639,6 +652,11 @@ pub async fn dispatch(
             to_json(github_install::inspect_github_pocket(ctx, &args.source).await?)
         }
 
+        "inspect_github_repo" => {
+            let args: InspectGitHubArgs = parse_args(body)?;
+            to_json(github_install::inspect_github_repo(ctx, &args.source).await?)
+        }
+
         "add_github_pocket" => {
             let args: AddGitHubArgs = parse_args(body)?;
             to_json(
@@ -646,6 +664,21 @@ pub async fn dispatch(
                     ctx,
                     &args.source,
                     args.dest_parent.as_deref().map(fs_browser::expand_tilde),
+                )
+                .await?,
+            )
+        }
+
+        "import_github_repo" => {
+            let args: ImportGitHubRepoArgs = parse_args(body)?;
+            to_json(
+                github_install::import_github_repo(
+                    ctx,
+                    &args.source,
+                    fs_browser::expand_tilde(&args.dest_parent),
+                    args.name,
+                    args.id,
+                    args.folder_name,
                 )
                 .await?,
             )

@@ -26,6 +26,14 @@ export interface PocketizeSourceInfo {
   detectedStack?: string | null;
   /** Non-null when the new Pocket folder was created inside the source repo (e.g. `"pocket"`). */
   targetSubfolder?: string | null;
+  /** Backend-generated AI adaptation prompt (e.g. Compose v1alpha2 Pocketize from GitHub). */
+  aiPrompt?: string | null;
+  /** Original GitHub slug when imported via GitHub Import & Pocketize. */
+  githubRepo?: string | null;
+  /** Import mode when imported from GitHub. */
+  importMode?: "compose_config" | "source_snapshot" | null;
+  /** Detected Compose file when imported from a Compose repository. */
+  composeFile?: string | null;
 }
 
 export function buildCleanRoomPocketizePrompt(
@@ -121,6 +129,7 @@ export default function ExternalWorkspace({
   projectName,
   faviconCacheKey,
   linked,
+  isV2 = false,
   containerfile,
   projectFiles,
   pocketizeSource,
@@ -139,6 +148,7 @@ export default function ExternalWorkspace({
   projectName: string;
   faviconCacheKey?: string;
   linked: boolean;
+  isV2?: boolean;
   containerfile?: string;
   projectFiles?: string[];
   pocketizeSource?: PocketizeSourceInfo;
@@ -172,16 +182,22 @@ export default function ExternalWorkspace({
   }, [projectId]);
 
   const isCleanRoomPocketize = Boolean(pocketizeSource);
+  const isComposePocketize =
+    isV2 ||
+    pocketizeSource?.importMode === "compose_config" ||
+    Boolean(pocketizeSource?.composeFile);
   const isInPlacePlaceholder =
     !isCleanRoomPocketize &&
     linked &&
     typeof containerfile === "string" &&
     containerfile.includes(PLACEHOLDER_CONTAINERFILE_MARKER);
-  const pocketizePrompt = pocketizeSource
-    ? buildCleanRoomPocketizePrompt(projectName, pocketizeSource)
-    : isInPlacePlaceholder
-      ? buildPocketizePrompt(projectName, projectFiles)
-      : null;
+  const pocketizePrompt = pocketizeSource?.aiPrompt
+    ? pocketizeSource.aiPrompt
+    : pocketizeSource
+      ? buildCleanRoomPocketizePrompt(projectName, pocketizeSource)
+      : isInPlacePlaceholder
+        ? buildPocketizePrompt(projectName, projectFiles)
+        : null;
 
   async function copyPocketizePrompt() {
     if (!pocketizePrompt) return;
@@ -268,7 +284,28 @@ export default function ExternalWorkspace({
               )}
             </div>
             {pocketizeSource ? (
-              pocketizeSource.targetSubfolder ? (
+              pocketizeSource.aiPrompt ? (
+                <p className="hint">
+                  {isComposePocketize ? (
+                    <>
+                      Open this folder in your coding tool and paste this prompt
+                      to adapt <code>compose.yaml</code> and{" "}
+                      <code>pocket.yaml</code> (entrypoint, volumes, external
+                      folders, and runtime secrets) for Pockets.
+                    </>
+                  ) : (
+                    <>
+                      Open this folder in your coding tool and paste this prompt
+                      to adapt the imported files from{" "}
+                      <code>
+                        {pocketizeSource.githubRepo ??
+                          pocketizeSource.folderName}
+                      </code>{" "}
+                      to Pockets&rsquo; contract.
+                    </>
+                  )}
+                </p>
+              ) : pocketizeSource.targetSubfolder ? (
                 <p className="hint">
                   Keep <code>{pocketizeSource.folderName}</code> open in your
                   coding tool and paste this prompt to build the Pocket inside{" "}
@@ -317,7 +354,13 @@ export default function ExternalWorkspace({
                 {promptCopyError}
               </p>
             )}
-            {pocketizeSource ? (
+            {isComposePocketize ? (
+              <p className="hint">
+                Once adapted and validated, click{" "}
+                <strong>Build &amp; start</strong> below. Compose Pockets run
+                directly rather than through Live Preview.
+              </p>
+            ) : pocketizeSource && !pocketizeSource.aiPrompt ? (
               <p className="hint">
                 Start <strong>Preview</strong> to watch live edits as your
                 coding tool builds it, then click{" "}
@@ -339,6 +382,7 @@ export default function ExternalWorkspace({
             disabled={building}
             onSourceChanged={onSourceChanged}
             initiallyExpanded
+            isV2={isV2}
           />
         </div>
         <div
@@ -349,9 +393,9 @@ export default function ExternalWorkspace({
         />
         <div className="external-workspace-section">
           <h3 className="external-workspace-subheading">
-            Preview &amp; runtime configuration
+            {isV2 ? "Runtime configuration" : "Preview & runtime configuration"}
           </h3>
-          {linked && (
+          {linked && !isV2 && (
             <>
               <p className="hint">
                 Preview runs dependency-free Node apps with isolated test data.
@@ -394,7 +438,7 @@ export default function ExternalWorkspace({
           <RuntimeSettings
             projectId={projectId}
             disabled={building}
-            defaultEnvironment={linked ? "preview" : "installed"}
+            defaultEnvironment={linked && !isV2 ? "preview" : "installed"}
           />
           <HubSubmissionPanel projectId={projectId} />
         </div>

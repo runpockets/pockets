@@ -1346,4 +1346,24 @@ describe("preview layout contract", () => {
     ) as HTMLIFrameElement;
     expect(iframe.src).toBe("https://cloud-vm.tail00000.ts.net:49312/");
   });
+
+  it("hides Start/Open controls and shows an explicit explanation when previewUnavailableReason is set", () => {
+    render(
+      <PreviewPanel
+        projectId={null}
+        previewUnavailableReason="Live Preview is for building single-file web apps. Compose Pockets run directly via Build & start."
+      />,
+    );
+
+    expect(screen.getByText("Live Preview not used")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Live Preview is for building single-file web apps. Compose Pockets run directly via Build & start.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Open in browser" }),
+    ).toBeNull();
+  });
 });

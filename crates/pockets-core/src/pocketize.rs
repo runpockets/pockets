@@ -164,17 +164,32 @@ pub fn title_case_name(raw: &str) -> String {
     }
 }
 
-/// Detects an upstream Compose file at the project root.
+/// Candidate Compose file paths checked at the project root and under `docker/`.
+pub(crate) const COMPOSE_CANDIDATE_PATHS: &[&str] = &[
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "docker/compose.yaml",
+    "docker/compose.yml",
+    "docker/docker-compose.yml",
+    "docker/docker-compose.yaml",
+];
+
+/// Detects an upstream Compose file at the project root or under `docker/`.
 fn detect_compose_file(dir: &Path) -> Option<&'static str> {
-    for name in [
-        "compose.yaml",
-        "compose.yml",
-        "docker-compose.yml",
-        "docker-compose.yaml",
-    ] {
-        let p = dir.join(name);
+    for rel in COMPOSE_CANDIDATE_PATHS {
+        if let Some((parent, _)) = rel.split_once('/') {
+            let parent_path = dir.join(parent);
+            if !std::fs::symlink_metadata(&parent_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                continue;
+            }
+        }
+        let p = dir.join(rel);
         if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-            return Some(name);
+            return Some(rel);
         }
     }
     None

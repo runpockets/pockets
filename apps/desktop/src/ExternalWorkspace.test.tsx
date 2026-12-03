@@ -327,4 +327,42 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       screen.queryByRole("region", { name: "Finish pocketizing" }),
     ).toBeNull();
   });
+
+  it("renders Compose v1alpha2 AI prompt handoff and hides preview-only settings for v1alpha2 Pockets", () => {
+    render(
+      <ExternalWorkspace
+        projectId="abs-1"
+        projectName="Audiobookshelf"
+        linked
+        isV2
+        pocketizeSource={{
+          folderPath: "advplyr/audiobookshelf",
+          folderName: "audiobookshelf",
+          detectedStack: "Compose",
+          githubRepo: "advplyr/audiobookshelf",
+          importMode: "compose_config",
+          composeFile: "docker-compose.yml",
+          aiPrompt:
+            "Read POCKETS.md and walk me through adapting Audiobookshelf as a pockets.dev/v1alpha2 Pocket.",
+        }}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByRole("region", { name: "Finish pocketizing" });
+    expect(card.textContent).toContain("adapt compose.yaml and pocket.yaml");
+    expect(card.textContent).toContain("pockets.dev/v1alpha2");
+    expect(card.textContent).toContain(
+      "Compose Pockets run directly rather than through Live Preview",
+    );
+    expect(screen.getByText("Runtime configuration")).toBeTruthy();
+    expect(screen.queryByText("Preview logs")).toBeNull();
+  });
 });

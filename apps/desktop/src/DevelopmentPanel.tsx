@@ -18,11 +18,13 @@ export default function DevelopmentPanel({
   disabled,
   onSourceChanged,
   initiallyExpanded = false,
+  isV2 = false,
 }: {
   projectId: string;
   disabled: boolean;
   onSourceChanged: () => void;
   initiallyExpanded?: boolean;
+  isV2?: boolean;
 }) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
   const [status, setStatus] = useState<DevelopmentStatus | null>(null);
@@ -168,8 +170,9 @@ export default function DevelopmentPanel({
               </p>
               {status.error && <p className="error">{status.error}</p>}
               <p className="hint">
-                Start preview to watch live edits. Build and start or Update
-                packages this folder automatically.
+                {isV2
+                  ? "Build & start or Update packages this folder automatically."
+                  : "Start preview to watch live edits. Build and start or Update packages this folder automatically."}
               </p>
               <div className="actions">
                 <button

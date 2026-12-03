@@ -483,7 +483,12 @@ describe("New project", () => {
 
   it("validates a GitHub repository on the GitHub tab before pulling and shows its manifest preview", async () => {
     stubInvoke({
-      inspect_github_pocket: () => validPreview,
+      inspect_github_repo: () => ({
+        mode: "existing_pocket",
+        suggestedName: "CoinKiwi",
+        suggestedId: "coinkiwi",
+        ...validPreview,
+      }),
       add_github_pocket: () => project,
     });
     const { onCreated } = renderForm();
@@ -495,7 +500,7 @@ describe("New project", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
     });
-    expect(native).toHaveBeenCalledWith("inspect_github_pocket", {
+    expect(native).toHaveBeenCalledWith("inspect_github_repo", {
       source: "https://github.com/runpockets/coinkiwi",
     });
 
@@ -529,12 +534,139 @@ describe("New project", () => {
     });
   });
 
+  it("supports image-only Compose GitHub repos with config-only explanation and Import & Pocketize handoff", async () => {
+    const importedProject = {
+      ...project,
+      id: "audiobookshelf",
+      manifest: {
+        ...project.manifest,
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          ...project.manifest.metadata,
+          id: "audiobookshelf",
+          name: "Audiobookshelf",
+        },
+        v2: {
+          compatibility: { architectures: ["arm64", "amd64"] },
+          compose: { file: "docker-compose.yml" },
+        },
+      },
+    };
+    stubInvoke({
+      inspect_github_repo: () => ({
+        mode: "compose_config",
+        owner: "advplyr",
+        repo: "audiobookshelf",
+        slug: "advplyr/audiobookshelf",
+        repoUrl: "https://github.com/advplyr/audiobookshelf",
+        suggestedName: "Audiobookshelf",
+        suggestedId: "audiobookshelf",
+        hostSupported: true,
+        composeFile: "docker/docker-compose.yml",
+        detectedStack: "Compose",
+        services: ["audiobookshelf"],
+        adaptationNotes: [
+          "Host bind mounts (./audiobooks) must be mapped to named volumes or externalFolderBindings.",
+        ],
+      }),
+      import_github_repo: () => ({
+        project: importedProject,
+        filesAdded: ["pocket.yaml", "POCKETS.md"],
+        filesUpdated: [],
+        existingFilesKept: ["docker-compose.yml"],
+        aiPrompt:
+          "Read POCKETS.md and walk me through adapting Audiobookshelf as a pockets.dev/v1alpha2 Pocket.",
+      }),
+    });
+    const { onCreated } = renderForm();
+
+    fireEvent.click(screen.getByRole("tab", { name: "GitHub" }));
+    fireEvent.change(screen.getByLabelText("GitHub repository"), {
+      target: { value: "advplyr/audiobookshelf" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
+    });
+
+    const preview = await screen.findByRole("region", {
+      name: "Validated repository preview",
+    });
+    expect(
+      within(preview).getByText("Not a Pocket yet — Compose config found"),
+    ).toBeTruthy();
+    expect(preview.textContent).toContain("no source code");
+    expect(preview.textContent).toContain("Services: audiobookshelf");
+    expect(preview.textContent).toContain("externalFolderBindings");
+
+    await act(async () => {
+      fireEvent.click(
+        within(preview).getByRole("button", { name: "Import & Pocketize" }),
+      );
+    });
+    expect(native).toHaveBeenCalledWith("import_github_repo", {
+      source: "advplyr/audiobookshelf",
+      name: "Audiobookshelf",
+      id: "audiobookshelf",
+      folderName: "audiobookshelf",
+    });
+    expect(onCreated).toHaveBeenCalledWith(
+      { ...importedProject, developmentLinked: true },
+      expect.objectContaining({
+        githubRepo: "advplyr/audiobookshelf",
+        importMode: "compose_config",
+        composeFile: "docker/docker-compose.yml",
+        aiPrompt: expect.stringContaining("v1alpha2"),
+      }),
+    );
+  });
+
+  it("explains shallow snapshot import (no git history) for source/build GitHub repos", async () => {
+    stubInvoke({
+      inspect_github_repo: () => ({
+        mode: "source_snapshot",
+        owner: "example",
+        repo: "custom-app",
+        slug: "example/custom-app",
+        repoUrl: "https://github.com/example/custom-app",
+        suggestedName: "Custom App",
+        suggestedId: "custom-app",
+        hostSupported: true,
+        detectedStack: "Docker",
+        hasDockerfile: true,
+        adaptationNotes: [
+          "Found Dockerfile — your coding agent will adapt it into a non-root Containerfile.",
+        ],
+      }),
+    });
+    renderForm();
+
+    fireEvent.click(screen.getByRole("tab", { name: "GitHub" }));
+    fireEvent.change(screen.getByLabelText("GitHub repository"), {
+      target: { value: "example/custom-app" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
+    });
+
+    const preview = await screen.findByRole("region", {
+      name: "Validated repository preview",
+    });
+    expect(
+      within(preview).getByText("Not a Pocket yet — Docker repository"),
+    ).toBeTruthy();
+    expect(preview.textContent).toContain("shallow snapshot");
+    expect(preview.textContent).toContain("no git history");
+    expect(
+      within(preview).getByRole("button", { name: "Import & Pocketize" }),
+    ).toBeTruthy();
+  });
+
   it("shows a validation error for an invalid GitHub repo and clears it on edit", async () => {
     stubInvoke({
-      inspect_github_pocket: () =>
+      inspect_github_repo: () =>
         Promise.reject(
           new Error(
-            "octocat/hello-world is not a valid Pocket repository: missing pocket.yaml at the repository root.",
+            "Repository octocat/does-not-exist was not found on GitHub (or is private).",
           ),
         ),
     });
@@ -542,12 +674,12 @@ describe("New project", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "GitHub" }));
     const input = screen.getByLabelText("GitHub repository");
-    fireEvent.change(input, { target: { value: "octocat/hello-world" } });
+    fireEvent.change(input, { target: { value: "octocat/does-not-exist" } });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
     });
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "missing pocket.yaml",
+      "not found on GitHub",
     );
 
     fireEvent.change(input, { target: { value: "runpockets/coinkiwi" } });

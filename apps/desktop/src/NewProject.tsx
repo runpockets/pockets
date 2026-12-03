@@ -45,6 +45,29 @@ export interface HubCatalogResponse {
   pockets: HubPocket[];
 }
 
+export type GitHubImportMode =
+  "existing_pocket" | "compose_config" | "source_snapshot";
+
+export interface GitHubRepoInspection {
+  mode: GitHubImportMode;
+  owner: string;
+  repo: string;
+  slug: string;
+  repoUrl: string;
+  defaultBranch?: string | null;
+  suggestedName: string;
+  suggestedId: string;
+  existingProjectId?: string | null;
+  manifest?: ProjectManifest | null;
+  hostSupported: boolean;
+  hostError?: string | null;
+  composeFile?: string | null;
+  detectedStack?: string | null;
+  services?: string[];
+  hasDockerfile?: boolean;
+  adaptationNotes?: string[];
+}
+
 export interface GitHubPocketPreview {
   owner: string;
   repo: string;
@@ -54,6 +77,14 @@ export interface GitHubPocketPreview {
   hostSupported: boolean;
   hostError?: string | null;
   existingProjectId?: string | null;
+}
+
+interface PocketizeResultPayload {
+  project: Project;
+  filesAdded: string[];
+  filesUpdated: string[];
+  existingFilesKept: string[];
+  aiPrompt: string;
 }
 
 export interface PocketizeInspection {
@@ -306,7 +337,7 @@ export default function NewProject({
 
   const [githubSource, setGithubSource] = useState("");
   const [inspecting, setInspecting] = useState(false);
-  const [repoPreview, setRepoPreview] = useState<GitHubPocketPreview | null>(
+  const [repoPreview, setRepoPreview] = useState<GitHubRepoInspection | null>(
     null,
   );
   const [inspectError, setInspectError] = useState<string | null>(null);
@@ -503,8 +534,8 @@ export default function NewProject({
     setRepoPreview(null);
     setError(null);
     try {
-      const preview = await invoke<GitHubPocketPreview>(
-        "inspect_github_pocket",
+      const preview = await invoke<GitHubRepoInspection>(
+        "inspect_github_repo",
         { source: trimmed },
       );
       if (mounted.current) setRepoPreview(preview);
@@ -527,6 +558,53 @@ export default function NewProject({
         source: trimmed,
       });
       onCreated({ ...project, developmentLinked: true });
+    } catch (failure) {
+      if (mounted.current) setError(String(failure));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) {
+        setBusy(false);
+        setPullingRepo(null);
+      }
+    }
+  }
+
+  async function importAndPocketizeGitHubRepo(
+    inspection: GitHubRepoInspection,
+  ) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setPullingRepo(inspection.slug);
+    setError(null);
+    try {
+      const result = await invoke<PocketizeResultPayload | null>(
+        "import_github_repo",
+        {
+          source: inspection.slug,
+          name: inspection.suggestedName,
+          id: inspection.suggestedId,
+          folderName: inspection.suggestedId,
+        },
+      );
+      if (result !== null) {
+        onCreated(
+          { ...result.project, developmentLinked: true },
+          {
+            folderPath: inspection.slug,
+            folderName: inspection.suggestedId,
+            detectedStack: inspection.detectedStack ?? null,
+            targetSubfolder: null,
+            aiPrompt: result.aiPrompt,
+            githubRepo: inspection.slug,
+            importMode:
+              inspection.mode === "compose_config"
+                ? "compose_config"
+                : "source_snapshot",
+            composeFile: inspection.composeFile ?? null,
+          },
+        );
+      }
     } catch (failure) {
       if (mounted.current) setError(String(failure));
     } finally {
@@ -810,9 +888,9 @@ export default function NewProject({
                 className="new-project-tabpanel"
               >
                 <p className="hint">
-                  Enter any public GitHub Pocket repository. Pockets checks its{" "}
-                  <code>pocket.yaml</code> and <code>Containerfile</code> before
-                  cloning.
+                  Enter any public GitHub repository. Pockets checks for{" "}
+                  <code>pocket.yaml</code> or a Compose file before downloading
+                  anything.
                 </p>
                 <form
                   className="new-project-github-form"
@@ -859,14 +937,30 @@ export default function NewProject({
                     aria-label="Validated repository preview"
                   >
                     <div className="new-project-repo-status">
-                      <StatusPip
-                        tone={repoPreview.hostSupported ? "ok" : "warn"}
-                        word={
-                          repoPreview.hostSupported
-                            ? "Valid Pocket repository"
-                            : "Incompatible host architecture"
-                        }
-                      />
+                      {repoPreview.mode === "existing_pocket" ? (
+                        <StatusPip
+                          tone={repoPreview.hostSupported ? "ok" : "warn"}
+                          word={
+                            repoPreview.hostSupported
+                              ? "Valid Pocket repository"
+                              : "Incompatible host architecture"
+                          }
+                        />
+                      ) : repoPreview.mode === "compose_config" ? (
+                        <StatusPip
+                          tone="warn"
+                          word="Not a Pocket yet — Compose config found"
+                        />
+                      ) : (
+                        <StatusPip
+                          tone="warn"
+                          word={
+                            repoPreview.detectedStack
+                              ? `Not a Pocket yet — ${repoPreview.detectedStack} repository`
+                              : "Not a Pocket yet — GitHub repository"
+                          }
+                        />
+                      )}
                       {safeExternalUrl(repoPreview.repoUrl) ? (
                         <a
                           href={repoPreview.repoUrl}
@@ -882,36 +976,96 @@ export default function NewProject({
                         </span>
                       )}
                     </div>
-                    <div className="new-project-hub-title-row">
-                      <h3 className="new-project-hub-name">
-                        {repoPreview.manifest.metadata.name}
-                      </h3>
-                      <span className="new-project-tag">
-                        {formatVersionTag(
-                          repoPreview.manifest.metadata.version,
-                        )}
-                      </span>
-                    </div>
-                    <p className="new-project-hub-description">
-                      {repoPreview.manifest.metadata.description}
-                    </p>
-                    {(() => {
-                      const caps = capabilitySummary(
-                        repoPreview.manifest.runtimeVariables,
-                        repoPreview.manifest.previewApis,
-                      );
-                      const archs =
-                        repoPreview.manifest.runtime.architectures.join(", ");
-                      return (
-                        <p className="new-project-hub-meta">
-                          <span>Arch: {archs}</span>
-                          {caps && <span> · {caps}</span>}
+
+                    {repoPreview.mode === "existing_pocket" &&
+                    repoPreview.manifest ? (
+                      <>
+                        <div className="new-project-hub-title-row">
+                          <h3 className="new-project-hub-name">
+                            {repoPreview.manifest.metadata.name}
+                          </h3>
+                          <span className="new-project-tag">
+                            {formatVersionTag(
+                              repoPreview.manifest.metadata.version,
+                            )}
+                          </span>
+                        </div>
+                        <p className="new-project-hub-description">
+                          {repoPreview.manifest.metadata.description}
                         </p>
-                      );
-                    })()}
-                    {!repoPreview.hostSupported && repoPreview.hostError && (
-                      <p className="error">{repoPreview.hostError}</p>
+                        {(() => {
+                          const caps = capabilitySummary(
+                            repoPreview.manifest.runtimeVariables,
+                            repoPreview.manifest.previewApis,
+                          );
+                          const archList =
+                            repoPreview.manifest.v2?.compatibility
+                              ?.architectures ??
+                            repoPreview.manifest.runtime.architectures;
+                          const archs = archList.join(", ");
+                          return (
+                            <p className="new-project-hub-meta">
+                              <span>Arch: {archs}</span>
+                              {repoPreview.manifest.v2?.compose && (
+                                <span> · Compose</span>
+                              )}
+                              {caps && <span> · {caps}</span>}
+                            </p>
+                          );
+                        })()}
+                        {!repoPreview.hostSupported &&
+                          repoPreview.hostError && (
+                            <p className="error">{repoPreview.hostError}</p>
+                          )}
+                      </>
+                    ) : (
+                      <>
+                        <div className="new-project-hub-title-row">
+                          <h3 className="new-project-hub-name">
+                            {repoPreview.suggestedName}
+                          </h3>
+                          {repoPreview.composeFile && (
+                            <span className="new-project-tag">
+                              {repoPreview.composeFile}
+                            </span>
+                          )}
+                        </div>
+                        <p className="new-project-hub-description">
+                          {repoPreview.mode === "compose_config" ? (
+                            <>
+                              Imports{" "}
+                              <code>
+                                {repoPreview.composeFile ?? "compose.yaml"}
+                              </code>{" "}
+                              only (no source code) into a new folder and
+                              scaffolds a draft <code>pocket.yaml</code> for
+                              your coding tool to adapt.
+                            </>
+                          ) : (
+                            <>
+                              Downloads a shallow snapshot of the latest files
+                              (no git history) into a new folder and scaffolds
+                              Pocket files for your coding tool to adapt.
+                            </>
+                          )}
+                        </p>
+                        {repoPreview.services &&
+                          repoPreview.services.length > 0 && (
+                            <p className="new-project-hub-meta">
+                              Services: {repoPreview.services.join(", ")}
+                            </p>
+                          )}
+                        {repoPreview.adaptationNotes &&
+                          repoPreview.adaptationNotes.length > 0 && (
+                            <ul className="new-project-repo-notes">
+                              {repoPreview.adaptationNotes.map((note) => (
+                                <li key={note}>{note}</li>
+                              ))}
+                            </ul>
+                          )}
+                      </>
                     )}
+
                     <div className="new-project-repo-actions">
                       {repoPreview.existingProjectId && onSelectProject ? (
                         <>
@@ -929,7 +1083,7 @@ export default function NewProject({
                             Manage
                           </button>
                         </>
-                      ) : (
+                      ) : repoPreview.mode === "existing_pocket" ? (
                         <button
                           type="button"
                           className="button-primary new-project-action-right"
@@ -939,6 +1093,19 @@ export default function NewProject({
                           {pullingRepo === repoPreview.slug
                             ? "Pulling…"
                             : "Pull Pocket"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button-primary new-project-action-right"
+                          disabled={busy}
+                          onClick={() =>
+                            void importAndPocketizeGitHubRepo(repoPreview)
+                          }
+                        >
+                          {pullingRepo === repoPreview.slug
+                            ? "Importing…"
+                            : "Import & Pocketize"}
                         </button>
                       )}
                     </div>

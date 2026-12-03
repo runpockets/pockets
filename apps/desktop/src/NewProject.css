@@ -302,6 +302,16 @@
   color: var(--text-dim);
 }
 
+.new-project-repo-notes {
+  margin: 0;
+  padding-left: var(--space-16);
+  display: grid;
+  gap: var(--space-4);
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
 .new-project-repo-link {
   color: var(--text-2);
   text-decoration: underline;

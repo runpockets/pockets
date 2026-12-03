@@ -940,7 +940,10 @@ pub async fn check_hub_submission(
                     let client = http_client(HUB_FETCH_TIMEOUT)?;
                     match fetch_validated_manifest_and_containerfile(&client, &repo).await {
                         Ok((remote_manifest, remote_containerfile)) => {
-                            let remote_cf_issues = audit_containerfile(&remote_containerfile);
+                            let remote_cf_issues = remote_containerfile
+                                .as_deref()
+                                .map(audit_containerfile)
+                                .unwrap_or_default();
                             if remote_manifest.metadata.id != project.manifest.metadata.id {
                                 checks.push(SubmissionCheck {
                                     id: "github".into(),

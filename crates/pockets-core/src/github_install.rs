@@ -57,6 +57,53 @@ impl GitHubRepo {
     }
 }
 
+/// How Pockets will bring a public GitHub repository onto the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubImportMode {
+    /// Repository already has a validated `pocket.yaml` at its root.
+    ExistingPocket,
+    /// Non-Pocket repo with an image-only Compose file: Pockets imports only
+    /// the Compose config (no source code) and scaffolds a draft Pocket.
+    ComposeConfig,
+    /// Non-Pocket repo requiring repo files (`build:`, local configs, or no
+    /// Compose file): Pockets downloads a shallow snapshot (no git history)
+    /// and scaffolds Pocket files for adaptation.
+    SourceSnapshot,
+}
+
+/// Verified pre-flight metadata for any public GitHub repository — either a
+/// ready-to-run Pocket or a non-Pocket repo eligible for Import & Pocketize.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRepoInspection {
+    pub mode: GitHubImportMode,
+    pub owner: String,
+    pub repo: String,
+    pub slug: String,
+    pub repo_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    pub suggested_name: String,
+    pub suggested_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Manifest>,
+    pub host_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+    pub has_dockerfile: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adaptation_notes: Vec<String>,
+}
+
 /// Verified pre-flight metadata for a public GitHub Pocket repository before
 /// cloning it onto the machine.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -266,14 +313,86 @@ async fn probe_github_repo_branch(
     Ok(meta.and_then(|m| m.default_branch))
 }
 
-/// Validates and parses the `pocket.yaml` + `Containerfile` of a remote GitHub
-/// repository using raw GitHub URLs (avoiding API rate limits in the common case).
+async fn validate_remote_pocket_assets(
+    client: &reqwest::Client,
+    raw_base: &str,
+    repo: &GitHubRepo,
+    git_ref: &str,
+    yaml: &str,
+) -> Result<(Manifest, Option<String>), String> {
+    let manifest = manifest::parse_manifest(yaml)
+        .map_err(|err| format!("{} has an invalid pocket.yaml: {err}", repo.display_slug()))?;
+
+    if !manifest.requires_root_containerfile() {
+        if let Some(compose) = manifest.v2.as_ref().and_then(|v2| v2.compose.as_ref()) {
+            let compose_url = format!(
+                "{raw_base}/{}/{}/{git_ref}/{}",
+                repo.owner, repo.repo, compose.file
+            );
+            match fetch_bounded_raw_file(client, &compose_url, &compose.file).await? {
+                RawFileResult::Found(text) if !text.trim().is_empty() => {
+                    crate::compose::parse_bounded_yaml_str(&text, &compose.file).map_err(
+                        |err| {
+                            format!(
+                                "{} has an invalid {}: {err}",
+                                repo.display_slug(),
+                                compose.file
+                            )
+                        },
+                    )?;
+                    return Ok((manifest, None));
+                }
+                RawFileResult::Found(_) => {
+                    return Err(format!(
+                        "{} is not a valid Pocket repository: {} is empty.",
+                        repo.display_slug(),
+                        compose.file
+                    ));
+                }
+                RawFileResult::NotFound => {
+                    return Err(format!(
+                        "{} is not a valid Pocket repository: missing {} declared in pocket.yaml.",
+                        repo.display_slug(),
+                        compose.file
+                    ));
+                }
+            }
+        }
+        return Ok((manifest, None));
+    }
+
+    let containerfile_url = format!(
+        "{raw_base}/{}/{}/{git_ref}/Containerfile",
+        repo.owner, repo.repo
+    );
+    match fetch_bounded_raw_file(client, &containerfile_url, "Containerfile").await? {
+        RawFileResult::Found(text) if crate::pocketize::is_placeholder_containerfile(&text) => {
+            Err(format!(
+                "{} is not a valid Pocket repository: Containerfile is still the unadapted Pockets placeholder.",
+                repo.display_slug()
+            ))
+        }
+        RawFileResult::Found(text) if !text.trim().is_empty() => Ok((manifest, Some(text))),
+        RawFileResult::Found(_) => Err(format!(
+            "{} is not a valid Pocket repository: Containerfile is empty.",
+            repo.display_slug()
+        )),
+        RawFileResult::NotFound => Err(format!(
+            "{} is not a valid Pocket repository: missing Containerfile at the repository root.",
+            repo.display_slug()
+        )),
+    }
+}
+
+/// Validates and parses the `pocket.yaml` + `Containerfile` (or `v1alpha2`
+/// `compose.file`) of a remote GitHub repository using raw GitHub URLs
+/// (avoiding API rate limits in the common case).
 pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
     client: &reqwest::Client,
     raw_base: &str,
     api_base: &str,
     repo: &GitHubRepo,
-) -> Result<(Manifest, String), String> {
+) -> Result<(Manifest, Option<String>), String> {
     let mut git_ref = "HEAD".to_owned();
     let manifest_url = format!(
         "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
@@ -316,30 +435,7 @@ pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
         }
     };
 
-    let manifest = manifest::parse_manifest(&yaml)
-        .map_err(|err| format!("{} has an invalid pocket.yaml: {err}", repo.display_slug()))?;
-
-    let containerfile_url = format!(
-        "{raw_base}/{}/{}/{git_ref}/Containerfile",
-        repo.owner, repo.repo
-    );
-    match fetch_bounded_raw_file(client, &containerfile_url, "Containerfile").await? {
-        RawFileResult::Found(text) if crate::pocketize::is_placeholder_containerfile(&text) => {
-            Err(format!(
-                "{} is not a valid Pocket repository: Containerfile is still the unadapted Pockets placeholder.",
-                repo.display_slug()
-            ))
-        }
-        RawFileResult::Found(text) if !text.trim().is_empty() => Ok((manifest, text)),
-        RawFileResult::Found(_) => Err(format!(
-            "{} is not a valid Pocket repository: Containerfile is empty.",
-            repo.display_slug()
-        )),
-        RawFileResult::NotFound => Err(format!(
-            "{} is not a valid Pocket repository: missing Containerfile at the repository root.",
-            repo.display_slug()
-        )),
-    }
+    validate_remote_pocket_assets(client, raw_base, repo, &git_ref, &yaml).await
 }
 
 pub(crate) async fn fetch_validated_manifest_from_bases(
@@ -365,7 +461,7 @@ pub(crate) async fn fetch_validated_manifest(
 pub(crate) async fn fetch_validated_manifest_and_containerfile(
     client: &reqwest::Client,
     repo: &GitHubRepo,
-) -> Result<(Manifest, String), String> {
+) -> Result<(Manifest, Option<String>), String> {
     fetch_validated_manifest_and_containerfile_from_bases(
         client,
         RAW_GITHUB_BASE,
@@ -715,6 +811,785 @@ async fn add_github_pocket_from_url(
     }
 }
 
+struct RemoteComposeAnalysis {
+    mode: GitHubImportMode,
+    services: Vec<String>,
+    adaptation_notes: Vec<String>,
+}
+
+fn push_unique_note(notes: &mut Vec<String>, note: String) {
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+fn looks_like_repo_config_mount(source: &str) -> bool {
+    if !(source.starts_with("./") || source.starts_with("../")) {
+        return false;
+    }
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("entrypoint") || lower.contains("initdb") {
+        return true;
+    }
+    let last_segment = lower.rsplit('/').next().unwrap_or("");
+    let Some((_, ext)) = last_segment.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "conf"
+            | "ini"
+            | "json"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "xml"
+            | "sh"
+            | "sql"
+            | "cfg"
+            | "env"
+            | "js"
+            | "cjs"
+            | "mjs"
+            | "ts"
+            | "py"
+            | "rb"
+            | "pem"
+            | "crt"
+            | "key"
+            | "html"
+            | "css"
+            | "txt"
+            | "properties"
+            | "template"
+    )
+}
+
+fn image_is_unpinned(image: &str) -> bool {
+    let trimmed = image.trim();
+    if trimmed.is_empty() || trimmed.contains("${") {
+        return false;
+    }
+    if trimmed.contains("@sha256:") {
+        return false;
+    }
+    let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    match after_slash.rsplit_once(':') {
+        None => true,
+        Some((_, tag)) => tag.eq_ignore_ascii_case("latest") || tag.is_empty(),
+    }
+}
+
+fn map_lookup<'a>(map: &'a serde_yaml_ng::Mapping, key: &str) -> Option<&'a serde_yaml_ng::Value> {
+    map.get(serde_yaml_ng::Value::String(key.to_owned()))
+}
+
+fn analyze_remote_compose(compose_path: &str, raw_yaml: &str) -> RemoteComposeAnalysis {
+    let Ok(val) = crate::compose::parse_bounded_yaml_str(raw_yaml, compose_path) else {
+        return RemoteComposeAnalysis {
+            mode: GitHubImportMode::SourceSnapshot,
+            services: Vec::new(),
+            adaptation_notes: vec![format!(
+                "Could not statically parse {compose_path}; your coding agent will inspect and adapt it."
+            )],
+        };
+    };
+
+    let Some(root) = val.as_mapping() else {
+        return RemoteComposeAnalysis {
+            mode: GitHubImportMode::SourceSnapshot,
+            services: Vec::new(),
+            adaptation_notes: vec![format!("{compose_path} is not a standard Compose mapping.")],
+        };
+    };
+
+    let mut needs_repo_files = false;
+    let mut services = Vec::new();
+    let mut notes = Vec::new();
+    let mut raw_host_mounts: Vec<String> = Vec::new();
+    let mut unpinned_images: Vec<String> = Vec::new();
+    let mut disallowed_directives: Vec<String> = Vec::new();
+    let mut has_env_refs = raw_yaml.contains("${");
+
+    for top_key in ["include", "configs", "secrets"] {
+        if map_lookup(root, top_key).is_some() {
+            needs_repo_files = true;
+        }
+    }
+
+    if let Some(svc_map) = map_lookup(root, "services").and_then(|v| v.as_mapping()) {
+        for (k, v) in svc_map {
+            let Some(svc_name) = k.as_str() else {
+                continue;
+            };
+            services.push(svc_name.to_owned());
+            let Some(smap) = v.as_mapping() else {
+                needs_repo_files = true;
+                continue;
+            };
+
+            let has_build = map_lookup(smap, "build").is_some();
+            if has_build {
+                needs_repo_files = true;
+                push_unique_note(
+                    &mut notes,
+                    "Compose file builds from local source (build:) — requires repo files."
+                        .to_owned(),
+                );
+            }
+
+            for local_key in ["extends", "configs", "secrets"] {
+                if map_lookup(smap, local_key).is_some() {
+                    needs_repo_files = true;
+                }
+            }
+
+            if map_lookup(smap, "env_file").is_some() {
+                needs_repo_files = true;
+                has_env_refs = true;
+            }
+
+            match map_lookup(smap, "image").and_then(|i| i.as_str()) {
+                Some(img) if !img.trim().is_empty() => {
+                    if !has_build && image_is_unpinned(img) && unpinned_images.len() < 3 {
+                        unpinned_images.push(img.trim().to_owned());
+                    }
+                }
+                _ => {
+                    needs_repo_files = true;
+                }
+            }
+
+            if map_lookup(smap, "privileged")
+                .and_then(|p| p.as_bool())
+                .unwrap_or(false)
+            {
+                push_unique_note(&mut disallowed_directives, "privileged: true".to_owned());
+            }
+            for ns_key in ["network_mode", "pid", "ipc", "uts"] {
+                if map_lookup(smap, ns_key)
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("host"))
+                {
+                    push_unique_note(&mut disallowed_directives, format!("{ns_key}: host"));
+                }
+            }
+            if map_lookup(smap, "devices").is_some() {
+                push_unique_note(&mut disallowed_directives, "devices".to_owned());
+            }
+
+            if let Some(vols) = map_lookup(smap, "volumes").and_then(|v| v.as_sequence()) {
+                for entry in vols {
+                    let src = if let Some(s) = entry.as_str() {
+                        s.split(':').next().unwrap_or("").trim()
+                    } else if let Some(m) = entry.as_mapping() {
+                        let is_bind = map_lookup(m, "type")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| t.eq_ignore_ascii_case("bind"));
+                        if is_bind {
+                            map_lookup(m, "source")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim()
+                        } else {
+                            ""
+                        }
+                    } else {
+                        ""
+                    };
+                    if src.is_empty() {
+                        continue;
+                    }
+                    let lower = src.to_ascii_lowercase();
+                    if lower.contains("docker.sock") || lower.contains("podman.sock") {
+                        push_unique_note(
+                            &mut disallowed_directives,
+                            "container engine socket mount".to_owned(),
+                        );
+                        continue;
+                    }
+                    let is_host_path = src.starts_with('/')
+                        || src.starts_with("./")
+                        || src.starts_with("../")
+                        || src.starts_with('~')
+                        || src.starts_with('$');
+                    if is_host_path {
+                        if looks_like_repo_config_mount(src) {
+                            needs_repo_files = true;
+                        }
+                        if raw_host_mounts.len() < 4 && !raw_host_mounts.iter().any(|m| m == src) {
+                            raw_host_mounts.push(src.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !raw_host_mounts.is_empty() {
+        push_unique_note(
+            &mut notes,
+            format!(
+                "Host bind mounts ({}) must be mapped to named volumes or externalFolderBindings.",
+                raw_host_mounts.join(", ")
+            ),
+        );
+    }
+    if !unpinned_images.is_empty() {
+        push_unique_note(
+            &mut notes,
+            format!(
+                "Unpinned image tags ({}) should be pinned to an explicit release version.",
+                unpinned_images.join(", ")
+            ),
+        );
+    }
+    if !disallowed_directives.is_empty() {
+        push_unique_note(
+            &mut notes,
+            format!(
+                "Disallowed directives ({}) must be removed for Pockets' sandbox.",
+                disallowed_directives.join(", ")
+            ),
+        );
+    }
+    if has_env_refs {
+        push_unique_note(
+            &mut notes,
+            "Environment variables or env_file references detected — declare required settings under runtimeVariables."
+                .to_owned(),
+        );
+    }
+
+    let mode = if !needs_repo_files && !services.is_empty() {
+        GitHubImportMode::ComposeConfig
+    } else {
+        GitHubImportMode::SourceSnapshot
+    };
+
+    RemoteComposeAnalysis {
+        mode,
+        services,
+        adaptation_notes: notes,
+    }
+}
+
+async fn probe_remote_stack(
+    client: &reqwest::Client,
+    raw_base: &str,
+    repo: &GitHubRepo,
+    git_ref: &str,
+) -> Result<(bool, Option<String>), String> {
+    let df_url = format!(
+        "{raw_base}/{}/{}/{git_ref}/Dockerfile",
+        repo.owner, repo.repo
+    );
+    let has_dockerfile = matches!(
+        fetch_bounded_raw_file(client, &df_url, "Dockerfile").await?,
+        RawFileResult::Found(_)
+    );
+
+    const MARKERS: &[(&str, &str)] = &[
+        ("package.json", "Node.js"),
+        ("pyproject.toml", "Python"),
+        ("requirements.txt", "Python"),
+        ("go.mod", "Go"),
+        ("Cargo.toml", "Rust"),
+        ("Gemfile", "Ruby"),
+        ("composer.json", "PHP"),
+        ("index.html", "Static Web"),
+    ];
+    for (file, stack) in MARKERS {
+        let url = format!("{raw_base}/{}/{}/{git_ref}/{file}", repo.owner, repo.repo);
+        if matches!(
+            fetch_bounded_raw_file(client, &url, file).await?,
+            RawFileResult::Found(_)
+        ) {
+            return Ok((has_dockerfile, Some((*stack).to_owned())));
+        }
+    }
+    Ok((
+        has_dockerfile,
+        if has_dockerfile {
+            Some("Docker".to_owned())
+        } else {
+            None
+        },
+    ))
+}
+
+async fn inspect_github_repo_from_bases(
+    ctx: &AppContext,
+    raw_base: &str,
+    api_base: &str,
+    source: &str,
+) -> Result<(GitHubRepoInspection, Option<(String, String)>), String> {
+    let repo = parse_github_repo(source)?;
+    let client = http_client(INSPECT_TIMEOUT)?;
+    let suggested_name = crate::pocketize::title_case_name(&repo.repo);
+    let suggested_id = crate::pocketize::slugify_folder_name(&repo.repo);
+
+    let mut git_ref = "HEAD".to_owned();
+    let mut default_branch: Option<String> = None;
+
+    let manifest_url = format!(
+        "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
+        repo.owner, repo.repo
+    );
+    let pocket_yaml = match fetch_bounded_raw_file(&client, &manifest_url, "pocket.yaml").await? {
+        RawFileResult::Found(text) => Some(text),
+        RawFileResult::NotFound => {
+            // Confirm the repository exists and is public, and pick up its default branch.
+            let branch = probe_github_repo_branch(&client, api_base, &repo).await?;
+            if let Some(ref b) = branch {
+                default_branch = Some(b.clone());
+                if b != "HEAD" && valid_branch_ref(b) {
+                    git_ref = b.clone();
+                    let retry_url = format!(
+                        "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
+                        repo.owner, repo.repo
+                    );
+                    match fetch_bounded_raw_file(&client, &retry_url, "pocket.yaml").await? {
+                        RawFileResult::Found(text) => Some(text),
+                        RawFileResult::NotFound => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(yaml) = pocket_yaml {
+        let (manifest, _) =
+            validate_remote_pocket_assets(&client, raw_base, &repo, &git_ref, &yaml).await?;
+        let host_error = manifest.validate_host().err();
+        let host_supported = host_error.is_none();
+
+        let ctx_clone = ctx.clone();
+        let repo_clone = repo.clone();
+        let manifest_id = manifest.metadata.id.clone();
+        let manifest_name = manifest.metadata.name.clone();
+        let existing_project_id = tokio::task::spawn_blocking(move || {
+            find_existing_project_for_repo(
+                &ctx_clone,
+                &repo_clone,
+                Some(&manifest_id),
+                Some(&manifest_name),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+
+        return Ok((
+            GitHubRepoInspection {
+                mode: GitHubImportMode::ExistingPocket,
+                owner: repo.owner.clone(),
+                repo: repo.repo.clone(),
+                slug: repo.display_slug(),
+                repo_url: repo.html_url(),
+                default_branch,
+                suggested_name: manifest.metadata.name.clone(),
+                suggested_id: manifest.metadata.id.clone(),
+                existing_project_id,
+                manifest: Some(manifest),
+                host_supported,
+                host_error,
+                compose_file: None,
+                detected_stack: None,
+                services: Vec::new(),
+                has_dockerfile: false,
+                adaptation_notes: Vec::new(),
+            },
+            None,
+        ));
+    }
+
+    // Non-Pocket repository: probe root and `docker/` Compose paths.
+    let mut found_compose: Option<(String, String)> = None;
+    for candidate in crate::pocketize::COMPOSE_CANDIDATE_PATHS {
+        let url = format!(
+            "{raw_base}/{}/{}/{git_ref}/{candidate}",
+            repo.owner, repo.repo
+        );
+        if let RawFileResult::Found(text) = fetch_bounded_raw_file(&client, &url, candidate).await?
+        {
+            if !text.trim().is_empty() {
+                found_compose = Some(((*candidate).to_owned(), text));
+                break;
+            }
+        }
+    }
+
+    let (mode, compose_file, detected_stack, services, has_dockerfile, adaptation_notes) =
+        if let Some((ref cf, ref raw_yaml)) = found_compose {
+            let analysis = analyze_remote_compose(cf, raw_yaml);
+            let df_url = format!(
+                "{raw_base}/{}/{}/{git_ref}/Dockerfile",
+                repo.owner, repo.repo
+            );
+            let has_df = matches!(
+                fetch_bounded_raw_file(&client, &df_url, "Dockerfile").await?,
+                RawFileResult::Found(_)
+            );
+            (
+                analysis.mode,
+                Some(cf.clone()),
+                Some("Compose".to_owned()),
+                analysis.services,
+                has_df,
+                analysis.adaptation_notes,
+            )
+        } else {
+            let (has_df, stack) = probe_remote_stack(&client, raw_base, &repo, &git_ref).await?;
+            // If we got neither default_branch nor any recognizable repo files, verify the repo exists.
+            if default_branch.is_none() && !has_df && stack.is_none() {
+                let readme_url = format!(
+                    "{raw_base}/{}/{}/{git_ref}/README.md",
+                    repo.owner, repo.repo
+                );
+                let has_readme = matches!(
+                    fetch_bounded_raw_file(&client, &readme_url, "README.md").await?,
+                    RawFileResult::Found(_)
+                );
+                if !has_readme {
+                    return Err(format!(
+                        "Could not inspect {}. Make sure the repository exists and is public.",
+                        repo.display_slug()
+                    ));
+                }
+            }
+            let mut notes = Vec::new();
+            if has_df {
+                notes.push(
+                    "Found Dockerfile — your coding agent will adapt it into a non-root Containerfile."
+                        .to_owned(),
+                );
+            } else {
+                notes.push(
+                    "No pocket.yaml or Compose file found — your coding agent will configure Containerfile and pocket.yaml."
+                        .to_owned(),
+                );
+            }
+            (
+                GitHubImportMode::SourceSnapshot,
+                None,
+                stack,
+                Vec::new(),
+                has_df,
+                notes,
+            )
+        };
+
+    let ctx_clone = ctx.clone();
+    let repo_clone = repo.clone();
+    let id_hint = suggested_id.clone();
+    let name_hint = suggested_name.clone();
+    let existing_project_id = tokio::task::spawn_blocking(move || {
+        find_existing_project_for_repo(&ctx_clone, &repo_clone, Some(&id_hint), Some(&name_hint))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    Ok((
+        GitHubRepoInspection {
+            mode,
+            owner: repo.owner.clone(),
+            repo: repo.repo.clone(),
+            slug: repo.display_slug(),
+            repo_url: repo.html_url(),
+            default_branch,
+            suggested_name,
+            suggested_id,
+            existing_project_id,
+            manifest: None,
+            host_supported: true,
+            host_error: None,
+            compose_file,
+            detected_stack,
+            services,
+            has_dockerfile,
+            adaptation_notes,
+        },
+        found_compose,
+    ))
+}
+
+/// Inspects any public GitHub repository before downloading anything, classifying
+/// it as an existing Pocket, an image-only Compose import, or a shallow source
+/// snapshot eligible for Import & Pocketize.
+pub async fn inspect_github_repo(
+    ctx: &AppContext,
+    source: &str,
+) -> Result<GitHubRepoInspection, String> {
+    inspect_github_repo_from_bases(ctx, RAW_GITHUB_BASE, GITHUB_API_BASE, source)
+        .await
+        .map(|(inspection, _)| inspection)
+}
+
+/// Imports a non-Pocket GitHub repository into a user-chosen local folder and
+/// immediately pocketizes it (returning the linked project and tailored AI
+/// adaptation prompt).
+///
+/// - For `ComposeConfig` repos: downloads only the Compose file (+ optional
+///   `README.md` / `.env.example`) with zero source code.
+/// - For `SourceSnapshot` repos: downloads a shallow `--depth=1` snapshot and
+///   strips `.git` so it is a clean local Pocket workspace.
+pub async fn import_github_repo(
+    ctx: &AppContext,
+    source: &str,
+    dest_parent: PathBuf,
+    name: Option<String>,
+    id: Option<String>,
+    folder_name: Option<String>,
+) -> Result<crate::pocketize::PocketizeResult, String> {
+    let repo = parse_github_repo(source)?;
+    let clone_url = repo.clone_url();
+    import_github_repo_from_bases(
+        ctx,
+        RAW_GITHUB_BASE,
+        GITHUB_API_BASE,
+        source,
+        &clone_url,
+        dest_parent,
+        name,
+        id,
+        folder_name,
+    )
+    .await
+}
+
+const MAX_MATERIALIZED_SYMLINK_BYTES: u64 = 1024 * 1024;
+
+/// Removes or safely materializes symlinks inside an imported `SourceSnapshot`
+/// staging directory so upstream repo symlinks (such as `CLAUDE.md -> AGENTS.md`)
+/// never trip Pockets' strict no-symlink source rules or escape the folder.
+fn sanitize_imported_snapshot_symlinks(root: &Path) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|err| format!("Could not resolve staging root: {err}"))?;
+    let mut stack = vec![canonical_root.clone()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|err| format!("Could not read staged directory: {err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("Could not read staged entry: {err}"))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|err| format!("Could not inspect staged entry: {err}"))?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let in_tree_file = std::fs::canonicalize(&path).ok().filter(|target| {
+                    target.starts_with(&canonical_root)
+                        && std::fs::metadata(target)
+                            .is_ok_and(|m| m.is_file() && m.len() <= MAX_MATERIALIZED_SYMLINK_BYTES)
+                });
+                if let Some(target) = in_tree_file {
+                    let bytes = std::fs::read(&target)
+                        .map_err(|err| format!("Could not read in-tree symlink target: {err}"))?;
+                    std::fs::remove_file(&path)
+                        .map_err(|err| format!("Could not remove staged symlink: {err}"))?;
+                    std::fs::write(&path, bytes)
+                        .map_err(|err| format!("Could not materialize staged symlink: {err}"))?;
+                } else {
+                    std::fs::remove_file(&path)
+                        .map_err(|err| format!("Could not remove staged symlink: {err}"))?;
+                }
+            } else if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_github_repo_from_bases(
+    ctx: &AppContext,
+    raw_base: &str,
+    api_base: &str,
+    source: &str,
+    clone_url: &str,
+    dest_parent: PathBuf,
+    name: Option<String>,
+    id: Option<String>,
+    folder_name: Option<String>,
+) -> Result<crate::pocketize::PocketizeResult, String> {
+    let (inspection, found_compose) =
+        inspect_github_repo_from_bases(ctx, raw_base, api_base, source).await?;
+
+    if inspection.mode == GitHubImportMode::ExistingPocket {
+        return Err(format!(
+            "{} is already a valid Pocket repository. Use Pull Pocket instead.",
+            inspection.slug
+        ));
+    }
+
+    let final_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| inspection.suggested_name.clone());
+    let final_id = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| inspection.suggested_id.clone());
+    let final_folder = folder_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| final_id.clone());
+
+    crate::scaffold::inputs(&final_name, &final_id)?;
+    crate::scaffold::inputs(&final_name, &final_folder)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&dest_parent) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Destination parent must be a regular directory.".into());
+        }
+    }
+    development::reject_managed_folder(&ctx.store(), &dest_parent)?;
+
+    let dest = dest_parent.join(&final_folder);
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        return Err(format!(
+            "Destination '{}' already exists. Choose another folder or name.",
+            crate::fs_browser::abbreviate_home_dir(&dest)
+        ));
+    }
+
+    std::fs::create_dir_all(&dest_parent).map_err(|err| {
+        format!(
+            "Could not create '{}': {err}",
+            crate::fs_browser::abbreviate_home_dir(&dest_parent)
+        )
+    })?;
+
+    let staging = dest_parent.join(format!(
+        ".{final_folder}-import-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut staging_guard = StagingDirGuard::new(staging.clone());
+
+    match inspection.mode {
+        GitHubImportMode::ComposeConfig => {
+            std::fs::create_dir_all(&staging)
+                .map_err(|err| format!("Could not prepare staging folder: {err}"))?;
+            let (compose_path, compose_yaml) = found_compose.ok_or_else(|| {
+                format!(
+                    "Compose file disappeared while importing {}.",
+                    inspection.slug
+                )
+            })?;
+            let target_filename = Path::new(&compose_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("compose.yaml");
+            std::fs::write(staging.join(target_filename), compose_yaml.as_bytes())
+                .map_err(|err| format!("Could not write {target_filename}: {err}"))?;
+
+            // Best-effort fetch README and .env.example to give the coding agent context.
+            let client = http_client(INSPECT_TIMEOUT)?;
+            let git_ref = inspection.default_branch.as_deref().unwrap_or("HEAD");
+            for readme_name in ["README.md", "readme.md"] {
+                let url = format!(
+                    "{raw_base}/{}/{}/{git_ref}/{readme_name}",
+                    inspection.owner, inspection.repo
+                );
+                if let Ok(RawFileResult::Found(text)) =
+                    fetch_bounded_raw_file(&client, &url, readme_name).await
+                {
+                    if !text.trim().is_empty() {
+                        let _ = std::fs::write(staging.join("README.md"), text.as_bytes());
+                        break;
+                    }
+                }
+            }
+            for env_name in [".env.example", ".env.sample"] {
+                let env_url = format!(
+                    "{raw_base}/{}/{}/{git_ref}/{env_name}",
+                    inspection.owner, inspection.repo
+                );
+                if let Ok(RawFileResult::Found(text)) =
+                    fetch_bounded_raw_file(&client, &env_url, env_name).await
+                {
+                    if !text.trim().is_empty() {
+                        let _ = std::fs::write(staging.join(env_name), text.as_bytes());
+                        break;
+                    }
+                }
+            }
+        }
+        GitHubImportMode::SourceSnapshot => {
+            let git = find_git()?;
+            run_git_clone(&git, clone_url, &staging).await?;
+            let dot_git = staging.join(".git");
+            if std::fs::symlink_metadata(&dot_git).is_ok() {
+                std::fs::remove_dir_all(&dot_git).map_err(|err| {
+                    format!("Could not remove .git metadata from imported snapshot: {err}")
+                })?;
+            }
+            sanitize_imported_snapshot_symlinks(&staging)?;
+        }
+        GitHubImportMode::ExistingPocket => unreachable!(),
+    }
+
+    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _building = ctx
+        .build_jobs
+        .try_claim()
+        .ok_or("Wait for the current Build/Update to finish before importing a repository.")?;
+
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        return Err(format!(
+            "Destination '{}' already exists. Choose another folder or name.",
+            crate::fs_browser::abbreviate_home_dir(&dest)
+        ));
+    }
+
+    std::fs::rename(&staging, &dest).map_err(|err| {
+        format!(
+            "Could not move imported files into '{}': {err}",
+            crate::fs_browser::abbreviate_home_dir(&dest)
+        )
+    })?;
+    staging_guard.disarm();
+
+    let store = ctx.store();
+    let canonical_dest = std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+    let name_for_pocketize = final_name.clone();
+    let id_for_pocketize = final_id.clone();
+    let pocketized = tokio::task::spawn_blocking(move || {
+        crate::pocketize::pocketize(
+            &store,
+            &canonical_dest,
+            &name_for_pocketize,
+            &id_for_pocketize,
+        )
+    })
+    .await
+    .map_err(|_| "Pocketizing the imported repository was interrupted.".to_owned())?;
+
+    match pocketized {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            Err(format!(
+                "Imported {} but could not pocketize it: {err}",
+                inspection.slug
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,5 +1904,239 @@ storage:
             .filter(|entry| entry.file_name().to_string_lossy().contains("-clone-"))
             .collect();
         assert!(staging_after_fail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepts_v1alpha2_compose_pocket_without_root_containerfile() {
+        const V2_MANIFEST: &str = "\
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: audiobookshelf
+  name: Audiobookshelf
+  version: \"2.20.0\"
+  description: Self-hosted audiobook server.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: audiobookshelf
+    port: 13378
+    healthcheck: /healthcheck
+";
+        const V2_COMPOSE: &str = "\
+services:
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:2.20.0
+    ports:
+      - \"13378:13378\"
+";
+        let base = spawn_mock_http(vec![
+            ("/runpockets/abs/HEAD/pocket.yaml", 200, V2_MANIFEST),
+            ("/runpockets/abs/HEAD/compose.yaml", 200, V2_COMPOSE),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let (inspection, _) = inspect_github_repo_from_bases(&ctx, &base, &base, "runpockets/abs")
+            .await
+            .expect("v1alpha2 compose pocket must validate without Containerfile");
+        assert_eq!(inspection.mode, GitHubImportMode::ExistingPocket);
+        let manifest = inspection.manifest.expect("manifest must be populated");
+        assert!(manifest.is_v2());
+        assert!(manifest.is_compose());
+    }
+
+    #[tokio::test]
+    async fn inspects_and_imports_image_only_compose_repo_without_cloning_source() {
+        const UPSTREAM_COMPOSE: &str = "\
+services:
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    ports:
+      - \"13378:80\"
+    volumes:
+      - ./config:/config
+      - ./audiobooks:/audiobooks
+";
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/advplyr/audiobookshelf",
+                200,
+                r#"{"default_branch":"master"}"#,
+            ),
+            (
+                "/advplyr/audiobookshelf/master/docker/docker-compose.yml",
+                200,
+                UPSTREAM_COMPOSE,
+            ),
+            (
+                "/advplyr/audiobookshelf/master/README.md",
+                200,
+                "# Audiobookshelf\n",
+            ),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let dest_parent = temp.path().join("workspace");
+
+        let (inspection, _) =
+            inspect_github_repo_from_bases(&ctx, &base, &base, "advplyr/audiobookshelf")
+                .await
+                .expect("compose repo must inspect cleanly");
+        assert_eq!(inspection.mode, GitHubImportMode::ComposeConfig);
+        assert_eq!(
+            inspection.compose_file.as_deref(),
+            Some("docker/docker-compose.yml")
+        );
+        assert_eq!(inspection.services, vec!["audiobookshelf"]);
+        assert!(inspection
+            .adaptation_notes
+            .iter()
+            .any(|n| n.contains("./config") && n.contains("externalFolderBindings")));
+        assert!(inspection
+            .adaptation_notes
+            .iter()
+            .any(|n| n.contains("Unpinned image tags")));
+
+        let result = import_github_repo_from_bases(
+            &ctx,
+            &base,
+            &base,
+            "advplyr/audiobookshelf",
+            "file:///unused-for-compose-config",
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("compose-config import must succeed without running git");
+
+        let imported_dir = dest_parent.join("audiobookshelf");
+        assert!(imported_dir.join("docker-compose.yml").is_file());
+        assert!(imported_dir.join("README.md").is_file());
+        assert!(imported_dir.join("pocket.yaml").is_file());
+        assert!(imported_dir.join("POCKETS.md").is_file());
+        assert!(!imported_dir.join(".git").exists());
+        assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
+        assert!(result.ai_prompt.contains("v1alpha2"));
+    }
+
+    #[tokio::test]
+    async fn inspects_and_imports_source_snapshot_repo_and_strips_git_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = find_git().expect("git binary must be available");
+        let seed = temp.path().join("upstream-src");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(
+            seed.join("docker-compose.yml"),
+            "services:\n  web:\n    build: .\n    ports:\n      - \"8080:8080\"\n",
+        )
+        .unwrap();
+        std::fs::write(seed.join("Dockerfile"), "FROM node:22-alpine\n").unwrap();
+        std::fs::write(seed.join("server.js"), "console.log('hi');\n").unwrap();
+
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test User"],
+            vec!["add", "."],
+            vec!["commit", "-m", "initial"],
+        ] {
+            let status = std::process::Command::new(&git)
+                .current_dir(&seed)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/example/custom-app",
+                200,
+                r#"{"default_branch":"main"}"#,
+            ),
+            (
+                "/example/custom-app/main/docker-compose.yml",
+                200,
+                "services:\n  web:\n    build: .\n    ports:\n      - \"8080:8080\"\n",
+            ),
+            (
+                "/example/custom-app/main/Dockerfile",
+                200,
+                "FROM node:22-alpine\n",
+            ),
+        ])
+        .await;
+
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let dest_parent = temp.path().join("workspace");
+        let (inspection, _) =
+            inspect_github_repo_from_bases(&ctx, &base, &base, "example/custom-app")
+                .await
+                .expect("build compose repo must inspect");
+        assert_eq!(inspection.mode, GitHubImportMode::SourceSnapshot);
+        assert!(inspection
+            .adaptation_notes
+            .iter()
+            .any(|n| n.contains("build:")));
+
+        let clone_url = format!("file://{}", seed.display());
+        let result = import_github_repo_from_bases(
+            &ctx,
+            &base,
+            &base,
+            "example/custom-app",
+            &clone_url,
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("source-snapshot import must succeed");
+
+        let imported_dir = dest_parent.join("custom-app");
+        assert!(imported_dir.join("server.js").is_file());
+        assert!(imported_dir.join("docker-compose.yml").is_file());
+        assert!(imported_dir.join("pocket.yaml").is_file());
+        assert!(
+            !imported_dir.join(".git").exists(),
+            ".git must be stripped from imported source snapshots"
+        );
+        assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_imported_snapshot_symlinks_materializes_in_tree_and_removes_unsafe() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+
+        let root = temp.path().join("staged");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Agent instructions\n").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink("missing.txt", root.join("dangling.txt")).unwrap();
+
+        sanitize_imported_snapshot_symlinks(&root).unwrap();
+
+        let claude_meta = std::fs::symlink_metadata(root.join("CLAUDE.md")).unwrap();
+        assert!(!claude_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+            "# Agent instructions\n"
+        );
+        assert!(std::fs::symlink_metadata(root.join("escape.txt")).is_err());
+        assert!(std::fs::symlink_metadata(root.join("dangling.txt")).is_err());
     }
 }

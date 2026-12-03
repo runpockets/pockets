@@ -71,6 +71,7 @@ function boundsKey(bounds: PreviewBounds): string {
 export default function PreviewPanel({
   preview,
   newProject = false,
+  previewUnavailableReason = null,
   onBounds,
   onTogglePreview,
   overlayOpen = false,
@@ -79,6 +80,8 @@ export default function PreviewPanel({
 }: {
   preview: ProjectPreview;
   newProject?: boolean;
+  /** When non-null, Live Preview is not supported for this Pocket (e.g. Compose / v1alpha2). */
+  previewUnavailableReason?: string | null;
   onBounds?: (bounds: PreviewBounds) => void;
   /** Collapse this column (v3 §6.1): the title row's `IconPanelRight`
    *  toggle. It reads `aria-pressed="true"` because the column is open
@@ -311,7 +314,7 @@ export default function PreviewPanel({
         }
         trailing={
           <>
-            {bound && (
+            {bound && !previewUnavailableReason && (
               <>
                 <IconButton
                   label="Open in browser"
@@ -364,7 +367,7 @@ export default function PreviewPanel({
           pip + address on the left, the state word on the right. Before the
           first read there is no state to name, so the strip says so plainly
           instead of guessing. */}
-      {bound && (
+      {bound && !previewUnavailableReason && (
         <div className="preview-url-bar">
           {stateView !== null && (
             <span
@@ -410,7 +413,7 @@ export default function PreviewPanel({
           progress, an error, a stale refresh warning, or an open notice —
           avoiding a permanent banner duplicating Ready/Stopped from the URL
           strip above so the live preview gets maximum vertical height. */}
-      {bound && (
+      {bound && !previewUnavailableReason && (
         <div className="preview-status" aria-live="polite">
           {status === null && (
             <p className="hint">{stale ?? "Checking the preview…"}</p>
@@ -446,7 +449,12 @@ export default function PreviewPanel({
           same element keeps measuring and reporting while the stored
           snapshot, or the pocket name, stands in for the live affordances. */}
       <div className="preview-viewport" ref={viewportRef}>
-        {overlayOpen ? (
+        {previewUnavailableReason ? (
+          <div className="preview-empty-guide">
+            <p className="preview-empty-title">Live Preview not used</p>
+            <p className="muted preview-empty">{previewUnavailableReason}</p>
+          </div>
+        ) : overlayOpen ? (
           snapshotUrl !== null ? (
             <img
               src={snapshotUrl}
