@@ -246,6 +246,10 @@
   padding-top: var(--space-6);
 }
 
+.new-project-repo-actions-pair {
+  justify-content: flex-start;
+}
+
 .new-project-action-right {
   margin-left: auto;
 }

@@ -679,17 +679,17 @@ describe("New project", () => {
     expect(
       within(preview).getByText("Not a Pocket yet — GitHub repository"),
     ).toBeTruthy();
-    expect(preview.textContent).toContain("no source code downloaded");
+    expect(preview.textContent).toContain("no source downloaded");
     expect(
       within(preview).getByRole("button", {
-        name: "Download source & Pocketize",
+        name: "Download source",
       }),
     ).toBeTruthy();
 
     await act(async () => {
       fireEvent.click(
         within(preview).getByRole("button", {
-          name: "Set up wrapper with AI (recommended)",
+          name: "Compose wrapper",
         }),
       );
     });

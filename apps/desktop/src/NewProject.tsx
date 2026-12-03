@@ -1163,11 +1163,12 @@ export default function NewProject({
                             </>
                           ) : (
                             <>
-                              No <code>pocket.yaml</code> or Compose file found
-                              in this repo. Set up a lightweight Compose wrapper
-                              with your coding tool (no source code downloaded),
-                              or download a shallow snapshot (no git history) to
-                              build or customize from source.
+                              No <code>pocket.yaml</code> or Compose file found.
+                              Use <strong>Compose wrapper</strong> if this app
+                              publishes a Docker image (no source downloaded),
+                              or <strong>Download source</strong> to build or
+                              customize it locally (shallow snapshot, no git
+                              history).
                             </>
                           )}
                         </p>
@@ -1178,7 +1179,9 @@ export default function NewProject({
                             </p>
                           )}
                         {repoPreview.adaptationNotes &&
-                          repoPreview.adaptationNotes.length > 0 && (
+                          repoPreview.adaptationNotes.length > 0 &&
+                          (repoPreview.composeFile ||
+                            repoPreview.hasDockerfile) && (
                             <ul className="new-project-repo-notes">
                               {repoPreview.adaptationNotes.map((note) => (
                                 <li key={note}>{note}</li>
@@ -1188,7 +1191,15 @@ export default function NewProject({
                       </>
                     )}
 
-                    <div className="new-project-repo-actions">
+                    <div
+                      className={
+                        repoPreview.mode === "source_snapshot" &&
+                        !repoPreview.composeFile &&
+                        !(repoPreview.existingProjectId && onSelectProject)
+                          ? "new-project-repo-actions new-project-repo-actions-pair"
+                          : "new-project-repo-actions"
+                      }
+                    >
                       {repoPreview.existingProjectId && onSelectProject ? (
                         <>
                           <span className="new-project-hub-added">
@@ -1221,21 +1232,7 @@ export default function NewProject({
                         <>
                           <button
                             type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void importAndPocketizeGitHubRepo(
-                                repoPreview,
-                                "source_snapshot",
-                              )
-                            }
-                          >
-                            {pullingRepo === repoPreview.slug
-                              ? "Importing…"
-                              : "Download source & Pocketize"}
-                          </button>
-                          <button
-                            type="button"
-                            className="button-primary new-project-action-right"
+                            className="button-primary"
                             disabled={busy}
                             onClick={() =>
                               void importAndPocketizeGitHubRepo(
@@ -1246,7 +1243,21 @@ export default function NewProject({
                           >
                             {pullingRepo === repoPreview.slug
                               ? "Setting up…"
-                              : "Set up wrapper with AI (recommended)"}
+                              : "Compose wrapper"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void importAndPocketizeGitHubRepo(
+                                repoPreview,
+                                "source_snapshot",
+                              )
+                            }
+                          >
+                            {pullingRepo === repoPreview.slug
+                              ? "Importing…"
+                              : "Download source"}
                           </button>
                         </>
                       ) : (
