@@ -12,7 +12,9 @@ Build with any coding agent or editor, preview changes in an isolated live-reloa
 
 Each Pocket is a standalone containerised web app with its own data volume. Your code, your data, your infrastructure, without having to manage containers yourself.
 
-![Pockets dashboard showing an installed Pocket alongside its live preview workspace](docs/images/pockets-dashboard.png)
+![Pockets dashboard showing a Pocketized Glance instance alongside its live preview workspace](docs/images/pockets-dashboard.png)
+
+_Example: "Pocketizing" the open-source [Glance](https://github.com/glanceapp/glance) dashboard, with live preview and local container management side by side._
 
 ---
 

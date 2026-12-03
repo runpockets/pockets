@@ -2,8 +2,9 @@
 
 const http = require("node:http");
 const https = require("node:https");
+const net = require("node:net");
 const { Resolver } = require("node:dns/promises");
-const { BlockList, isIPv4 } = require("node:net");
+const { BlockList, isIPv4 } = net;
 const { networkInterfaces } = require("node:os");
 
 const blocked = new BlockList();
@@ -207,16 +208,121 @@ function createGateway(approvedHosts, resolve4, connect = https.request) {
   return server;
 }
 
-function run(serializedHosts) {
-  const resolver = new Resolver({ timeout: 2_000, tries: 2 });
-  const ipv4 = networkInterfaces()["pockets-in"]?.filter(
+function findBindAddress(internalCidr) {
+  const ifaces = networkInterfaces();
+  const named = ifaces["pockets-in"]?.filter(
     (entry) => entry.family === "IPv4",
   );
-  if (ipv4?.length !== 1)
-    throw new Error("The gateway is missing its isolated interface.");
+  if (named?.length === 1) return named[0].address;
+
+  if (typeof internalCidr === "string" && internalCidr.includes("/")) {
+    const [netAddr, prefixStr] = internalCidr.split("/");
+    const prefix = Number(prefixStr);
+    if (
+      isIPv4(netAddr) &&
+      Number.isInteger(prefix) &&
+      prefix >= 8 &&
+      prefix <= 30
+    ) {
+      const allowedNet = new BlockList();
+      allowedNet.addSubnet(netAddr, prefix);
+      const matches = [];
+      for (const entries of Object.values(ifaces)) {
+        for (const entry of entries || []) {
+          if (
+            entry.family === "IPv4" &&
+            !entry.internal &&
+            allowedNet.check(entry.address, "ipv4")
+          ) {
+            matches.push(entry.address);
+          }
+        }
+      }
+      if (matches.length === 1) return matches[0];
+    }
+  }
+  throw new Error("The gateway is missing its isolated interface.");
+}
+
+function findExternalBindAddress(internalCidr) {
+  if (typeof internalCidr !== "string" || !internalCidr.includes("/")) {
+    throw new Error("The gateway ingress forwarder requires an internal CIDR.");
+  }
+  const [netAddr, prefixStr] = internalCidr.split("/");
+  const prefix = Number(prefixStr);
+  if (
+    !isIPv4(netAddr) ||
+    !Number.isInteger(prefix) ||
+    prefix < 8 ||
+    prefix > 30
+  ) {
+    throw new Error("Invalid internal CIDR for gateway ingress forwarder.");
+  }
+  const internalNet = new BlockList();
+  internalNet.addSubnet(netAddr, prefix);
+  const matches = [];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries || []) {
+      if (
+        entry.family === "IPv4" &&
+        !entry.internal &&
+        !internalNet.check(entry.address, "ipv4")
+      ) {
+        matches.push(entry.address);
+      }
+    }
+  }
+  if (matches.length === 1) return matches[0];
+  throw new Error("The gateway is missing its bridge ingress interface.");
+}
+
+function parseIngressTarget(ingressTarget) {
+  if (typeof ingressTarget !== "string" || !ingressTarget) return null;
+  const idx = ingressTarget.lastIndexOf(":");
+  if (idx <= 0) throw new Error("Invalid ingress target.");
+  const host = ingressTarget.slice(0, idx);
+  const port = Number(ingressTarget.slice(idx + 1));
+  if (
+    !/^pockets-preview-[a-z0-9-]+$/.test(host) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    throw new Error("Invalid ingress target.");
+  }
+  return { host, port };
+}
+
+function startIngressForwarder(bindAddress, target) {
+  const server = net.createServer((client) => {
+    const upstream = net.connect({
+      host: target.host,
+      port: target.port,
+      family: 4,
+    });
+    client.on("error", () => upstream.destroy());
+    upstream.on("error", () => client.destroy());
+    client.on("close", () => upstream.destroy());
+    upstream.on("close", () => client.destroy());
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  server.maxConnections = 64;
+  server.listen(3138, bindAddress);
+  return server;
+}
+
+function run(serializedHosts, internalCidr, ingressTarget) {
+  const resolver = new Resolver({ timeout: 2_000, tries: 2 });
+  const bindAddress = findBindAddress(internalCidr);
   createGateway(JSON.parse(serializedHosts), (host) =>
     resolver.resolve4(host),
-  ).listen(3137, ipv4[0].address);
+  ).listen(3137, bindAddress);
+  const target = parseIngressTarget(ingressTarget);
+  if (target) {
+    const ingressBind = findExternalBindAddress(internalCidr);
+    startIngressForwarder(ingressBind, target);
+  }
 }
 
 module.exports = { createGateway, run };

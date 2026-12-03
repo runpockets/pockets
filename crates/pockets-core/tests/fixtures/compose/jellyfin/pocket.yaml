@@ -1,0 +1,30 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: jellyfin
+  name: Jellyfin
+  version: "10.10.6"
+  description: Free software media system for movies, TV shows, and music.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: jellyfin
+    port: 8096
+    healthcheck: /health
+  volumeBindings:
+    config:
+      type: managed
+      backupPolicy: auto
+    cache:
+      type: managed
+      backupPolicy: exclude
+  externalFolderBindings:
+    media:
+      service: jellyfin
+      mountTarget: /media
+      description: Movies, TV shows, and music library
+      access: read-only
+      required: true

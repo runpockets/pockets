@@ -835,16 +835,20 @@ fn format_serve_startup_lines(
     lines
 }
 
-async fn maybe_bootstrap_podman(no_bootstrap: bool) {
+async fn maybe_bootstrap_podman(ctx: &AppContext, no_bootstrap: bool) {
     if no_bootstrap {
         return;
     }
-    let initial = pockets_core::detect_runtime().await;
+    let initial = pockets_core::detect_runtime_for_context(ctx).await;
     if initial.state == RuntimeState::Unavailable {
         eprintln!("Starting local Podman runtime...");
-        let after = pockets_core::bootstrap_runtime().await;
+        let after = pockets_core::bootstrap_runtime_for_context(ctx, None)
+            .await
+            .active
+            .to_legacy_report();
         if after.state == RuntimeState::Ready {
             eprintln!("{}", after.message);
+            project_lifecycle::reconcile_desired_running(ctx).await;
         } else {
             eprintln!("warning: {}", after.message);
         }
@@ -977,7 +981,7 @@ async fn run_open(ctx: AppContext, flags: ServerFlags) -> Result<(), String> {
         return Ok(());
     }
 
-    maybe_bootstrap_podman(flags.no_bootstrap).await;
+    maybe_bootstrap_podman(&ctx, flags.no_bootstrap).await;
 
     // A background service (e.g. `brew services start pockets`) may have
     // finished binding while we waited for Podman to start.
@@ -1041,9 +1045,16 @@ async fn run_serve(ctx: AppContext, flags: ServerFlags) -> Result<(), String> {
     let (token, token_from_env) = server::load_or_create_session_token_with_source(&ctx)?;
     let enable_tailscale = flags.tailscale.unwrap_or(false);
 
+    // Start bootstrapping Podman right away in the background (without blocking
+    // the loopback listener) so the VM gets a head start before the browser opens.
+    let bootstrap_ctx = ctx.clone();
+    let no_bootstrap = flags.no_bootstrap;
+    tokio::spawn(async move {
+        maybe_bootstrap_podman(&bootstrap_ctx, no_bootstrap).await;
+    });
+
     let (tx, rx) = tokio::sync::oneshot::channel::<server::DaemonReady>();
     let print_dev_origin = flags.dev_origin.clone();
-    let no_bootstrap = flags.no_bootstrap;
     tokio::spawn(async move {
         if let Ok(ready) = rx.await {
             for line in format_serve_startup_lines(
@@ -1053,10 +1064,6 @@ async fn run_serve(ctx: AppContext, flags: ServerFlags) -> Result<(), String> {
             ) {
                 println!("{line}");
             }
-            // Bootstrap Podman after the loopback listener is bound so
-            // `brew services start pockets && pockets` immediately discovers
-            // the running daemon instead of racing to bind port 18786.
-            maybe_bootstrap_podman(no_bootstrap).await;
         }
     });
 
@@ -1072,11 +1079,12 @@ async fn run_serve(ctx: AppContext, flags: ServerFlags) -> Result<(), String> {
 }
 
 async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Result<(), String> {
-    let runtime = if bootstrap {
-        pockets_core::bootstrap_runtime().await
+    let overview = if bootstrap {
+        pockets_core::bootstrap_runtime_for_context(&ctx, None).await
     } else {
-        pockets_core::detect_runtime().await
+        pockets_core::detect_runtime_overview(&ctx).await
     };
+    let runtime = overview.active.to_legacy_report();
     let tailscale_report = pockets_core::detect_tailscale(&ctx).await?;
     let linger = service::check_linux_linger().await;
     let daemon = match server::read_daemon_record(&ctx) {
@@ -1095,6 +1103,7 @@ async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Resu
             "headless": is_headless_session(),
             "dataDir": ctx.data_dir().display().to_string(),
             "homeDir": fs_browser::user_home_dir().map(|p| p.display().to_string()),
+            "runtime": overview,
             "podman": runtime,
             "tailscale": tailscale_report,
             "systemdLinger": linger,
@@ -1128,7 +1137,45 @@ async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Resu
         println!("Home directory: {}", home.display());
     }
 
-    println!("Podman: {:?} ({})", runtime.state, runtime.message);
+    println!(
+        "Default runtime: {} ({:?})",
+        overview.default_engine, overview.active.state
+    );
+    for engine in &overview.engines {
+        let provider = engine
+            .identity
+            .as_ref()
+            .map(|id| format!(" [{}]", id.display_provider()))
+            .unwrap_or_default();
+        println!(
+            "  {}: {:?}{} — {}",
+            engine.engine, engine.state, provider, engine.message
+        );
+        if engine.state == RuntimeState::Ready {
+            let rootless = match engine.capabilities.rootless {
+                Some(true) => "rootless",
+                Some(false) => "rootful",
+                None => "unknown",
+            };
+            let mem = engine
+                .capabilities
+                .memory_bytes
+                .map(|b| format!(", {:.1} GiB RAM", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+                .unwrap_or_default();
+            let cpus = engine
+                .capabilities
+                .cpu_cores
+                .map(|c| format!(", {c} CPUs"))
+                .unwrap_or_default();
+            println!("    Capabilities: {rootless}{cpus}{mem}");
+        }
+        for warn in &engine.warnings {
+            println!("    Warning: {warn}");
+        }
+    }
+    for warn in &overview.warnings {
+        println!("Warning: {warn}");
+    }
     println!(
         "Tailscale: {:?} ({}, dns={:?})",
         tailscale_report.state, tailscale_report.message, tailscale_report.dns_name

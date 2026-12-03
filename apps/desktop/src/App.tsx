@@ -101,13 +101,54 @@ interface PocketManifest {
   };
 }
 
-/** Podman detection report returned by the native `detect_runtime` command. */
+type EngineKind = "podman" | "docker";
+
+/** Active container runtime detection report returned by `detect_runtime`. */
 interface DetectionReport {
   state: "missing" | "unavailable" | "ready";
   message: string;
   version: string | null;
   cpuCores?: number | null;
   hostCpuCores?: number | null;
+  engine?: EngineKind | null;
+  provider?: string | null;
+  memoryBytes?: number | null;
+  rootless?: boolean | null;
+  secretsMode?: "nativeEngineSecrets" | "ephemeralEnvFile" | null;
+}
+
+interface EngineCapabilities {
+  version?: string | null;
+  cpuCores?: number | null;
+  hostCpuCores?: number | null;
+  memoryBytes?: number | null;
+  rootless?: boolean | null;
+  vmIsolated: boolean;
+  secretsMode: "nativeEngineSecrets" | "ephemeralEnvFile";
+  nativeVolumeTransfer: boolean;
+  offlineInternalLoopbackSupported: boolean;
+}
+
+interface EngineDetection {
+  engine: EngineKind;
+  state: "missing" | "unavailable" | "ready";
+  message: string;
+  identity?: {
+    engine: EngineKind;
+    instanceId?: string | null;
+    provider?: string | null;
+    context?: string | null;
+  } | null;
+  capabilities: EngineCapabilities;
+  warnings?: string[];
+}
+
+interface RuntimeOverview {
+  defaultEngine: EngineKind;
+  configuredDefault?: EngineKind | null;
+  engines: EngineDetection[];
+  active: EngineDetection;
+  warnings?: string[];
 }
 
 /**
@@ -623,12 +664,28 @@ export default function App() {
     }
   }, []);
 
+  const [runtimeOverview, setRuntimeOverview] =
+    useState<RuntimeOverview | null>(null);
+  const [switchingRuntime, setSwitchingRuntime] = useState(false);
+
+  const refreshRuntimeOverview = useCallback(async () => {
+    try {
+      const overview = await invoke<RuntimeOverview>("detect_runtime_overview");
+      if (overview && Array.isArray(overview.engines)) {
+        setRuntimeOverview(overview);
+      }
+    } catch {
+      // Backwards-compatible fallback when older backend / test mocks only handle `detect_runtime`.
+    }
+  }, []);
+
   const refreshRuntime = useCallback(async () => {
     setOperationError(null);
     setRefreshingRuntime(true);
     try {
       const value = await invoke<DetectionReport>("detect_runtime");
       setDetection({ status: "ready", value });
+      void refreshRuntimeOverview();
       // Pocket status is only meaningful while the runtime is ready, so a
       // runtime refresh doubles as the status refresh whenever it is.
       if (value.state === "ready") await refreshPocketStatus();
@@ -637,7 +694,7 @@ export default function App() {
     } finally {
       setRefreshingRuntime(false);
     }
-  }, [refreshPocketStatus]);
+  }, [refreshPocketStatus, refreshRuntimeOverview]);
 
   const bootstrapRuntime = useCallback(async () => {
     setOperationError(null);
@@ -645,13 +702,35 @@ export default function App() {
     try {
       const value = await invoke<DetectionReport>("bootstrap_runtime");
       setDetection({ status: "ready", value });
+      void refreshRuntimeOverview();
       if (value.state === "ready") await refreshPocketStatus();
     } catch (err) {
       setDetection({ status: "error", message: errorMessage(err) });
     } finally {
       setRefreshingRuntime(false);
     }
-  }, [refreshPocketStatus]);
+  }, [refreshPocketStatus, refreshRuntimeOverview]);
+
+  const selectDefaultRuntime = useCallback(
+    async (engine: EngineKind) => {
+      setOperationError(null);
+      setSwitchingRuntime(true);
+      try {
+        const overview = await invoke<RuntimeOverview>("set_default_runtime", {
+          engine,
+        });
+        setRuntimeOverview(overview);
+        const value = await invoke<DetectionReport>("detect_runtime");
+        setDetection({ status: "ready", value });
+        if (value.state === "ready") await refreshPocketStatus();
+      } catch (err) {
+        setOperationError(errorMessage(err));
+      } finally {
+        setSwitchingRuntime(false);
+      }
+    },
+    [refreshPocketStatus],
+  );
 
   const refreshTailscale = useCallback(async () => {
     setRefreshingTailscale(true);
@@ -684,6 +763,76 @@ export default function App() {
       cancelled = true;
     };
   }, [refreshRuntime]);
+
+  const [runtimeAutoPolling, setRuntimeAutoPolling] = useState(false);
+
+  // While the active container runtime is unavailable (for example, right after
+  // `pockets serve` / `npm run dev` opens the dashboard while Podman is still
+  // booting in the background), quietly re-probe for up to ~45s so the UI
+  // recovers automatically without requiring a manual Refresh click.
+  const runtimeStateForPoll =
+    detection.status === "ready" ? detection.value.state : null;
+  useEffect(() => {
+    if (!inTauri || runtimeStateForPoll !== "unavailable") {
+      setRuntimeAutoPolling(false);
+      return;
+    }
+    let active = true;
+    let timer: number | null = null;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 24;
+    const POLL_DELAYS_MS = [500, 750, 1000, 1500, 2000, 2500, 3000];
+    setRuntimeAutoPolling(true);
+
+    const schedule = () => {
+      if (!active) return;
+      if (attempts >= MAX_ATTEMPTS) {
+        setRuntimeAutoPolling(false);
+        return;
+      }
+      if (document.visibilityState === "hidden") return;
+      const delay =
+        POLL_DELAYS_MS[Math.min(attempts, POLL_DELAYS_MS.length - 1)];
+      timer = window.setTimeout(() => void probe(), delay);
+    };
+
+    const probe = async () => {
+      attempts += 1;
+      try {
+        const value = await invoke<DetectionReport>("detect_runtime");
+        if (!active) return;
+        setDetection({ status: "ready", value });
+        void refreshRuntimeOverview();
+        if (value.state === "ready") {
+          setRuntimeAutoPolling(false);
+          await refreshPocketStatus();
+          return;
+        }
+        if (value.state !== "unavailable") {
+          setRuntimeAutoPolling(false);
+          return;
+        }
+      } catch {
+        // Keep the existing detection state and retry up to MAX_ATTEMPTS.
+      }
+      schedule();
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && timer === null) {
+        schedule();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    schedule();
+
+    return () => {
+      active = false;
+      setRuntimeAutoPolling(false);
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [runtimeStateForPoll, refreshPocketStatus, refreshRuntimeOverview]);
 
   const runPocketOperation = useCallback(
     async (next: PocketOperation) => {
@@ -945,6 +1094,16 @@ export default function App() {
                       detection.status === "ready"
                         ? (detection.value.hostCpuCores ?? null)
                         : null
+                    }
+                    runtimeReady={
+                      detection.status === "ready"
+                        ? detection.value.state === "ready"
+                        : undefined
+                    }
+                    runtimeLoading={
+                      detection.status === "loading" ||
+                      refreshingRuntime ||
+                      runtimeAutoPolling
                     }
                     themeMode={themeMode}
                     onChangeThemeMode={changeThemeMode}
@@ -1230,10 +1389,15 @@ export default function App() {
                               <summary>Container runtime</summary>
                               <RuntimePanel
                                 detection={detection}
+                                overview={runtimeOverview}
                                 refreshing={refreshingRuntime}
-                                busy={busy}
+                                switching={switchingRuntime}
+                                busy={busy || switchingRuntime}
                                 onRefresh={refreshRuntime}
                                 onBootstrap={bootstrapRuntime}
+                                onSelectDefault={(engine) =>
+                                  void selectDefaultRuntime(engine)
+                                }
                               />
                             </details>
                             <details
@@ -1306,19 +1470,48 @@ export default function App() {
   );
 }
 
+function formatEngineLabel(engine?: EngineKind | null): string {
+  if (engine === "docker") return "Docker";
+  if (engine === "podman") return "Podman";
+  return "Container runtime";
+}
+
+function formatGib(bytes?: number | null): string | null {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return null;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB RAM`;
+}
+
 function RuntimePanel({
   detection,
+  overview,
   refreshing,
+  switching,
   busy,
   onRefresh,
   onBootstrap,
+  onSelectDefault,
 }: {
   detection: LoadState<DetectionReport>;
+  overview: RuntimeOverview | null;
   refreshing: boolean;
+  switching: boolean;
   busy: boolean;
   onRefresh: () => void;
   onBootstrap: () => void;
+  onSelectDefault: (engine: EngineKind) => void;
 }) {
+  const activeEngine =
+    overview?.defaultEngine ??
+    (detection.status === "ready" ? detection.value.engine : null) ??
+    "podman";
+  const activeLabel = formatEngineLabel(activeEngine);
+  const canBootstrap =
+    detection.status === "ready" &&
+    detection.value.state === "unavailable" &&
+    activeEngine === "podman";
+
   return (
     <section className="card" aria-labelledby="runtime-heading">
       <div className="card-top">
@@ -1331,7 +1524,7 @@ function RuntimePanel({
           aria-busy={refreshing}
         >
           {detection.status === "loading" && (
-            <p className="muted">Checking for Podman…</p>
+            <p className="muted">Checking container runtime…</p>
           )}
           {detection.status === "error" && (
             <p className="error">
@@ -1342,31 +1535,105 @@ function RuntimePanel({
             <p>
               <span className={`badge badge-${detection.value.state}`}>
                 {STATE_LABELS[detection.value.state]}
+              </span>{" "}
+              <span className="muted">
+                {detection.value.provider ?? activeLabel}
+                {detection.value.version ? ` ${detection.value.version}` : ""}
               </span>
             </p>
           )}
         </div>
         <div className="actions">
-          {detection.status === "ready" &&
-            detection.value.state === "unavailable" && (
-              <button
-                type="button"
-                className="button-primary"
-                onClick={onBootstrap}
-                disabled={busy}
-              >
-                {refreshing ? "Starting…" : "Start Podman"}
-              </button>
-            )}
+          {canBootstrap && (
+            <button
+              type="button"
+              className="button-primary"
+              onClick={onBootstrap}
+              disabled={busy}
+            >
+              {refreshing ? "Starting…" : "Start Podman"}
+            </button>
+          )}
           <button type="button" onClick={onRefresh} disabled={busy}>
             {refreshing ? "Checking…" : "Refresh"}
           </button>
         </div>
       </div>
+      {overview && overview.warnings && overview.warnings.length > 0 && (
+        <div className="muted" role="note" style={{ marginTop: "0.5rem" }}>
+          {overview.warnings.map((w, idx) => (
+            <p key={idx}>{w}</p>
+          ))}
+        </div>
+      )}
       {detection.status === "ready" && (
         <details className="card-details">
           <summary>detail</summary>
           <p className="muted">{detection.value.message}</p>
+          {overview && overview.engines.length > 0 && (
+            <div
+              style={{ marginTop: "0.75rem", display: "grid", gap: "0.5rem" }}
+            >
+              {overview.engines.map((eng) => {
+                const isDefault = overview.defaultEngine === eng.engine;
+                const mem = formatGib(eng.capabilities.memoryBytes);
+                const cpus = eng.capabilities.cpuCores
+                  ? `${eng.capabilities.cpuCores} CPUs`
+                  : null;
+                const isolation =
+                  eng.capabilities.rootless === true
+                    ? "Rootless"
+                    : eng.capabilities.rootless === false
+                      ? "Rootful"
+                      : null;
+                const secrets =
+                  eng.capabilities.secretsMode === "nativeEngineSecrets"
+                    ? "Native engine secrets"
+                    : "Ephemeral 0600 env-file";
+                const meta = [cpus, mem, isolation, secrets]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <div
+                    key={eng.engine}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                    }}
+                  >
+                    <div>
+                      <strong>{formatEngineLabel(eng.engine)}</strong>{" "}
+                      <span className={`badge badge-${eng.state}`}>
+                        {STATE_LABELS[eng.state]}
+                      </span>
+                      {isDefault && (
+                        <span className="muted">
+                          {" "}
+                          (default for new Pockets)
+                        </span>
+                      )}
+                      {meta && (
+                        <div className="muted" style={{ fontSize: "0.8rem" }}>
+                          {meta}
+                        </div>
+                      )}
+                    </div>
+                    {!isDefault && eng.state !== "missing" && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectDefault(eng.engine)}
+                        disabled={busy || switching}
+                      >
+                        {switching ? "Switching…" : "Use as default"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </details>
       )}
     </section>

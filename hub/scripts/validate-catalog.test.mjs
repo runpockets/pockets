@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   validateCatalogStructure,
+  validateComposeFile,
   validateContainerfile,
   validateLocalPocketDir,
   validatePocketManifest,
@@ -222,6 +223,91 @@ test("validateLocalPocketDir validates a complete local Pocket directory end-to-
 
     const ok = validateLocalPocketDir(tmp);
     assert.equal(ok.ok, true, ok.errors.join("; "));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v1alpha2 Compose Pocket validates without Containerfile and rejects unsafe Compose directives", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pockets-hub-v2-"));
+  try {
+    const composeManifest = `apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media-hub-demo
+  name: Media Hub Demo
+  version: "1.0.0"
+  description: Multi-container Compose media viewer.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+`;
+    const safeCompose = `services:
+  redis:
+    image: redis:7-alpine
+    cap_add:
+      - SETUID
+      - SETGID
+  web:
+    image: nginx:alpine
+    volumes:
+      - app_data:/data
+volumes:
+  app_data: {}
+`;
+    fs.writeFileSync(path.join(tmp, "pocket.yaml"), composeManifest);
+    fs.writeFileSync(path.join(tmp, "compose.yaml"), safeCompose);
+    fs.writeFileSync(path.join(tmp, "README.md"), "# Media Hub Demo\n");
+    fs.writeFileSync(path.join(tmp, "LICENSE"), "Apache-2.0\n");
+
+    const ok = validateLocalPocketDir(tmp);
+    assert.equal(ok.ok, true, ok.errors.join("; "));
+
+    // Unsafe Compose features must be rejected.
+    for (const unsafeSnippet of [
+      "services:\n  web:\n    image: nginx:alpine\n    privileged: true\n",
+      "services:\n  web:\n    image: nginx:alpine\n    network_mode: host\n",
+      "services:\n  web:\n    image: nginx:alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
+      "services:\n  web:\n    image: nginx:alpine\n    volumes:\n      - /Users/alice/Photos:/photos\n",
+      "services:\n  web:\n    image: nginx:alpine\n    cap_add:\n      - SYS_ADMIN\n",
+    ]) {
+      const audit = validateComposeFile(unsafeSnippet, "compose.yaml");
+      assert.equal(
+        audit.ok,
+        false,
+        `expected unsafe Compose snippet to fail:\n${unsafeSnippet}`,
+      );
+    }
+
+    // Native v1alpha2 manifest rejects unknown hostPath and disallowed capabilities.
+    const unsafeNative = `apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: bad-native
+  name: Bad Native
+  version: "1.0.0"
+  description: Unsafe native pocket.
+compatibility:
+  architectures: [arm64]
+entrypoint:
+  service: web
+  port: 8080
+  healthcheck: /
+services:
+  web:
+    image: nginx:alpine
+    security:
+      capabilities: [NET_ADMIN]
+`;
+    const badRes = validatePocketManifest(unsafeNative);
+    assert.equal(badRes.ok, false);
+    assert.ok(badRes.errors.some((e) => e.includes("NET_ADMIN")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

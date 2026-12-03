@@ -118,8 +118,43 @@ struct SetTailscaleArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct StorageEnvArgs {
+    id: String,
+    environment: runtime_settings::Environment,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetStorageGrantArgs {
+    id: String,
+    environment: runtime_settings::Environment,
+    kind: pockets_core::storage_grants::GrantKind,
+    name: String,
+    service: String,
+    mount_target: String,
+    host_path: std::path::PathBuf,
+    access: pockets_core::manifest::FolderAccess,
+    #[serde(default)]
+    workload: Option<pockets_core::manifest::WorkloadKind>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeStorageGrantArgs {
+    id: String,
+    environment: runtime_settings::Environment,
+    kind: pockets_core::storage_grants::GrantKind,
+    name: String,
+    service: String,
+    mount_target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProjectLogsArgs {
     id: String,
+    #[serde(default)]
+    service: Option<String>,
     #[serde(default)]
     tail: Option<u32>,
 }
@@ -220,6 +255,19 @@ struct CheckAppUpdateArgs {
     force: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetDefaultRuntimeArgs {
+    engine: pockets_core::engine::EngineKind,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapRuntimeEngineArgs {
+    #[serde(default)]
+    engine: Option<pockets_core::engine::EngineKind>,
+}
+
 pub async fn dispatch(
     ctx: &AppContext,
     command: &str,
@@ -237,8 +285,26 @@ pub async fn dispatch(
         }
         "apply_app_update" => to_json(pockets_core::app_update::apply_update().await?),
         "get_manifest" => to_json(pockets_core::get_manifest()?),
-        "detect_runtime" => to_json(pockets_core::detect_runtime().await),
-        "bootstrap_runtime" => to_json(pockets_core::bootstrap_runtime().await),
+        "detect_runtime" => to_json(pockets_core::detect_runtime_for_context(ctx).await),
+        "detect_runtime_overview" => to_json(pockets_core::detect_runtime_overview(ctx).await),
+        "set_default_runtime" => {
+            let args: SetDefaultRuntimeArgs = parse_args(body)?;
+            to_json(pockets_core::set_default_runtime(ctx, args.engine).await?)
+        }
+        "bootstrap_runtime" => to_json(
+            pockets_core::bootstrap_runtime_for_context(ctx, None)
+                .await
+                .active
+                .to_legacy_report(),
+        ),
+        "bootstrap_runtime_engine" => {
+            let args: BootstrapRuntimeEngineArgs = if body.is_null() {
+                BootstrapRuntimeEngineArgs::default()
+            } else {
+                parse_args(body)?
+            };
+            to_json(pockets_core::bootstrap_runtime_for_context(ctx, args.engine).await)
+        }
         "detect_tailscale" => to_json(pockets_core::detect_tailscale(ctx).await?),
         "pocket_status" => to_json(pockets_core::pocket_status(ctx).await?),
         "start_pocket" => to_json(pockets_core::start_pocket(ctx).await?),
@@ -456,7 +522,10 @@ pub async fn dispatch(
         }
         "project_logs" => {
             let args: ProjectLogsArgs = parse_args(body)?;
-            to_json(project_lifecycle::project_logs(ctx, args.id, args.tail).await?)
+            to_json(
+                project_lifecycle::project_service_logs(ctx, args.id, args.service, args.tail)
+                    .await?,
+            )
         }
         "set_project_network_mode" => {
             let args: SetNetworkModeArgs = parse_args(body)?;
@@ -465,6 +534,10 @@ pub async fn dispatch(
         "list_project_data_snapshots" => {
             let args: IdArg = parse_args(body)?;
             to_json(project_lifecycle::list_project_data_snapshots(ctx, args.id).await?)
+        }
+        "project_backup_coverage" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(project_lifecycle::project_backup_coverage(ctx, args.id).await?)
         }
         "restore_project_data_snapshot" => {
             let args: RestoreDataSnapshotArgs = parse_args(body)?;
@@ -494,6 +567,58 @@ pub async fn dispatch(
         }
 
         "resource_snapshot" => to_json(resource_monitor::resource_snapshot(ctx).await?),
+
+        "list_storage_slots" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(project_lifecycle::list_project_storage_slots(ctx, args.id).await?)
+        }
+        "list_storage_grants" => {
+            let args: StorageEnvArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::list_project_storage_grants(ctx, args.id, args.environment)
+                    .await?,
+            )
+        }
+        "set_storage_grant" => {
+            let args: SetStorageGrantArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::set_project_storage_grant(
+                    ctx,
+                    args.id,
+                    args.environment,
+                    args.kind,
+                    args.name,
+                    args.service,
+                    args.mount_target,
+                    args.host_path,
+                    args.access,
+                    args.workload,
+                )
+                .await?,
+            )
+        }
+        "revoke_storage_grant" => {
+            let args: RevokeStorageGrantArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::revoke_project_storage_grant(
+                    ctx,
+                    args.id,
+                    args.environment,
+                    args.kind,
+                    args.name,
+                    args.service,
+                    args.mount_target,
+                )
+                .await?,
+            )
+        }
+        "check_storage_health" => {
+            let args: StorageEnvArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::check_project_storage_health(ctx, args.id, args.environment)
+                    .await?,
+            )
+        }
 
         "list_hub_pockets" => {
             let args: ListHubArgs = if body.is_null() {

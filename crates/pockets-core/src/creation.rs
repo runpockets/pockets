@@ -41,7 +41,9 @@
 //! the app or requiring a preview, keeping its id, summary, and data.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::builder::{self, BuildProgress, BuildProgressHandle, BuildState};
 use crate::projects::{self, Phase, Store};
@@ -207,17 +209,34 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
             .map_err(|_| blocking_failed("syncing your Pocket's source"))??
     };
     project.manifest.validate_host()?;
-    crate::pocketize::ensure_containerfile_adapted(&project.containerfile)?;
-    let bin = crate::require_podman()?;
+    if project.manifest.requires_root_containerfile() {
+        crate::pocketize::ensure_containerfile_adapted(&project.containerfile)?;
+    }
     let updating = project.installed.is_some();
+    let (rt, binding) = if updating {
+        let (rt, identity) =
+            crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
+                .await?;
+        let binding = project
+            .runtime_binding
+            .clone()
+            .unwrap_or_else(|| crate::engine::PocketRuntimeBinding::from_identity(&identity));
+        (rt, binding)
+    } else {
+        let (rt, detection) =
+            resolve_initial_build_runtime(ctx.data_dir(), &project.manifest).await?;
+        let identity = detection
+            .identity
+            .ok_or("The container runtime did not report a verifiable instance identity.")?;
+        (
+            rt,
+            crate::engine::PocketRuntimeBinding::from_identity(&identity),
+        )
+    };
     if updating {
         if !project.has_pending_changes() {
             let image_present = match project.installed.as_ref() {
-                Some(installed) => {
-                    crate::runtime::run(&bin, &["image", "exists", &installed.image_id])
-                        .await
-                        .is_ok()
-                }
+                Some(installed) => rt.image_exists(&installed.image_id).await.unwrap_or(false),
                 None => false,
             };
             if image_present {
@@ -230,15 +249,36 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
     let progress = ctx.build_jobs.begin(&project.id);
     let result = if updating {
         async {
-            let candidate = build_candidate_image(&store, &bin, &project.id, &progress).await?;
+            let candidate = build_candidate_image_with_runtime(
+                &store,
+                &rt,
+                Some(binding),
+                &project.id,
+                &progress,
+            )
+            .await?;
+            let values = crate::runtime_settings::launch_values(
+                &store,
+                &project.id,
+                crate::runtime_settings::Environment::Installed,
+            )
+            .await?;
+            let staging_dir = ctx.staging_dir()?;
             let _lifecycle = ctx.controller.lifecycle_guard().await;
-            let committed =
-                crate::project_updates::apply_candidate(&store, &bin, candidate).await?;
+            let committed = crate::project_updates::apply_candidate_with_runtime(
+                &store,
+                &rt,
+                candidate,
+                &values,
+                &staging_dir,
+            )
+            .await?;
             Ok(committed)
         }
         .await
     } else {
-        build_approved_project(&store, &bin, &project.id, &progress).await
+        build_approved_project_with_runtime(&store, &rt, Some(binding), &project.id, &progress)
+            .await
     };
     match result {
         Ok(committed) => Ok(committed),
@@ -282,19 +322,32 @@ pub async fn project_build_status(ctx: &AppContext, id: String) -> Result<BuildP
 /// fresh image describes exactly what was staged, not a working source
 /// that drifted mid-build. Every filesystem step runs on the blocking
 /// pool.
+#[cfg(test)]
 pub(crate) async fn build_approved_project(
     store: &Store,
     bin: &Path,
     id: &str,
     progress: &BuildProgressHandle,
 ) -> Result<projects::Project, String> {
-    // `Store` owns only its root, so each blocking step rebuilds its own
-    // handle from a cloned root instead of fighting the `'static` bound.
+    build_approved_project_with_runtime(
+        store,
+        &crate::engine::ContainerRuntime::podman(bin),
+        None,
+        id,
+        progress,
+    )
+    .await
+}
+
+pub(crate) async fn build_approved_project_with_runtime(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
+    id: &str,
+    progress: &BuildProgressHandle,
+) -> Result<projects::Project, String> {
     let root = store.root().to_path_buf();
 
-    // Fresh load and the install-only guard before any allocation: even
-    // if the command's pre-claim check raced with something, an installed
-    // or already-built record can never be rebuilt on this path.
     {
         let root = root.clone();
         let id = id.to_owned();
@@ -302,22 +355,18 @@ pub(crate) async fn build_approved_project(
             .await
             .map_err(|_| blocking_failed("loading the project record"))??;
         guard_buildable(&loaded)?;
-        crate::pocketize::ensure_containerfile_adapted(&loaded.containerfile)?;
+        if loaded.manifest.requires_root_containerfile() {
+            crate::pocketize::ensure_containerfile_adapted(&loaded.containerfile)?;
+        }
     }
 
-    // Stage and build the working snapshot privately: the candidate
-    // helper allocates the scratch directory, verifies the staged source
-    // against the record, and runs the pinned build without writing the
-    // record, its installed metadata, or any live state. The candidate
-    // pins exactly the digest and manifest that were staged.
-    let candidate = build_candidate_image(store, bin, id, progress).await?;
+    let candidate =
+        build_candidate_image_with_runtime(store, rt, runtime_binding, id, progress).await?;
     let staged = candidate.project;
     let image_id = candidate.image_id;
+    let service_images = candidate.service_images;
+    let binding = candidate.runtime_binding;
 
-    // Commit only while the staged snapshot is still the working record:
-    // a save or restore that changed the source digest or manifest
-    // mid-build means the fresh image no longer describes the working
-    // state, so it must not become the installed identity.
     let committed = {
         tokio::task::spawn_blocking(move || -> Result<projects::Project, String> {
             let store = Store::new(root);
@@ -330,7 +379,7 @@ pub(crate) async fn build_approved_project(
                     staged.id
                 ));
             }
-            commit_built_image(&store, &staged.id, image_id)
+            commit_built_image_with_binding(&store, &staged.id, image_id, service_images, binding)
         })
         .await
         .map_err(|_| blocking_failed("recording the built image"))??
@@ -338,58 +387,70 @@ pub(crate) async fn build_approved_project(
     Ok(committed)
 }
 
-/// One freshly built image paired with the exact working snapshot it was
-/// staged from, so a caller can never commit an image without also
-/// proving what it was built from.
-///
-/// `project` is the working record as loaded when staging verified the
-/// managed source: its `source_digest`, `manifest`, and file list pin
-/// precisely what the image contains, so a later commit can compare the
-/// live record against it and refuse when the working source drifted.
-/// `image_id` is the verified `sha256:` id read back from the build's
-/// iidfile. Nothing is persisted: a candidate exists only in memory
-/// until the caller deliberately installs it.
+async fn resolve_initial_build_runtime(
+    data_dir: &std::path::Path,
+    manifest: &crate::manifest::Manifest,
+) -> Result<
+    (
+        crate::engine::ContainerRuntime,
+        crate::engine::EngineDetection,
+    ),
+    String,
+> {
+    if let Some(required) = manifest.required_runtime() {
+        return crate::engine::resolve_runtime(required).await;
+    }
+    let configured = crate::engine::RuntimeConfig::load(data_dir)
+        .ok()
+        .flatten()
+        .map(|cfg| cfg.default_engine);
+    if configured.is_none() {
+        if let Some(preferred) = manifest.runtime_preference() {
+            if let Ok(resolved) = crate::engine::resolve_runtime(preferred).await {
+                return Ok(resolved);
+            }
+        }
+    }
+    crate::engine::resolve_default_runtime(data_dir).await
+}
+
 pub(crate) struct BuiltCandidate {
     /// The working snapshot that was staged, digest-verified, and built.
     pub project: projects::Project,
-    /// The verified image id (`sha256:<64 lowercase hex>`) of the build.
+    /// The verified image id (`sha256:<64 lowercase hex>`) of the primary build.
     pub image_id: String,
+    /// Per-service pinned image IDs for `v1alpha2` multi-service / Compose Pockets.
+    pub service_images: std::collections::BTreeMap<String, String>,
+    /// Engine instance identity captured during the build, if known.
+    pub runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
 }
 
-/// Builds a candidate image for the current working snapshot of `id`
-/// without mutating anything installed.
-///
-/// Unlike [`build_approved_project`], this accepts both draft and
-/// installed records and only builds: the working record is freshly
-/// loaded, its manifest re-validated against the host architecture, a
-/// fresh owner-only (0700) `<root>/<id>/builds/<uuid>` directory is
-/// created exclusively, only the recorded, digest-verified file list is
-/// staged from the managed source via [`source::prepare_build_context`],
-/// and [`builder::build_image`] runs the pinned `podman build`, ending
-/// only with a verified `sha256:` image id read back from its iidfile.
-/// Nothing is saved and nothing live is touched: the record and its
-/// installed metadata are never written, the managed source is only
-/// read, and no container is started, stopped, replaced, or removed and
-/// no volume is created or deleted. Installing a candidate is a separate
-/// decision belonging to the caller — the initial install via
-/// [`commit_built_image`] here, or the update path's own transaction.
-/// The returned [`BuiltCandidate::project`] pins the staged digest and
-/// manifest for the caller's compare at commit time. Every filesystem
-/// step runs on the blocking pool.
+#[cfg(test)]
 pub(crate) async fn build_candidate_image(
     store: &Store,
     bin: &Path,
     id: &str,
     progress: &BuildProgressHandle,
 ) -> Result<BuiltCandidate, String> {
-    // `Store` owns only its root, so each blocking step rebuilds its own
-    // handle from a cloned root instead of fighting the `'static` bound.
+    build_candidate_image_with_runtime(
+        store,
+        &crate::engine::ContainerRuntime::podman(bin),
+        None,
+        id,
+        progress,
+    )
+    .await
+}
+
+pub(crate) async fn build_candidate_image_with_runtime(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
+    id: &str,
+    progress: &BuildProgressHandle,
+) -> Result<BuiltCandidate, String> {
     let root = store.root().to_path_buf();
 
-    // Fresh working snapshot before anything is allocated, with the host
-    // architecture re-checked: a record can predate a move to a
-    // different machine. Draft and installed records are both valid
-    // candidates here — deciding whether to build is the caller's.
     let record = {
         let root = root.clone();
         let id = id.to_owned();
@@ -399,11 +460,6 @@ pub(crate) async fn build_candidate_image(
     };
     record.manifest.validate_host()?;
 
-    // Exclusive owner-only build directory, then the digest-verified
-    // staging of exactly the recorded files, together on the pool. A
-    // copy moves into this one task while the original snapshot stays
-    // behind for the returned candidate: the caller must compare against
-    // the exact record that was staged, never a later load.
     let staged = record.clone();
     let project_id = record.id.clone();
     let (build_dir, context) = {
@@ -418,36 +474,73 @@ pub(crate) async fn build_candidate_image(
         .map_err(|_| blocking_failed("staging the build context"))??
     };
 
-    // The build itself streams progress into `progress` and ends only
-    // with a verified `sha256:` image id.
-    let image_id = builder::build_image(bin, &context, &build_dir, &project_id, progress).await?;
+    let (image_id, service_images) = if record.manifest.is_v2() {
+        let plan = crate::compose::compile_app_plan(
+            &record.manifest,
+            &context,
+            &std::collections::BTreeMap::new(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        progress.mark_running();
+        let prepared = crate::orchestrator::prepare_plan_images(
+            rt,
+            &project_id,
+            &plan,
+            &context,
+            &build_dir,
+            progress,
+        )
+        .await?;
+        progress.mark_succeeded();
+        prepared
+    } else {
+        let image_id =
+            builder::build_image_with_runtime(rt, &context, &build_dir, &project_id, progress)
+                .await?;
+        (image_id, std::collections::BTreeMap::new())
+    };
 
     Ok(BuiltCandidate {
         project: record,
         image_id,
+        service_images,
+        runtime_binding,
     })
 }
 
-/// Atomically records the verified `image_id` on a freshly loaded copy
-/// of `id` and installs it: a successful build sets `phase` to
-/// [`Phase::Installed`] in the same atomic save. It never launches the
-/// app and never requires a preview — `previewed` carries over exactly
-/// as recorded (a draft was never previewed, and stays that way until a
-/// real open). Only `built_image_id` and `phase` change: the id itself
-/// is immutable and the recorded source fields (including
-/// `source_digest`) are carried over verbatim, all of them re-validated
-/// by [`Store::save`] before the atomic rename. The buildable guard runs
-/// again on the fresh copy, so a record that raced into a different
-/// state is never overwritten.
+#[cfg(test)]
 fn commit_built_image(
     store: &Store,
     id: &str,
     image_id: String,
 ) -> Result<projects::Project, String> {
+    commit_built_image_with_binding(store, id, image_id, Default::default(), None)
+}
+
+fn commit_built_image_with_binding(
+    store: &Store,
+    id: &str,
+    image_id: String,
+    service_images: std::collections::BTreeMap<String, String>,
+    runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
+) -> Result<projects::Project, String> {
     let mut record = store.load(id)?;
     guard_buildable(&record)?;
+    if !service_images.is_empty() {
+        record.installed = Some(projects::InstalledRevision {
+            image_id: image_id.clone(),
+            manifest: record.manifest.clone(),
+            source_digest: record.source_digest.clone(),
+            revision_id: None,
+            built_at_seconds: None,
+            service_images,
+        });
+    }
     record.built_image_id = Some(image_id);
     record.phase = Phase::Installed;
+    if runtime_binding.is_some() {
+        record.runtime_binding = runtime_binding;
+    }
     store.save(&record)?;
     Ok(record)
 }
@@ -615,6 +708,7 @@ mod tests {
             source_digest: draft.source_digest.clone(),
             revision_id: None,
             built_at_seconds: None,
+            service_images: Default::default(),
         });
         assert_eq!(
             reopened.load(&draft.id).expect("load after commit"),

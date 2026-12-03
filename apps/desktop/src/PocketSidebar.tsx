@@ -54,6 +54,12 @@ export interface PocketSidebarProps {
   /** Logical CPU count on the host computer (from `detect_runtime`), used
    *  alongside `cpuCores` when Podman runs in a VM with fewer cores. */
   hostCpuCores?: number | null;
+  /** Whether the container runtime has settled to ready (`false` renders
+   *  "Runtime not ready" instead of "Checking" for installed Pockets). */
+  runtimeReady?: boolean;
+  /** True while the initial runtime probe or automatic startup recovery poll
+   *  is actively running; surfaces a compact spinner in the sidebar footer. */
+  runtimeLoading?: boolean;
   /** Optional theme mode control surfaced in the sidebar footer so appearance
    *  is reachable without leaving the workspace. */
   themeMode?: ThemeMode;
@@ -114,6 +120,7 @@ function statusView(
   project: Project,
   entry: StatusEntry | undefined,
   building: boolean,
+  runtimeReady: boolean,
 ): StatusView {
   if (building) {
     return { tone: "warn", word: "Building", detail: null };
@@ -121,7 +128,12 @@ function statusView(
   if (project.phase === "draft") {
     return { tone: "stopped", word: "Draft", detail: null };
   }
-  if (entry === undefined || entry.status === "loading") {
+  if (entry === undefined) {
+    return runtimeReady
+      ? { tone: "warn", word: "Checking", detail: null }
+      : { tone: "warn", word: "Runtime not ready", detail: null };
+  }
+  if (entry.status === "loading") {
     return { tone: "warn", word: "Checking", detail: null };
   }
   if (entry.status === "error") {
@@ -139,6 +151,13 @@ function statusView(
           word: "Starting",
           detail: entry.value.message || null,
         };
+  }
+  if (entry.value.state === "degraded") {
+    return {
+      tone: "warn",
+      word: "Degraded",
+      detail: entry.value.message || null,
+    };
   }
   return { tone: "stopped", word: "Stopped", detail: null };
 }
@@ -239,6 +258,8 @@ export default function PocketSidebar({
   runningCount,
   cpuCores,
   hostCpuCores,
+  runtimeReady = true,
+  runtimeLoading = false,
   themeMode,
   onChangeThemeMode,
   onResourceSnapshot,
@@ -359,6 +380,7 @@ export default function PocketSidebar({
       project,
       catalog.statuses[project.id],
       catalog.buildingProjectId === project.id,
+      runtimeReady,
     );
     const name = project.manifest.metadata.name.trim();
     return (
@@ -549,12 +571,18 @@ export default function PocketSidebar({
       <div className="pocket-sidebar-footer">
         <div className="pocket-sidebar-host">
           <span className="pocket-sidebar-host-label">{hostLabel}</span>
-          {runningCount !== null && (
-            <StatusPip
-              tone={runningCount > 0 ? "ok" : "stopped"}
-              word={`${runningCount} running`}
-            />
-          )}
+          {runtimeLoading ? (
+            <span className="status-line-item" role="status">
+              <Spinner />
+              {runtimeReady === false
+                ? "Starting runtime…"
+                : "Checking runtime…"}
+            </span>
+          ) : runningCount !== null && runningCount > 0 ? (
+            <StatusPip tone="ok" word={`${runningCount} running`} />
+          ) : runningCount === 0 ? (
+            <span className="status-line-item">0 running</span>
+          ) : null}
         </div>
 
         {inTauri && (cpu !== null || memory !== null) && (

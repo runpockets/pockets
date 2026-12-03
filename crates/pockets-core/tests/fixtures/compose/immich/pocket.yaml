@@ -1,0 +1,41 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: immich
+  name: Immich
+  version: "1.132.3"
+  description: Self-hosted photo and video management solution.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: docker-compose.yml
+  entrypoint:
+    service: immich-server
+    port: 2283
+    healthcheck: /api/server/ping
+  volumeBindings:
+    pgdata:
+      type: managed
+      backupPolicy: auto
+      workload: database
+    upload:
+      type: user-selected
+      backupPolicy: manual
+      description: Photo and video library originals and thumbnails
+    model-cache:
+      type: managed
+      backupPolicy: exclude
+      description: Regenerable machine-learning model cache
+  externalFolderBindings:
+    external-library:
+      service: immich-server
+      mountTarget: /mnt/external-photos
+      description: Existing photo library to index read-only
+      access: read-only
+      required: false
+runtimeVariables:
+  - name: DB_PASSWORD
+    kind: secret
+    required: true
+    purpose: PostgreSQL database password shared by Immich server and database.

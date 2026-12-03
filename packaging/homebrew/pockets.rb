@@ -1,13 +1,11 @@
 # Homebrew Formula for `github.com/runpockets/homebrew-tap` (Formula/pockets.rb).
-# Installs both `pockets` and `podman` automatically on macOS (and Linuxbrew)
-# with zero Apple Developer code-signing certificates or Gatekeeper prompts.
+# Installs `pockets` on macOS (and Linuxbrew) without forcing Podman when
+# Docker or Podman Desktop is already installed.
 class Pockets < Formula
   desc "Local-first home for personal self-hosted web apps"
   homepage "https://github.com/runpockets/pockets"
   version "0.1.0"
   license "Apache-2.0"
-
-  depends_on "podman"
 
   on_macos do
     on_arm do
@@ -45,7 +43,12 @@ class Pockets < Formula
 
   def caveats
     <<~EOS
-      To keep Pockets running in the background so your saved URL always works:
+      Pockets works with either Podman (recommended default) or Docker.
+      If neither container engine is installed yet, install Podman:
+        brew install podman
+
+      To verify your runtime setup and keep Pockets running in the background:
+        pockets doctor --bootstrap
         brew services start pockets
         pockets open
 

@@ -97,8 +97,16 @@ const EXCLUDED_COMPONENTS: [&str; 7] = [
     "dist",
     "target",
 ];
-/// Hidden entries stay out of snapshots, except these root ignore files.
-const ROOT_IGNORE_EXCEPTIONS: [&str; 3] = [".containerignore", ".dockerignore", ".gitignore"];
+/// Hidden entries stay out of snapshots, except these root ignore/defaults files.
+/// Live `.env` and `.env.local` remain strictly excluded so host secrets never
+/// enter a snapshot.
+const ROOT_IGNORE_EXCEPTIONS: [&str; 5] = [
+    ".containerignore",
+    ".dockerignore",
+    ".gitignore",
+    ".env.defaults",
+    ".env.example",
+];
 /// Credential file names excluded at any depth (case-insensitive).
 const CREDENTIAL_NAMES: [&str; 4] = ["credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"];
 /// Credential extensions excluded at any depth (case-insensitive).
@@ -156,12 +164,7 @@ pub(crate) fn capture_approved(root: &Path, what: &str) -> Result<CapturedSnapsh
         .ok_or_else(|| format!("{what} must contain a {MANIFEST_FILE} file at its root"))?;
     let manifest = parse_manifest(yaml)?;
     manifest.validate_host()?;
-    let containerfile_bytes = utf8_file(&files, CONTAINERFILE)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{what} must contain a {CONTAINERFILE} file at its root"))?;
-    if containerfile_bytes.is_empty() {
-        return Err(format!("the root {CONTAINERFILE} must not be empty"));
-    }
+    let containerfile_bytes = primary_definition_content(&manifest, &files, what)?;
 
     let total_bytes = files
         .iter()
@@ -656,18 +659,6 @@ pub(crate) fn verify_against_record(
             project.id
         ));
     }
-    let containerfile = utf8_file(files, CONTAINERFILE).ok_or_else(|| {
-        format!(
-            "{what} of project {} has no readable {CONTAINERFILE}",
-            project.id
-        )
-    })?;
-    if containerfile != project.containerfile {
-        return Err(format!(
-            "{what} of project {} has a different {CONTAINERFILE} than the record",
-            project.id
-        ));
-    }
     let yaml = utf8_file(files, MANIFEST_FILE).ok_or_else(|| {
         format!(
             "{what} of project {} has no readable {MANIFEST_FILE}",
@@ -686,7 +677,111 @@ pub(crate) fn verify_against_record(
             project.id
         ));
     }
+    let containerfile = primary_definition_content(&parsed, files, what)?;
+    if containerfile != project.containerfile {
+        return Err(format!(
+            "{what} of project {} has a different {CONTAINERFILE} than the record",
+            project.id
+        ));
+    }
     Ok(())
+}
+
+/// Validates and returns the primary definition text stored in `project.containerfile`:
+/// - `v1alpha1`: mandatory non-empty root `Containerfile`.
+/// - `v1alpha2` Compose: mandatory non-empty Compose file (+ verified override files).
+/// - `v1alpha2` Native: verifies every local `build` service's Containerfile/Dockerfile
+///   exists inside the snapshot, returning the first one (or a prebuilt summary).
+fn primary_definition_content(
+    manifest: &Manifest,
+    files: &[(String, Vec<u8>)],
+    what: &str,
+) -> Result<String, String> {
+    if manifest.requires_root_containerfile() {
+        let cf = utf8_file(files, CONTAINERFILE)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{what} must contain a {CONTAINERFILE} file at its root"))?;
+        if cf.is_empty() {
+            return Err(format!("the root {CONTAINERFILE} must not be empty"));
+        }
+        return Ok(cf);
+    }
+
+    let Some(v2) = &manifest.v2 else {
+        return Err("v1alpha2 manifest missing v2 payload".to_owned());
+    };
+    if let Some(compose) = &v2.compose {
+        let main_path = compose.file.trim_start_matches("./");
+        let content = utf8_file(files, main_path)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "{what} must contain the declared Compose file {:?} inside the Pocket folder",
+                    compose.file
+                )
+            })?;
+        if content.trim().is_empty() {
+            return Err(format!(
+                "the Compose file {:?} must not be empty",
+                compose.file
+            ));
+        }
+        for ov in &compose.override_files {
+            let ov_path = ov.trim_start_matches("./");
+            if utf8_file(files, ov_path).is_none() {
+                return Err(format!(
+                    "{what} is missing declared Compose override file {ov:?}"
+                ));
+            }
+        }
+        return Ok(content);
+    }
+
+    // Native v1alpha2: verify any local build files exist inside snapshot.
+    let mut first_cf: Option<String> = None;
+    for (svc_name, svc) in &v2.services {
+        if let Some(build) = &svc.build {
+            let ctx = build.context.trim_start_matches("./").trim_end_matches('/');
+            let candidates: Vec<String> = if let Some(explicit) = build.file_name() {
+                let f = explicit.trim_start_matches("./");
+                vec![if ctx.is_empty() || ctx == "." {
+                    f.to_owned()
+                } else {
+                    format!("{ctx}/{f}")
+                }]
+            } else if ctx.is_empty() || ctx == "." {
+                vec!["Containerfile".to_owned(), "Dockerfile".to_owned()]
+            } else {
+                vec![format!("{ctx}/Containerfile"), format!("{ctx}/Dockerfile")]
+            };
+            let found = candidates
+                .iter()
+                .find_map(|rel| utf8_file(files, rel).map(|s| s.to_owned()));
+            let Some(cf_text) = found else {
+                return Err(format!(
+                    "{what} is missing Containerfile/Dockerfile for service {svc_name:?} (looked for {})",
+                    candidates.join(" or ")
+                ));
+            };
+            if cf_text.trim().is_empty() {
+                return Err(format!(
+                    "Containerfile for service {svc_name:?} must not be empty"
+                ));
+            }
+            if first_cf.is_none() {
+                first_cf = Some(cf_text);
+            }
+        }
+    }
+    if let Some(cf) = first_cf {
+        return Ok(cf);
+    }
+    if let Some(root_cf) = utf8_file(files, CONTAINERFILE) {
+        if !root_cf.trim().is_empty() {
+            return Ok(root_cf.to_owned());
+        }
+    }
+    Ok("# Prebuilt OCI images — no local Containerfile\n".to_owned())
 }
 /// Captures the approved snapshot of `root` as sorted
 /// (relative path, bytes) pairs. Exclusions are decided before any
@@ -1463,6 +1558,7 @@ mod tests {
             source_digest: project.source_digest.clone(),
             revision_id: None,
             built_at_seconds: Some(1_700_000_000),
+            service_images: Default::default(),
         });
         store
             .save(&installed)

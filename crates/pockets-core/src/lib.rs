@@ -12,12 +12,20 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+pub mod app_plan;
 pub mod app_update;
+#[cfg(test)]
+mod backup_live;
+pub mod backup_v2;
 pub mod builder;
+pub mod compose;
 pub mod creation;
 pub mod data_snapshots;
 pub mod development;
 pub mod development_commands;
+#[cfg(test)]
+mod docker_live;
+pub mod engine;
 pub mod favicon;
 pub mod fs_browser;
 pub mod git;
@@ -28,6 +36,9 @@ pub mod local_sites;
 #[cfg(test)]
 mod managed_live;
 pub mod manifest;
+#[cfg(test)]
+mod multi_service_live;
+pub mod orchestrator;
 pub mod pocket;
 pub mod pocketize;
 pub mod preview;
@@ -46,6 +57,10 @@ pub mod runtime_env;
 pub mod runtime_settings;
 pub mod scaffold;
 pub mod source;
+pub mod storage_grants;
+#[cfg(test)]
+mod storage_live;
+pub mod storage_monitor;
 pub mod tailscale;
 pub mod tailscale_portal;
 pub mod uninstall;
@@ -132,6 +147,9 @@ impl AppContext {
         for problem in preview::sweep_at_launch(self).await {
             eprintln!("preview orphan sweep: {problem}");
         }
+        for note in backup_v2::recover_interrupted_transactions(self).await {
+            eprintln!("pockets recovery: {note}");
+        }
         project_lifecycle::reconcile_desired_running(self).await;
         let store = self.store();
         tailscale::startup_sync_portal(&store, &self.tailscale_portal).await;
@@ -152,9 +170,15 @@ pub(crate) fn sweep_stale_staging_files(staging_dir: &Path) {
         };
         if name.starts_with("pockets-export-")
             || name.starts_with(".pockets-export-")
+            || name.starts_with(".pockets-env-")
             || name.starts_with("pockets-import-")
         {
             let _ = std::fs::remove_file(&path);
+        } else if name.starts_with("pockets-v2-export-")
+            || name.starts_with("pockets-v2-restore-")
+            || name.starts_with("pockets-v2-rollback-")
+        {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
@@ -169,6 +193,8 @@ pub struct PocketView {
     pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<tailscale::TailscaleShareView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<orchestrator::ServiceStatusView>,
 }
 
 impl PocketView {
@@ -194,9 +220,11 @@ pub fn require_podman() -> Result<PathBuf, String> {
     runtime::find_podman().ok_or_else(runtime::missing_podman_message)
 }
 
-/// Reconciles the bundled Pocket status from Podman and probes `/health`.
-pub(crate) async fn read_status(bin: &Path) -> Result<PocketView, String> {
-    let status = pocket::inspect(bin).await?;
+/// Reconciles the bundled Pocket status from the active container runtime and probes `/health`.
+pub(crate) async fn read_status_with_runtime(
+    rt: &engine::ContainerRuntime,
+) -> Result<PocketView, String> {
+    let status = pocket::inspect_target_with_runtime(rt, &pocket::Target::bundled()).await?;
     let ready = match &status.url {
         Some(url) if status.state == pocket::PocketState::Running => {
             let manifest = manifest::bundled_manifest()?;
@@ -208,7 +236,14 @@ pub(crate) async fn read_status(bin: &Path) -> Result<PocketView, String> {
         status,
         ready,
         tailscale: None,
+        services: Vec::new(),
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) async fn read_status(bin: &Path) -> Result<PocketView, String> {
+    read_status_with_runtime(&engine::ContainerRuntime::podman(bin)).await
 }
 
 pub fn get_manifest() -> Result<manifest::Manifest, String> {
@@ -217,12 +252,54 @@ pub fn get_manifest() -> Result<manifest::Manifest, String> {
     Ok(manifest)
 }
 
+/// Probes all supported runtimes and returns the active engine's legacy-compatible
+/// [`runtime::DetectionReport`].
 pub async fn detect_runtime() -> runtime::DetectionReport {
-    runtime::detect_runtime().await
+    match fs_browser::default_data_dir() {
+        Ok(dir) => engine::detect_overview(&dir)
+            .await
+            .active
+            .to_legacy_report(),
+        Err(_) => runtime::detect_runtime().await,
+    }
+}
+
+/// Probes all supported runtimes for `ctx` and returns the active engine's report.
+pub async fn detect_runtime_for_context(ctx: &AppContext) -> runtime::DetectionReport {
+    engine::detect_overview(ctx.data_dir())
+        .await
+        .active
+        .to_legacy_report()
+}
+
+/// Full multi-runtime discovery overview (Podman + Docker, capabilities, security profile).
+pub async fn detect_runtime_overview(ctx: &AppContext) -> engine::RuntimeOverview {
+    engine::detect_overview(ctx.data_dir()).await
+}
+
+/// Persists the installation-wide default engine for newly installed Pockets.
+pub async fn set_default_runtime(
+    ctx: &AppContext,
+    engine_kind: engine::EngineKind,
+) -> Result<engine::RuntimeOverview, String> {
+    engine::set_default_engine(ctx.data_dir(), engine_kind).await
 }
 
 pub async fn bootstrap_runtime() -> runtime::DetectionReport {
-    runtime::bootstrap_runtime().await
+    match fs_browser::default_data_dir() {
+        Ok(dir) => engine::bootstrap_engine(&dir, None)
+            .await
+            .active
+            .to_legacy_report(),
+        Err(_) => runtime::bootstrap_runtime().await,
+    }
+}
+
+pub async fn bootstrap_runtime_for_context(
+    ctx: &AppContext,
+    engine_kind: Option<engine::EngineKind>,
+) -> engine::RuntimeOverview {
+    engine::bootstrap_engine(ctx.data_dir(), engine_kind).await
 }
 
 pub async fn detect_tailscale(ctx: &AppContext) -> Result<tailscale::TailscaleReport, String> {
@@ -231,37 +308,47 @@ pub async fn detect_tailscale(ctx: &AppContext) -> Result<tailscale::TailscaleRe
 
 pub async fn pocket_status(ctx: &AppContext) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    let bin = require_podman()?;
+    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
     let store = ctx.store();
-    read_status(&bin)
+    read_status_with_runtime(&rt)
         .await?
         .for_site(&store, local_sites::Site::Bundled)
 }
 
 pub async fn start_pocket(ctx: &AppContext) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    let bin = require_podman()?;
+    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
     let manifest = manifest::bundled_manifest()?;
     let store = ctx.store();
-    let status = pocket::start(&bin, &store).await?;
+    let staging_dir = ctx.staging_dir()?;
+    let status = pocket::start_target_with_runtime(
+        &rt,
+        &pocket::Target::bundled(),
+        &Default::default(),
+        &store,
+        local_sites::Site::Bundled,
+        &staging_dir,
+    )
+    .await?;
     let url = match &status.url {
         Some(url) if status.state == pocket::PocketState::Running => url.clone(),
         _ => return Err(format!("The Pocket did not start. {}", status.message)),
     };
     health::wait_ready(&url, &manifest.web.healthcheck).await?;
-    read_status(&bin)
+    read_status_with_runtime(&rt)
         .await?
         .for_site(&store, local_sites::Site::Bundled)
 }
 
 pub async fn stop_pocket(ctx: &AppContext) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    let bin = require_podman()?;
-    let status = pocket::stop(&bin).await?;
+    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
+    let status = pocket::stop_target_with_runtime(&rt, &pocket::Target::bundled()).await?;
     Ok(PocketView {
         status,
         ready: false,
         tailscale: None,
+        services: Vec::new(),
     })
 }
 
@@ -271,8 +358,8 @@ pub async fn open_pocket(
     prefer_remote: bool,
 ) -> Result<String, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    let bin = require_podman()?;
-    let view = read_status(&bin).await?;
+    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
+    let view = read_status_with_runtime(&rt).await?;
     if !view.ready {
         return Err(
             "The Pocket is not reachable yet. Start it and wait until it reports ready.".to_owned(),

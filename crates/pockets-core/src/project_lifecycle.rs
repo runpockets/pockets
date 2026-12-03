@@ -45,12 +45,33 @@
 
 use std::path::Path;
 
+use crate::engine::{self, ContainerRuntime, EngineKind, PocketRuntimeBinding, RuntimeIdentity};
 use crate::health;
 use crate::local_sites::{self, Site};
 use crate::pocket::{self, PocketState, PocketStatus, Target};
 use crate::projects::{NetworkMode, Project, Store};
 use crate::tailscale;
-use crate::{require_podman, AppContext, PocketView};
+use crate::{AppContext, PocketView};
+
+async fn resolve_project_runtime(
+    project: &Project,
+) -> Result<(ContainerRuntime, RuntimeIdentity), String> {
+    engine::resolve_runtime_for_binding(&project.effective_runtime_binding()).await
+}
+
+fn persist_runtime_binding_if_missing(
+    store: &Store,
+    id: &str,
+    identity: &RuntimeIdentity,
+) -> Result<(), String> {
+    let mut project = store.load(id)?;
+    if project.runtime_binding.is_some() {
+        return Ok(());
+    }
+    project.runtime_binding = Some(PocketRuntimeBinding::from_identity(identity));
+    store.save(&project)?;
+    Ok(())
+}
 
 /// Resolves the managed Pocket's persistent site address when ready, updating
 /// `view.status.url` and returning the verified loopback port + stable slug.
@@ -77,9 +98,13 @@ fn apply_managed_site(
 pub async fn project_status(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let bin = require_podman()?;
     let project = store.load(&id)?;
-    let mut view = status_for_project(&bin, &project).await?;
+    let mut view = if project.built_image_id.is_some() {
+        let (rt, _) = resolve_project_runtime(&project).await?;
+        status_for_project_with_runtime(&store, &rt, &project).await?
+    } else {
+        draft_status(&project)
+    };
     let (port, slug) = apply_managed_site(&mut view, &store, &project)?;
     view.tailscale = Some(
         tailscale::reconcile_project_share(&store, &ctx.tailscale_portal, &project.id, &slug, port)
@@ -95,10 +120,10 @@ pub async fn set_project_tailscale(
 ) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let bin = require_podman()?;
     let project = store.load(&id)?;
     require_built(&project)?;
-    let mut view = status_for_project(&bin, &project).await?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let mut view = status_for_project_with_runtime(&store, &rt, &project).await?;
     let (port, slug) = apply_managed_site(&mut view, &store, &project)?;
     let share = tailscale::set_enabled(
         &store,
@@ -115,59 +140,17 @@ pub async fn set_project_tailscale(
 
 pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let store = ctx.store();
-    let bin = require_podman()?;
-    let _ = crate::runtime::ensure_engine_cpu_cores(&bin).await;
+    let initial_project = store.load(&id)?;
+    let (rt, identity) = resolve_project_runtime(&initial_project).await?;
+    if rt.kind() == EngineKind::Podman {
+        let _ = crate::runtime::ensure_engine_cpu_cores(rt.binary()).await;
+    }
     let mut serializing = ctx.controller.lifecycle_guard().await;
     let project = store.load(&id)?;
     let image_id = require_built(&project)?;
-    let target = managed_target(&project, image_id)?;
-    let current = pocket::inspect_target(&bin, &target).await?;
-    let view = if current.state == PocketState::Running {
-        finish_start(&bin, &project, &target, current).await?
-    } else {
-        // If Podman was reinstalled, reset, or pruned, the pinned built image
-        // may be missing. Detect that up front (before secret-masked `podman run`)
-        // and rebuild transparently from the installed snapshot when there are
-        // no unapproved working edits.
-        let image_exists = crate::runtime::run(&bin, &["image", "exists", image_id])
-            .await
-            .is_ok();
-        if !image_exists {
-            if project.has_pending_changes() {
-                return Err(
-                    "This Pocket's built image is missing from Podman (for example after \
-                     reinstalling or resetting Podman). Click Update to rebuild it from your \
-                     current source."
-                        .to_owned(),
-                );
-            }
-            drop(serializing);
-            let Some(_build_guard) = ctx.build_jobs.try_claim() else {
-                return Err(
-                    "This Pocket's image needs to be rebuilt, and another Pocket is building right now. \
-                     Wait for that build to finish and click Open again."
-                        .to_owned(),
-                );
-            };
-            let progress = ctx.build_jobs.begin(&project.id);
-            let rebuilt = async {
-                let candidate =
-                    crate::creation::build_candidate_image(&store, &bin, &project.id, &progress)
-                        .await?;
-                let _rebuild_lock = ctx.controller.lifecycle_guard().await;
-                crate::project_updates::apply_candidate(&store, &bin, candidate).await
-            }
-            .await;
-            if let Err(err) = rebuilt {
-                progress.fail(&err);
-                return Err(format!(
-                    "This Pocket's built image was missing from Podman and could not be rebuilt automatically: {err}"
-                ));
-            }
-        } else {
-            // Keychain / vault reads happen outside the lifecycle lock.
-            drop(serializing);
-        }
+    let staging_dir = ctx.staging_dir()?;
+    let view = if project.installed_manifest().is_v2() {
+        drop(serializing);
         let values = crate::runtime_settings::launch_values(
             &store,
             &id,
@@ -175,8 +158,81 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
         )
         .await?;
         serializing = ctx.controller.lifecycle_guard().await;
-        start(&store, &bin, &id, &values).await?
+        start_v2_with_runtime(&store, &rt, &id, &values, &staging_dir).await?
+    } else {
+        let target = managed_target(&project, image_id)?;
+        let current = pocket::inspect_target_with_runtime(&rt, &target).await?;
+        if current.state == PocketState::Running {
+            finish_start_with_runtime(&rt, &project, &target, current).await?
+        } else {
+            let image_exists = rt.image_exists(image_id).await.unwrap_or(false);
+            if !image_exists {
+                if project.has_pending_changes() {
+                    return Err(format!(
+                        "This Pocket's built image is missing from {} (for example after \
+                         reinstalling or resetting {}). Click Update to rebuild it from your \
+                         current source.",
+                        rt.kind().display_name(),
+                        rt.kind().display_name()
+                    ));
+                }
+                drop(serializing);
+                let Some(_build_guard) = ctx.build_jobs.try_claim() else {
+                    return Err(
+                        "This Pocket's image needs to be rebuilt, and another Pocket is building right now. \
+                         Wait for that build to finish and click Open again."
+                            .to_owned(),
+                    );
+                };
+                let progress = ctx.build_jobs.begin(&project.id);
+                let values_for_rebuild = crate::runtime_settings::launch_values(
+                    &store,
+                    &id,
+                    crate::runtime_settings::Environment::Installed,
+                )
+                .await?;
+                let rebuilt = async {
+                    let candidate = crate::creation::build_candidate_image_with_runtime(
+                        &store,
+                        &rt,
+                        Some(PocketRuntimeBinding::from_identity(&identity)),
+                        &project.id,
+                        &progress,
+                    )
+                    .await?;
+                    let _rebuild_lock = ctx.controller.lifecycle_guard().await;
+                    crate::project_updates::apply_candidate_with_runtime(
+                        &store,
+                        &rt,
+                        candidate,
+                        &values_for_rebuild,
+                        &staging_dir,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(err) = rebuilt {
+                    progress.fail(&err);
+                    return Err(format!(
+                        "This Pocket's built image was missing from {} and could not be rebuilt automatically: {err}",
+                        rt.kind().display_name()
+                    ));
+                }
+            } else {
+                // Keychain / vault reads happen outside the lifecycle lock.
+                drop(serializing);
+            }
+            let values = crate::runtime_settings::launch_values(
+                &store,
+                &id,
+                crate::runtime_settings::Environment::Installed,
+            )
+            .await?;
+            serializing = ctx.controller.lifecycle_guard().await;
+            start_with_runtime(&store, &rt, &id, &values, &staging_dir).await?
+        }
     };
+    let _ = persist_runtime_binding_if_missing(&store, &id, &identity);
     let project = store.load(&id)?;
     if let Err(err) = set_desired_running(&store, &id, true) {
         eprintln!("pockets: could not persist running state for {id}: {err}");
@@ -206,8 +262,9 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
 pub async fn stop_project(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let bin = require_podman()?;
-    let mut view = stop(&store, &bin, &id).await?;
+    let project = store.load(&id)?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let mut view = stop_with_runtime(&store, &rt, &id).await?;
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
     }
@@ -215,18 +272,39 @@ pub async fn stop_project(ctx: &AppContext, id: String) -> Result<PocketView, St
     Ok(view)
 }
 
-/// Reads recent combined stdout/stderr logs from a built project's installed container.
+/// Reads recent combined stdout/stderr logs from a built project's installed container(s).
 pub async fn project_logs(
     ctx: &AppContext,
     id: String,
     tail: Option<u32>,
 ) -> Result<String, String> {
+    project_service_logs(ctx, id, None, tail).await
+}
+
+/// Reads recent logs for one specific service (or combined across all services when `service` is `None`).
+pub async fn project_service_logs(
+    ctx: &AppContext,
+    id: String,
+    service: Option<String>,
+    tail: Option<u32>,
+) -> Result<String, String> {
     let store = ctx.store();
-    let bin = require_podman()?;
     let project = store.load(&id)?;
     let image_id = require_built(&project)?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let effective_tail = tail.unwrap_or(pocket::DEFAULT_LOG_TAIL);
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            &store,
+            &project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        return crate::orchestrator::logs_plan(&rt, &id, &plan, service.as_deref(), effective_tail)
+            .await;
+    }
     let target = managed_target(&project, image_id)?;
-    pocket::logs_target(&bin, &target, tail.unwrap_or(pocket::DEFAULT_LOG_TAIL)).await
+    pocket::logs_target_with_runtime(&rt, &target, effective_tail).await
 }
 
 /// Updates the outbound network policy (`standard` or `offline`) for a project.
@@ -239,21 +317,29 @@ pub async fn set_project_network_mode(
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
     let mut project = store.load(&id)?;
+    if mode == NetworkMode::Offline
+        && project.effective_runtime_binding().engine == EngineKind::Docker
+    {
+        return Err(
+            "Offline network isolation is not yet verified safe on Docker. Keep this Docker \
+             Pocket on Standard mode, or run offline-only Pockets on Podman."
+                .to_owned(),
+        );
+    }
     let previous = project.network_mode;
     project.network_mode = mode;
     store.save(&project)?;
 
     if previous == NetworkMode::Offline && mode == NetworkMode::Standard {
-        if let (Some(bin), Some(image_id)) = (
-            crate::runtime::find_podman(),
-            project.built_image_id.as_deref(),
-        ) {
-            if let Ok(target) = managed_target(&project, image_id) {
-                let is_running = pocket::inspect_target(&bin, &target)
-                    .await
-                    .is_ok_and(|s| s.state == PocketState::Running);
-                if !is_running {
-                    let _ = pocket::remove_offline_network(&bin, &target).await;
+        if let Some(image_id) = project.built_image_id.as_deref() {
+            if let Ok((rt, _)) = resolve_project_runtime(&project).await {
+                if let Ok(target) = managed_target(&project, image_id) {
+                    let is_running = pocket::inspect_target_with_runtime(&rt, &target)
+                        .await
+                        .is_ok_and(|s| s.state == PocketState::Running);
+                    if !is_running {
+                        let _ = pocket::remove_offline_network_with_runtime(&rt, &target).await;
+                    }
                 }
             }
         }
@@ -262,18 +348,26 @@ pub async fn set_project_network_mode(
 }
 
 /// Best-effort startup recovery: starts installed Pockets that were left
-/// running before a daemon, Podman VM, or host restart. Never fails daemon
-/// startup if Podman is unavailable or one Pocket fails to start.
-pub(crate) async fn reconcile_desired_running(ctx: &AppContext) {
-    let report = crate::runtime::detect_runtime().await;
-    if report.state != crate::runtime::RuntimeState::Ready {
+/// running before a daemon, VM, or host restart across all ready engines.
+pub async fn reconcile_desired_running(ctx: &AppContext) {
+    let engines = engine::detect_all_engines().await;
+    let ready_engines: Vec<EngineKind> = engines
+        .iter()
+        .filter(|e| e.state == crate::runtime::RuntimeState::Ready)
+        .map(|e| e.engine)
+        .collect();
+    if ready_engines.is_empty() {
         return;
     }
     let store = ctx.store();
     let candidates: Vec<String> = match store.list() {
         Ok(projects) => projects
             .into_iter()
-            .filter(|project| project.desired_running && project.built_image_id.is_some())
+            .filter(|project| {
+                project.desired_running
+                    && project.built_image_id.is_some()
+                    && ready_engines.contains(&project.effective_runtime_binding().engine)
+            })
             .map(|project| project.id)
             .collect(),
         Err(err) => {
@@ -288,12 +382,6 @@ pub(crate) async fn reconcile_desired_running(ctx: &AppContext) {
     }
 }
 
-/// Resolves and validates a running Pocket's browser URL, opens it in the host
-/// browser when requested (`open_host_browser`), marks the record previewed,
-/// and returns the verified URL. When `prefer_remote` is true (dashboard
-/// accessed from a remote host, e.g. over Tailscale), ensures a private
-/// Tailscale Serve route is active and returns its HTTPS URL instead of
-/// `*.localhost`.
 pub async fn open_project(
     ctx: &AppContext,
     id: String,
@@ -302,9 +390,9 @@ pub async fn open_project(
 ) -> Result<String, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let bin = require_podman()?;
     let project = store.load(&id)?;
-    let view = status_for_project(&bin, &project).await?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let view = status_for_project_with_runtime(&store, &rt, &project).await?;
     if !view.ready {
         return Err(
             "The Pocket is not reachable yet. Start it and wait until it reports ready.".to_owned(),
@@ -374,25 +462,31 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
     };
     let store = ctx.store();
     crate::project_preview::stop_owned(ctx, &id).await?;
-    let bin = if store.load(&id)?.built_image_id.is_some() {
-        Some(require_podman()?)
+    let loaded = store.load(&id)?;
+    let rt = if loaded.built_image_id.is_some() {
+        Some(resolve_project_runtime(&loaded).await?.0)
     } else {
         None
     };
     let cleanup_store = store.clone();
-    delete(&store, bin.as_deref(), &id, async {
-        if let Some(bin) = &bin {
-            let scope = crate::runtime_env::Scope::new(
-                &id,
-                crate::runtime_settings::Environment::Installed,
-            )?;
-            crate::runtime_env::clear(bin, &scope).await?;
+    let rt_for_secrets = rt.clone();
+    delete_with_runtime(&store, rt.as_ref(), &id, async {
+        if let Some(rt) = &rt_for_secrets {
+            if rt.kind() == EngineKind::Podman {
+                let scope = crate::runtime_env::Scope::new(
+                    &id,
+                    crate::runtime_settings::Environment::Installed,
+                )?;
+                crate::runtime_env::clear(rt.binary(), &scope).await?;
+            }
         }
         tailscale::cleanup_on_delete(&cleanup_store, &ctx.tailscale_portal, &id).await;
         let snap_store = cleanup_store.clone();
         let snap_id = id.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::data_snapshots::remove_all(&snap_store, &snap_id)
+        let grants_data_dir = ctx.data_dir().to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            crate::data_snapshots::remove_all(&snap_store, &snap_id)?;
+            crate::storage_grants::StorageGrantStore::new(grants_data_dir).forget_project(&snap_id)
         })
         .await
         .map_err(|_| "Removing stored data snapshots was interrupted.".to_owned())??;
@@ -401,8 +495,12 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
     .await
 }
 
-/// Exports one built project's Pockets-owned Podman data volume to `destination`
+/// Exports one built project's Pockets-owned data volume(s) to `destination`
 /// and returns the suggested human-readable archive filename.
+///
+/// For `v1alpha2` multi-volume Pockets, services are cleanly quiesced before
+/// exporting a portable v2 `.pockets-backup.tar` bundle honoring `backupPolicy`,
+/// and restarted afterwards if they were running.
 pub async fn export_project_data_to_path(
     ctx: &AppContext,
     id: String,
@@ -410,21 +508,65 @@ pub async fn export_project_data_to_path(
 ) -> Result<String, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let bin = require_podman()?;
     let project = store.load(&id)?;
+    let _ = require_built(&project)?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let default_name = backup_file_name(&project.manifest.metadata.name);
+
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            &store,
+            &project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let staging_dir = ctx.staging_dir()?;
+        crate::backup_v2::export_plan_backup(
+            &rt,
+            &id,
+            &plan,
+            destination,
+            &staging_dir,
+            crate::backup_v2::BackupScope::ManualFull,
+            None,
+        )
+        .await?;
+        let v2_name = default_name
+            .strip_suffix("-data-backup.tar")
+            .map(|base| format!("{base}.pockets-backup.tar"))
+            .unwrap_or(default_name);
+        return Ok(v2_name);
+    }
+
     let target = managed_target(&project, require_built(&project)?)?;
-    if !pocket::has_owned_volume(&bin, &target).await? {
+    if !pocket::has_owned_volume_with_runtime(&rt, &target).await? {
         return Err(
             "This Pocket has no saved data volume yet. Start it at least once before exporting a backup."
                 .to_owned(),
         );
     }
-    let default_name = backup_file_name(&project.manifest.metadata.name);
-    pocket::export_volume(&bin, &target, destination).await?;
+    pocket::export_volume_with_runtime(&rt, &target, destination).await?;
     Ok(default_name)
 }
 
-/// Result of restoring a Pocket's Podman data volume from a backup archive.
+/// Returns honest backup coverage metadata (auto, manual, excluded, external
+/// volumes + DB migration advisory) for a Pocket.
+pub async fn project_backup_coverage(
+    ctx: &AppContext,
+    id: String,
+) -> Result<crate::backup_v2::BackupCoverageReport, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    let plan = compile_installed_plan(
+        &store,
+        &project,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )?;
+    Ok(crate::backup_v2::backup_coverage(&plan))
+}
+
+/// Result of restoring a Pocket's data volume from a backup archive.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreDataResult {
@@ -432,7 +574,7 @@ pub struct RestoreDataResult {
     pub status: PocketView,
 }
 
-/// Restores one built project's Podman data volume from a `.tar` archive at `source`.
+/// Restores one built project's data volume(s) from a `.tar` archive at `source`.
 pub async fn restore_project_data_from_path(
     ctx: &AppContext,
     id: String,
@@ -450,28 +592,45 @@ async fn restore_project_data_locked(
     display_name: Option<String>,
 ) -> Result<RestoreDataResult, String> {
     let store = ctx.store();
-    let bin = require_podman()?;
     let project = store.load(&id)?;
-    let target = managed_target(&project, require_built(&project)?)?;
+    let _ = require_built(&project)?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
     let staging_dir = ctx.staging_dir()?;
-    let restore_outcome = pocket::restore_volume(&bin, &target, source, &staging_dir).await;
-    if let Err(err) = restore_outcome {
-        // `restore_volume` stops and removes the container before importing; if
-        // the import failed afterwards, reconcile persisted running/Tailscale
-        // state so the dashboard does not report a dead container as active.
-        let is_running = pocket::inspect_target(&bin, &target)
-            .await
-            .is_ok_and(|s| s.state == PocketState::Running);
-        if !is_running {
+
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            &store,
+            &project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let restore_outcome =
+            crate::backup_v2::restore_plan_backup(&store, &rt, &id, &plan, source, &staging_dir)
+                .await;
+        if let Err(err) = restore_outcome {
             let _ = set_desired_running(&store, &id, false);
             let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
+            return Err(err);
         }
-        return Err(err);
+    } else {
+        let target = managed_target(&project, require_built(&project)?)?;
+        let restore_outcome =
+            pocket::restore_volume_with_runtime(&rt, &target, source, &staging_dir).await;
+        if let Err(err) = restore_outcome {
+            let is_running = pocket::inspect_target_with_runtime(&rt, &target)
+                .await
+                .is_ok_and(|s| s.state == PocketState::Running);
+            if !is_running {
+                let _ = set_desired_running(&store, &id, false);
+                let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
+            }
+            return Err(err);
+        }
     }
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
     }
-    let mut status = status_for_project(&bin, &project).await?;
+    let mut status = status_for_project_with_runtime(&store, &rt, &project).await?;
     status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
     let file_name = display_name.unwrap_or_else(|| {
         source
@@ -518,8 +677,9 @@ pub async fn restore_project_data_snapshot(
 pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
-    let bin = require_podman()?;
-    let mut view = reset_data(&store, &bin, &id).await?;
+    let project = store.load(&id)?;
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let mut view = reset_data_with_runtime(&store, &rt, &id).await?;
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
     }
@@ -527,11 +687,147 @@ pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketVi
     Ok(view)
 }
 
+/// Lists local user-approved host storage grants for a Pocket environment.
+/// Lists declared Tier B (`user-selected`) and Tier C (`externalFolders`) storage
+/// slots for a Pocket so the UI can prompt the owner to choose local folders.
+pub async fn list_project_storage_slots(
+    ctx: &AppContext,
+    id: String,
+) -> Result<Vec<crate::storage_grants::DeclaredStorageSlot>, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    let plan = compile_installed_plan(
+        &store,
+        &project,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )?;
+    Ok(crate::storage_grants::declared_storage_slots(&plan))
+}
+
+pub async fn list_project_storage_grants(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+) -> Result<Vec<crate::storage_grants::StorageGrant>, String> {
+    let store = ctx.store();
+    let _ = store.load(&id)?;
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    grant_store.load(&id, environment)
+}
+
+/// Result of saving a storage grant, paired with live host + VM health check.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetStorageGrantResult {
+    pub grant: crate::storage_grants::StorageGrant,
+    pub health: crate::storage_monitor::GrantHealthReport,
+}
+
+/// Validates, persists, and verifies a user-approved host directory grant.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_project_storage_grant(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+    kind: crate::storage_grants::GrantKind,
+    name: String,
+    service: String,
+    mount_target: String,
+    host_path: std::path::PathBuf,
+    access: crate::manifest::FolderAccess,
+    workload: Option<crate::manifest::WorkloadKind>,
+) -> Result<SetStorageGrantResult, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    let grant = grant_store.upsert_grant(
+        &id,
+        environment,
+        kind,
+        &name,
+        &service,
+        &mount_target,
+        &host_path,
+        access,
+        workload,
+    )?;
+    let mounts = crate::storage_monitor::read_active_mounts();
+    let health = match resolve_project_runtime(&project).await {
+        Ok((rt, _)) => crate::storage_monitor::verify_grant_full(&rt, &grant, &mounts).await,
+        Err(_) => crate::storage_monitor::verify_grant_on_host(&grant, &mounts),
+    };
+    Ok(SetStorageGrantResult { grant, health })
+}
+
+/// Revokes a single storage grant (never deletes or alters user host files).
+pub async fn revoke_project_storage_grant(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+    kind: crate::storage_grants::GrantKind,
+    name: String,
+    service: String,
+    mount_target: String,
+) -> Result<bool, String> {
+    let store = ctx.store();
+    let _ = store.load(&id)?;
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    grant_store.revoke_grant(&id, environment, kind, &name, &service, &mount_target)
+}
+
+/// Checks host mountpoint and container VM visibility health for all grants of a Pocket.
+pub async fn check_project_storage_health(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+) -> Result<Vec<crate::storage_monitor::GrantHealthReport>, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    let grants = grant_store.load(&id, environment)?;
+    let mounts = crate::storage_monitor::read_active_mounts();
+    let rt_opt = resolve_project_runtime(&project)
+        .await
+        .ok()
+        .map(|(rt, _)| rt);
+    let mut reports = Vec::with_capacity(grants.len());
+    for grant in &grants {
+        let rep = match &rt_opt {
+            Some(rt) => crate::storage_monitor::verify_grant_full(rt, grant, &mounts).await,
+            None => crate::storage_monitor::verify_grant_on_host(grant, &mounts),
+        };
+        reports.push(rep);
+    }
+    Ok(reports)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn reset_data(store: &Store, bin: &Path, id: &str) -> Result<PocketView, String> {
+    reset_data_with_runtime(store, &ContainerRuntime::podman(bin), id).await
+}
+
+async fn reset_data_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    id: &str,
+) -> Result<PocketView, String> {
     let project = store.load(id)?;
+    let _ = require_built(&project)?;
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            store,
+            &project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        crate::backup_v2::reset_plan_managed_volumes(rt, id, &plan).await?;
+        return status_for_project_with_runtime(store, rt, &project).await;
+    }
     let target = managed_target(&project, require_built(&project)?)?;
-    pocket::reset_volume(bin, &target).await?;
-    status_for_project(bin, &project).await
+    pocket::reset_volume_with_runtime(rt, &target).await?;
+    status_for_project_with_runtime(store, rt, &project).await
 }
 
 fn backup_file_name(name: &str) -> String {
@@ -563,50 +859,200 @@ fn backup_file_name(name: &str) -> String {
 #[cfg(test)]
 pub(crate) async fn status(store: &Store, bin: &Path, id: &str) -> Result<PocketView, String> {
     let project = store.load(id)?;
-    status_for_project(bin, &project).await
+    status_for_project_with_runtime(store, &ContainerRuntime::podman(bin), &project).await
 }
 
-async fn status_for_project(bin: &Path, project: &Project) -> Result<PocketView, String> {
+fn compile_installed_plan(
+    store: &Store,
+    project: &Project,
+    runtime_values: &crate::runtime_env::Values,
+    mode: crate::compose::CompileMode,
+) -> Result<crate::app_plan::AppPlan, String> {
+    let snapshot_dir = store.source_path(&project.id)?;
+    crate::compose::compile_app_plan(
+        project.installed_manifest(),
+        &snapshot_dir,
+        runtime_values,
+        mode,
+    )
+}
+
+fn draft_status(project: &Project) -> PocketView {
+    PocketView {
+        status: PocketStatus {
+            state: PocketState::Stopped,
+            url: None,
+            message: build_first_message(project),
+        },
+        ready: false,
+        tailscale: None,
+        services: Vec::new(),
+    }
+}
+
+async fn status_for_project_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+) -> Result<PocketView, String> {
     let Some(image_id) = project.built_image_id.as_deref() else {
-        return Ok(PocketView {
-            status: PocketStatus {
-                state: PocketState::Stopped,
-                url: None,
-                message: build_first_message(project),
-            },
-            ready: false,
-            tailscale: None,
-        });
+        return Ok(draft_status(project));
     };
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            store,
+            project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let multi = crate::orchestrator::inspect_plan(rt, &project.id, &plan).await?;
+        let ready = match &multi.status.url {
+            Some(url) if multi.status.state == PocketState::Running => {
+                health::is_ready(url, &plan.entrypoint.healthcheck).await?
+            }
+            _ => false,
+        };
+        return Ok(PocketView {
+            status: multi.status,
+            ready,
+            tailscale: None,
+            services: multi.services,
+        });
+    }
     let target = managed_target(project, image_id)?;
-    view(bin, &target, project).await
+    view_with_runtime(rt, &target, project).await
 }
 
-/// Creates the project's container and starts it detached, waits for its
-/// health endpoint, then returns the reconciled status.
-///
-/// The record must be built: an unbuilt record fails with an actionable
-/// build-first error before any engine call. Start runs against the
-/// managed target pinned to the record's immutable image id; readiness
-/// is waited on with the record manifest's healthcheck path. A failed
-/// readiness wait leaves the container running intact for inspection,
-/// exactly like the bundled Pocket — it is never rolled back here.
+pub(crate) async fn start_v2_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    id: &str,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+) -> Result<PocketView, String> {
+    let project = store.load(id)?;
+    let _ = require_built(&project)?;
+    let installed = project
+        .installed
+        .as_ref()
+        .ok_or_else(|| build_first_message(&project))?;
+    let snapshot_dir = store.source_path(id)?;
+    let plan = compile_installed_plan(
+        store,
+        &project,
+        values,
+        crate::compose::CompileMode::RuntimeExecution,
+    )?;
+    let address = Site::Managed(&project).address(store, None)?;
+    let mut service_images = installed.service_images.clone();
+    if service_images.is_empty() {
+        // Fallback if a single-service v2 record only recorded primary image_id.
+        service_images.insert(plan.entrypoint.service.clone(), installed.image_id.clone());
+    }
+
+    // Load and pre-flight verify all user-approved host storage grants (Tier B & Tier C)
+    // before creating any container so missing/unmounted drives fail closed safely.
+    let data_dir = store
+        .root()
+        .parent()
+        .unwrap_or_else(|| store.root())
+        .to_path_buf();
+    let grant_store = crate::storage_grants::StorageGrantStore::new(data_dir);
+    let grants = grant_store.load(id, crate::runtime_settings::Environment::Installed)?;
+    let (user_volumes, external_folders) =
+        crate::storage_grants::resolve_plan_grants(&plan, &grants)?;
+    if !grants.is_empty() {
+        let active_mounts = crate::storage_monitor::read_active_mounts();
+        for grant in &grants {
+            let health = crate::storage_monitor::verify_grant_full(rt, grant, &active_mounts).await;
+            if health.state != crate::storage_monitor::GrantHealthState::Ready {
+                return Err(health.message.unwrap_or_else(|| {
+                    format!(
+                        "Storage {:?} ({}) is unavailable ({:?}). Reconnect or relocate it before starting.",
+                        grant.name,
+                        grant.host_path.display(),
+                        health.state
+                    )
+                }));
+            }
+        }
+    }
+
+    let multi = crate::orchestrator::start_plan(
+        rt,
+        id,
+        &plan,
+        &service_images,
+        address.port,
+        values,
+        &user_volumes,
+        &external_folders,
+        &snapshot_dir,
+        project.network_mode,
+        staging_dir,
+    )
+    .await?;
+    let ready = match &multi.status.url {
+        Some(url) if multi.status.state == PocketState::Running => {
+            health::is_ready(url, &plan.entrypoint.healthcheck).await?
+        }
+        _ => false,
+    };
+    Ok(PocketView {
+        status: multi.status,
+        ready,
+        tailscale: None,
+        services: multi.services,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn start(
     store: &Store,
     bin: &Path,
     id: &str,
     values: &crate::runtime_env::Values,
 ) -> Result<PocketView, String> {
+    let staging_dir = store
+        .root()
+        .parent()
+        .unwrap_or_else(|| store.root())
+        .join("tmp");
+    start_with_runtime(
+        store,
+        &ContainerRuntime::podman(bin),
+        id,
+        values,
+        &staging_dir,
+    )
+    .await
+}
+
+async fn start_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    id: &str,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+) -> Result<PocketView, String> {
     let project = store.load(id)?;
     let image_id = require_built(&project)?;
     let target = managed_target(&project, image_id)?;
 
-    let status = pocket::start_target(bin, &target, values, store, Site::Managed(&project)).await?;
-    finish_start(bin, &project, &target, status).await
+    let status = pocket::start_target_with_runtime(
+        rt,
+        &target,
+        values,
+        store,
+        Site::Managed(&project),
+        staging_dir,
+    )
+    .await?;
+    finish_start_with_runtime(rt, &project, &target, status).await
 }
 
-async fn finish_start(
-    bin: &Path,
+async fn finish_start_with_runtime(
+    rt: &ContainerRuntime,
     project: &Project,
     target: &Target,
     status: PocketStatus,
@@ -618,72 +1064,88 @@ async fn finish_start(
         }
     };
 
-    // Readiness failure is reported as-is; the container stays untouched.
     health::wait_ready(&url, &project.installed_manifest().web.healthcheck).await?;
-    view(bin, target, project).await
+    view_with_runtime(rt, target, project).await
 }
 
-/// Stops the project's owned container and returns its reconciled
-/// stopped status, never health-probed, so `ready` is always `false`.
-///
-/// An unbuilt record fails with an actionable build-first error before
-/// any engine call. The stop lookup inside [`pocket::stop_target`]
-/// enforces the target's name and ownership label but not the
-/// safe-mapping rule, so a running container with an absent or unsafe
-/// mapping can still be stopped; container and data volume are left
-/// intact by design.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn stop(store: &Store, bin: &Path, id: &str) -> Result<PocketView, String> {
+    stop_with_runtime(store, &ContainerRuntime::podman(bin), id).await
+}
+
+async fn stop_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    id: &str,
+) -> Result<PocketView, String> {
     let project = store.load(id)?;
     let image_id = require_built(&project)?;
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            store,
+            &project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let multi = crate::orchestrator::stop_plan(rt, id, &plan).await?;
+        return Ok(PocketView {
+            status: multi.status,
+            ready: false,
+            tailscale: None,
+            services: multi.services,
+        });
+    }
     let target = managed_target(&project, image_id)?;
-    let status = pocket::stop_target(bin, &target).await?;
+    let status = pocket::stop_target_with_runtime(rt, &target).await?;
     Ok(PocketView {
         status,
         ready: false,
         tailscale: None,
+        services: Vec::new(),
     })
 }
 
-/// Removes the owned container, data volume, credentials, and record directory
-/// with its source snapshot. The built image and linked folder are retained.
-///
-/// A built record pins the target exactly like start and stop do, and its
-/// container is removed before its volume — a running container holds the
-/// volume, and [`pocket::remove_target`] force-removes either state. An
-/// unbuilt record skips both engine steps entirely: a draft allocated
-/// nothing, so there is nothing to look up, and no Podman state or binary
-/// takes part in its deletion at all.
-///
-/// Nothing here is rolled back. Every step is idempotent — an absent
-/// container, volume, or directory is success — and the record is only
-/// removed once the engine said it is done, so any failure leaves an
-/// authoritative record behind and an ordinary retry of this same call
-/// repeats exactly the steps that have not happened yet. The image stays:
-/// it is content-addressed and may be shared by other pockets built from
-/// identical sources.
+#[cfg(test)]
 async fn delete(
     store: &Store,
     bin: Option<&Path>,
     id: &str,
     clear_runtime_settings: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
+    let rt = bin.map(ContainerRuntime::podman);
+    delete_with_runtime(store, rt.as_ref(), id, clear_runtime_settings).await
+}
+
+async fn delete_with_runtime(
+    store: &Store,
+    rt: Option<&ContainerRuntime>,
+    id: &str,
+    clear_runtime_settings: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     let project = store.load(id)?;
     if let Some(image_id) = project.built_image_id.as_deref() {
-        // The command hands no binary for a record that was unbuilt when it
-        // checked; if the record became built in the meantime, resolve the
-        // engine here rather than skip teardown — no binary, no delete.
-        let found;
-        let bin = match bin {
-            Some(bin) => bin,
+        let owned_rt;
+        let rt = match rt {
+            Some(rt) => rt,
             None => {
-                found = require_podman()?;
-                found.as_path()
+                owned_rt = resolve_project_runtime(&project).await?.0;
+                &owned_rt
             }
         };
-        let target = managed_target(&project, image_id)?;
-        pocket::remove_target(bin, &target).await?;
-        pocket::remove_volume(bin, &target).await?;
-        pocket::remove_offline_network(bin, &target).await?;
+        if project.installed_manifest().is_v2() {
+            let plan = compile_installed_plan(
+                store,
+                &project,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            )?;
+            crate::orchestrator::delete_plan_resources(rt, id, &plan).await?;
+        } else {
+            let target = managed_target(&project, image_id)?;
+            pocket::remove_target_with_runtime(rt, &target).await?;
+            pocket::remove_volume_with_runtime(rt, &target).await?;
+            pocket::remove_offline_network_with_runtime(rt, &target).await?;
+        }
     }
     clear_runtime_settings.await?;
     let remove_store = store.clone();
@@ -752,8 +1214,12 @@ fn managed_target(project: &Project, image_id: &str) -> Result<Target, String> {
 /// Reconciles the target's status from Podman and probes the record
 /// manifest's health endpoint only while running with a validated
 /// loopback mapping, mirroring [`crate::read_status`] for one project.
-async fn view(bin: &Path, target: &Target, project: &Project) -> Result<PocketView, String> {
-    let status = pocket::inspect_target(bin, target).await?;
+async fn view_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    project: &Project,
+) -> Result<PocketView, String> {
+    let status = pocket::inspect_target_with_runtime(rt, target).await?;
     let ready = match &status.url {
         Some(url) if status.state == PocketState::Running => {
             health::is_ready(url, &project.installed_manifest().web.healthcheck).await?
@@ -765,6 +1231,7 @@ async fn view(bin: &Path, target: &Target, project: &Project) -> Result<PocketVi
         status,
         ready,
         tailscale: None,
+        services: Vec::new(),
     })
 }
 

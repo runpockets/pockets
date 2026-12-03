@@ -139,7 +139,12 @@ async fn external_edits_refresh_recover_and_stop_without_ai_or_reimporting() {
     previews.prepare(&id);
     let watcher = tokio::spawn(watch_project(
         Store::new(store.root().to_owned()),
-        bin.clone(),
+        crate::engine::ContainerRuntime::podman(bin.clone()),
+        store
+            .root()
+            .parent()
+            .unwrap_or_else(|| store.root())
+            .join("tmp"),
         controller.clone(),
         previews.clone(),
         id.clone(),

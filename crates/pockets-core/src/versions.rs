@@ -850,6 +850,7 @@ mod tests {
             source_digest: previous.source_digest.clone(),
             revision_id: Some(revision.id),
             built_at_seconds: Some(at),
+            service_images: Default::default(),
         });
         next.built_image_id = Some(format!("sha256:{}", "c".repeat(64)));
         next.phase = crate::projects::Phase::Installed;

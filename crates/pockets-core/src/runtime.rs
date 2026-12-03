@@ -50,13 +50,27 @@ pub struct DetectionReport {
     pub state: RuntimeState,
     pub message: String,
     pub version: Option<String>,
-    /// Number of virtual CPU cores available to the Podman engine (from
-    /// `podman info --format json` -> `.host.cpus`), when reported.
+    /// Number of virtual CPU cores available to the container engine, when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<u32>,
     /// Number of logical CPU cores on the host machine, when readable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_cpu_cores: Option<u32>,
+    /// Active container engine kind (`podman` or `docker`), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<crate::engine::EngineKind>,
+    /// Human-readable runtime provider (e.g. `Docker Desktop`, `OrbStack`, `Podman Machine`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Total memory in bytes available to the container engine / VM, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Whether the engine runs rootless, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rootless: Option<bool>,
+    /// Secret delivery mechanism supported by this engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets_mode: Option<crate::engine::SecretsDeliveryMode>,
 }
 
 impl DetectionReport {
@@ -67,6 +81,11 @@ impl DetectionReport {
             version: None,
             cpu_cores: None,
             host_cpu_cores: None,
+            engine: None,
+            provider: None,
+            memory_bytes: None,
+            rootless: None,
+            secrets_mode: None,
         }
     }
 }
@@ -169,6 +188,11 @@ async fn probe_binary(bin: &Path) -> DetectionReport {
                 version,
                 cpu_cores: None,
                 host_cpu_cores: host_cpu_cores(),
+                engine: Some(crate::engine::EngineKind::Podman),
+                provider: None,
+                memory_bytes: None,
+                rootless: None,
+                secrets_mode: Some(crate::engine::SecretsDeliveryMode::NativeEngineSecrets),
             };
         }
     };
@@ -184,6 +208,11 @@ async fn probe_binary(bin: &Path) -> DetectionReport {
         version,
         cpu_cores,
         host_cpu_cores: host_cpu_cores(),
+        engine: Some(crate::engine::EngineKind::Podman),
+        provider: None,
+        memory_bytes: None,
+        rootless: None,
+        secrets_mode: Some(crate::engine::SecretsDeliveryMode::NativeEngineSecrets),
     }
 }
 
@@ -233,7 +262,18 @@ pub async fn detect_runtime() -> DetectionReport {
 /// Ensures the local Podman engine is initialized and started when a Podman
 /// machine VM is required (macOS), then returns a fresh detection report. On
 /// Linux, Podman runs natively without a VM so this probes directly.
+/// Attempts to bring Podman into a ready state without prompting.
+/// Never shares `/Volumes` on macOS without explicit user disclosure & consent
+/// (call [`bootstrap_podman_with_volumes_consent`] after explicit consent).
 pub async fn bootstrap_runtime() -> DetectionReport {
+    bootstrap_podman_with_volumes_consent(false).await
+}
+
+/// Initializes (if no machine exists yet) and starts Podman.
+/// When `share_volumes_consent` is `true` on macOS AND no Podman machine
+/// exists yet, passes `-v $HOME:$HOME -v /Volumes:/Volumes` to `podman machine init`
+/// (falling back cleanly if unsupported). Never recreates an existing machine.
+pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) -> DetectionReport {
     let initial = detect_runtime().await;
     if initial.state == RuntimeState::Ready || initial.state == RuntimeState::Missing {
         return initial;
@@ -271,21 +311,59 @@ pub async fn bootstrap_runtime() -> DetectionReport {
 
         if !has_machine {
             // Initial machine setup may download a ~500MB VM image on first run.
-            if let Err(err) =
-                run_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300)).await
-            {
+            let init_res = if share_volumes_consent {
+                if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
+                    let home_mount = format!("{home}:{home}");
+                    let with_volumes = run_detached_with_timeout(
+                        &bin,
+                        &[
+                            "machine",
+                            "init",
+                            "-v",
+                            &home_mount,
+                            "-v",
+                            "/Volumes:/Volumes",
+                        ],
+                        Duration::from_secs(300),
+                    )
+                    .await;
+                    match with_volumes {
+                        Ok(out) => Ok(out),
+                        Err(_) => {
+                            run_detached_with_timeout(
+                                &bin,
+                                &["machine", "init"],
+                                Duration::from_secs(300),
+                            )
+                            .await
+                        }
+                    }
+                } else {
+                    run_detached_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300))
+                        .await
+                }
+            } else {
+                run_detached_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300))
+                    .await
+            };
+            if let Err(err) = init_res {
                 return DetectionReport {
                     state: RuntimeState::Unavailable,
                     message: format!("Could not initialize the Podman VM automatically. {err}"),
                     version: initial.version,
                     cpu_cores: None,
                     host_cpu_cores: host_cpu_cores(),
+                    engine: Some(crate::engine::EngineKind::Podman),
+                    provider: None,
+                    memory_bytes: None,
+                    rootless: None,
+                    secrets_mode: Some(crate::engine::SecretsDeliveryMode::NativeEngineSecrets),
                 };
             }
         }
 
         if let Err(err) =
-            run_with_timeout(&bin, &["machine", "start"], Duration::from_secs(120)).await
+            run_detached_with_timeout(&bin, &["machine", "start"], Duration::from_secs(120)).await
         {
             return DetectionReport {
                 state: RuntimeState::Unavailable,
@@ -293,11 +371,49 @@ pub async fn bootstrap_runtime() -> DetectionReport {
                 version: initial.version,
                 cpu_cores: None,
                 host_cpu_cores: host_cpu_cores(),
+                engine: Some(crate::engine::EngineKind::Podman),
+                provider: None,
+                memory_bytes: None,
+                rootless: None,
+                secrets_mode: Some(crate::engine::SecretsDeliveryMode::NativeEngineSecrets),
             };
         }
     }
 
     detect_runtime().await
+}
+
+/// Runs a runtime command inside its own process group (`process_group(0)` on
+/// Unix) so long-lived VM daemons it spawns (such as macOS `krunkit` and
+/// `gvproxy` during `podman machine start`) are never killed when the parent
+/// `pockets` CLI or `npm run dev` receives `SIGINT` / `SIGTERM`.
+#[cfg(target_os = "macos")]
+async fn run_detached_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let label = command_label(bin, args);
+    let mut command = Command::new(bin);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|err| format!("{label} could not be started: {err}"))?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| format!("{label} timed out after {} seconds.", timeout.as_secs()))?
+        .map_err(|err| format!("{label} could not be started: {err}"))?;
+    if !output.status.success() {
+        return Err(failure_message(&label, &output));
+    }
+    Ok(output)
 }
 
 pub(crate) async fn run_with_timeout(
@@ -692,7 +808,7 @@ fn first_executable(candidates: &[PathBuf]) -> Option<PathBuf> {
 /// All distinct executable candidates in order, de-duplicated by canonical path
 /// so symlinked aliases (e.g. `/usr/local/bin/podman -> /opt/podman/bin/podman`)
 /// are only probed once.
-fn all_executables(candidates: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn all_executables(candidates: &[PathBuf]) -> Vec<PathBuf> {
     let mut executables = Vec::new();
     let mut seen_canonical = Vec::new();
     for path in candidates {
@@ -709,7 +825,7 @@ fn all_executables(candidates: &[PathBuf]) -> Vec<PathBuf> {
     executables
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -717,25 +833,28 @@ fn is_executable_file(path: &Path) -> bool {
     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
 }
 
-/// Extract a version token ("5.2.0") from `podman --version` output.
-fn parse_version(stdout: &[u8]) -> Option<String> {
+/// Extract a version token ("5.2.0") from `podman --version` or `docker --version` output.
+pub(crate) fn parse_version(stdout: &[u8]) -> Option<String> {
     String::from_utf8_lossy(stdout)
         .split_whitespace()
-        .rev()
-        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))
-        .map(str::to_owned)
+        .find_map(|token| {
+            let trimmed = token.trim_end_matches(',');
+            trimmed
+                .starts_with(|c: char| c.is_ascii_digit())
+                .then(|| trimmed.to_owned())
+        })
 }
 
 /// Extract `.host.cpus` from `podman info --format json` output.
 /// Returns `None` if the JSON is unreadable or the field is missing/zero.
-fn parse_cpu_cores(stdout: &[u8]) -> Option<u32> {
+pub(crate) fn parse_cpu_cores(stdout: &[u8]) -> Option<u32> {
     let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
     let cpus = value.get("host")?.get("cpus")?.as_u64()?;
     u32::try_from(cpus).ok().filter(|&count| count > 0)
 }
 
 /// Logical CPU count on the host machine.
-fn host_cpu_cores() -> Option<u32> {
+pub(crate) fn host_cpu_cores() -> Option<u32> {
     std::thread::available_parallelism()
         .ok()
         .and_then(|count| u32::try_from(count.get()).ok())

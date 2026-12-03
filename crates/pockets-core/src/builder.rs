@@ -111,6 +111,41 @@ impl BuildProgressHandle {
         });
     }
 
+    pub(crate) fn mark_running(&self) {
+        self.update(|p| {
+            p.state = BuildState::Running;
+            p.error = None;
+        });
+    }
+
+    pub(crate) fn mark_succeeded(&self) {
+        self.update(|p| {
+            p.state = BuildState::Succeeded;
+            p.error = None;
+        });
+    }
+
+    pub(crate) fn append_line(&self, line: &str) {
+        self.update(|p| {
+            if !p.log.is_empty() && !p.log.ends_with('\n') {
+                p.log.push('\n');
+            }
+            p.log.push_str(line);
+            p.log.push('\n');
+            if p.log.len() > MAX_LOG_BYTES {
+                let keep_from = p.log.len() - MAX_LOG_BYTES;
+                let cut = p
+                    .log
+                    .char_indices()
+                    .find(|(idx, _)| *idx >= keep_from)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                p.log.drain(..cut);
+                p.truncated = true;
+            }
+        });
+    }
+
     fn update(&self, edit: impl FnOnce(&mut BuildProgress)) {
         let mut guard = self.lock();
         edit(&mut guard);
@@ -169,6 +204,92 @@ pub async fn build_image(
     }
 }
 
+/// Runs a managed container image build via the provided [`ContainerRuntime`].
+pub async fn build_image_with_runtime(
+    rt: &crate::engine::ContainerRuntime,
+    context: &Path,
+    output_dir: &Path,
+    project_id: &str,
+    progress: &BuildProgressHandle,
+) -> Result<String, String> {
+    progress.update(|p| {
+        p.log.clear();
+        p.truncated = false;
+        p.error = None;
+    });
+
+    let outcome = async {
+        validate_project_id(project_id)?;
+        let tag = managed_tag(project_id);
+        let containerfile = validate_context(context)?;
+        let iidfile = validate_output_dir(output_dir)?;
+        let spec = crate::engine::BuildSpec {
+            context: context.to_path_buf(),
+            containerfile,
+            tag,
+            iidfile,
+            target: None,
+            build_args: std::collections::BTreeMap::new(),
+        };
+        rt.build_image(&spec, progress).await
+    }
+    .await;
+
+    match outcome {
+        Ok(image_id) => {
+            progress.update(|p| {
+                p.state = BuildState::Succeeded;
+                p.error = None;
+            });
+            Ok(image_id)
+        }
+        Err(message) => {
+            progress.update(|p| {
+                p.state = BuildState::Failed;
+                p.error = Some(message.clone());
+            });
+            Err(message)
+        }
+    }
+}
+
+/// Shared bounded build execution helper used by both `PodmanAdapter` and `DockerAdapter`.
+pub(crate) async fn run_build_command(
+    bin: &Path,
+    args: &[String],
+    iidfile: &Path,
+    engine_label: &str,
+    progress: &BuildProgressHandle,
+) -> Result<String, String> {
+    let mut command = Command::new(bin);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("{engine_label} build could not be started: {err}"))?;
+    progress.update(|p| p.state = BuildState::Running);
+
+    let status = tokio::time::timeout(BUILD_TIMEOUT, stream_output(&mut child, progress))
+        .await
+        .map_err(|_| {
+            format!(
+                "{engine_label} build timed out after {} seconds and was stopped.",
+                BUILD_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|err| format!("{engine_label} build could not be run: {err}"))?;
+
+    if !status.success() {
+        return Err(failure_message(status, &progress.snapshot().log));
+    }
+    read_image_id(iidfile)
+}
+
 async fn run_build(
     bin: &Path,
     context: &Path,
@@ -180,37 +301,11 @@ async fn run_build(
     let tag = managed_tag(project_id);
     let containerfile = validate_context(context)?;
     let iidfile = validate_output_dir(output_dir)?;
-    let args = build_args(context, &containerfile, &tag, &iidfile);
-
-    let mut command = Command::new(bin);
-    command
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("Podman build could not be started: {err}"))?;
-    progress.update(|p| p.state = BuildState::Running);
-
-    // Dropping the timeout future drops the child, which `kill_on_drop` kills,
-    // so a timed-out build never leaves an orphan `podman build` running.
-    let status = tokio::time::timeout(BUILD_TIMEOUT, stream_output(&mut child, progress))
-        .await
-        .map_err(|_| {
-            format!(
-                "Podman build timed out after {} seconds and was stopped.",
-                BUILD_TIMEOUT.as_secs()
-            )
-        })?
-        .map_err(|err| format!("Podman build could not be run: {err}"))?;
-
-    if !status.success() {
-        return Err(failure_message(status, &progress.snapshot().log));
-    }
-    read_image_id(&iidfile)
+    let args: Vec<String> = build_args(context, &containerfile, &tag, &iidfile)
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    run_build_command(bin, &args, &iidfile, "Podman", progress).await
 }
 
 /// Stream stdout and stderr in fixed-size reads into the shared progress log

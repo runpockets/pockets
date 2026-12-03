@@ -113,13 +113,23 @@ pub async fn run_uninstall(ctx: AppContext, flags: UninstallFlags) -> Result<(),
 
     // 3. Remove Pockets containers, volumes, networks, secrets, images, and local data dir.
     if plan.remove_data {
-        let report = uninstall::remove_pockets_data(
+        let mut report = uninstall::remove_pockets_data(
             &inspection.data_dir,
             inspection.podman_install.podman_bin(),
             inspection.podman_inventory.as_ref(),
             plan.remove_podman_machines,
         )
         .await;
+        let docker_report = uninstall::remove_pockets_docker_resources(
+            inspection.docker_bin.as_deref(),
+            inspection.docker_inventory.as_ref(),
+        )
+        .await;
+        report.containers_removed += docker_report.containers_removed;
+        report.volumes_removed += docker_report.volumes_removed;
+        report.networks_removed += docker_report.networks_removed;
+        report.images_removed += docker_report.images_removed;
+        report.warnings.extend(docker_report.warnings);
         print_data_cleanup_report(&report);
     }
 
@@ -567,6 +577,8 @@ mod tests {
                     is_default: true,
                 }],
             }),
+            docker_bin: None,
+            docker_inventory: None,
         }
     }
 
@@ -756,6 +768,8 @@ mod tests {
                 engine_reachable: true,
                 ..Default::default()
             }),
+            docker_bin: None,
+            docker_inventory: None,
         };
         let mut input = Cursor::new(b"y\nn\ny\n");
         let mut output = Vec::new();

@@ -985,14 +985,41 @@ describe("PocketSidebar footer host row", () => {
     expect(screen.getByText("2 running")).toBeTruthy();
   });
 
-  it("marks zero running as stopped, never as absent", () => {
+  it("shows zero running cleanly without an empty status square", () => {
     const { container } = renderSidebar(makeCatalog(), { runningCount: 0 });
     expect(
-      container
-        .querySelector(".pocket-sidebar-host .status-pip")!
-        .getAttribute("data-tone"),
-    ).toBe("stopped");
+      container.querySelector(".pocket-sidebar-host .status-pip"),
+    ).toBeNull();
     expect(screen.getByText("0 running")).toBeTruthy();
+  });
+
+  it("shows a loading spinner in the footer while checking or starting the runtime", () => {
+    const { container, rerender } = renderSidebar(makeCatalog(), {
+      runtimeLoading: true,
+      runtimeReady: true,
+    });
+    expect(
+      container.querySelector(".pocket-sidebar-host .spinner"),
+    ).toBeTruthy();
+    expect(screen.getByText("Checking runtime…")).toBeTruthy();
+
+    rerender(
+      <PocketSidebar
+        catalog={makeCatalog()}
+        selectedProjectId={null}
+        onSelectProject={() => {}}
+        onNewPocket={() => {}}
+        page="live"
+        onShowLive={() => {}}
+        onShowDrafts={() => {}}
+        onToggleCollapsed={() => {}}
+        hostLabel="pockets.local"
+        runningCount={null}
+        runtimeLoading={true}
+        runtimeReady={false}
+      />,
+    );
+    expect(screen.getByText("Starting runtime…")).toBeTruthy();
   });
 
   it("renders outside Tauri, where only the meters are absent", () => {
@@ -1163,5 +1190,13 @@ describe("pocket sidebar layout contract", () => {
     // v2 §4 shape rule: radius 0 everywhere except the conversation.
     expect(sidebarCss).not.toMatch(/border-radius: [1-9]/);
     expect(sidebarCss).not.toMatch(/var\(--radius\)/);
+  });
+
+  it("shows 'Runtime not ready' instead of 'Checking' when runtimeReady is false", () => {
+    const installed = makeProject("glance", "installed");
+    const catalog = makeCatalog({ projects: [installed], statuses: {} });
+    renderSidebar(catalog, { runtimeReady: false });
+    expect(screen.getByText("Runtime not ready")).toBeTruthy();
+    expect(screen.queryByText("Checking")).toBeNull();
   });
 });

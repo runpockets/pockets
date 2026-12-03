@@ -195,4 +195,285 @@ describe("InstalledRuntimeControls", () => {
       ),
     ).toBeNull();
   });
+
+  it("discloses multi-service status, per-service logs selector, and v1alpha2 storage & backup coverage", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "media-stack",
+          name: "Media Stack",
+          version: "1.0.0",
+          description: "Multi-service media browser.",
+        },
+        runtime: {
+          image: "localhost/media:1.0.0",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8080, healthcheck: "/health" },
+        storage: { name: "data", path: "/data" },
+      },
+      runtimeBinding: {
+        engine: "docker",
+        provider: "docker-desktop",
+      },
+    });
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "project_logs") {
+          return Promise.resolve(
+            args?.service
+              ? `[${String(args.service)}] ok\n`
+              : "combined logs\n",
+          );
+        }
+        if (cmd === "list_storage_grants") {
+          return Promise.resolve([
+            {
+              kind: "externalFolder",
+              name: "photos",
+              service: "web",
+              mountTarget: "/photos",
+              hostPath: "/Users/alice/Photos",
+              access: "ro",
+            },
+          ]);
+        }
+        if (cmd === "check_storage_health") {
+          return Promise.resolve([
+            {
+              kind: "externalFolder",
+              name: "photos",
+              service: "web",
+              mountTarget: "/photos",
+              hostPath: "/Users/alice/Photos",
+              state: "healthy",
+              warnings: [],
+            },
+          ]);
+        }
+        if (cmd === "project_backup_coverage") {
+          return Promise.resolve({
+            autoVolumes: ["db_data"],
+            manualVolumes: [],
+            excludedVolumes: ["cache"],
+            notes: ["External folders are never archived."],
+          });
+        }
+        if (cmd === "revoke_storage_grant") {
+          return Promise.resolve(true);
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[
+          { name: "web", state: "running", isEntrypoint: true },
+          { name: "db", state: "running", isEntrypoint: false },
+        ]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    // Offline toggle is disabled on Docker with a clear explanation.
+    const toggle = screen.getByRole("switch", {
+      name: "Offline mode for Media Stack",
+    });
+    expect(toggle.hasAttribute("disabled")).toBe(true);
+    expect(
+      screen.getByText(/currently supported on Podman Pockets only/i),
+    ).toBeTruthy();
+
+    // Progressive-disclosure Services drawer shows service count and statuses.
+    expect(screen.getByText("Services")).toBeTruthy();
+    expect(screen.getByText("2/2 running")).toBeTruthy();
+    expect(screen.getByText("Entrypoint")).toBeTruthy();
+
+    // Opening Storage & Permissions loads grants, health, and backup coverage.
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    expect(storageDetails).toBeTruthy();
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("list_storage_grants", {
+        id: project.id,
+        environment: "installed",
+      });
+      expect(invokeMock).toHaveBeenCalledWith("check_storage_health", {
+        id: project.id,
+        environment: "installed",
+      });
+      expect(invokeMock).toHaveBeenCalledWith("project_backup_coverage", {
+        id: project.id,
+      });
+    });
+    expect(screen.getByText(/\/Users\/alice\/Photos/)).toBeTruthy();
+    expect(screen.getByText(/db_data/)).toBeTruthy();
+
+    // Revoking a grant invokes revoke_storage_grant with scoped parameters.
+    fireEvent.click(screen.getByRole("button", { name: "Revoke access" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("revoke_storage_grant", {
+        id: project.id,
+        environment: "installed",
+        kind: "externalFolder",
+        name: "photos",
+        service: "web",
+        mountTarget: "/photos",
+      });
+    });
+
+    // Opening Logs drawer allows filtering by a specific service.
+    const logsDetails = container.querySelector(
+      "details.creation-logs",
+    ) as HTMLDetailsElement;
+    logsDetails.open = true;
+    fireEvent(logsDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("project_logs", {
+        id: project.id,
+        tail: 200,
+      });
+    });
+
+    const serviceSelect = screen.getByLabelText("Service logs filter");
+    fireEvent.change(serviceSelect, { target: { value: "db" } });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("project_logs", {
+        id: project.id,
+        tail: 200,
+        service: "db",
+      });
+    });
+    expect(screen.getByText(/\[db\] ok/)).toBeTruthy();
+  });
+
+  it("lets the owner grant an ungranted declared storage slot via Choose folder…", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-demo",
+          name: "Jellyfin Demo",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+    });
+
+    let granted = false;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_storage_slots") {
+        return Promise.resolve([
+          {
+            kind: "external-folder",
+            name: "movies",
+            service: "jellyfin",
+            mountTarget: "/media/movies",
+            access: "read-only",
+            required: true,
+            description: "Your movies library",
+          },
+        ]);
+      }
+      if (cmd === "list_storage_grants") {
+        return Promise.resolve(
+          granted
+            ? [
+                {
+                  kind: "external-folder",
+                  name: "movies",
+                  service: "jellyfin",
+                  mountTarget: "/media/movies",
+                  hostPath: "/Volumes/Media/Movies",
+                  access: "read-only",
+                },
+              ]
+            : [],
+        );
+      }
+      if (cmd === "check_storage_health") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "project_backup_coverage") {
+        return Promise.resolve({
+          autoVolumes: ["config"],
+          manualVolumes: [],
+          excludedVolumes: [],
+          externalFolders: ["movies"],
+          hasDatabaseWorkload: false,
+          notes: [],
+        });
+      }
+      if (cmd === "set_storage_grant") {
+        granted = true;
+        return Promise.resolve({
+          grant: { name: "movies" },
+          health: { state: "ready" },
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={false}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Your movies library")).toBeTruthy();
+      expect(screen.getByText("Not granted")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_storage_grant", {
+        id: project.id,
+        environment: "installed",
+        kind: "external-folder",
+        name: "movies",
+        service: "jellyfin",
+        mountTarget: "/media/movies",
+        access: "read-only",
+        workload: null,
+        description: "Your movies library",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/\/Volumes\/Media\/Movies/)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Change folder…" }),
+      ).toBeTruthy();
+    });
+  });
 });

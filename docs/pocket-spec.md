@@ -43,4 +43,19 @@ The runtime allocates a loopback-only port and one engine-managed named volume. 
 
 Schema: `packages/pocket-spec/pocket.schema.json`. Example: `examples/hello-pocket/pocket.yaml`. Both native validation and schema validation are required to evolve together.
 
-Secret values, resource limits, publisher identity, digest policy, installed-app permissions, and multiple storage mounts are outside the manifest subset.
+## Multi-service & Compose extension (`pockets.dev/v1alpha2`)
+
+`pockets.dev/v1alpha2` extends the manifest for multi-container and Compose-backed Pockets while preserving `v1alpha1` verbatim for simple single-container apps.
+
+A `v1alpha2` manifest replaces `runtime`, `web`, and `storage` with:
+
+- `compatibility`: required `architectures` (`arm64` / `amd64`), plus optional soft `runtimePreference` (`docker` or `podman`) and hard `requiredRuntime`. Pockets never installs or starts a second engine automatically.
+- Either **native mode** (`entrypoint` + `services` map of 1–16 services, optional `volumes`, `externalFolders`, `networks`), **or Compose mode** (`compose.file` snapshot-relative path, optional `overrideFiles`, `profiles`, `entrypoint`, `volumeBindings`, `externalFolderBindings`).
+- **3-tier storage**:
+  - `volumes.<name>.type`: `managed` (engine volume, default) or `user-selected` (host directory chosen locally by the owner, e.g. external SSD).
+  - `volumes.<name>.backupPolicy`: `auto` (default), `manual`, `exclude`, or `external`.
+  - `externalFolders.<name>`: abstract declaration (`description`, `access: read-only | read-write`, `required`) for existing user folders such as photo or media libraries.
+- **Security parity across Docker and Podman**:
+  - Manifests and Hub Compose files never carry raw host paths, local storage grants, secret values, `privileged: true`, host namespace sharing (`network_mode: host`, `pid: host`, `ipc: host`, `uts: host`), raw `devices`, or engine socket mounts (`docker.sock` / `podman.sock`).
+  - All containers drop all Linux capabilities by default (`--cap-drop=ALL`, `no-new-privileges`) and may opt in only to the narrow entrypoint allowlist (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`) needed by official database/service entrypoints.
+  - Per-Pocket engine identity (`engine` + instance ID) and storage grants are stored locally outside the source tree so moving or unavailable runtimes never silently create empty replacement volumes.

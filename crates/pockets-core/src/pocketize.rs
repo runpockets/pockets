@@ -76,6 +76,8 @@ pub struct PocketizeInspection {
     pub has_server_js: bool,
     pub has_dockerfile: bool,
     pub has_containerfile: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_file: Option<String>,
     pub files_to_add: Vec<String>,
     pub files_to_update: Vec<String>,
     pub existing_files_kept: Vec<String>,
@@ -162,9 +164,106 @@ pub fn title_case_name(raw: &str) -> String {
     }
 }
 
+/// Detects an upstream Compose file at the project root.
+fn detect_compose_file(dir: &Path) -> Option<&'static str> {
+    for name in [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ] {
+        let p = dir.join(name);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Inspects an upstream Compose file (best effort) to guess the primary HTTP
+/// service name and container port for `pocket.yaml` scaffolding.
+fn infer_compose_entrypoint(dir: &Path, compose_file: &str) -> (String, u16) {
+    let fallback = ("app".to_owned(), 8080);
+    let Ok(raw) = std::fs::read_to_string(dir.join(compose_file)) else {
+        return fallback;
+    };
+    let Ok(val) = crate::compose::parse_bounded_yaml_str(&raw, compose_file) else {
+        return fallback;
+    };
+    let Some(services) = val
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml_ng::Value::String("services".into())))
+        .and_then(|v| v.as_mapping())
+    else {
+        return fallback;
+    };
+    let mut best_service: Option<String> = None;
+    let mut best_port: u16 = 8080;
+    for (k, v) in services {
+        let Some(name) = k.as_str() else { continue };
+        let Some(smap) = v.as_mapping() else { continue };
+        let port = smap
+            .get(serde_yaml_ng::Value::String("ports".into()))
+            .and_then(|p| p.as_sequence())
+            .and_then(|seq| seq.first())
+            .and_then(|first| {
+                if let Some(s) = first.as_str() {
+                    let clean = s.split('/').next().unwrap_or(s);
+                    clean.rsplit(':').next()?.parse::<u16>().ok()
+                } else {
+                    first.as_u64().and_then(|u| u16::try_from(u).ok())
+                }
+            })
+            .filter(|&p| p > 0);
+        if let Some(p) = port {
+            return (name.to_owned(), p);
+        }
+        if best_service.is_none()
+            || matches!(name, "app" | "web" | "webserver" | "server" | "frontend")
+        {
+            best_service = Some(name.to_owned());
+            best_port = 8080;
+        }
+    }
+    (best_service.unwrap_or_else(|| "app".to_owned()), best_port)
+}
+
+fn render_compose_pocket_yaml(
+    name: &str,
+    id: &str,
+    compose_file: &str,
+    entry_service: &str,
+    entry_port: u16,
+) -> Result<String, String> {
+    let yaml_name = serde_json::to_string(name.trim()).map_err(|e| e.to_string())?;
+    let rendered = format!(
+        "apiVersion: pockets.dev/v1alpha2\n\
+         kind: Pocket\n\
+         metadata:\n\
+         \x20\x20id: {id}\n\
+         \x20\x20name: {yaml_name}\n\
+         \x20\x20version: \"0.1.0\"\n\
+         \x20\x20description: Personal application powered by {compose_file}.\n\
+         compatibility:\n\
+         \x20\x20architectures: [arm64, amd64]\n\
+         \x20\x20runtimePreference: docker\n\
+         compose:\n\
+         \x20\x20file: {compose_file}\n\
+         \x20\x20entrypoint:\n\
+         \x20\x20\x20\x20service: {entry_service}\n\
+         \x20\x20\x20\x20port: {entry_port}\n\
+         \x20\x20\x20\x20healthcheck: /\n"
+    );
+    let manifest = crate::manifest::parse_manifest(&rendered)?;
+    manifest.validate_host()?;
+    Ok(rendered)
+}
+
 /// Lightweight, read-only stack hint derived from root marker files.
 fn detect_stack(dir: &Path) -> Option<&'static str> {
-    if dir.join("package.json").is_file() {
+    if detect_compose_file(dir).is_some() {
+        Some("Compose")
+    } else if dir.join("package.json").is_file() {
         Some("Node.js")
     } else if dir.join("pyproject.toml").is_file()
         || dir.join("requirements.txt").is_file()
@@ -195,6 +294,22 @@ pub fn build_ai_prompt(
     has_existing_containerfile: bool,
     detected_stack: Option<&str>,
 ) -> String {
+    if detected_stack == Some("Compose") {
+        return format!(
+            "Read POCKETS.md and walk me through adapting this existing {name} (Compose) project \
+             as a pockets.dev/v1alpha2 Pocket: (1) inspect the Compose file and pocket.yaml and \
+             confirm which service, port, and healthcheck path should be compose.entrypoint; \
+             (2) review each volume with me and configure compose.volumeBindings (small DB/config \
+             as type: managed + backupPolicy: auto; large media/uploads as type: user-selected + \
+             backupPolicy: manual or exclude; caches as backupPolicy: exclude); (3) replace any \
+             raw host bind mounts with abstract compose.externalFolderBindings (defaulting to \
+             access: read-only, never hardcoding local host paths); (4) declare required settings \
+             and secrets under runtimeVariables (never committing .env values) and remove any \
+             disallowed directives (privileged, network_mode: host, engine sockets); (5) run \
+             `pockets validate`, keep metadata.id unchanged, and record a one-line summary in \
+             POCKETS_CHANGES.md when done."
+        );
+    }
     let stack_clause = match detected_stack {
         Some(stack) => format!(" ({stack})"),
         None => String::new(),
@@ -399,6 +514,7 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
     };
 
     let detected_stack = detect_stack(&canonical).map(str::to_owned);
+    let compose_file = detect_compose_file(&canonical).map(str::to_owned);
     let has_server_js = effective_dir.join("server.js").is_file();
     let has_dockerfile = canonical.join("Dockerfile").is_file();
     let has_containerfile = effective_dir.join("Containerfile").is_file();
@@ -436,13 +552,23 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
                 );
             }
         }
-        for filename in [
-            "pocket.yaml",
-            "Containerfile",
-            ".containerignore",
-            "POCKETS.md",
-            "POCKETS_CHANGES.md",
-        ] {
+        let candidate_files: Vec<&str> = if compose_file.is_some() {
+            vec![
+                "pocket.yaml",
+                ".containerignore",
+                "POCKETS.md",
+                "POCKETS_CHANGES.md",
+            ]
+        } else {
+            vec![
+                "pocket.yaml",
+                "Containerfile",
+                ".containerignore",
+                "POCKETS.md",
+                "POCKETS_CHANGES.md",
+            ]
+        };
+        for filename in candidate_files {
             if path_exists_any(&canonical.join(filename)) {
                 existing_files_kept.push(filename.to_owned());
             } else {
@@ -456,14 +582,18 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
             AgentsPlan::Keep => existing_files_kept.push("AGENTS.md".to_owned()),
         }
 
-        if !has_containerfile && has_dockerfile {
+        if let Some(cf) = &compose_file {
+            warnings.push(format!(
+                "Existing Compose file `{cf}` detected — Pockets will scaffold a thin v1alpha2 pocket.yaml referencing it (defaulting runtimePreference: docker while staying Podman-compatible)."
+            ));
+        } else if !has_containerfile && has_dockerfile {
             warnings.push(
                 "Existing Dockerfile detected — your coding tool can adapt it into Containerfile."
                     .into(),
             );
         }
 
-        if !has_server_js {
+        if !has_server_js && compose_file.is_none() {
             warnings.push(
                 "Live Preview requires a dependency-free root server.js. For other stacks, use Build & start after adapting."
                     .into(),
@@ -484,6 +614,7 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
         has_server_js,
         has_dockerfile,
         has_containerfile,
+        compose_file,
         files_to_add,
         files_to_update,
         existing_files_kept,
@@ -583,10 +714,16 @@ pub fn pocketize(
     source::source_signature(&canonical)?;
 
     let detected_stack = detect_stack(&canonical);
+    let compose_file = detect_compose_file(&canonical);
     let has_dockerfile = canonical.join("Dockerfile").is_file();
     let has_containerfile = canonical.join("Containerfile").is_file();
 
-    let manifest_text = render_pocket_yaml(name, id)?;
+    let manifest_text = if let Some(cf) = compose_file {
+        let (entry_service, entry_port) = infer_compose_entrypoint(&canonical, cf);
+        render_compose_pocket_yaml(name, id, cf, &entry_service, entry_port)?
+    } else {
+        render_pocket_yaml(name, id)?
+    };
     let pockets_md = render_pockets_md()?;
     let containerignore = render_containerignore();
     let starter_agents =
@@ -607,14 +744,17 @@ pub fn pocketize(
         )?;
         files_added.push("pocket.yaml".to_owned());
 
-        // 2. Containerfile
-        let containerfile_path = canonical.join("Containerfile");
-        if path_exists_any(&containerfile_path) {
-            existing_files_kept.push("Containerfile".to_owned());
-        } else {
-            let content = placeholder_containerfile(name.trim(), has_dockerfile, detected_stack);
-            write_new_file(&containerfile_path, content.as_bytes(), &mut created_paths)?;
-            files_added.push("Containerfile".to_owned());
+        // 2. Containerfile (only needed for v1alpha1 non-Compose folders)
+        if compose_file.is_none() {
+            let containerfile_path = canonical.join("Containerfile");
+            if path_exists_any(&containerfile_path) {
+                existing_files_kept.push("Containerfile".to_owned());
+            } else {
+                let content =
+                    placeholder_containerfile(name.trim(), has_dockerfile, detected_stack);
+                write_new_file(&containerfile_path, content.as_bytes(), &mut created_paths)?;
+                files_added.push("Containerfile".to_owned());
+            }
         }
 
         // 3. .containerignore
@@ -888,5 +1028,64 @@ mod tests {
             assert!(pocketize(&store, &with_link, "With Link", "with-link").is_err());
             assert!(!with_link.join("pocket.yaml").exists());
         }
+    }
+
+    #[test]
+    fn detects_and_pocketizes_compose_folder_into_thin_v1alpha2_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let repo = temp.path().join("my_media_stack");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(
+            repo.join("compose.yaml"),
+            r#"services:
+  redis:
+    image: redis:7-alpine
+  web:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    depends_on:
+      - redis
+"#,
+        )
+        .unwrap();
+
+        let preflight = inspect(&store, &repo).unwrap();
+        assert!(!preflight.already_pocket);
+        assert_eq!(preflight.compose_file.as_deref(), Some("compose.yaml"));
+        assert!(preflight.files_to_add.contains(&"pocket.yaml".to_owned()));
+        assert!(!preflight.files_to_add.contains(&"Containerfile".to_owned()));
+
+        let result = pocketize(&store, &repo, "My Media Stack", "my-media-stack").unwrap();
+        assert!(!repo.join("Containerfile").exists());
+        assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
+        let v2 = result
+            .project
+            .manifest
+            .v2
+            .as_ref()
+            .expect("v2 manifest section present");
+        let compose = v2.compose.as_ref().expect("compose section present");
+        assert_eq!(compose.file, "compose.yaml");
+        assert_eq!(compose.entrypoint.service, "web");
+        assert_eq!(compose.entrypoint.port, 80);
+        assert_eq!(
+            v2.compatibility.runtime_preference,
+            Some(crate::engine::EngineKind::Docker)
+        );
+        assert_eq!(result.project.manifest.web.port, 80);
+
+        // Compose handoff prompt should walk the user through v1alpha2 choices
+        // (entrypoint, volume tiers/backupPolicy, externalFolderBindings, runtimeVariables)
+        // rather than asking for a single-container Containerfile.
+        assert!(result.ai_prompt.contains("v1alpha2"));
+        assert!(result.ai_prompt.contains("compose.volumeBindings"));
+        assert!(result.ai_prompt.contains("compose.externalFolderBindings"));
+        assert!(!result.ai_prompt.contains("Containerfile"));
+
+        // Resulting folder must also pass validate_path cleanly.
+        let report = crate::validate::validate_path(&repo);
+        assert!(report.ok, "validate_path errors: {:?}", report.errors);
     }
 }

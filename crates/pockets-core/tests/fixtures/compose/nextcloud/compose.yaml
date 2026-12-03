@@ -1,0 +1,67 @@
+# Pinned representative upstream Compose configuration for Nextcloud
+# Exercises: YAML anchors & << merges, internal networks, read-only configs, command args.
+x-common-logging: &default-restart
+  restart: always
+
+services:
+  db:
+    <<: *default-restart
+    image: docker.io/library/mariadb:10.11
+    command: ["--transaction-isolation=READ-COMMITTED", "--log-bin=ROW"]
+    volumes:
+      - db:/var/lib/mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Root password required}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?DB password required}
+      MYSQL_DATABASE: nextcloud
+      MYSQL_USER: nextcloud
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    <<: *default-restart
+    image: docker.io/library/redis:7-alpine
+    networks:
+      - backend
+
+  app:
+    <<: *default-restart
+    image: docker.io/library/nextcloud:30-apache
+    ports:
+      - "8080:80"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - nextcloud:/var/www/html
+    configs:
+      - source: php_ini
+        target: /usr/local/etc/php/conf.d/pockets-limits.ini
+    environment:
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?DB password required}
+      MYSQL_DATABASE: nextcloud
+      MYSQL_USER: nextcloud
+      MYSQL_HOST: db
+      REDIS_HOST: redis
+    networks:
+      - default
+      - backend
+
+configs:
+  php_ini:
+    file: ./php-limits.ini
+
+networks:
+  backend:
+    internal: true
+
+volumes:
+  db:
+  nextcloud:

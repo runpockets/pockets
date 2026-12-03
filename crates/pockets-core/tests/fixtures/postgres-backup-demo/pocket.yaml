@@ -1,0 +1,26 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: postgres-backup-demo
+  name: Postgres Backup Demo
+  version: "0.1.0"
+  description: Real PostgreSQL 17 multi-volume Pocket verifying cross-engine backups and crash recovery.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: app
+    port: 8080
+    healthcheck: /health
+  volumeBindings:
+    pgdata:
+      type: managed
+      backupPolicy: auto
+      workload: database
+    app_files:
+      type: managed
+      backupPolicy: manual
+    temp_cache:
+      type: managed
+      backupPolicy: exclude

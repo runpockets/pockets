@@ -137,7 +137,8 @@ async fn proxy_get(user_url: &str, path: &str) -> Result<(u16, String), String> 
 /// `podman inspect` JSON. Podman reports nanosecond precision, so the value
 /// is a faithful restart witness: `podman restart` always moves it.
 async fn started_at(bin: &Path, session_id: &str) -> Result<String, String> {
-    let owned = lookup_owned(bin, session_id, false)
+    let rt = crate::engine::ContainerRuntime::podman(bin);
+    let owned = lookup_owned(&rt, session_id, false)
         .await?
         .ok_or_else(|| "the owned preview container disappeared mid-scenario".to_owned())?;
     let output = runtime::run(bin, &["inspect", &owned.id]).await?;
@@ -298,7 +299,8 @@ async fn real_preview_hot_reload_keeps_running() {
 
     let checks = hot_reload_round_trip(&ai_root, &bin, &session, &previews).await;
     if checks.is_err() {
-        if let Ok(Some(owned)) = lookup_owned(&bin, &session, false).await {
+        let rt = crate::engine::ContainerRuntime::podman(&bin);
+        if let Ok(Some(owned)) = lookup_owned(&rt, &session, false).await {
             if let Ok(logs) = runtime::run(&bin, &["logs", "--tail", "30", &owned.id]).await {
                 eprintln!(
                     "Disposable fixture logs:\n{}\n{}",

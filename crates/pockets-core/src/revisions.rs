@@ -982,6 +982,7 @@ mod tests {
             source_digest: project.source_digest.clone(),
             revision_id: None,
             built_at_seconds: Some(1_700_000_000),
+            service_images: Default::default(),
         });
         store
             .save(&installed)

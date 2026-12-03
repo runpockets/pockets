@@ -50,11 +50,12 @@
 //! the target's own container port; arbitrary or wildcard mappings are
 //! rejected instead of guessed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::{ContainerRuntime, EngineKind, NetworkCreateSpec};
 use crate::manifest::{self, Manifest};
 use crate::projects::NetworkMode;
 use crate::runtime;
@@ -478,14 +479,17 @@ impl Target {
     }
 }
 
-/// Lifecycle state of the Pocket's container, as observed from Podman.
+/// Lifecycle state of the Pocket's container(s), as observed from the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PocketState {
-    /// No container exists, or it exists but is not running.
+    /// No container exists, or none are running.
     Stopped,
-    /// The owned container is running with a valid loopback mapping.
+    /// All required owned container(s) are running with a valid loopback mapping.
     Running,
+    /// Multi-service Pocket where some services are running while one or more
+    /// required services are stopped, restarting, or unhealthy.
+    Degraded,
 }
 
 /// Serializable Pocket status for the frontend.
@@ -516,30 +520,20 @@ pub(crate) struct OwnedContainer {
     runtime_bindings: Option<String>,
 }
 
-/// Reports the target's state from Podman without modifying anything.
-///
-/// Returns `stopped` when no such container exists. Errors when a
-/// container with the target's name exists but is not owned for this
-/// target, or when the owned container runs without a single safe
-/// loopback mapping of the target's port.
+/// Reports the target's state from the container runtime without modifying anything.
 pub async fn inspect_target(bin: &Path, target: &Target) -> Result<PocketStatus, String> {
+    inspect_target_with_runtime(&ContainerRuntime::podman(bin), target).await
+}
+
+pub(crate) async fn inspect_target_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<PocketStatus, String> {
     let name = target.name();
-    Ok(status_for(lookup_owned(bin, target, true).await?, &name))
+    Ok(status_for(lookup_owned(rt, target, true).await?, &name))
 }
 
 /// Creates the target's container and starts it detached.
-///
-/// A running Pocket is left untouched and reported as-is; HTTP readiness
-/// belongs to the command boundary, not here. A stopped owned container
-/// is removed by its inspected ID (`podman rm`, no `-v`, so the data
-/// volume is preserved) and recreated from the fixed secure target
-/// arguments — a saved container configuration is never restarted.
-///
-/// Errors when the target cannot run on this host (the bundled manifest
-/// is re-validated here; a managed target validated at construction),
-/// when a foreign container or volume claims a managed name, or when the
-/// image is missing (the bundled message then names the exact build
-/// command).
 pub(crate) async fn start_target(
     bin: &Path,
     target: &Target,
@@ -547,10 +541,34 @@ pub(crate) async fn start_target(
     store: &crate::projects::Store,
     site: crate::local_sites::Site<'_>,
 ) -> Result<PocketStatus, String> {
+    let staging_dir = store
+        .root()
+        .parent()
+        .unwrap_or_else(|| store.root())
+        .join("tmp");
+    start_target_with_runtime(
+        &ContainerRuntime::podman(bin),
+        target,
+        values,
+        store,
+        site,
+        &staging_dir,
+    )
+    .await
+}
+
+pub(crate) async fn start_target_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    values: &crate::runtime_env::Values,
+    store: &crate::projects::Store,
+    site: crate::local_sites::Site<'_>,
+    staging_dir: &Path,
+) -> Result<PocketStatus, String> {
     target.validate_start()?;
     let name = target.name();
 
-    let existing = lookup_owned(bin, target, true).await?;
+    let existing = lookup_owned(rt, target, true).await?;
     if existing.as_ref().is_some_and(|c| c.running) {
         let status = status_for(existing, &name);
         site.running_address(store, status.url.as_deref())?;
@@ -558,63 +576,70 @@ pub(crate) async fn start_target(
     }
 
     let port = site.address(store, None)?.port;
-    ensure_data_volume(bin, target).await?;
-    ensure_offline_network(bin, target).await?;
+    ensure_data_volume(rt, target).await?;
+    ensure_offline_network(rt, target).await?;
     // Recreate from the fixed arguments; a saved container
     // configuration is never restarted. `rm` without `-v` keeps data.
     if let Some(container) = existing {
-        runtime::run(bin, &["rm", &container.id]).await?;
+        rt.remove_container(&container.id, false).await?;
         if target.offline_network().is_none() && target.managed_offline_network_name().is_some() {
-            let _ = remove_offline_network(bin, target).await;
+            let _ = remove_offline_network_with_runtime(rt, target).await;
         }
     }
 
-    let scope = target.runtime_scope()?;
-    let bindings = if let Some(scope) = &scope {
-        crate::runtime_env::clear(bin, scope).await?;
-        crate::runtime_env::prepare(bin, scope, values).await?
-    } else {
-        Default::default()
-    };
-    if let Err(error) = run_pinned(bin, target, port, &bindings).await {
-        if let Some(scope) = &scope {
-            if matches!(lookup_owned(bin, target, false).await, Ok(None)) {
-                if let Err(cleanup) = crate::runtime_env::clear(bin, scope).await {
-                    return Err(format!("{error} {cleanup}"));
+    match rt.kind() {
+        EngineKind::Podman => {
+            let bin = rt.binary();
+            let scope = target.runtime_scope()?;
+            let bindings = if let Some(scope) = &scope {
+                crate::runtime_env::clear(bin, scope).await?;
+                crate::runtime_env::prepare(bin, scope, values).await?
+            } else {
+                Default::default()
+            };
+            if let Err(error) = run_pinned_podman(bin, target, port, &bindings).await {
+                if let Some(scope) = &scope {
+                    if matches!(lookup_owned(rt, target, false).await, Ok(None)) {
+                        if let Err(cleanup) = crate::runtime_env::clear(bin, scope).await {
+                            return Err(format!("{error} {cleanup}"));
+                        }
+                    }
                 }
+                return Err(target.missing_image_hint(error));
             }
         }
-        return Err(target.missing_image_hint(error));
+        EngineKind::Docker => {
+            if let Err(error) = run_pinned_docker(rt, target, port, values, staging_dir).await {
+                return Err(target.missing_image_hint(error));
+            }
+        }
     }
 
-    // Reconcile from Podman rather than trusting the run invocation.
-    inspect_pinned(bin, target, port).await
+    // Reconcile from the engine rather than trusting the run invocation.
+    inspect_pinned(rt, target, port).await
 }
 
-/// Stops the target's owned container with a bounded five-second grace
-/// period.
-///
-/// Idempotent: a missing or already-stopped Pocket is reported without
-/// any command. Only the inspected container ID is ever passed to
-/// `podman stop` — never a name — and the container, its volume, and the
-/// Podman machine are left intact, so data survives. The lookup still
-/// enforces name and ownership, but not the safe-mapping rule: stop must
-/// work even when a running container's port mapping is absent or
-/// unsafe, because stop never uses the URL. The result is read back from
-/// Podman rather than assumed.
+/// Stops the target's owned container with a bounded five-second grace period.
 pub async fn stop_target(bin: &Path, target: &Target) -> Result<PocketStatus, String> {
+    stop_target_with_runtime(&ContainerRuntime::podman(bin), target).await
+}
+
+pub(crate) async fn stop_target_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<PocketStatus, String> {
     let name = target.name();
-    let Some(container) = lookup_owned(bin, target, false).await? else {
+    let Some(container) = lookup_owned(rt, target, false).await? else {
         return Ok(status_for(None, &name));
     };
     if !container.running && !container.restarting {
         return Ok(status_for(Some(container), &name));
     }
 
-    runtime::run(bin, &["stop", "--time", "5", &container.id]).await?;
+    rt.stop_container(&container.id, 5).await?;
 
-    // Reconcile from Podman rather than assuming the stop succeeded.
-    Ok(status_for(lookup_owned(bin, target, true).await?, &name))
+    // Reconcile from the engine rather than assuming the stop succeeded.
+    Ok(status_for(lookup_owned(rt, target, true).await?, &name))
 }
 
 /// Strips ANSI CSI/OSC escape sequences, control characters (preserving `\n`
@@ -671,162 +696,130 @@ pub(crate) fn sanitize_log_text(raw: &str) -> String {
 /// Reads recent combined stdout/stderr logs from an owned installed container,
 /// bounded in line count, byte size (64 KiB), and execution time (5 seconds).
 pub async fn logs_target(bin: &Path, target: &Target, tail: u32) -> Result<String, String> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-
-    let clamped = tail.clamp(1, MAX_LOG_TAIL).to_string();
-    let Some(container) = lookup_owned(bin, target, false).await? else {
-        return Ok(String::new());
-    };
-    let mut child = tokio::process::Command::new(bin)
-        .args(["logs", "--tail", &clamped, &container.id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| format!("Could not read Pocket logs: {err}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Pocket log stdout was not piped.".to_owned())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Pocket log stderr was not piped.".to_owned())?;
-    let collect = async {
-        let mut log = crate::builder::BoundedLog::default();
-        let mut out = [0u8; 4096];
-        let mut err = [0u8; 4096];
-        let mut reading_out = true;
-        let mut reading_err = true;
-        while reading_out || reading_err {
-            tokio::select! {
-                read = stdout.read(&mut out), if reading_out => {
-                    let count = read?;
-                    reading_out = count > 0;
-                    log.extend(&out[..count]);
-                }
-                read = stderr.read(&mut err), if reading_err => {
-                    let count = read?;
-                    reading_err = count > 0;
-                    log.extend(&err[..count]);
-                }
-            }
-        }
-        Ok::<_, std::io::Error>((child.wait().await?, log))
-    };
-    let (status, log) = tokio::time::timeout(std::time::Duration::from_secs(5), collect)
-        .await
-        .map_err(|_| "Reading Pocket logs timed out.".to_owned())?
-        .map_err(|err| format!("Could not read Pocket logs: {err}"))?;
-    if !status.success() {
-        return Err("Podman could not read logs for this Pocket.".to_owned());
-    }
-    Ok(sanitize_log_text(&log.text()))
+    logs_target_with_runtime(&ContainerRuntime::podman(bin), target, tail).await
 }
 
-/// Removes the target's owned container, whether it is running or not,
-/// with `podman rm -f`.
-///
-/// Hard teardown for a project being deleted: unlike [`stop_target`], the
-/// container definition itself goes away. The lookup is the same
-/// name-and-ownership lookup stop uses, so a container that does not
-/// carry this target's [`OWNERSHIP_LABEL`] is refused and never removed,
-/// and only the inspected container ID is ever passed to `podman rm` —
-/// never a name. Idempotent: no such container is success and no command
-/// runs at all. [`Target::Bundled`] is refused before anything else, so
-/// the bundled example is never removed here.
-///
-/// A container the engine reports and then loses before the removal is an
-/// error, not a silent success: the caller retries, the lookup then finds
-/// nothing, and the delete completes.
+pub(crate) async fn logs_target_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    tail: u32,
+) -> Result<String, String> {
+    let Some(container) = lookup_owned(rt, target, false).await? else {
+        return Ok(String::new());
+    };
+    rt.container_logs(&container.id, tail).await
+}
+
+/// Removes the target's owned container, whether it is running or not.
 pub async fn remove_target(bin: &Path, target: &Target) -> Result<(), String> {
+    remove_target_with_runtime(&ContainerRuntime::podman(bin), target).await
+}
+
+pub(crate) async fn remove_target_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<(), String> {
     reject_bundled_removal(target)?;
-    // `require_mapping` is false exactly as for stop: removal never uses a
-    // URL, and a running container with an absent or unsafe mapping must
-    // still be removable.
-    let Some(container) = lookup_owned(bin, target, false).await? else {
+    let Some(container) = lookup_owned(rt, target, false).await? else {
         return Ok(());
     };
-    runtime::run(bin, &["rm", "-f", &container.id]).await?;
-    Ok(())
+    rt.remove_container(&container.id, true).await
 }
 
 /// Removes the target's dedicated data volume, destroying the project's
 /// persisted data.
-///
-/// The volume is located by its deterministic managed name and must carry
-/// this target's [`OWNERSHIP_LABEL`]: a foreign volume claiming that name
-/// is refused rather than deleted, exactly as [`ensure_data_volume`]
-/// refuses to adopt one. A volume that does not exist is success, so the
-/// call is idempotent and safe to retry after a partial teardown.
-/// [`Target::Bundled`] is refused before anything else, so the bundled
-/// example's data volume is never removed here.
-///
-/// The name is the only handle Podman offers for a volume, and it is
-/// native-owned by construction: [`Target::volume`] spells it from the
-/// validated project id, so it can never carry an arbitrary argument.
 pub async fn remove_volume(bin: &Path, target: &Target) -> Result<(), String> {
-    reject_bundled_removal(target)?;
-    // Absent is the desired end state; foreign is a refusal. Both are
-    // decided before any mutation, so a refusal never deletes anything.
-    if !volume_exists(bin, target, "remove").await? {
-        return Ok(());
-    }
-    runtime::run(bin, &["volume", "rm", &target.volume()]).await?;
-    Ok(())
+    remove_volume_with_runtime(&ContainerRuntime::podman(bin), target).await
 }
 
-/// Checks whether the target's dedicated Podman volume exists and carries this
+pub(crate) async fn remove_volume_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<(), String> {
+    reject_bundled_removal(target)?;
+    if !volume_exists(rt, target, "remove").await? {
+        return Ok(());
+    }
+    rt.volume_remove(&target.volume()).await
+}
+
+/// Checks whether the target's dedicated volume exists and carries this
 /// target's ownership label. Refuses a foreign volume with the managed name.
 pub async fn has_owned_volume(bin: &Path, target: &Target) -> Result<bool, String> {
-    volume_exists(bin, target, "export").await
+    has_owned_volume_with_runtime(&ContainerRuntime::podman(bin), target).await
+}
+
+pub(crate) async fn has_owned_volume_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<bool, String> {
+    volume_exists(rt, target, "export").await
 }
 
 /// Maximum supported backup archive size shared symmetrically across export
 /// and restore (4 GiB).
 pub const MAX_BACKUP_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Timeout for Podman volume export and import transfers (10 minutes to
+/// Timeout for volume export and import transfers (10 minutes to
 /// accommodate multi-GiB archives over local or VM-backed storage).
 const BACKUP_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Exports the target's Pockets-owned Podman volume as a tar archive written
+/// Exports the target's Pockets-owned volume as a tar archive written
 /// atomically to `destination` with owner-only (`0600` on Unix) permissions.
-///
-/// Refuses a missing volume with an actionable error, refuses any foreign
-/// volume claiming the managed name, and enforces [`MAX_BACKUP_ARCHIVE_BYTES`].
 pub async fn export_volume(bin: &Path, target: &Target, destination: &Path) -> Result<(), String> {
-    export_volume_with_limit(bin, target, destination, Some(MAX_BACKUP_ARCHIVE_BYTES)).await
+    export_volume_with_runtime(&ContainerRuntime::podman(bin), target, destination).await
 }
 
-/// Exports the target's Pockets-owned Podman volume with a custom size cap
+pub(crate) async fn export_volume_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    destination: &Path,
+) -> Result<(), String> {
+    export_volume_with_limit(rt, target, destination, Some(MAX_BACKUP_ARCHIVE_BYTES)).await
+}
+
+/// Exports the target's Pockets-owned volume with a custom size cap
 /// (used by automatic pre-update snapshots).
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn export_volume_capped(
     bin: &Path,
     target: &Target,
     destination: &Path,
     max_bytes: u64,
 ) -> Result<(), String> {
-    export_volume_with_limit(bin, target, destination, Some(max_bytes)).await
+    export_volume_capped_with_runtime(
+        &ContainerRuntime::podman(bin),
+        target,
+        destination,
+        max_bytes,
+    )
+    .await
+}
+
+pub(crate) async fn export_volume_capped_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    destination: &Path,
+    max_bytes: u64,
+) -> Result<(), String> {
+    export_volume_with_limit(rt, target, destination, Some(max_bytes)).await
 }
 
 async fn export_volume_with_limit(
-    bin: &Path,
+    rt: &ContainerRuntime,
     target: &Target,
     destination: &Path,
     max_bytes: Option<u64>,
 ) -> Result<(), String> {
-    if !volume_exists(bin, target, "export").await? {
+    if !volume_exists(rt, target, "export").await? {
         return Err(
             "This Pocket has no saved data volume yet. Start it at least once before exporting a backup."
                 .to_owned(),
         );
     }
-    runtime::run_to_file(
-        bin,
-        &["volume", "export", &target.volume()],
+    rt.volume_export(
+        &target.volume(),
         destination,
         BACKUP_TRANSFER_TIMEOUT,
         max_bytes,
@@ -835,16 +828,19 @@ async fn export_volume_with_limit(
 }
 
 /// Resets one managed project's saved data by stopping and removing its owned
-/// container (releasing Podman's volume attachment) and removing its owned data
-/// volume. The built image and project record stay intact; the next Start
-/// creates a fresh empty volume.
+/// container and removing its owned data volume.
 pub async fn reset_volume(bin: &Path, target: &Target) -> Result<(), String> {
+    reset_volume_with_runtime(&ContainerRuntime::podman(bin), target).await
+}
+
+pub(crate) async fn reset_volume_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<(), String> {
     reject_bundled_removal(target)?;
-    // Verify volume ownership before touching the container so a foreign volume
-    // claiming the managed name never causes a partial teardown.
-    let _ = volume_exists(bin, target, "reset").await?;
-    remove_target(bin, target).await?;
-    remove_volume(bin, target).await?;
+    let _ = volume_exists(rt, target, "reset").await?;
+    remove_target_with_runtime(rt, target).await?;
+    remove_volume_with_runtime(rt, target).await?;
     Ok(())
 }
 
@@ -906,24 +902,28 @@ fn validate_tar_backup(source: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores one managed project's Podman data volume from a `.tar` backup
-/// archive. Stops and removes the owned container first so writes are quiesced
-/// before taking an owner-only rollback snapshot, replaces the volume cleanly
-/// (avoiding leftover stale files), and rolls back to the snapshot if `podman
-/// volume import` fails. If rollback itself fails, the rollback snapshot is
-/// preserved on disk and its path is included in the returned error.
+/// Restores one managed project's data volume from a `.tar` backup archive.
 pub async fn restore_volume(
     bin: &Path,
     target: &Target,
     source: &Path,
     staging_dir: &Path,
 ) -> Result<(), String> {
+    restore_volume_with_runtime(&ContainerRuntime::podman(bin), target, source, staging_dir).await
+}
+
+pub(crate) async fn restore_volume_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    source: &Path,
+    staging_dir: &Path,
+) -> Result<(), String> {
     reject_bundled_removal(target)?;
     validate_tar_backup(source)?;
-    let had_volume = volume_exists(bin, target, "restore").await?;
+    let had_volume = volume_exists(rt, target, "restore").await?;
 
     // Quiesce container writes before exporting the pre-restore snapshot.
-    remove_target(bin, target).await?;
+    remove_target_with_runtime(rt, target).await?;
 
     let rollback_path = if had_volume {
         std::fs::create_dir_all(staging_dir)
@@ -933,45 +933,29 @@ pub async fn restore_volume(
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        runtime::run_to_file(
-            bin,
-            &["volume", "export", &target.volume()],
-            &temp,
-            BACKUP_TRANSFER_TIMEOUT,
-            None,
-        )
-        .await
-        .map_err(|err| format!("Could not snapshot existing data before restoring: {err}"))?;
+        rt.volume_export(&target.volume(), &temp, BACKUP_TRANSFER_TIMEOUT, None)
+            .await
+            .map_err(|err| format!("Could not snapshot existing data before restoring: {err}"))?;
         Some(temp)
     } else {
         None
     };
 
     let restore_result = async {
-        remove_volume(bin, target).await?;
-        ensure_data_volume(bin, target).await?;
-        runtime::run_from_file(
-            bin,
-            &["volume", "import", &target.volume(), "-"],
-            source,
-            BACKUP_TRANSFER_TIMEOUT,
-        )
-        .await
+        remove_volume_with_runtime(rt, target).await?;
+        ensure_data_volume(rt, target).await?;
+        rt.volume_import(&target.volume(), source, BACKUP_TRANSFER_TIMEOUT)
+            .await
     }
     .await;
 
     if let Err(err) = restore_result {
         if let Some(backup) = rollback_path.as_deref() {
             let rollback_result: Result<(), String> = async {
-                remove_volume(bin, target).await?;
-                ensure_data_volume(bin, target).await?;
-                runtime::run_from_file(
-                    bin,
-                    &["volume", "import", &target.volume(), "-"],
-                    backup,
-                    BACKUP_TRANSFER_TIMEOUT,
-                )
-                .await
+                remove_volume_with_runtime(rt, target).await?;
+                ensure_data_volume(rt, target).await?;
+                rt.volume_import(&target.volume(), backup, BACKUP_TRANSFER_TIMEOUT)
+                    .await
             }
             .await;
 
@@ -991,7 +975,7 @@ pub async fn restore_volume(
         } else {
             // No volume existed before the failed import; clean up any partially
             // populated volume we just created.
-            let _ = remove_volume(bin, target).await;
+            let _ = remove_volume_with_runtime(rt, target).await;
         }
         return Err(err);
     }
@@ -1072,6 +1056,7 @@ pub(crate) async fn replace_target(
 /// preflights have succeeded and the previous container has been stopped (or
 /// confirmed stopped) so data volume writes are quiesced before starting the
 /// replacement image.
+#[cfg(test)]
 pub(crate) async fn replace_target_with_hook<F, Fut>(
     bin: &Path,
     previous: &Target,
@@ -1082,25 +1067,41 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    replace_target_with_runtime(
+        &ContainerRuntime::podman(bin),
+        previous,
+        next,
+        &Default::default(),
+        Path::new("/tmp"),
+        on_quiesced,
+    )
+    .await
+}
+
+pub(crate) async fn replace_target_with_runtime<F, Fut>(
+    rt: &ContainerRuntime,
+    previous: &Target,
+    next: &Target,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+    on_quiesced: F,
+) -> Result<ReplacementReceipt, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     validate_replacement_pair(previous, next)?;
     let name = next.name();
 
-    // Identity first, and the previous container's own engine-validated
-    // loopback port: the mapping-required lookup refuses foreign
-    // containers and unsafe mappings before anything mutates, and the
-    // port below is derived only from that validated URL.
-    let existing = lookup_owned(bin, previous, true).await?;
+    let existing = lookup_owned(rt, previous, true).await?;
     let was_running = existing.as_ref().is_some_and(|container| container.running);
 
     if !was_running {
-        // Stopped or absent: retire a stale owned definition so the
-        // next explicit start creates from the new image, but never
-        // launch it here. `rm` without `-v` keeps the data volume.
         if let Some(container) = existing {
-            runtime::run(bin, &["rm", &container.id]).await?;
-            if container.runtime_bindings.is_some() {
+            rt.remove_container(&container.id, false).await?;
+            if rt.kind() == EngineKind::Podman && container.runtime_bindings.is_some() {
                 if let Some(scope) = previous.runtime_scope()? {
-                    crate::runtime_env::clear(bin, &scope).await?;
+                    crate::runtime_env::clear(rt.binary(), &scope).await?;
                 }
             }
         }
@@ -1113,8 +1114,6 @@ where
         });
     }
 
-    // Running: the mapping-required lookup guarantees the validated URL,
-    // and its port is the only one the replacement may pin.
     let url = existing
         .as_ref()
         .and_then(|container| container.url.as_deref())
@@ -1122,34 +1121,32 @@ where
     let host_port = loopback_url_port(url).ok_or_else(|| {
         format!("container {name} reports the loopback URL {url:?} with no usable host port")
     })?;
-    let scope = previous
-        .runtime_scope()?
-        .ok_or("A replacement requires a managed Pocket.")?;
-    let bindings = crate::runtime_env::Bindings::from_label(
-        &scope,
-        existing
-            .as_ref()
-            .and_then(|container| container.runtime_bindings.as_deref()),
-    )?;
-    bindings.verify(bin, &scope).await?;
+    let bindings = if rt.kind() == EngineKind::Podman {
+        let scope = previous
+            .runtime_scope()?
+            .ok_or("A replacement requires a managed Pocket.")?;
+        let bindings = crate::runtime_env::Bindings::from_label(
+            &scope,
+            existing
+                .as_ref()
+                .and_then(|container| container.runtime_bindings.as_deref()),
+        )?;
+        bindings.verify(rt.binary(), &scope).await?;
+        bindings
+    } else {
+        Default::default()
+    };
 
-    // The candidate must already be in the local store, and the data
-    // volume must be ours, before anything destructive happens.
-    ensure_candidate_image(bin, next).await?;
-    ensure_data_volume(bin, next).await?;
-    ensure_offline_network(bin, next).await?;
+    ensure_candidate_image(rt, next).await?;
+    ensure_data_volume(rt, next).await?;
+    ensure_offline_network(rt, next).await?;
 
-    // Graceful stop, then retire the old definition; the volume stays.
-    stop_target(bin, previous).await?;
-    remove_target(bin, previous).await?;
+    stop_target_with_runtime(rt, previous).await?;
+    remove_target_with_runtime(rt, previous).await?;
 
-    // Container writes are now quiesced: capture any pre-update snapshot
-    // before the candidate image starts touching the data volume.
     on_quiesced().await;
 
-    // Start the candidate on the same port and volume, then reconcile
-    // from Podman rather than trusting the run invocation.
-    match start_candidate(bin, next, host_port, &bindings).await {
+    match start_candidate(rt, next, host_port, &bindings, values, staging_dir).await {
         Ok(status) => Ok(ReplacementReceipt {
             status,
             was_running: true,
@@ -1157,10 +1154,17 @@ where
             bindings,
         }),
         Err(err) => {
-            // The pocket was live before the candidate: it must not be
-            // left down because the candidate failed. Restore first,
-            // then report the original error beside the outcome.
-            match restore_owned(bin, next, previous, Some(host_port), &bindings).await {
+            match restore_owned(
+                rt,
+                next,
+                previous,
+                Some(host_port),
+                &bindings,
+                values,
+                staging_dir,
+            )
+            .await
+            {
                 Ok(status) if status.state == PocketState::Running => Err(format!(
                     "{err} The previous Pocket was restored and is running on port {host_port}."
                 )),
@@ -1177,25 +1181,31 @@ where
     }
 }
 
-/// Rolls a same-pocket replacement back to its previous container, for
-/// the higher layer that found the new container unhealthy or could not
-/// commit its record after [`replace_target`] succeeded.
-///
-/// Refuses the same way [`replace_target`] does before touching the
-/// engine — both targets must be the same managed project with the same
-/// mount path — and a receipt claiming the pocket was running without a
-/// nonzero loopback port is malformed and refused rather than restored
-/// somewhere else. It then removes only the current owned container
-/// definition (`rm -f`, never `-v`, so data survives) and recreates the
-/// previous container only when the receipt says it had been running,
-/// pinned to the receipt's exact port and the same data volume. When a
-/// restore fails its error is returned as-is: a pocket the higher layer
-/// just rejected is never started automatically in its place.
+#[cfg(test)]
 pub(crate) async fn restore_replacement(
     bin: &Path,
     current: &Target,
     previous: &Target,
     receipt: &ReplacementReceipt,
+) -> Result<PocketStatus, String> {
+    restore_replacement_with_runtime(
+        &ContainerRuntime::podman(bin),
+        current,
+        previous,
+        receipt,
+        &Default::default(),
+        Path::new("/tmp"),
+    )
+    .await
+}
+
+pub(crate) async fn restore_replacement_with_runtime(
+    rt: &ContainerRuntime,
+    current: &Target,
+    previous: &Target,
+    receipt: &ReplacementReceipt,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
 ) -> Result<PocketStatus, String> {
     validate_replacement_pair(current, previous)?;
     let host_port = if receipt.was_running {
@@ -1208,7 +1218,16 @@ pub(crate) async fn restore_replacement(
     } else {
         None
     };
-    restore_owned(bin, current, previous, host_port, &receipt.bindings).await
+    restore_owned(
+        rt,
+        current,
+        previous,
+        host_port,
+        &receipt.bindings,
+        values,
+        staging_dir,
+    )
+    .await
 }
 
 /// Both sides of a replacement must name the same managed project: the
@@ -1241,14 +1260,9 @@ fn validate_replacement_pair(previous: &Target, next: &Target) -> Result<(), Str
     Ok(())
 }
 
-/// The candidate image must already exist in the local store before a
-/// running pocket is touched. `image exists` is a lookup, never a pull:
-/// a managed digest is built or imported by the project pipeline, and a
-/// missing one is the caller's error to fix, not a reason to tear down
-/// the live container or fetch anything from a registry.
-async fn ensure_candidate_image(bin: &Path, target: &Target) -> Result<(), String> {
+async fn ensure_candidate_image(rt: &ContainerRuntime, target: &Target) -> Result<(), String> {
     let image = target.image();
-    if runtime::run(bin, &["image", "exists", image]).await.is_ok() {
+    if rt.image_exists(image).await? {
         return Ok(());
     }
     Err(format!(
@@ -1257,32 +1271,38 @@ async fn ensure_candidate_image(bin: &Path, target: &Target) -> Result<(), Strin
     ))
 }
 
-/// Verify that Podman actually published the requested mapping before
+/// Verify that the engine actually published the requested mapping before
 /// a new container's status can reach a health probe or browser.
-async fn inspect_pinned(bin: &Path, target: &Target, port: u16) -> Result<PocketStatus, String> {
-    let status = inspect_target(bin, target).await?;
+async fn inspect_pinned(
+    rt: &ContainerRuntime,
+    target: &Target,
+    port: u16,
+) -> Result<PocketStatus, String> {
+    let status = inspect_target_with_runtime(rt, target).await?;
     if status.state == PocketState::Running
         && status.url.as_deref().and_then(loopback_url_port) != Some(port)
     {
         return Err(format!(
-            "Podman did not publish the Pocket on its assigned loopback port {port}."
+            "{} did not publish the Pocket on its assigned loopback port {port}.",
+            rt.kind().display_name()
         ));
     }
     Ok(status)
 }
 
-/// Starts `target` detached on the pinned loopback host port and
-/// reconciles it to a running status, so the caller never has to trust
-/// the run invocation. The error states what Podman reported — it is
-/// never worded as a health claim.
 async fn start_candidate(
-    bin: &Path,
+    rt: &ContainerRuntime,
     target: &Target,
     host_port: u16,
     bindings: &crate::runtime_env::Bindings,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
 ) -> Result<PocketStatus, String> {
-    run_pinned(bin, target, host_port, bindings).await?;
-    let status = inspect_pinned(bin, target, host_port).await?;
+    match rt.kind() {
+        EngineKind::Podman => run_pinned_podman(rt.binary(), target, host_port, bindings).await?,
+        EngineKind::Docker => run_pinned_docker(rt, target, host_port, values, staging_dir).await?,
+    }
+    let status = inspect_pinned(rt, target, host_port).await?;
     if status.state != PocketState::Running {
         return Err(format!(
             "the replacement container is not running: {}",
@@ -1292,46 +1312,63 @@ async fn start_candidate(
     Ok(status)
 }
 
-/// The rollback core shared by [`replace_target`]'s failed-candidate
-/// path and [`restore_replacement`]: remove the current owned container
-/// definition if there is one (`rm -f`, never `-v`), then — only when
-/// `host_port` is `Some`, meaning the previous pocket really ran —
-/// recreate the previous container pinned to that port and its own
-/// volume, reconciled from Podman. Never touches the volume, never
-/// pulls, and never falls back to `current` when restoring fails.
 async fn restore_owned(
-    bin: &Path,
+    rt: &ContainerRuntime,
     current: &Target,
     previous: &Target,
     host_port: Option<u16>,
     bindings: &crate::runtime_env::Bindings,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
 ) -> Result<PocketStatus, String> {
     let name = current.name();
-    // Removal never uses a URL, so the mapping-optional lookup is enough.
-    if let Some(container) = lookup_owned(bin, current, false).await? {
-        runtime::run(bin, &["rm", "-f", &container.id]).await?;
+    if let Some(container) = lookup_owned(rt, current, false).await? {
+        rt.remove_container(&container.id, true).await?;
     }
     let Some(port) = host_port else {
         return Ok(status_for(None, &name));
     };
-    run_pinned(bin, previous, port, bindings).await?;
-    inspect_pinned(bin, previous, port).await
+    match rt.kind() {
+        EngineKind::Podman => run_pinned_podman(rt.binary(), previous, port, bindings).await?,
+        EngineKind::Docker => run_pinned_docker(rt, previous, port, values, staging_dir).await?,
+    }
+    inspect_pinned(rt, previous, port).await
 }
 
-/// Run on the installed port, retaining all fixed isolation arguments.
-async fn run_pinned(
+fn format_port_conflict(host_port: u16, error: String) -> String {
+    if error.contains("address already in use") || error.contains("port is already allocated") {
+        format!(
+            "Local port {host_port} is in use. Free that port and start the Pocket again. {error}"
+        )
+    } else {
+        error
+    }
+}
+
+/// Run on the installed port via Podman with secret bindings.
+async fn run_pinned_podman(
     bin: &Path,
     target: &Target,
     host_port: u16,
     bindings: &crate::runtime_env::Bindings,
 ) -> Result<(), String> {
-    bindings.run(bin, target.run_args(host_port)).await.map_err(|error| {
-        if error.contains("address already in use") || error.contains("port is already allocated") {
-            format!("Local port {host_port} is in use. Free that port and start the Pocket again. {error}")
-        } else {
-            error
-        }
-    })
+    bindings
+        .run(bin, target.run_args(host_port))
+        .await
+        .map_err(|error| format_port_conflict(host_port, error))
+}
+
+/// Run on the installed port via Docker with ephemeral `0600` `--env-file`.
+async fn run_pinned_docker(
+    rt: &ContainerRuntime,
+    target: &Target,
+    host_port: u16,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+) -> Result<(), String> {
+    rt.run_with_env_values(target.run_args(host_port), values, staging_dir)
+        .await
+        .map_err(|error| format_port_conflict(host_port, error))
 }
 
 /// Refuses a removal aimed at the bundled example.
@@ -1384,7 +1421,7 @@ pub async fn stop(bin: &Path) -> Result<PocketStatus, String> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) async fn inspect_owned(bin: &Path) -> Result<Option<OwnedContainer>, String> {
-    lookup_owned(bin, &Target::bundled(), true).await
+    lookup_owned(&ContainerRuntime::podman(bin), &Target::bundled(), true).await
 }
 
 /// Maps an inspection result to the frontend status, naming the
@@ -1436,68 +1473,34 @@ fn with_build_hint(err: String, image: &str) -> String {
 
 /// Makes sure the target's dedicated data volume exists and is owned for
 /// this target.
-///
-/// A foreign volume with the managed name is refused; the volume is
-/// never removed or recreated, so stopping preserves its data.
-async fn ensure_data_volume(bin: &Path, target: &Target) -> Result<(), String> {
-    if volume_exists(bin, target, "use").await? {
+async fn ensure_data_volume(rt: &ContainerRuntime, target: &Target) -> Result<(), String> {
+    if volume_exists(rt, target, "use").await? {
         return Ok(());
     }
-    let volume = target.volume();
-    runtime::run(
-        bin,
-        &[
-            "volume",
-            "create",
-            "--label",
-            &target.ownership_label_arg(),
-            &volume,
-        ],
-    )
-    .await
-    .map(|_| ())
+    let mut labels = BTreeMap::new();
+    labels.insert(OWNERSHIP_LABEL.to_owned(), target.ownership_value());
+    rt.volume_create(&target.volume(), &labels).await
 }
 
 /// Whether the target's dedicated data volume already exists, refusing a
-/// volume that claims the managed name without this target's ownership
-/// label.
-///
-/// `refusal` names the action being blocked — `use` when a start would
-/// adopt the volume, `remove` when a deletion would destroy it — so the
-/// message stays actionable for whichever command gave up. `Ok(false)`
-/// means nothing named that volume exists: there is nothing to adopt and
-/// nothing to destroy. Read-only apart from the two lookups; the volume is
-/// never created, changed, or removed here.
-async fn volume_exists(bin: &Path, target: &Target, refusal: &str) -> Result<bool, String> {
+/// volume that claims the managed name without this target's ownership label.
+async fn volume_exists(
+    rt: &ContainerRuntime,
+    target: &Target,
+    refusal: &str,
+) -> Result<bool, String> {
     let volume = target.volume();
-    let name_filter = format!("name=^{volume}$");
-    let output = runtime::run(
-        bin,
-        &["volume", "ls", "--filter", &name_filter, "--format", "json"],
-    )
-    .await?;
-    let entries: Vec<VolumeListEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman volume ls` output: {err}"))?;
-
-    if !entries.iter().any(|entry| entry.name == volume) {
+    let filter = format!("^{volume}$");
+    let names = rt.volume_list(Some(&filter)).await?;
+    if !names.iter().any(|name| name == &volume) {
         return Ok(false);
     }
 
-    let output = runtime::run(bin, &["volume", "inspect", &volume]).await?;
-    let entries: Vec<VolumeInspectEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman volume inspect` output: {err}"))?;
-    let [entry] = entries.as_slice() else {
-        return Err(format!(
-            "`podman volume inspect` returned {} results for {volume}, expected exactly one",
-            entries.len()
-        ));
-    };
-
+    let inspected = rt.volume_inspect(&volume).await?;
     let ownership = target.ownership_value();
-    let owned = entry
+    let owned = inspected
         .labels
-        .as_ref()
-        .and_then(|labels| labels.get(OWNERSHIP_LABEL))
+        .get(OWNERSHIP_LABEL)
         .is_some_and(|value| *value == ownership);
     if !owned {
         return Err(format!(
@@ -1508,45 +1511,30 @@ async fn volume_exists(bin: &Path, target: &Target, refusal: &str) -> Result<boo
     Ok(true)
 }
 
-#[derive(Debug, Deserialize)]
-struct OfflineNetworkInspect {
-    #[serde(alias = "Id", default)]
-    id: String,
-    #[serde(alias = "Name", default)]
-    name: String,
-    #[serde(alias = "Driver", default)]
-    driver: String,
-    #[serde(alias = "Internal", default)]
-    internal: bool,
-    #[serde(alias = "DNSEnabled", default)]
-    dns_enabled: bool,
-    #[serde(alias = "Labels", default)]
-    labels: Option<HashMap<String, String>>,
-}
-
 /// Creates or verifies the Pockets-owned internal bridge when a managed Pocket
 /// is configured for `NetworkMode::Offline`. Does nothing in `Standard` mode.
-async fn ensure_offline_network(bin: &Path, target: &Target) -> Result<(), String> {
+async fn ensure_offline_network(rt: &ContainerRuntime, target: &Target) -> Result<(), String> {
     let Some(network_name) = target.offline_network() else {
         return Ok(());
     };
-    let label = target.ownership_label_arg();
-    let create = runtime::run(
-        bin,
-        &[
-            "network",
-            "create",
-            "--driver",
-            "bridge",
-            "--internal",
-            "--disable-dns",
-            "--label",
-            &label,
-            &network_name,
-        ],
-    )
-    .await;
-    if let Err(err) = create {
+    if rt.kind() == EngineKind::Docker {
+        // Fail closed: Docker internal networks have no `--disable-dns` and
+        // can block or drop loopback-published ports depending on engine version.
+        return Err(
+            "Offline network isolation is not yet verified safe on Docker. Switch this Pocket's \
+             network mode to Standard, or run offline-only Pockets on Podman."
+                .to_owned(),
+        );
+    }
+    let mut labels = BTreeMap::new();
+    labels.insert(OWNERSHIP_LABEL.to_owned(), target.ownership_value());
+    let spec = NetworkCreateSpec {
+        name: network_name.clone(),
+        internal: true,
+        disable_dns: rt.supports_disable_dns_flag(),
+        labels,
+    };
+    if let Err(err) = rt.network_create(&spec).await {
         let lower = err.to_lowercase();
         if !lower.contains("already exists") && !lower.contains("already used") {
             return Err(format!(
@@ -1554,17 +1542,16 @@ async fn ensure_offline_network(bin: &Path, target: &Target) -> Result<(), Strin
             ));
         }
     }
-    let inspected = inspect_offline_network(bin, &network_name).await?;
+    let inspected = rt.network_inspect(&network_name).await?;
     let ownership = target.ownership_value();
     let owned = inspected
         .labels
-        .as_ref()
-        .and_then(|labels| labels.get(OWNERSHIP_LABEL))
+        .get(OWNERSHIP_LABEL)
         .is_some_and(|val| val == &ownership);
     if inspected.name != network_name
         || inspected.driver != "bridge"
         || !inspected.internal
-        || inspected.dns_enabled
+        || inspected.dns_enabled == Some(true)
         || !owned
     {
         return Err(format!(
@@ -1577,36 +1564,30 @@ async fn ensure_offline_network(bin: &Path, target: &Target) -> Result<(), Strin
 
 /// Removes a managed Pocket's owned offline internal bridge if it exists.
 /// Refuses to remove a foreign network claiming the managed name.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn remove_offline_network(bin: &Path, target: &Target) -> Result<(), String> {
+    remove_offline_network_with_runtime(&ContainerRuntime::podman(bin), target).await
+}
+
+pub(crate) async fn remove_offline_network_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<(), String> {
     reject_bundled_removal(target)?;
     let Some(network_name) = target.managed_offline_network_name() else {
         return Ok(());
     };
-    let filter = format!("name=^{network_name}$");
-    let rows = runtime::run(
-        bin,
-        &[
-            "network",
-            "ls",
-            "--filter",
-            &filter,
-            "--format",
-            "{{.Name}}",
-        ],
-    )
-    .await?;
-    if !String::from_utf8_lossy(&rows.stdout)
-        .lines()
-        .any(|line| line.trim() == network_name)
-    {
+    let filter = format!("^{network_name}$");
+    let names = rt.network_list(Some(&filter)).await?;
+    if !names.iter().any(|name| name == &network_name) {
         return Ok(());
     }
-    let inspected = inspect_offline_network(bin, &network_name).await?;
+    let inspected = rt.network_inspect(&network_name).await?;
     let ownership = target.ownership_value();
     let owned = inspected
         .labels
-        .as_ref()
-        .and_then(|labels| labels.get(OWNERSHIP_LABEL))
+        .get(OWNERSHIP_LABEL)
         .is_some_and(|val| val == &ownership);
     if inspected.name != network_name || !is_safe_container_id(&inspected.id) || !owned {
         return Err(format!(
@@ -1614,71 +1595,34 @@ pub(crate) async fn remove_offline_network(bin: &Path, target: &Target) -> Resul
              (expected label {OWNERSHIP_LABEL}={ownership}); refusing to remove it"
         ));
     }
-    runtime::run(bin, &["network", "rm", &inspected.id]).await?;
-    Ok(())
+    rt.network_remove(&inspected.id).await
 }
 
-async fn inspect_offline_network(
-    bin: &Path,
-    network_name: &str,
-) -> Result<OfflineNetworkInspect, String> {
-    let output = runtime::run(bin, &["network", "inspect", network_name]).await?;
-    let entries: Vec<OfflineNetworkInspect> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman network inspect` output: {err}"))?;
-    let [entry] = entries.try_into().map_err(|entries: Vec<_>| {
-        format!(
-            "`podman network inspect` returned {} results for {network_name}, expected exactly one",
-            entries.len()
-        )
-    })?;
-    Ok(entry)
-}
-
-/// Looks up the target's owned container, or `None` when it does not
-/// exist.
-///
-/// Errors when a container with the target's name lacks this target's
-/// ownership, or when the owned container is running without exactly one
-/// `127.0.0.1` mapping of the target's port with a valid nonzero host
-/// port (unless `require_mapping` is false). Read-only; the returned ID
-/// is the identity subsequent lifecycle operations must act on.
+/// Looks up the target's owned container, or `None` when it does not exist.
 async fn lookup_owned(
-    bin: &Path,
+    rt: &ContainerRuntime,
     target: &Target,
     require_mapping: bool,
 ) -> Result<Option<OwnedContainer>, String> {
-    let Some(id) = find_managed_id(bin, target).await? else {
+    let Some(id) = find_managed_id(rt, target).await? else {
         return Ok(None);
     };
-    let output = runtime::run(bin, &["inspect", &id]).await?;
-    Ok(Some(target.parse_inspect(&output.stdout, require_mapping)?))
+    let stdout = rt.inspect_container_raw(&id).await?;
+    Ok(Some(target.parse_inspect(&stdout, require_mapping)?))
 }
 
-/// Finds the container ID whose Podman name is exactly the target's.
-///
-/// The `name` filter accepts a regex, so the anchors make it an exact
-/// match; the parsed names are still compared exactly as defense in
-/// depth. `--all` includes created and exited containers so a stopped
-/// Pocket is still recognized as ours.
-async fn find_managed_id(bin: &Path, target: &Target) -> Result<Option<String>, String> {
+/// Finds the container ID whose name is exactly the target's.
+async fn find_managed_id(rt: &ContainerRuntime, target: &Target) -> Result<Option<String>, String> {
     let name = target.name();
-    let name_filter = format!("name=^{name}$");
-    let output = runtime::run(
-        bin,
-        &["ps", "--all", "--filter", &name_filter, "--format", "json"],
-    )
-    .await?;
-    let entries: Vec<PsEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman ps` output: {err}"))?;
-
+    let filter = format!("^{name}$");
+    let entries = rt.list_containers(Some(&filter)).await?;
     let Some(entry) = entries.iter().find(|entry| entry.has_name(&name)) else {
         return Ok(None);
     };
-    // The ID comes from command output and becomes an argument later;
-    // accept only the alphanumeric form Podman emits.
     if !is_safe_container_id(&entry.id) {
         return Err(format!(
-            "`podman ps` reported an unusable container id for {name}"
+            "`{} ps` reported an unusable container id for {name}",
+            rt.kind().as_str()
         ));
     }
     Ok(Some(entry.id.clone()))
@@ -1758,36 +1702,8 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// One row of `podman ps --format json`. Podman marshals `Names` as an
-/// array; Docker-compatible engines use a single string.
-#[derive(Debug, Deserialize)]
-struct PsEntry {
-    #[serde(rename = "Id")]
-    id: String,
-    #[serde(rename = "Names")]
-    names: PsNames,
-}
-
-impl PsEntry {
-    fn has_name(&self, name: &str) -> bool {
-        let matches =
-            |candidate: &str| candidate == name || candidate.strip_prefix('/') == Some(name);
-        match &self.names {
-            PsNames::One(candidate) => matches(candidate),
-            PsNames::Many(candidates) => candidates.iter().any(|candidate| matches(candidate)),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum PsNames {
-    One(String),
-    Many(Vec<String>),
-}
-
 /// The inspected fields this module needs. All other inspect output is
-/// ignored; pointers stay `Option` because Podman can emit nulls.
+/// ignored; pointers stay `Option` because container engines can emit nulls.
 #[derive(Debug, Deserialize)]
 struct InspectEntry {
     #[serde(rename = "Id")]
@@ -1833,21 +1749,6 @@ struct PortBinding {
     host_ip: Option<String>,
     #[serde(rename = "HostPort", default)]
     host_port: Option<String>,
-}
-
-/// One row of `podman volume ls --format json`.
-#[derive(Debug, Deserialize)]
-struct VolumeListEntry {
-    #[serde(rename = "Name")]
-    name: String,
-}
-
-/// One `podman volume inspect` result; both it and `volume ls` marshal
-/// the same `InspectVolumeData` shape.
-#[derive(Debug, Deserialize)]
-struct VolumeInspectEntry {
-    #[serde(rename = "Labels")]
-    labels: Option<HashMap<String, String>>,
 }
 
 #[cfg(test)]
@@ -2796,9 +2697,10 @@ exit 0
         ]
         .join("\n");
         let (bin, _) = fake_podman(dir.path(), &script);
+        let rt = ContainerRuntime::podman(&bin);
 
         // Exceeding the configured limit aborts and leaves no destination or temp file.
-        let err = export_volume_with_limit(&bin, &managed_target(), &dest, Some(8))
+        let err = export_volume_with_limit(&rt, &managed_target(), &dest, Some(8))
             .await
             .expect_err("oversized export must fail");
         assert!(
@@ -2818,7 +2720,7 @@ exit 0
         assert!(leftovers.is_empty(), "temp export file must be cleaned up");
 
         // Within the limit succeeds with 0600 permissions on Unix.
-        export_volume_with_limit(&bin, &managed_target(), &dest, Some(16))
+        export_volume_with_limit(&rt, &managed_target(), &dest, Some(16))
             .await
             .expect("export within limit should succeed");
         assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789abcdef");
@@ -3732,10 +3634,57 @@ exit 0
             "#
         );
         let (bin, _) = fake_podman(dir.path(), &script);
+        let rt = ContainerRuntime::podman(&bin);
         let target = managed_target().with_network_mode(NetworkMode::Offline);
-        let err = ensure_offline_network(&bin, &target)
+        let err = ensure_offline_network(&rt, &target)
             .await
             .expect_err("non-internal foreign network must be refused");
         assert!(err.contains("refusing"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn docker_offline_network_fails_closed() {
+        let rt = ContainerRuntime::docker("/nonexistent/docker");
+        let target = managed_target().with_network_mode(NetworkMode::Offline);
+        let err = ensure_offline_network(&rt, &target)
+            .await
+            .expect_err("Docker offline mode must fail closed until verified");
+        assert!(err.contains("Offline network isolation"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn docker_inspect_and_volume_check_work_through_adapter() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("{MANAGED_NAME_PREFIX}{MANAGED_ID}");
+        let owner = format!("{MANAGED_OWNERSHIP_PREFIX}{MANAGED_ID}");
+        let vol = format!("{MANAGED_NAME_PREFIX}{MANAGED_ID}-data");
+        let script = format!(
+            r#"
+            if [ "$1" = "ps" ]; then
+                printf '{{"ID":"{ID}","Names":"{name}","Labels":"{OWNERSHIP_LABEL}={owner}","State":"running"}}\n'
+                exit 0
+            fi
+            if [ "$1" = "inspect" ]; then
+                printf '[{{"Id":"{ID}","Name":"/{name}","State":{{"Running":true,"Restarting":false,"Status":"running"}},"Config":{{"Labels":{{"{OWNERSHIP_LABEL}":"{owner}"}}}},"NetworkSettings":{{"Ports":{{"8080/tcp":[{{"HostIp":"127.0.0.1","HostPort":"18799"}}]}}}}}}]'
+                exit 0
+            fi
+            if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+                printf '%s\n' "{vol}"
+                exit 0
+            fi
+            if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+                printf '[{{"Name":"{vol}","Labels":{{"{OWNERSHIP_LABEL}":"{owner}"}}}}]'
+                exit 0
+            fi
+            exit 1
+            "#
+        );
+        let (bin, _) = fake_podman(dir.path(), &script);
+        let rt = ContainerRuntime::docker(&bin);
+        let target = managed_target();
+        let status = inspect_target_with_runtime(&rt, &target).await.unwrap();
+        assert_eq!(status.state, PocketState::Running);
+        assert_eq!(status.url.as_deref(), Some("http://127.0.0.1:18799"));
+        assert!(has_owned_volume_with_runtime(&rt, &target).await.unwrap());
     }
 }

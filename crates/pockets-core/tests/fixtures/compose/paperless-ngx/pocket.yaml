@@ -1,0 +1,51 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: paperless-ngx
+  name: Paperless-ngx
+  version: "2.14.7"
+  description: Document management system for scanning, indexing, and archiving paper documents.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: docker-compose.yml
+  entrypoint:
+    service: webserver
+    port: 8000
+    healthcheck: /
+  volumeBindings:
+    pgdata:
+      type: managed
+      backupPolicy: auto
+      workload: database
+    data:
+      type: managed
+      backupPolicy: auto
+    redisdata:
+      type: managed
+      backupPolicy: exclude
+    media:
+      type: user-selected
+      backupPolicy: manual
+      description: Archived PDF documents and originals
+    export:
+      type: user-selected
+      backupPolicy: exclude
+      description: Document export directory
+  externalFolderBindings:
+    consume:
+      service: webserver
+      mountTarget: /usr/src/paperless/consume
+      description: Inbox folder for new scanned documents to ingest
+      access: read-write
+      required: false
+runtimeVariables:
+  - name: PAPERLESS_SECRET_KEY
+    kind: secret
+    required: true
+    purpose: Django cryptographic signing key.
+  - name: PAPERLESS_DBPASS
+    kind: secret
+    required: false
+    purpose: PostgreSQL database password.

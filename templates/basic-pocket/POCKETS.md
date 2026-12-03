@@ -101,8 +101,23 @@ identity; do not generate a separate project or edit Pockets' managed snapshots.
 Preview uses separate, disposable test data. Stop discards preview data;
 installed data is separate and is retained by installed-app Stop/Update.
 Keep build, deploy, container execution, destructive data changes and dependency
-installation within the user's explicit authorization. Do not start the Podman
-VM, pull images or change host runtime configuration as a side effect of edits.
+installation within the user's explicit authorization. Do not start or provision
+a container runtime (Docker or Podman VM), pull images, or change host runtime
+configuration as a side effect of edits.
+
+## Multi-container & Compose Pockets (`pockets.dev/v1alpha2`)
+
+- Single-container apps should keep using `pockets.dev/v1alpha1`.
+- Multi-service apps or projects with an existing `compose.yaml` /
+  `docker-compose.yml` can use `pockets.dev/v1alpha2` (either native `services`
+  or `compose:` pointing at a snapshot-relative Compose file, with
+  `compatibility.runtimePreference: docker` when appropriate while remaining
+  Podman-compatible).
+- Never put host filesystem paths, local storage grants, or secret values in
+  `pocket.yaml` or Compose files. Declare named volumes (`type: managed` or
+  `user-selected`, with `backupPolicy: auto | manual | exclude | external`) and
+  optional `externalFolders` (`read-only` by default); Pockets binds real host
+  folders locally only after explicit user approval.
 
 The README documents optional local/container commands. Report the changes,
 checks performed and any runtime limitations when handing back to the user.

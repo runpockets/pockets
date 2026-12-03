@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import { formatBytes, formatPercent } from "./formatBytes";
 import "./ResourceMonitor.css";
+
+interface ServiceUsage {
+  name: string;
+  state: "running" | "stopped" | "unavailable";
+  cpuPercent: number | null;
+  memoryBytes: number | null;
+}
 
 /** Per-Pocket usage. Pocket CPU is per virtual core: 100% is one core. */
 interface PocketUsage {
@@ -10,6 +17,7 @@ interface PocketUsage {
   state: "running" | "stopped" | "unavailable";
   cpuPercent: number | null;
   memoryBytes: number | null;
+  services?: ServiceUsage[];
 }
 
 /**
@@ -328,20 +336,53 @@ export default function ResourceMonitor({
                       </thead>
                       <tbody>
                         {snapshot.pockets.map((pocket) => (
-                          <tr key={pocket.id}>
-                            <th scope="row">{pocket.name}</th>
-                            <td>
-                              <span className={`badge badge-${pocket.state}`}>
-                                {STATE_LABELS[pocket.state]}
-                              </span>
-                            </td>
-                            <td className="resource-col-num">
-                              {percentText(pocket.cpuPercent) ?? <Dash />}
-                            </td>
-                            <td className="resource-col-num">
-                              {memoryText(pocket.memoryBytes) ?? <Dash />}
-                            </td>
-                          </tr>
+                          <Fragment key={pocket.id}>
+                            <tr>
+                              <th scope="row">{pocket.name}</th>
+                              <td>
+                                <span className={`badge badge-${pocket.state}`}>
+                                  {STATE_LABELS[pocket.state]}
+                                </span>
+                              </td>
+                              <td className="resource-col-num">
+                                {percentText(pocket.cpuPercent) ?? <Dash />}
+                              </td>
+                              <td className="resource-col-num">
+                                {memoryText(pocket.memoryBytes) ?? <Dash />}
+                              </td>
+                            </tr>
+                            {pocket.services &&
+                              pocket.services.length > 1 &&
+                              pocket.services.map((svc) => (
+                                <tr
+                                  key={`${pocket.id}:${svc.name}`}
+                                  className="resource-service-subrow"
+                                >
+                                  <th
+                                    scope="row"
+                                    style={{
+                                      paddingLeft: "1.5rem",
+                                      fontWeight: 400,
+                                    }}
+                                  >
+                                    ↳ {svc.name}
+                                  </th>
+                                  <td>
+                                    <span
+                                      className={`badge badge-${svc.state}`}
+                                    >
+                                      {STATE_LABELS[svc.state]}
+                                    </span>
+                                  </td>
+                                  <td className="resource-col-num">
+                                    {percentText(svc.cpuPercent) ?? <Dash />}
+                                  </td>
+                                  <td className="resource-col-num">
+                                    {memoryText(svc.memoryBytes) ?? <Dash />}
+                                  </td>
+                                </tr>
+                              ))}
+                          </Fragment>
                         ))}
                       </tbody>
                     </table>

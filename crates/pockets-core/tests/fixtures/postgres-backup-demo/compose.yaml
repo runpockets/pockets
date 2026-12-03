@@ -1,0 +1,41 @@
+services:
+  database:
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: pockets
+      POSTGRES_PASSWORD: pockets-test-password
+      POSTGRES_DB: finance
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    shm_size: 128m
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pockets -d finance"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  app:
+    image: docker.io/library/node:24-alpine
+    command:
+      - node
+      - -e
+      - 'require("node:http").createServer((req,res)=>{res.writeHead(200);res.end("ok");}).listen(8080,"0.0.0.0")'
+    volumes:
+      - app_files:/app-files
+      - temp_cache:/tmp-cache
+    depends_on:
+      database:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  app_files:
+  temp_cache:

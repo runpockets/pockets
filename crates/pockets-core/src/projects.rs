@@ -120,6 +120,11 @@ pub struct InstalledRevision {
     /// normalizations never guess a timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_at_seconds: Option<i64>,
+    /// Per-service pinned `sha256:<64 hex>` image digests for multi-service /
+    /// Compose Pockets (`service_name -> sha256:...`). Empty for legacy
+    /// single-container Pockets.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub service_images: std::collections::BTreeMap<String, String>,
 }
 
 impl InstalledRevision {
@@ -135,6 +140,10 @@ impl InstalledRevision {
             if revision_id.is_empty() {
                 return Err("installed.revisionId must not be empty when present".to_owned());
             }
+        }
+        for (svc, img_id) in &self.service_images {
+            crate::manifest::validate_resource_name("installed.serviceImages key", svc)?;
+            validate_image_id(&format!("installed.serviceImages.{svc}"), img_id)?;
         }
         Ok(())
     }
@@ -195,6 +204,11 @@ pub struct Project {
     /// restore it automatically after a host or VM reboot.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desired_running: bool,
+    /// Pinned container runtime engine & instance identity where this Pocket's
+    /// containers and persistent volumes live. Legacy installed records without
+    /// this field default to Podman via [`Project::effective_runtime_binding`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
 }
 
 impl Project {
@@ -224,7 +238,16 @@ impl Project {
             edited_from: None,
             network_mode: NetworkMode::Standard,
             desired_running: false,
+            runtime_binding: None,
         })
+    }
+
+    /// Returns the persisted engine binding for this project, defaulting
+    /// legacy installed records created before multi-runtime support to Podman.
+    pub fn effective_runtime_binding(&self) -> crate::engine::PocketRuntimeBinding {
+        self.runtime_binding
+            .clone()
+            .unwrap_or_else(crate::engine::PocketRuntimeBinding::legacy_podman)
     }
 
     /// The source snapshot summary carried by this record. Test-only
@@ -286,6 +309,7 @@ impl Project {
                     source_digest: self.source_digest.clone(),
                     revision_id: None,
                     built_at_seconds: None,
+                    service_images: Default::default(),
                 });
                 self.phase = Phase::Installed;
             }
@@ -779,6 +803,7 @@ mod tests {
             source_digest: project.source_digest.clone(),
             revision_id: None,
             built_at_seconds: None,
+            service_images: Default::default(),
         }
     }
 

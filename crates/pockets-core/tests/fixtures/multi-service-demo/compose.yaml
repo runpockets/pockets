@@ -1,0 +1,52 @@
+services:
+  database:
+    image: docker.io/library/redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Containerfile
+    environment:
+      REDIS_HOST: database
+      REDIS_PORT: "6379"
+      API_SHARED_SECRET: ${API_SHARED_SECRET:?Shared secret required}
+    ports:
+      - "8080:8080"
+    depends_on:
+      database:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: docker.io/library/alpine:3.20
+    command:
+      - sh
+      - -c
+      - |
+        printf '*3\r\n$$3\r\nSET\r\n$$16\r\nworker:heartbeat\r\n$$5\r\nalive\r\n' | nc -w 2 database 6379 >/dev/null
+        echo "worker-heartbeat-written"
+        exec sleep 3600
+    depends_on:
+      database:
+        condition: service_healthy
+      web:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  redis_data:

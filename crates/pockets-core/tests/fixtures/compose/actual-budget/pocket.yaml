@@ -1,0 +1,21 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: actual-budget
+  name: Actual Budget
+  version: "25.2.0"
+  description: Local-first personal finance and envelope budgeting app.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: actual_server
+    port: 5006
+    healthcheck: /
+  volumeBindings:
+    actual_data:
+      type: managed
+      backupPolicy: auto
+      workload: database

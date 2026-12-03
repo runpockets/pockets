@@ -44,6 +44,7 @@ export interface RuntimeVariable {
 
 /** Manifest embedded in a persisted project record. */
 export interface ProjectManifest {
+  apiVersion?: string;
   metadata: {
     id: string;
     name: string;
@@ -108,6 +109,12 @@ export interface Project {
   sourceDigest: string;
   networkMode?: "standard" | "offline";
   desiredRunning?: boolean;
+  runtimeBinding?: {
+    engine: "podman" | "docker";
+    instanceId?: string | null;
+    provider?: string | null;
+    context?: string | null;
+  } | null;
 }
 
 function pocketLogoInitial(name: string): string {
@@ -214,17 +221,31 @@ interface ActiveBuild {
   error: string | null;
 }
 
+export interface ServiceStatusView {
+  name: string;
+  state:
+    | "running"
+    | "starting"
+    | "stopped"
+    | "completed"
+    | "unhealthy"
+    | "restarting";
+  health?: string | null;
+  isEntrypoint: boolean;
+}
+
 /**
  * Lifecycle status returned by `project_status`, `start_project` and
  * `stop_project`. `url` is the installed Pocket's local site address.
  * Navigation goes through the native `open_project` command.
  */
 export interface PocketStatus {
-  state: "stopped" | "running";
+  state: "stopped" | "running" | "degraded";
   url: string | null;
   message: string;
   ready: boolean;
   tailscale?: TailscaleShare | null;
+  services?: ServiceStatusView[];
 }
 
 type TailscaleReportState =
@@ -3101,6 +3122,9 @@ function ProjectCard({
                 running={running}
                 runtimeReady={runtimeReady}
                 busy={busy}
+                services={
+                  status?.status === "ready" ? status.value.services : undefined
+                }
                 onUpdated={onRestored}
               />
             )}
@@ -3112,7 +3136,11 @@ function ProjectCard({
                 Data
                 <span className="creation-disclosure-meta">
                   <span>
-                    {built ? "Local Podman volume" : "Volume created on build"}
+                    {built
+                      ? project.runtimeBinding?.engine === "docker"
+                        ? "Local Docker volume"
+                        : "Local Podman volume"
+                      : "Volume created on build"}
                   </span>
                   {" · "}
                   <span>

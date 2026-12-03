@@ -1,0 +1,20 @@
+# Pinned representative upstream Compose configuration for Jellyfin
+services:
+  jellyfin:
+    image: docker.io/jellyfin/jellyfin:10.10.6
+    user: "1000:1000"
+    ports:
+      - "8096:8096"
+    volumes:
+      - config:/config
+      - cache:/cache
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8096/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  config:
+  cache:

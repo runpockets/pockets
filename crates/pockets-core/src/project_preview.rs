@@ -239,12 +239,33 @@ fn capture_linked(store: &Store, project: &Project) -> Result<CapturedSource, St
     })
 }
 
+/// Resolves the runtime for a project preview: uses the project's pinned runtime
+/// if installed, otherwise the active default runtime configured in `data_dir`.
+async fn resolve_preview_runtime(
+    store: &Store,
+    id: &str,
+) -> Result<crate::engine::ContainerRuntime, String> {
+    let project = store.load(id)?;
+    if project.built_image_id.is_some() {
+        let (rt, _) =
+            crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
+                .await?;
+        Ok(rt)
+    } else {
+        let data_dir = store.root().parent().unwrap_or_else(|| store.root());
+        let (rt, _) = crate::engine::resolve_default_runtime(data_dir).await?;
+        Ok(rt)
+    }
+}
+
 /// Refreshes the preview without changing the project's working snapshot,
 /// installed image, revisions, external files, or application data volume.
 /// Callers hold Controller through capture, mirror publication and refresh.
+#[allow(clippy::too_many_arguments)]
 async fn update(
     store: &Store,
-    bin: &Path,
+    rt: &crate::engine::ContainerRuntime,
+    staging_dir: &Path,
     id: &str,
     progress: &mut Progress,
     previews: &Previews,
@@ -305,15 +326,17 @@ async fn update(
     let outcome = if configuring || previews.status(id, 0).is_none() {
         // A freshly started watcher must not adopt a container with settings
         // from another session, especially a preview launched by Desktop.
-        preview::reconfigure_source(bin, id, &source, previews, options).await
+        preview::reconfigure_source_with_runtime(rt, id, &source, previews, options, staging_dir)
+            .await
     } else {
-        preview::refresh_source(
-            bin,
+        preview::refresh_source_with_runtime(
+            rt,
             id,
             &source,
             &progress.dirty.iter().cloned().collect::<Vec<_>>(),
             previews,
             options,
+            staging_dir,
         )
         .await
     };
@@ -340,7 +363,8 @@ fn report(previews: &Previews, id: &str, error: &str) {
 #[allow(clippy::too_many_arguments)]
 async fn watch_project(
     store: Store,
-    bin: PathBuf,
+    rt: crate::engine::ContainerRuntime,
+    staging_dir: PathBuf,
     controller: crate::Controller,
     previews: Previews,
     id: String,
@@ -374,7 +398,8 @@ async fn watch_project(
                     options.allowed_hosts.clone_from(&session.access().allowed);
                     match update(
                         &store,
-                        &bin,
+                        &rt,
+                        &staging_dir,
                         &id,
                         &mut progress,
                         &previews,
@@ -647,7 +672,13 @@ impl PreviewService {
             return Ok(self.desktop_status(&id, 0));
         }
         let intent = preview_intent(&self.store, &id).await?;
-        let bin = crate::require_podman()?;
+        let rt = resolve_preview_runtime(&self.store, &id).await?;
+        let staging_dir = self
+            .store
+            .root()
+            .parent()
+            .unwrap_or_else(|| self.store.root())
+            .join("tmp");
         let allowed_hosts = intent.approved.clone();
         let access = PreviewAccess::new(intent.scope, intent.approved, &intent.apis);
         let session = self.sessions.begin(&id, access);
@@ -675,7 +706,8 @@ impl PreviewService {
             let capture_id = id.clone();
             watch_project(
                 service.store,
-                bin,
+                rt,
+                staging_dir,
                 service.controller,
                 service.previews,
                 id,
@@ -763,7 +795,8 @@ impl PreviewService {
         if self.status(id, 0).state == PreviewState::Stopped {
             return Ok(false);
         }
-        preview::stop(&crate::require_podman()?, id, &self.previews).await
+        let rt = resolve_preview_runtime(&self.store, id).await?;
+        preview::stop_with_runtime(&rt, id, &self.previews).await
     }
 }
 
@@ -965,12 +998,13 @@ pub async fn project_preview_logs(ctx: &AppContext, project_id: String) -> Resul
     {
         return Ok(String::new());
     }
-    preview::logs(&crate::require_podman()?, &project_id, None).await
+    let rt = resolve_preview_runtime(&store, &project_id).await?;
+    preview::logs_with_runtime(&rt, &project_id, None).await
 }
 
-/// Reads preview container logs directly from Podman (for standalone CLI
-/// invocations like `pockets logs --preview` that do not share the running
-/// daemon's in-memory preview registry).
+/// Reads preview container logs directly from the container runtime (for
+/// standalone CLI invocations like `pockets logs --preview` that do not share
+/// the running daemon's in-memory preview registry).
 pub async fn project_preview_logs_direct(
     ctx: &AppContext,
     project_id: String,
@@ -979,5 +1013,6 @@ pub async fn project_preview_logs_direct(
     let store = ctx.store();
     store.load(&project_id)?;
     let _lifecycle = ctx.controller.lifecycle_guard().await;
-    preview::logs(&crate::require_podman()?, &project_id, tail).await
+    let rt = resolve_preview_runtime(&store, &project_id).await?;
+    preview::logs_with_runtime(&rt, &project_id, tail).await
 }

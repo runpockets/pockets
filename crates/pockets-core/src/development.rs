@@ -587,6 +587,7 @@ mod tests {
             source_digest: project.source_digest.clone(),
             revision_id: None,
             built_at_seconds: None,
+            service_images: Default::default(),
         });
         store.save(&project).unwrap();
         std::fs::create_dir(root.join("data")).unwrap();

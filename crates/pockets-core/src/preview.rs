@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
+use crate::engine::{ContainerRuntime, EngineKind, NetworkCreateSpec};
 use crate::manifest::{self, Manifest};
 use crate::pocket;
 use crate::preview_egress;
@@ -549,14 +550,32 @@ pub(crate) async fn start(
     start_source(bin, session_id, &workspace, previews, &Default::default()).await
 }
 
-/// Shared preview runtime; external projects supply an owned mirror and need
-/// no AI session. Callers serialize container operations through Controller.
+#[cfg(test)]
 pub(crate) async fn start_source(
     bin: &Path,
     session_id: &str,
     workspace: &dyn PreviewSource,
     previews: &Previews,
     options: &LaunchOptions,
+) -> Result<PreviewStatus, String> {
+    start_source_with_runtime(
+        &ContainerRuntime::podman(bin),
+        session_id,
+        workspace,
+        previews,
+        options,
+        &std::env::temp_dir(),
+    )
+    .await
+}
+
+pub(crate) async fn start_source_with_runtime(
+    rt: &ContainerRuntime,
+    session_id: &str,
+    workspace: &dyn PreviewSource,
+    previews: &Previews,
+    options: &LaunchOptions,
+    staging_dir: &Path,
 ) -> Result<PreviewStatus, String> {
     validate_session_id(session_id)?;
     let manifest = runnable_manifest(workspace)?;
@@ -565,22 +584,23 @@ pub(crate) async fn start_source(
     } else {
         previews.begin(session_id)
     };
-    let outcome = match provision(bin, session_id, workspace, &manifest, options).await {
+    let outcome = match provision(rt, session_id, workspace, &manifest, options, staging_dir).await
+    {
         Ok(container_url) => {
             let ready = async {
                 if workspace.supervised() {
-                    let owned = lookup_owned(bin, session_id, true)
+                    let owned = lookup_owned(rt, session_id, true)
                         .await?
                         .ok_or("Preview container is missing.")?;
                     wait_visible(
-                        bin,
+                        rt.binary(),
                         &owned.id,
                         &gate_targets(workspace, &workspace.files())?,
                         VISIBILITY_POLL,
                         VISIBILITY_BUDGET,
                     )
                     .await?;
-                    runtime::run(bin, &["restart", "--time", "0", &owned.id]).await?;
+                    rt.restart_container(&owned.id, 0).await?;
                 }
                 ready_for_source(workspace, &container_url, &manifest.web.healthcheck).await
             }
@@ -627,6 +647,8 @@ async fn ready_for_source(
 
 /// Recreate only this project's owned development container, retaining its
 /// disposable data volume and proxy origin. Installed objects never enter it.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn reconfigure_source(
     bin: &Path,
     id: &str,
@@ -634,13 +656,32 @@ pub(crate) async fn reconfigure_source(
     previews: &Previews,
     options: &LaunchOptions,
 ) -> Result<PreviewStatus, String> {
-    if let Some(owned) = lookup_owned(bin, id, false).await? {
+    reconfigure_source_with_runtime(
+        &ContainerRuntime::podman(bin),
+        id,
+        source,
+        previews,
+        options,
+        &std::env::temp_dir(),
+    )
+    .await
+}
+
+pub(crate) async fn reconfigure_source_with_runtime(
+    rt: &ContainerRuntime,
+    id: &str,
+    source: &dyn PreviewSource,
+    previews: &Previews,
+    options: &LaunchOptions,
+    staging_dir: &Path,
+) -> Result<PreviewStatus, String> {
+    if let Some(owned) = lookup_owned(rt, id, false).await? {
         if owned.running {
-            runtime::run(bin, &["stop", "--time", "0", &owned.id]).await?;
+            rt.stop_container(&owned.id, 0).await?;
         }
-        runtime::run(bin, &["rm", &owned.id]).await?;
+        rt.remove_container(&owned.id, false).await?;
     }
-    start_source(bin, id, source, previews, options).await
+    start_source_with_runtime(rt, id, source, previews, options, staging_dir).await
 }
 
 /// Restarts the running preview so it picks up the given workspace files.
@@ -747,9 +788,10 @@ async fn refresh_with(
     let outcome = async {
         let workspace = Workspace::open(ai_root, session_id).map_err(RefreshFailure::Preflight)?;
         let manifest = runnable_manifest(&workspace).map_err(RefreshFailure::Preflight)?;
+        let rt = ContainerRuntime::podman(bin);
         refresh_cycle(
             previews,
-            bin,
+            &rt,
             session_id,
             &workspace,
             &manifest,
@@ -763,6 +805,8 @@ async fn refresh_with(
     finish_refresh(previews, session_id, changed_files, outcome, false)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn refresh_source(
     bin: &Path,
     id: &str,
@@ -770,6 +814,27 @@ pub(crate) async fn refresh_source(
     paths: &[String],
     previews: &Previews,
     options: &LaunchOptions,
+) -> Result<PreviewStatus, String> {
+    refresh_source_with_runtime(
+        &ContainerRuntime::podman(bin),
+        id,
+        source,
+        paths,
+        previews,
+        options,
+        &std::env::temp_dir(),
+    )
+    .await
+}
+
+pub(crate) async fn refresh_source_with_runtime(
+    rt: &ContainerRuntime,
+    id: &str,
+    source: &dyn PreviewSource,
+    paths: &[String],
+    previews: &Previews,
+    options: &LaunchOptions,
+    staging_dir: &Path,
 ) -> Result<PreviewStatus, String> {
     validate_session_id(id)?;
     if previews
@@ -779,12 +844,12 @@ pub(crate) async fn refresh_source(
         return Err("Start the preview before refreshing it.".into());
     }
     if previews.user_url(id).is_none() {
-        return start_source(bin, id, source, previews, options).await;
+        return start_source_with_runtime(rt, id, source, previews, options, staging_dir).await;
     }
     let manifest = runnable_manifest(source)?;
     let outcome = refresh_cycle(
         previews,
-        bin,
+        rt,
         id,
         source,
         &manifest,
@@ -881,7 +946,7 @@ enum RefreshFailure {
 #[allow(clippy::too_many_arguments)]
 async fn refresh_cycle(
     previews: &Previews,
-    bin: &Path,
+    rt: &ContainerRuntime,
     session_id: &str,
     workspace: &dyn PreviewSource,
     manifest: &Manifest,
@@ -889,10 +954,7 @@ async fn refresh_cycle(
     poll: Duration,
     budget: Duration,
 ) -> Result<RefreshOutcome, RefreshFailure> {
-    // The restart keeps the container's port mapping (spike 1: "name, port
-    // mapping, and volume survive"), so one lookup feeds both the exec gate
-    // and the post-restart probe.
-    let owned = lookup_owned(bin, session_id, true)
+    let owned = lookup_owned(rt, session_id, true)
         .await
         .map_err(RefreshFailure::Preflight)?
         .ok_or_else(|| {
@@ -907,17 +969,10 @@ async fn refresh_cycle(
     })?;
 
     let targets = gate_targets(workspace, changed_files).map_err(RefreshFailure::Preflight)?;
-    wait_visible(bin, &owned.id, &targets, poll, budget)
+    wait_visible(rt.binary(), &owned.id, &targets, poll, budget)
         .await
         .map_err(RefreshFailure::Preflight)?;
 
-    // The hot-reload contract (docs/live-preview.md): when every changed
-    // path is a stylesheet, the just-passed gate means the container already
-    // reads the new bytes, and static CSS is served fresh off the read-only
-    // mount — restarting would only interrupt a healthy server. An empty
-    // change set still restarts: `messages_for` treats it as "something
-    // changed but nothing specific was reported" and morphs, which needs the
-    // server-side re-render only a restart provides.
     let style_only = !changed_files.is_empty()
         && changed_files
             .iter()
@@ -931,11 +986,8 @@ async fn refresh_cycle(
         return Ok(RefreshOutcome::StyleOnly);
     }
 
-    // Preflight and the gate are behind us and the restart is the very next
-    // command: only now does the entry earn `updating`, so a refusal above
-    // never painted a still-serving preview as restarting.
     previews.transition(session_id, PreviewState::Updating, None, None);
-    runtime::run(bin, &["restart", "--time", "0", &owned.id])
+    rt.restart_container(&owned.id, 0)
         .await
         .map_err(RefreshFailure::PostRestart)?;
     ready_for_source(workspace, &url, &manifest.web.healthcheck)
@@ -1125,150 +1177,89 @@ fn first_hash_token(stdout: &[u8]) -> Option<String> {
 }
 
 /// Read the last output from an owned preview, bounded in line count, size, and time.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn logs(bin: &Path, id: &str, tail: Option<u32>) -> Result<String, String> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-    let clamped = tail
-        .unwrap_or(100)
-        .clamp(1, crate::pocket::MAX_LOG_TAIL)
-        .to_string();
-    let Some(container) = lookup_owned(bin, id, false).await? else {
-        return Ok(String::new());
-    };
-    let mut child = tokio::process::Command::new(bin)
-        .args(["logs", "--tail", &clamped, &container.id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Could not read preview logs: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or("Preview log output is missing.")?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or("Preview log errors are missing.")?;
-    let collect = async {
-        let mut log = crate::builder::BoundedLog::default();
-        let mut out = [0; 4096];
-        let mut err = [0; 4096];
-        let mut reading_out = true;
-        let mut reading_err = true;
-        while reading_out || reading_err {
-            tokio::select! {
-                read = stdout.read(&mut out), if reading_out => {
-                    let count = read?;
-                    reading_out = count > 0;
-                    log.extend(&out[..count]);
-                }
-                read = stderr.read(&mut err), if reading_err => {
-                    let count = read?;
-                    reading_err = count > 0;
-                    log.extend(&err[..count]);
-                }
-            }
-        }
-        Ok::<_, std::io::Error>((child.wait().await?, log))
-    };
-    let (status, log) = tokio::time::timeout(Duration::from_secs(5), collect)
-        .await
-        .map_err(|_| "Reading preview logs timed out.")?
-        .map_err(|e| format!("Could not read preview logs: {e}"))?;
-    if !status.success() {
-        return Err("The container runtime could not read the preview logs.".into());
-    }
-    Ok(crate::pocket::sanitize_log_text(&log.text()))
+    logs_with_runtime(&ContainerRuntime::podman(bin), id, tail).await
 }
 
-/// Stops and removes the session's preview, then tears down shared objects
-/// when nothing is left.
-///
-/// Answers `false` (not an error) when the session never had a preview. The
-/// container is stopped with `--time 0` — the spike measured a steady 10.2 s
-/// for a default stop because PID-1 Node ignores SIGTERM, and a preview
-/// process is disposable by design — then removed by its inspected ID, never
-/// its name. The labelled data volume goes with it (disposable by contract:
-/// preview data is never promoted and never shared with an installed app).
-/// The shared network is removed only when no active preview remains in the
-/// registry, and an engine refusal (a foreign container attached, or already
-/// absent) is expected and tolerated, never fatal to the stop.
+pub(crate) async fn logs_with_runtime(
+    rt: &ContainerRuntime,
+    id: &str,
+    tail: Option<u32>,
+) -> Result<String, String> {
+    let Some(container) = lookup_owned(rt, id, false).await? else {
+        return Ok(String::new());
+    };
+    rt.container_logs(&container.id, tail.unwrap_or(100)).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn stop(
     bin: &Path,
+    session_id: &str,
+    previews: &Previews,
+) -> Result<bool, String> {
+    stop_with_runtime(&ContainerRuntime::podman(bin), session_id, previews).await
+}
+
+pub(crate) async fn stop_with_runtime(
+    rt: &ContainerRuntime,
     session_id: &str,
     previews: &Previews,
 ) -> Result<bool, String> {
     validate_session_id(session_id)?;
     let had_entry = previews.contains(session_id);
 
-    let existing = lookup_owned(bin, session_id, false).await?;
+    let existing = lookup_owned(rt, session_id, false).await?;
     if let Some(container) = existing {
         if container.running {
-            runtime::run(bin, &["stop", "--time", "0", &container.id]).await?;
+            rt.stop_container(&container.id, 0).await?;
         }
-        runtime::run(bin, &["rm", &container.id]).await?;
+        rt.remove_container(&container.id, false).await?;
     }
-    preview_egress::stop(bin, session_id).await?;
-    let scope =
-        crate::runtime_env::Scope::new(session_id, crate::runtime_settings::Environment::Preview)?;
-    crate::runtime_env::clear(bin, &scope).await?;
-    remove_data_volume(bin, session_id).await?;
+    preview_egress::stop_with_runtime(rt, session_id).await?;
+    if rt.kind() == EngineKind::Podman {
+        let scope = crate::runtime_env::Scope::new(
+            session_id,
+            crate::runtime_settings::Environment::Preview,
+        )?;
+        crate::runtime_env::clear(rt.binary(), &scope).await?;
+    }
+    remove_data_volume(rt, session_id).await?;
 
-    // A stopped entry with nothing left in the engine is already `stopped`:
-    // a repeated stop must not manufacture a second transition.
     let already_stopped = previews
         .status(session_id, u64::MAX)
         .is_some_and(|snapshot| snapshot.state == PreviewState::Stopped);
     if had_entry && !already_stopped {
         previews.transition(session_id, PreviewState::Stopped, None, None);
     }
-    // Shut the proxy listener down with the preview: a stopped session must
-    // not keep serving (or holding) a loopback port. Detaching the fanout
-    // sender ends every open SSE stream, so the browser's EventSource
-    // finishes instead of reconnecting against a dead upstream. (The launch
-    // sweep never sees an in-process proxy: previews do not survive a
-    // Desktop restart, so `sweep_orphans` runs before any listener exists.)
     if let Some(proxy) = previews.detach_proxy(session_id) {
         proxy.stop();
     }
     if previews.active_count() == 0 {
-        // Best effort only: `in use by container` means someone else's
-        // container (never a Pockets preview) is attached, and absence means
-        // the sweep already got here first. Neither is a stop failure.
-        let _ = runtime::run(bin, &["network", "rm", PREVIEW_NETWORK]).await;
+        let _ = rt.network_remove(PREVIEW_NETWORK).await;
     }
     Ok(had_entry)
 }
 
-/// Reclaims stale owned preview objects left by a Desktop quit or crash.
-///
-/// Previews never survive a restart (docs/live-preview.md), so anything
-/// matching the owned spelling is Pockets' own garbage. Selection is exact,
-/// never a prefix guess: a container is removed only when its reported name is
-/// `pockets-preview-<32 hex>` **and** its inspected identity confirms the
-/// matching `dev.pockets.managed=preview-<same id>` label; a volume only when
-/// spelled `pockets-preview-<32 hex>-data` with the matching label. Anything
-/// else under the prefix — a foreign squat on the owned name included — is
-/// left untouched, there is never a prune, and installed
-/// `pockets-project-*`/`pockets-hello-pocket` objects cannot match the filter.
-/// Returns problems to report; a launch never fails because of them.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn sweep_orphans(
     bin: &Path,
+    protected: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    sweep_orphans_with_runtime(&ContainerRuntime::podman(bin), protected).await
+}
+
+pub(crate) async fn sweep_orphans_with_runtime(
+    rt: &ContainerRuntime,
     protected: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut removed_any = false;
 
-    let name_filter = format!("name=^{PREVIEW_NAME_PREFIX}");
-    let output = match runtime::run(
-        bin,
-        &["ps", "--all", "--filter", &name_filter, "--format", "json"],
-    )
-    .await
-    {
-        Ok(output) => output,
+    let name_filter = format!("^{PREVIEW_NAME_PREFIX}");
+    let entries = match rt.list_containers(Some(&name_filter)).await {
+        Ok(entries) => entries,
         Err(err) => {
             problems.push(format!(
                 "preview container sweep could not list containers: {err}"
@@ -1276,36 +1267,25 @@ pub(crate) async fn sweep_orphans(
             return problems;
         }
     };
-    let entries: Vec<PsEntry> = match serde_json::from_slice(&output.stdout) {
-        Ok(entries) => entries,
-        Err(err) => {
-            problems.push(format!("could not parse `podman ps` output: {err}"));
-            return problems;
-        }
-    };
     for entry in &entries {
-        // Cheap shape gate first: only a row whose name completes the owned
-        // spelling earns an inspect at all.
-        let Some(session_key) = entries_owned_key(entry) else {
+        let Some(session_key) = summary_owned_key(entry) else {
             continue;
         };
         if protected.contains(session_key) {
             continue;
         }
         let name = format!("{PREVIEW_NAME_PREFIX}{session_key}");
-        match owned_container(bin, &entry.id, &name).await {
+        match owned_container(rt, &entry.id, &name).await {
             Err(err) => problems.push(format!("preview container sweep: {err}")),
             Ok(None) => {}
             Ok(Some(container)) => {
-                // Mutations act on the ps-reported, safety-checked ID, the
-                // same identity rule every other lifecycle call here uses.
                 if container.running {
-                    if let Err(err) = runtime::run(bin, &["stop", "--time", "0", &entry.id]).await {
+                    if let Err(err) = rt.stop_container(&entry.id, 0).await {
                         problems.push(format!("stop preview container {}: {err}", entry.id));
                         continue;
                     }
                 }
-                if let Err(err) = runtime::run(bin, &["rm", &entry.id]).await {
+                if let Err(err) = rt.remove_container(&entry.id, false).await {
                     problems.push(format!("remove preview container {}: {err}", entry.id));
                 } else {
                     removed_any = true;
@@ -1314,21 +1294,9 @@ pub(crate) async fn sweep_orphans(
         }
     }
 
-    let volume_filter = format!("name=^{PREVIEW_NAME_PREFIX}");
-    let output = match runtime::run(
-        bin,
-        &[
-            "volume",
-            "ls",
-            "--filter",
-            &volume_filter,
-            "--format",
-            "json",
-        ],
-    )
-    .await
-    {
-        Ok(output) => output,
+    let volume_filter = format!("^{PREVIEW_NAME_PREFIX}");
+    let volumes = match rt.volume_list(Some(&volume_filter)).await {
+        Ok(entries) => entries,
         Err(err) => {
             problems.push(format!(
                 "preview volume sweep could not list volumes: {err}"
@@ -1336,30 +1304,19 @@ pub(crate) async fn sweep_orphans(
             return problems;
         }
     };
-    let entries: Vec<VolumeListEntry> = match serde_json::from_slice(&output.stdout) {
-        Ok(entries) => entries,
-        Err(err) => {
-            problems.push(format!("could not parse `podman volume ls` output: {err}"));
-            return problems;
-        }
-    };
-    for entry in &entries {
-        let Some(session_key) = owned_volume_key(&entry.name) else {
+    for vol_name in &volumes {
+        let Some(session_key) = owned_volume_key(vol_name) else {
             continue;
         };
         if protected.contains(session_key) {
             continue;
         }
-        match owned_volume(bin, &entry.name, session_key).await {
+        match owned_volume(rt, vol_name, session_key).await {
             Err(err) => problems.push(format!("preview volume sweep: {err}")),
             Ok(false) => {}
-            // The proof passed, so the volume is ours and still present —
-            // the sweep is exactly where it dies. `remove_data_volume` is
-            // the stop path's prover+remover; here the proof is one call
-            // away, so the removal stands on its own.
             Ok(true) => {
-                if let Err(err) = runtime::run(bin, &["volume", "rm", &entry.name]).await {
-                    problems.push(format!("remove preview volume {}: {err}", entry.name));
+                if let Err(err) = rt.volume_remove(vol_name).await {
+                    problems.push(format!("remove preview volume {vol_name}: {err}"));
                 } else {
                     removed_any = true;
                 }
@@ -1367,13 +1324,8 @@ pub(crate) async fn sweep_orphans(
         }
     }
 
-    // The shared network is only reclaimed when this launch actually found
-    // Pockets-owned garbage under the owned spelling: an untouched engine must
-    // never have a foreign `pockets-preview` network deleted. An "in use"
-    // refusal means a container we do not own is attached — leave it and say
-    // so; the network is inert without a Pockets container publishing into it.
     if removed_any {
-        if let Err(err) = runtime::run(bin, &["network", "rm", PREVIEW_NETWORK]).await {
+        if let Err(err) = rt.network_remove(PREVIEW_NETWORK).await {
             problems.push(format!(
                 "preview network {PREVIEW_NETWORK} was left in place: {err}"
             ));
@@ -1382,62 +1334,73 @@ pub(crate) async fn sweep_orphans(
     problems
 }
 
-/// Launch entry for the orphan sweep: finds the engine, takes the shared
-/// lifecycle lock (a preview started before the sweep finished is serialized
-/// behind it, never raced), and reports problems to the caller. A missing
-/// Podman means no engine state exists to reclaim, so silence is correct.
+/// Launch entry for the orphan sweep: sweeps orphaned preview containers,
+/// volumes, egress gateways, and Podman secrets across all ready engines.
 pub(crate) async fn sweep_at_launch(ctx: &crate::AppContext) -> Vec<String> {
-    let Some(bin) = runtime::find_podman() else {
+    let detections = crate::engine::detect_all_engines().await;
+    let ready: Vec<ContainerRuntime> = detections
+        .into_iter()
+        .filter(|d| d.state == runtime::RuntimeState::Ready)
+        .filter_map(|d| {
+            let bin = d.identity?.binary_path;
+            Some(match d.engine {
+                EngineKind::Podman => ContainerRuntime::podman(bin),
+                EngineKind::Docker => ContainerRuntime::docker(bin),
+            })
+        })
+        .collect();
+    if ready.is_empty() {
         return Vec::new();
-    };
+    }
     let _serializing = ctx.controller.lifecycle_guard().await;
-    // A user may start a project before this asynchronous startup task gets
-    // the lifecycle lock. Never sweep a preview registered by this process.
-    let protected = ctx
+    let protected: std::collections::HashSet<String> = ctx
         .previews
         .lock()
         .iter()
         .filter(|(_, entry)| entry.state != PreviewState::Stopped)
         .map(|(id, _)| id.clone())
         .collect();
-    let mut problems = sweep_orphans(&bin, &protected).await;
-    problems.extend(preview_egress::sweep(&bin, &protected).await);
-    problems.extend(crate::runtime_env::sweep_preview_orphans(&bin).await);
+    let mut problems = Vec::new();
+    for rt in &ready {
+        problems.extend(sweep_orphans_with_runtime(rt, &protected).await);
+        problems.extend(preview_egress::sweep_with_runtime(rt, &protected).await);
+        if rt.kind() == EngineKind::Podman {
+            problems.extend(crate::runtime_env::sweep_preview_orphans(rt.binary()).await);
+        }
+    }
     problems
 }
 
 /// Ensures the network and volume, adopts or recreates the container, and
 /// returns its validated loopback URL.
 async fn provision(
-    bin: &Path,
+    rt: &ContainerRuntime,
     session_id: &str,
     workspace: &dyn PreviewSource,
     manifest: &Manifest,
     options: &LaunchOptions,
+    staging_dir: &Path,
 ) -> Result<String, String> {
-    if runtime::run(bin, &["image", "exists", PREVIEW_IMAGE])
-        .await
-        .is_err()
-    {
-        runtime::run_with_timeout(bin, &["pull", PREVIEW_IMAGE], Duration::from_secs(300))
+    if !rt.image_exists(PREVIEW_IMAGE).await.unwrap_or(false) {
+        rt.pull_image(PREVIEW_IMAGE, Duration::from_secs(300))
             .await
             .map_err(|err| {
                 format!(
                     "the preview image {PREVIEW_IMAGE} is not cached and could not be pulled automatically ({err}). \
-                     Check your network connection or run `podman pull {PREVIEW_IMAGE}`, then start the preview again."
+                     Check your network connection or run `{} pull {PREVIEW_IMAGE}`, then start the preview again.",
+                    rt.kind().as_str()
                 )
             })?;
     }
 
-    if options.allowed_hosts.is_empty() {
-        ensure_network(bin).await?;
+    let needs_gateway_for_ingress = rt.kind() == EngineKind::Docker;
+    if !needs_gateway_for_ingress && options.allowed_hosts.is_empty() {
+        ensure_network(rt).await?;
     }
-    ensure_data_volume(bin, session_id).await?;
+    ensure_data_volume(rt, session_id).await?;
 
-    let existing = lookup_owned(bin, session_id, true).await?;
+    let existing = lookup_owned(rt, session_id, true).await?;
     if existing.as_ref().is_some_and(|container| container.running) {
-        // Idempotent re-entry: the owned container already serves; adopting
-        // it is the whole point of `start` being safe to repeat.
         let url = existing
             .as_ref()
             .and_then(|container| container.url.clone())
@@ -1447,57 +1410,80 @@ async fn provision(
         return Ok(url);
     }
     if let Some(container) = existing {
-        runtime::run(bin, &["rm", &container.id]).await?;
+        rt.remove_container(&container.id, false).await?;
     }
 
-    let gateway = if workspace.supervised() {
-        preview_egress::stop(bin, session_id).await?;
-        if options.allowed_hosts.is_empty() {
-            None
-        } else {
-            Some(
-                preview_egress::start(bin, session_id, &options.allowed_hosts, PREVIEW_IMAGE)
-                    .await?,
-            )
-        }
+    let gateway_hosts: &[String] = if workspace.supervised() {
+        &options.allowed_hosts
     } else {
+        &[]
+    };
+    let gateway = if needs_gateway_for_ingress || !gateway_hosts.is_empty() {
+        preview_egress::stop_with_runtime(rt, session_id).await?;
+        let ingress_target = needs_gateway_for_ingress
+            .then(|| format!("{}:{}", container_name(session_id), manifest.web.port));
+        Some(
+            preview_egress::start_with_runtime(
+                rt,
+                session_id,
+                gateway_hosts,
+                PREVIEW_IMAGE,
+                ingress_target.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        if workspace.supervised() {
+            preview_egress::stop_with_runtime(rt, session_id).await?;
+        }
         None
     };
     let network = gateway
         .as_ref()
         .map_or(PREVIEW_NETWORK, |gateway| gateway.network.as_str());
     let mut args = preview_run_args(session_id, workspace.root(), manifest, network);
-    if let Some(gateway) = &gateway {
-        args.insert(1, format!("--env=POCKETS_HTTPS_GATEWAY={}", gateway.url));
+    if !gateway_hosts.is_empty() {
+        if let Some(gateway) = &gateway {
+            args.insert(1, format!("--env=POCKETS_HTTPS_GATEWAY={}", gateway.url));
+        }
     }
     if workspace.supervised() {
-        // Keep the trusted parent alive when generated server code crashes.
-        // The visibility gate can then inspect files before retrying an edit.
         args.pop();
         args.push("-e".into());
         args.push("const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['server.js'],{stdio:'inherit'}); child.on('error',e=>console.error(e.message)); setInterval(()=>{},1000);".into());
     }
     let scope =
         crate::runtime_env::Scope::new(session_id, crate::runtime_settings::Environment::Preview)?;
-    let started = async {
-        let bindings = if workspace.supervised() {
-            crate::runtime_env::clear(bin, &scope).await?;
-            crate::runtime_env::prepare(bin, &scope, &options.variables).await?
-        } else {
-            Default::default()
-        };
-        bindings.run(bin, args).await
-    }
-    .await;
+    let started = match rt.kind() {
+        EngineKind::Podman => {
+            let bin = rt.binary();
+            let bindings = if workspace.supervised() {
+                crate::runtime_env::clear(bin, &scope).await?;
+                crate::runtime_env::prepare(bin, &scope, &options.variables).await?
+            } else {
+                Default::default()
+            };
+            bindings.run(bin, args).await
+        }
+        EngineKind::Docker => {
+            if workspace.supervised() {
+                rt.run_with_env_values(args, &options.variables, staging_dir)
+                    .await
+            } else {
+                rt.run_with_env_values(args, &Default::default(), staging_dir)
+                    .await
+            }
+        }
+    };
     if let Err(error) = started {
-        if matches!(lookup_owned(bin, session_id, false).await, Ok(None)) {
+        if matches!(lookup_owned(rt, session_id, false).await, Ok(None)) {
             if gateway.is_some() {
-                if let Err(cleanup) = preview_egress::stop(bin, session_id).await {
+                if let Err(cleanup) = preview_egress::stop_with_runtime(rt, session_id).await {
                     return Err(format!("{error} {cleanup}"));
                 }
             }
-            if !options.variables.is_empty() {
-                if let Err(cleanup) = crate::runtime_env::clear(bin, &scope).await {
+            if rt.kind() == EngineKind::Podman && !options.variables.is_empty() {
+                if let Err(cleanup) = crate::runtime_env::clear(rt.binary(), &scope).await {
                     return Err(format!("{error} {cleanup}"));
                 }
             }
@@ -1505,39 +1491,35 @@ async fn provision(
         return Err(with_pull_hint(error));
     }
 
-    // Reconcile from Podman rather than trusting the run invocation, exactly
-    // like `pocket::start_target`.
-    let owned = lookup_owned(bin, session_id, true)
+    let owned = lookup_owned(rt, session_id, true)
         .await?
         .ok_or_else(|| "the preview container vanished right after creation".to_owned())?;
     owned
         .url
         .clone()
+        .or_else(|| gateway.as_ref().and_then(|g| g.ingress_url.clone()))
         .ok_or_else(|| "the preview container is running without a loopback mapping".to_owned())
 }
 
-/// Creates the shared internal network, tolerating the already-exists race
-/// (another start, or a previous run that left it — the launch sweep removes
-/// it only alongside owned garbage).
-async fn ensure_network(bin: &Path) -> Result<(), String> {
-    match runtime::run(bin, &["network", "create", "--internal", PREVIEW_NETWORK]).await {
-        Ok(_) => Ok(()),
+async fn ensure_network(rt: &ContainerRuntime) -> Result<(), String> {
+    let spec = NetworkCreateSpec {
+        name: PREVIEW_NETWORK.to_owned(),
+        internal: true,
+        disable_dns: false,
+        labels: Default::default(),
+    };
+    match rt.network_create(&spec).await {
+        Ok(()) => Ok(()),
         Err(err) if err.to_lowercase().contains("already exists") => {
-            let inspected = runtime::run(
-                bin,
-                &[
-                    "network",
-                    "inspect",
-                    "--format",
-                    "{{.Name}} {{.Driver}} {{.Internal}}",
-                    PREVIEW_NETWORK,
-                ],
-            )
-            .await?;
-            if String::from_utf8_lossy(&inspected.stdout).trim()
-                != format!("{PREVIEW_NETWORK} bridge true")
+            let inspected = rt.network_inspect(PREVIEW_NETWORK).await?;
+            if inspected.name != PREVIEW_NETWORK
+                || inspected.driver != "bridge"
+                || !inspected.internal
             {
-                return Err(format!("Podman network {PREVIEW_NETWORK} must be an internal bridge before Pockets can start a preview."));
+                return Err(format!(
+                    "{} network {PREVIEW_NETWORK} must be an internal bridge before Pockets can start a preview.",
+                    rt.kind().display_name()
+                ));
             }
             Ok(())
         }
@@ -1547,81 +1529,42 @@ async fn ensure_network(bin: &Path) -> Result<(), String> {
     }
 }
 
-/// Creates the session's labelled data volume, refusing a foreign volume
-/// claiming the owned name (never adopted, never removed here — `stop` owns
-/// removal). Mirrors `pocket::ensure_data_volume` for the preview spelling.
-async fn ensure_data_volume(bin: &Path, session_id: &str) -> Result<(), String> {
+async fn ensure_data_volume(rt: &ContainerRuntime, session_id: &str) -> Result<(), String> {
     let volume = data_volume_name(session_id);
-    let exists = {
-        let name_filter = format!("name=^{volume}$");
-        let output = runtime::run(
-            bin,
-            &["volume", "ls", "--filter", &name_filter, "--format", "json"],
-        )
-        .await?;
-        let entries: Vec<VolumeListEntry> = serde_json::from_slice(&output.stdout)
-            .map_err(|err| format!("could not parse `podman volume ls` output: {err}"))?;
-        entries.iter().any(|entry| entry.name == volume)
-    };
-    if exists {
-        owned_volume(bin, &volume, session_id).await?;
+    if owned_volume(rt, &volume, session_id).await? {
         return Ok(());
     }
-    runtime::run(
-        bin,
-        &[
-            "volume",
-            "create",
-            "--label",
-            &ownership_label_arg(session_id),
-            &volume,
-        ],
-    )
-    .await
-    .map(|_| ())
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert(
+        pocket::OWNERSHIP_LABEL.to_owned(),
+        ownership_value(session_id),
+    );
+    rt.volume_create(&volume, &labels).await
 }
 
-/// Removes the session's data volume after the same label proof; an absent
-/// volume is success, a foreign one is a refusal.
-async fn remove_data_volume(bin: &Path, session_id: &str) -> Result<(), String> {
+async fn remove_data_volume(rt: &ContainerRuntime, session_id: &str) -> Result<(), String> {
     let volume = data_volume_name(session_id);
-    if owned_volume(bin, &volume, session_id).await? {
-        runtime::run(bin, &["volume", "rm", &volume]).await?;
+    if owned_volume(rt, &volume, session_id).await? {
+        rt.volume_remove(&volume).await?;
     }
     Ok(())
 }
 
-/// Whether the named volume exists and is Pockets' preview volume for this
-/// session. `Ok(false)` means it does not exist at all; a volume under the
-/// owned name without this session's ownership label is a refusal, exactly
-/// the `pocket::volume_exists` discipline, so `stop` can never destroy an
-/// installed app's or a stranger's data.
-async fn owned_volume(bin: &Path, volume: &str, session_id: &str) -> Result<bool, String> {
-    let name_filter = format!("name=^{volume}$");
-    let output = runtime::run(
-        bin,
-        &["volume", "ls", "--filter", &name_filter, "--format", "json"],
-    )
-    .await?;
-    let entries: Vec<VolumeListEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman volume ls` output: {err}"))?;
-    if !entries.iter().any(|entry| entry.name == volume) {
+async fn owned_volume(
+    rt: &ContainerRuntime,
+    volume: &str,
+    session_id: &str,
+) -> Result<bool, String> {
+    let filter = format!("^{volume}$");
+    let names = rt.volume_list(Some(&filter)).await?;
+    if !names.iter().any(|name| name == volume) {
         return Ok(false);
     }
-    let output = runtime::run(bin, &["volume", "inspect", volume]).await?;
-    let entries: Vec<VolumeInspectEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman volume inspect` output: {err}"))?;
-    let [entry] = entries.as_slice() else {
-        return Err(format!(
-            "`podman volume inspect` returned {} results for {volume}, expected exactly one",
-            entries.len()
-        ));
-    };
+    let inspected = rt.volume_inspect(volume).await?;
     let ownership = format!("{PREVIEW_OWNERSHIP_PREFIX}{session_id}");
-    let owned = entry
+    let owned = inspected
         .labels
-        .as_ref()
-        .and_then(|labels| labels.get(pocket::OWNERSHIP_LABEL))
+        .get(pocket::OWNERSHIP_LABEL)
         .is_some_and(|value| *value == ownership);
     if !owned {
         return Err(format!(
@@ -1633,33 +1576,24 @@ async fn owned_volume(bin: &Path, volume: &str, session_id: &str) -> Result<bool
     Ok(true)
 }
 
-/// The session's owned container, or `None` when absent. Name filter plus
-/// exact inspected identity (name and ownership label) mirror
-/// `pocket::lookup_owned`; the returned ID is the only identity later
-/// `stop`/`rm`/`exec`/`restart` calls ever use.
 async fn lookup_owned(
-    bin: &Path,
+    rt: &ContainerRuntime,
     session_id: &str,
     require_mapping: bool,
 ) -> Result<Option<OwnedPreview>, String> {
     let name = container_name(session_id);
-    let name_filter = format!("name=^{name}$");
-    let output = runtime::run(
-        bin,
-        &["ps", "--all", "--filter", &name_filter, "--format", "json"],
-    )
-    .await?;
-    let entries: Vec<PsEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman ps` output: {err}"))?;
+    let filter = format!("^{name}$");
+    let entries = rt.list_containers(Some(&filter)).await?;
     let Some(entry) = entries.iter().find(|entry| entry.has_name(&name)) else {
         return Ok(None);
     };
     if !pocket::is_safe_container_id(&entry.id) {
         return Err(format!(
-            "`podman ps` reported an unusable container id for {name}"
+            "`{} ps` reported an unusable container id for {name}",
+            rt.kind().as_str()
         ));
     }
-    let container = inspect_container(bin, &entry.id).await?;
+    let container = inspect_container(rt, &entry.id).await?;
     let running = container.running;
     let owned = container.ownership.as_deref()
         == Some(format!("{PREVIEW_OWNERSHIP_PREFIX}{session_id}").as_str());
@@ -1670,17 +1604,27 @@ async fn lookup_owned(
             pocket::OWNERSHIP_LABEL
         ));
     }
-    let require = |value: Option<u16>| -> Result<Option<String>, String> {
-        match value {
-            Some(port) => Ok(Some(format!("http://{LOOPBACK_IP}:{port}"))),
-            None if running && require_mapping => Err(format!(
+    let url = match container.loopback_port {
+        Some(port) => Some(format!("http://{LOOPBACK_IP}:{port}")),
+        None if running && require_mapping && rt.kind() == EngineKind::Docker => {
+            match preview_egress::ingress_url_with_runtime(rt, session_id).await? {
+                Some(ingress_url) => Some(ingress_url),
+                None => {
+                    return Err(format!(
+                        "container {name} is running but its Docker preview gateway publishes no \
+                         single {LOOPBACK_IP} mapping; refusing to guess an address"
+                    ));
+                }
+            }
+        }
+        None if running && require_mapping => {
+            return Err(format!(
                 "container {name} is running but publishes no single {LOOPBACK_IP} mapping; \
                  refusing to guess an address"
-            )),
-            None => Ok(None),
+            ));
         }
+        None => None,
     };
-    let url = require(container.loopback_port)?;
     Ok(Some(OwnedPreview {
         id: entry.id.clone(),
         running,
@@ -1688,16 +1632,18 @@ async fn lookup_owned(
     }))
 }
 
-/// The inspected identity of one container by ID: exact name, ownership
-/// label, running flag, and the sole safe loopback mapping of the container
-/// port — the `pocket.rs` inspect discipline on raw JSON.
-async fn inspect_container(bin: &Path, id: &str) -> Result<InspectedPreview, String> {
-    let output = runtime::run(bin, &["inspect", id]).await?;
-    let entries: Vec<InspectEntry> = serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse `podman inspect` output: {err}"))?;
+async fn inspect_container(rt: &ContainerRuntime, id: &str) -> Result<InspectedPreview, String> {
+    let stdout = rt.inspect_container_raw(id).await?;
+    let entries: Vec<InspectEntry> = serde_json::from_slice(&stdout).map_err(|err| {
+        format!(
+            "could not parse `{} inspect` output: {err}",
+            rt.kind().as_str()
+        )
+    })?;
     let [entry] = entries.as_slice() else {
         return Err(format!(
-            "`podman inspect` returned {} results for {id}, expected exactly one",
+            "`{} inspect` returned {} results for {id}, expected exactly one",
+            rt.kind().as_str(),
             entries.len()
         ));
     };
@@ -1853,16 +1799,8 @@ fn ownership_value(session_id: &str) -> String {
     format!("{PREVIEW_OWNERSHIP_PREFIX}{session_id}")
 }
 
-/// The session key a `ps` row's names carry under `prefix`, or `None` unless
-/// a reported name is exactly `prefix` plus 32 lowercase hex characters.
-/// Leading slashes are stripped the way every other name comparison here
-/// strips them.
-fn entries_owned_key(entry: &PsEntry) -> Option<&str> {
-    let candidates: Vec<&str> = match &entry.names {
-        PsNames::One(one) => vec![one.as_str()],
-        PsNames::Many(many) => many.iter().map(String::as_str).collect(),
-    };
-    candidates.into_iter().find_map(|candidate| {
+fn summary_owned_key(entry: &crate::engine::ContainerSummary) -> Option<&str> {
+    entry.names.iter().find_map(|candidate| {
         let candidate = candidate.strip_prefix('/').unwrap_or(candidate);
         let key = candidate.strip_prefix(PREVIEW_NAME_PREFIX)?;
         is_lower_hex(key, SESSION_ID_LEN).then_some(key)
@@ -1880,16 +1818,17 @@ fn owned_volume_key(name: &str) -> Option<&str> {
 /// Sweeps one container row down to an owned, inspected container ready for
 /// removal, or `None` when it is not ours (refusals are `Err`).
 async fn owned_container(
-    bin: &Path,
+    rt: &ContainerRuntime,
     id: &str,
     name: &str,
 ) -> Result<Option<InspectedPreview>, String> {
     if !pocket::is_safe_container_id(id) {
         return Err(format!(
-            "`podman ps` reported an unusable container id for {name}"
+            "`{} ps` reported an unusable container id for {name}",
+            rt.kind().as_str()
         ));
     }
-    let container = inspect_container(bin, id).await?;
+    let container = inspect_container(rt, id).await?;
     let session_key = name
         .strip_prefix(PREVIEW_NAME_PREFIX)
         .filter(|key| is_lower_hex(key, SESSION_ID_LEN));
@@ -1949,36 +1888,8 @@ struct InspectedPreview {
     loopback_port: Option<u16>,
 }
 
-/// One row of `podman ps --format json`; Podman marshals `Names` as an array,
-/// Docker-compatible engines as one string (`pocket.rs` handling).
-#[derive(Debug, Deserialize)]
-struct PsEntry {
-    #[serde(rename = "Id")]
-    id: String,
-    #[serde(rename = "Names")]
-    names: PsNames,
-}
-
-impl PsEntry {
-    fn has_name(&self, name: &str) -> bool {
-        let matches =
-            |candidate: &str| candidate == name || candidate.strip_prefix('/') == Some(name);
-        match &self.names {
-            PsNames::One(candidate) => matches(candidate),
-            PsNames::Many(candidates) => candidates.iter().any(|candidate| matches(candidate)),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum PsNames {
-    One(String),
-    Many(Vec<String>),
-}
-
 /// The inspected fields this module needs; pointers stay `Option` because
-/// Podman can emit nulls.
+/// container engines can emit nulls.
 #[derive(Debug, Deserialize)]
 struct InspectEntry {
     #[serde(rename = "Name")]
@@ -2015,18 +1926,6 @@ struct PortBinding {
     host_ip: Option<String>,
     #[serde(rename = "HostPort", default)]
     host_port: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct VolumeListEntry {
-    #[serde(rename = "Name")]
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct VolumeInspectEntry {
-    #[serde(rename = "Labels")]
-    labels: Option<HashMap<String, String>>,
 }
 
 // Test adapter for exercising the runtime against real paths and read-only
@@ -2398,7 +2297,7 @@ if [ "$1" = "inspect" ]; then printf '{inspect}'; fi"#,
             invocations(&record),
             vec![
                 format!("image exists {PREVIEW_IMAGE}"),
-                format!("network create --internal {PREVIEW_NETWORK}"),
+                format!("network create --driver bridge --internal {PREVIEW_NETWORK}"),
                 format!("volume ls --filter name=^{}$ --format json", volume_of()),
                 format!(
                     "volume create --label {}=preview-{SESSION} {}",
@@ -2425,10 +2324,11 @@ if [ "$1" = "inspect" ]; then printf '{inspect}'; fi"#,
         let dir = tempfile::tempdir().unwrap();
         let script = format!(
             r#"if [ "$2" = "create" ]; then printf 'already exists\n' >&2; exit 125; fi
-printf '{PREVIEW_NETWORK} bridge false\n'"#
+printf '[{{"id":"1111111111111111111111111111111111111111111111111111111111111111","name":"{PREVIEW_NETWORK}","driver":"bridge","internal":false,"labels":{{}}}}]\n'"#
         );
         let (bin, _) = fake_podman(dir.path(), &script);
-        assert!(ensure_network(&bin)
+        let rt = ContainerRuntime::podman(&bin);
+        assert!(ensure_network(&rt)
             .await
             .unwrap_err()
             .contains("must be an internal bridge"));
@@ -2443,7 +2343,7 @@ printf '{PREVIEW_NETWORK} bridge false\n'"#
 
         let script = format!(
             r#"if [ "$1" = "network" ] && [ "$2" = "create" ]; then printf 'network with name {net} already exists\n' >&2; exit 125; fi
-if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then printf '{net} bridge true\n'; fi
+if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then printf '[{{"id":"1111111111111111111111111111111111111111111111111111111111111111","name":"{net}","driver":"bridge","internal":true,"labels":{{}}}}]\n'; fi
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then printf '{vrow}'; fi
 if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{vinspect}'; fi
 if [ "$1" = "ps" ]; then printf '{prow}'; fi
@@ -2494,7 +2394,8 @@ if [ "$1" = "inspect" ]; then printf '{inspect}'; fi"#,
         // The already-exists race kept the network ensure non-fatal.
         assert!(calls
             .iter()
-            .any(|line| *line == format!("network create --internal {PREVIEW_NETWORK}")));
+            .any(|line| *line
+                == format!("network create --driver bridge --internal {PREVIEW_NETWORK}")));
     }
 
     #[tokio::test]
@@ -3275,7 +3176,7 @@ if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{vinspect}'; fi"#,
                 format!("inspect {CID}"),
                 format!("stop --time 0 {CID}"),
                 format!("rm {CID}"),
-                format!("ps --all --filter name=^pockets-egress-{SESSION}$ --format {{{{.Names}}}}"),
+                format!("ps --all --filter name=^pockets-egress-{SESSION}$ --format json"),
                 format!("network ls --filter name=^pockets-egress-net-{SESSION}$ --format {{{{.Name}}}}"),
                 format!("secret ls --filter name=^pockets-runtime-preview-{SESSION}- --format {{{{.ID}}}} {{{{.Name}}}}"),
                 format!("volume ls --filter name=^{}$ --format json", volume_of()),

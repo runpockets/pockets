@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Cross-platform installer for Pockets (Linux & macOS).
-# Installs Podman automatically via the OS package manager when missing,
+# Reuses an existing Podman or Docker installation when present; installs Podman
+# automatically via the OS package manager only when neither engine is found,
 # then downloads the matching prebuilt `pockets` binary from GitHub Releases.
 set -eu
 
@@ -20,8 +21,12 @@ case "$OS" in
     ;;
   Darwin)
     if command -v brew >/dev/null 2>&1; then
-      echo "Homebrew detected — installing Pockets and Podman via Homebrew..."
+      echo "Homebrew detected — installing Pockets via Homebrew..."
       brew install "${POCKETS_BREW_TAP:-runpockets/tap}/pockets"
+      if ! command -v podman >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+        echo "No container engine found — installing Podman via Homebrew..."
+        brew install podman
+      fi
       exit 0
     fi
     case "$ARCH" in
@@ -36,15 +41,15 @@ case "$OS" in
     ;;
 esac
 
-if ! command -v podman >/dev/null 2>&1; then
-  echo "Podman not found — installing Podman..."
+if ! command -v podman >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  echo "Neither Podman nor Docker was found — installing Podman..."
   if [ "$OS" = "Linux" ]; then
     SUDO=""
     if [ "$(id -u)" -ne 0 ]; then
       if command -v sudo >/dev/null 2>&1; then
         SUDO="sudo"
       else
-        echo "Please install Podman as root or install sudo, then re-run this script." >&2
+        echo "Please install Podman (or Docker) as root or install sudo, then re-run this script." >&2
         exit 1
       fi
     fi
@@ -55,11 +60,11 @@ if ! command -v podman >/dev/null 2>&1; then
     elif command -v pacman >/dev/null 2>&1; then
       $SUDO pacman -Sy --noconfirm podman
     else
-      echo "Please install Podman via your distro package manager, then re-run this script." >&2
+      echo "Please install Podman (or Docker) via your distro package manager, then re-run this script." >&2
       exit 1
     fi
   else
-    echo "Install Homebrew (https://brew.sh) and run: brew install ${POCKETS_BREW_TAP:-runpockets/tap}/pockets" >&2
+    echo "Install Homebrew (https://brew.sh) and run: brew install ${POCKETS_BREW_TAP:-runpockets/tap}/pockets && brew install podman" >&2
     exit 1
   fi
 fi

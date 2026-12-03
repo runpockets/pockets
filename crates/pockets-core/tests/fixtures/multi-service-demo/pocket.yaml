@@ -1,0 +1,25 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: multi-service-demo
+  name: Multi-Service Demo
+  version: "0.1.0"
+  description: Three-service Web + Redis + Worker Pocket exercising Compose orchestration.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+  volumeBindings:
+    redis_data:
+      type: managed
+      backupPolicy: auto
+      workload: database
+runtimeVariables:
+  - name: API_SHARED_SECRET
+    kind: secret
+    required: true
+    purpose: Shared token verified by the web service.

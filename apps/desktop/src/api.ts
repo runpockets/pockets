@@ -310,6 +310,27 @@ export async function invoke<T = unknown>(
     return rpcCall<T>(command, { ...args, folderPath });
   }
 
+  if (command === "set_storage_grant" && !args?.hostPath) {
+    const slotName =
+      typeof args?.name === "string" && args.name.trim() !== ""
+        ? args.name.trim()
+        : "storage";
+    const accessLabel =
+      args?.access === "read-write" ? "read-write" : "read-only";
+    const description =
+      typeof args?.description === "string" && args.description.trim() !== ""
+        ? `${args.description.trim()} (${accessLabel} access for ${String(args?.service ?? "service")}:${String(args?.mountTarget ?? "/")}).`
+        : `Choose a host folder to grant ${accessLabel} access to '${slotName}'.`;
+    const hostPath = await pickFolder({
+      title: `Grant folder for ${slotName}`,
+      description,
+      confirmLabel: "Grant folder",
+    });
+    if (hostPath === null) return null as T;
+    const { description: _omit, ...rpcArgs } = args ?? {};
+    return rpcCall<T>(command, { ...rpcArgs, hostPath });
+  }
+
   if (command === "export_project_data") {
     return downloadBackup(String(args?.id ?? "")) as Promise<T>;
   }

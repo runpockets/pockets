@@ -42,6 +42,7 @@ use serde::Serialize;
 use crate::manifest;
 use crate::pocket;
 use crate::projects::{Phase, Project, Store};
+#[cfg(test)]
 use crate::runtime;
 
 /// Contract id of the bundled Hello Pocket. Pinned to the bundled
@@ -58,6 +59,8 @@ const BUNDLED_NAME: &str = "Hello Pocket";
 /// one JSON object per line with the full `ContainerID`, a numeric `CPU`
 /// percent, and a numeric `MemUsage` in bytes (verified against the
 /// installed Podman 6.2).
+#[cfg(test)]
+#[allow(dead_code)]
 const STATS_FORMAT: &str = "{{json .}}";
 
 // ---------------------------------------------------------------------------
@@ -79,6 +82,16 @@ pub enum MonitorState {
     Unavailable,
 }
 
+/// Per-service resource usage inside a multi-service Pocket.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceUsage {
+    pub name: String,
+    pub state: MonitorState,
+    pub cpu_percent: Option<f64>,
+    pub memory_bytes: Option<u64>,
+}
+
 /// Usage of one monitored Pocket: the bundled Hello (`id:
 /// "hello-pocket"`) or an installed store project keyed by its project id.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -89,6 +102,8 @@ pub struct PocketUsage {
     pub state: MonitorState,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceUsage>,
 }
 
 /// Summed Pocket usage. A field is `null` whenever any pocket that could
@@ -125,11 +140,13 @@ struct PocketTarget {
     name: String,
     container_name: String,
     ownership: String,
+    engine: crate::engine::EngineKind,
+    is_v2: bool,
 }
 
 /// The bundled Hello target: fixed name and ownership from
 /// [`pocket`], display name from the bundled manifest.
-fn hello_target() -> PocketTarget {
+fn hello_target(engine: crate::engine::EngineKind) -> PocketTarget {
     PocketTarget {
         id: BUNDLED_ID.to_owned(),
         name: manifest::bundled_manifest()
@@ -137,6 +154,8 @@ fn hello_target() -> PocketTarget {
             .unwrap_or_else(|_| BUNDLED_NAME.to_owned()),
         container_name: pocket::CONTAINER_NAME.to_owned(),
         ownership: pocket::OWNERSHIP_VALUE.to_owned(),
+        engine,
+        is_v2: false,
     }
 }
 
@@ -152,6 +171,8 @@ fn installed_targets(projects: &[Project]) -> Vec<PocketTarget> {
             name: project.manifest.metadata.name.clone(),
             container_name: format!("{}{}", pocket::MANAGED_NAME_PREFIX, project.id),
             ownership: format!("{}{}", pocket::MANAGED_OWNERSHIP_PREFIX, project.id),
+            engine: project.effective_runtime_binding().engine,
+            is_v2: project.installed_manifest().is_v2(),
         })
         .collect()
 }
@@ -160,33 +181,28 @@ fn installed_targets(projects: &[Project]) -> Vec<PocketTarget> {
 // Command and sampling flow
 // ---------------------------------------------------------------------------
 
-/// Read-only resource snapshot of every Pocket Pockets owns.
-///
-/// Takes no frontend input and holds the [`Controller`] lifecycle lock for
-/// the whole sample, exactly like the status and lifecycle commands. It
-/// never fails on degraded sources: every one of them shows up as `null`
-/// metrics plus a warning while everything that *could* be measured
-/// survives — the `Result` shape is Tauri's, and the `Err` arm exists only
-/// for IPC transport, never for a partial snapshot.
 pub async fn resource_snapshot(ctx: &crate::AppContext) -> Result<ResourceSnapshot, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    Ok(sample(Ok(ctx.store())).await)
+    Ok(sample_for_context(ctx.data_dir(), Ok(ctx.store())).await)
 }
 
-/// The sampling flow behind the command, testable (and used by the live
-/// test) without a Tauri app handle: the store arrives pre-resolved, an
-/// `Err` being the command boundary's own "store could not be opened"
-/// case, which is reported as a warning rather than a failed snapshot.
+#[cfg(test)]
 pub(crate) async fn sample(store: Result<Store, String>) -> ResourceSnapshot {
+    let fallback_dir = std::env::temp_dir();
+    sample_for_context(&fallback_dir, store).await
+}
+
+async fn sample_for_context(data_dir: &Path, store: Result<Store, String>) -> ResourceSnapshot {
     let mut warnings = Vec::new();
     let sampled_at_ms = now_ms();
 
-    // Authoritative pocket list: bundled Hello always, installed store
-    // records when the store reads. A store failure shrinks the list to
-    // the bundled Pocket and says so — it never sinks the whole snapshot.
-    // It also marks the inventory as known-incomplete: totals must then
-    // stop claiming to sum every Pocket (see [`totals_for`]).
-    let mut targets = vec![hello_target()];
+    let default_engine = crate::engine::RuntimeConfig::load(data_dir)
+        .ok()
+        .flatten()
+        .map(|cfg| cfg.default_engine)
+        .unwrap_or(crate::engine::EngineKind::Podman);
+
+    let mut targets = vec![hello_target(default_engine)];
     let inventory_complete = match store {
         Ok(store) => match tokio::task::spawn_blocking(move || store.list()).await {
             Ok(Ok(projects)) => {
@@ -219,17 +235,38 @@ pub(crate) async fn sample(store: Result<Store, String>) -> ResourceSnapshot {
         }
     };
 
-    // Without the binary there is nothing to ask: every pocket is
-    // unavailable and `require_podman`'s actionable install message is the
-    // warning. With it, the monitor asks only `ps` and, for owned running
-    // containers, `stats` — never host sampling, never `podman info`.
-    let pockets = match crate::require_podman() {
-        Ok(bin) => reconcile(&bin, &targets, &mut warnings).await,
-        Err(err) => {
-            warnings.push(err);
-            all_unavailable(&targets)
+    let mut results: Vec<Option<PocketUsage>> = vec![None; targets.len()];
+    for engine_kind in [
+        crate::engine::EngineKind::Podman,
+        crate::engine::EngineKind::Docker,
+    ] {
+        let indexed: Vec<(usize, PocketTarget)> = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.engine == engine_kind)
+            .map(|(i, t)| (i, t.clone()))
+            .collect();
+        if indexed.is_empty() {
+            continue;
         }
-    };
+        let slice_targets: Vec<PocketTarget> = indexed.iter().map(|(_, t)| t.clone()).collect();
+        let slice_usage = match crate::engine::resolve_runtime(engine_kind).await {
+            Ok((rt, _)) => reconcile_with_runtime(&rt, &slice_targets, &mut warnings).await,
+            Err(err) => {
+                warnings.push(err);
+                all_unavailable(&slice_targets)
+            }
+        };
+        for ((orig_idx, _), usage) in indexed.into_iter().zip(slice_usage) {
+            results[orig_idx] = Some(usage);
+        }
+    }
+
+    let pockets: Vec<PocketUsage> = results
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| opt.unwrap_or_else(|| unavailable(&targets[i])))
+        .collect();
 
     ResourceSnapshot {
         sampled_at_ms,
@@ -283,6 +320,13 @@ impl PsRow {
             .and_then(|labels| labels.get(pocket::OWNERSHIP_LABEL))
             .map(String::as_str)
     }
+
+    fn service_name(&self) -> Option<&str> {
+        self.labels
+            .as_ref()
+            .and_then(|labels| labels.get(crate::orchestrator::SERVICE_LABEL))
+            .map(String::as_str)
+    }
 }
 
 /// Podman marshals `Names` as an array; Docker-compatible engines use a
@@ -294,39 +338,82 @@ enum PsNames {
     Many(Vec<String>),
 }
 
-/// Reconcile every target against one `ps` read, then collect stats for
-/// exactly the owned running containers.
-async fn reconcile(
-    bin: &Path,
+/// Reconcile every target against one engine `ps` read, then collect stats for
+/// exactly the owned running containers via [`ContainerRuntime`].
+async fn reconcile_with_runtime(
+    rt: &crate::engine::ContainerRuntime,
     targets: &[PocketTarget],
     warnings: &mut Vec<String>,
 ) -> Vec<PocketUsage> {
-    let rows = match runtime::run(bin, &["ps", "--all", "--format", "json"]).await {
-        Ok(output) => match parse_ps_rows(&output.stdout) {
-            Ok(rows) => rows,
-            Err(err) => {
-                warnings.push(format!(
-                    "Pockets could not read the container list from Podman, \
-                     so Pocket usage is unavailable. {err}"
-                ));
-                return all_unavailable(targets);
-            }
-        },
+    let engine_name = rt.kind().display_name();
+    let summaries = match rt.list_containers(None).await {
+        Ok(rows) => rows,
         Err(err) => {
             warnings.push(format!(
-                "Pockets could not read the container list from Podman, so \
+                "Pockets could not read the container list from {engine_name}, so \
                  Pocket usage is unavailable. {err}"
             ));
             return all_unavailable(targets);
         }
     };
 
+    let rows: Vec<PsRow> = summaries
+        .into_iter()
+        .map(|s| PsRow {
+            id: s.id,
+            names: PsNames::Many(s.names),
+            labels: Some(s.labels),
+            state: s.state,
+        })
+        .collect();
     let (mut usage, running) = classify(&rows, targets, warnings);
-    apply_stats(bin, &mut usage, &running, warnings).await;
+    if running.is_empty() {
+        return usage;
+    }
+    let ids: Vec<String> = running.iter().map(|(_, id)| id.clone()).collect();
+    match rt.container_stats(&ids).await {
+        Ok(stats_map) => {
+            let samples: HashMap<String, StatsSample> = stats_map
+                .into_iter()
+                .map(|(id, st)| {
+                    (
+                        id,
+                        StatsSample {
+                            cpu_percent: st.cpu_percent,
+                            memory_bytes: st.memory_bytes,
+                        },
+                    )
+                })
+                .collect();
+            apply_stats_samples(&mut usage, &running, &samples, warnings);
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "Pockets could not read live resource usage from {engine_name}. {err}"
+            ));
+        }
+    }
     usage
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+async fn reconcile(
+    bin: &Path,
+    targets: &[PocketTarget],
+    warnings: &mut Vec<String>,
+) -> Vec<PocketUsage> {
+    reconcile_with_runtime(
+        &crate::engine::ContainerRuntime::podman(bin),
+        targets,
+        warnings,
+    )
+    .await
+}
+
 /// Parse `podman ps --all --format json` (a JSON array of rows).
+#[cfg(test)]
+#[allow(dead_code)]
 fn parse_ps_rows(stdout: &[u8]) -> Result<Vec<PsRow>, String> {
     serde_json::from_slice(stdout)
         .map_err(|err| format!("could not parse `podman ps` output: {err}"))
@@ -348,6 +435,71 @@ fn classify(
     let mut usage = Vec::with_capacity(targets.len());
     let mut running = Vec::new();
     for (index, target) in targets.iter().enumerate() {
+        if target.is_v2 {
+            let owned_rows: Vec<&PsRow> = rows
+                .iter()
+                .filter(|r| r.ownership() == Some(target.ownership.as_str()))
+                .collect();
+            if owned_rows.is_empty() {
+                usage.push(PocketUsage {
+                    id: target.id.clone(),
+                    name: target.name.clone(),
+                    state: MonitorState::Stopped,
+                    cpu_percent: Some(0.0),
+                    memory_bytes: Some(0),
+                    services: Vec::new(),
+                });
+                continue;
+            }
+            let mut any_running = false;
+            let mut svc_usages = Vec::with_capacity(owned_rows.len());
+            for row in owned_rows {
+                let svc_name = row.service_name().unwrap_or("app").to_owned();
+                match row.state.as_str() {
+                    "running" => {
+                        any_running = true;
+                        if pocket::is_safe_container_id(&row.id) {
+                            running.push((index, row.id.clone()));
+                        }
+                        svc_usages.push(ServiceUsage {
+                            name: svc_name,
+                            state: MonitorState::Running,
+                            cpu_percent: None,
+                            memory_bytes: None,
+                        });
+                    }
+                    "exited" | "stopped" => {
+                        svc_usages.push(ServiceUsage {
+                            name: svc_name,
+                            state: MonitorState::Stopped,
+                            cpu_percent: Some(0.0),
+                            memory_bytes: Some(0),
+                        });
+                    }
+                    _ => {
+                        svc_usages.push(ServiceUsage {
+                            name: svc_name,
+                            state: MonitorState::Unavailable,
+                            cpu_percent: None,
+                            memory_bytes: None,
+                        });
+                    }
+                }
+            }
+            usage.push(PocketUsage {
+                id: target.id.clone(),
+                name: target.name.clone(),
+                state: if any_running {
+                    MonitorState::Running
+                } else {
+                    MonitorState::Stopped
+                },
+                cpu_percent: if any_running { None } else { Some(0.0) },
+                memory_bytes: if any_running { None } else { Some(0) },
+                services: svc_usages,
+            });
+            continue;
+        }
         let row = rows.iter().find(|row| row.has_name(&target.container_name));
         let Some(row) = row else {
             // Missing owned container: genuinely stopped, and stopped
@@ -358,6 +510,7 @@ fn classify(
                 state: MonitorState::Stopped,
                 cpu_percent: Some(0.0),
                 memory_bytes: Some(0),
+                services: Vec::new(),
             });
             continue;
         };
@@ -394,6 +547,7 @@ fn classify(
                     state: MonitorState::Running,
                     cpu_percent: None,
                     memory_bytes: None,
+                    services: Vec::new(),
                 });
             }
             "exited" | "stopped" => usage.push(PocketUsage {
@@ -402,6 +556,7 @@ fn classify(
                 state: MonitorState::Stopped,
                 cpu_percent: Some(0.0),
                 memory_bytes: Some(0),
+                services: Vec::new(),
             }),
             other => {
                 warnings.push(format!(
@@ -429,6 +584,8 @@ struct StatsSample {
 /// container id (never by name or prefix). The stats call is skipped
 /// entirely with no ids — no arguments would make `podman stats` collect
 /// every container on the engine.
+#[cfg(test)]
+#[allow(dead_code)]
 async fn apply_stats(
     bin: &Path,
     usage: &mut [PocketUsage],
@@ -476,32 +633,69 @@ fn apply_stats_samples(
     samples: &HashMap<String, StatsSample>,
     warnings: &mut Vec<String>,
 ) {
+    let mut grouped: HashMap<usize, Vec<&str>> = HashMap::new();
     for (index, id) in running {
-        let pocket = &mut usage[*index];
-        let Some(sample) = samples.get(id) else {
-            warnings.push(format!(
-                "Podman returned no resource usage for the running Pocket {}; \
-                 its metrics are unavailable.",
-                pocket.name
-            ));
-            continue;
-        };
-        pocket.cpu_percent = sample.cpu_percent;
-        pocket.memory_bytes = sample.memory_bytes;
-        if sample.cpu_percent.is_none() {
-            warnings.push(format!(
-                "Podman reported no usable CPU usage for the running Pocket \
-                 {}; its CPU metric is unavailable.",
-                pocket.name
-            ));
+        grouped.entry(*index).or_default().push(id.as_str());
+    }
+    let mut indices: Vec<usize> = grouped.keys().copied().collect();
+    indices.sort_unstable();
+
+    for index in indices {
+        let ids = &grouped[&index];
+        let pocket = &mut usage[index];
+        let mut cpu_sum = Some(0.0_f64);
+        let mut mem_sum = Some(0_u64);
+        let mut running_svc_pos = 0usize;
+
+        for id in ids {
+            let Some(sample) = samples.get(*id) else {
+                warnings.push(format!(
+                    "Podman returned no resource usage for the running Pocket {}; \
+                     its metrics are unavailable.",
+                    pocket.name
+                ));
+                cpu_sum = None;
+                mem_sum = None;
+                continue;
+            };
+            while running_svc_pos < pocket.services.len()
+                && pocket.services[running_svc_pos].state != MonitorState::Running
+            {
+                running_svc_pos += 1;
+            }
+            if let Some(svc_row) = pocket.services.get_mut(running_svc_pos) {
+                svc_row.cpu_percent = sample.cpu_percent;
+                svc_row.memory_bytes = sample.memory_bytes;
+                running_svc_pos += 1;
+            }
+
+            match (cpu_sum, sample.cpu_percent) {
+                (Some(acc), Some(v)) if (acc + v).is_finite() => cpu_sum = Some(acc + v),
+                (_, None) => {
+                    warnings.push(format!(
+                        "Podman reported no usable CPU usage for the running Pocket \
+                         {}; its CPU metric is unavailable.",
+                        pocket.name
+                    ));
+                    cpu_sum = None;
+                }
+                _ => cpu_sum = None,
+            }
+            match (mem_sum, sample.memory_bytes) {
+                (Some(acc), Some(v)) => mem_sum = acc.checked_add(v),
+                (_, None) => {
+                    warnings.push(format!(
+                        "Podman reported no usable memory usage for the running \
+                         Pocket {}; its memory metric is unavailable.",
+                        pocket.name
+                    ));
+                    mem_sum = None;
+                }
+                _ => mem_sum = None,
+            }
         }
-        if sample.memory_bytes.is_none() {
-            warnings.push(format!(
-                "Podman reported no usable memory usage for the running \
-                 Pocket {}; its memory metric is unavailable.",
-                pocket.name
-            ));
-        }
+        pocket.cpu_percent = cpu_sum;
+        pocket.memory_bytes = mem_sum;
     }
 }
 
@@ -509,6 +703,7 @@ fn apply_stats_samples(
 /// line. A single unparseable or id-less line fails the whole read —
 /// partial stats must not masquerade as a complete sample; the caller
 /// then nulls every running pocket visibly.
+#[cfg(test)]
 fn parse_stats_rows(stdout: &[u8]) -> Result<HashMap<String, StatsSample>, String> {
     let text = String::from_utf8_lossy(stdout);
     let mut samples = HashMap::new();
@@ -608,6 +803,7 @@ fn unavailable(target: &PocketTarget) -> PocketUsage {
         state: MonitorState::Unavailable,
         cpu_percent: None,
         memory_bytes: None,
+        services: Vec::new(),
     }
 }
 
@@ -623,6 +819,7 @@ fn sane_percent(value: f64) -> Option<f64> {
 /// Accept only a finite, nonnegative byte count that fits below the
 /// `u64` ceiling; the exclusive upper bound keeps the cast from ever
 /// saturating a nonsense value into `u64::MAX`.
+#[cfg(test)]
 fn sane_bytes_f64(value: f64) -> Option<u64> {
     if value.is_finite() && value >= 0.0 && value < u64::MAX as f64 {
         Some(value.round() as u64)
@@ -682,6 +879,8 @@ mod tests {
             name: format!("{id} name"),
             container_name: container_name.to_owned(),
             ownership: ownership.to_owned(),
+            engine: crate::engine::EngineKind::Podman,
+            is_v2: false,
         }
     }
 
@@ -915,6 +1114,7 @@ mod tests {
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: None,
+                services: Vec::new(),
             },
             PocketUsage {
                 id: "b".into(),
@@ -922,6 +1122,7 @@ mod tests {
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: None,
+                services: Vec::new(),
             },
         ];
         let running = vec![(0, ID.to_owned()), (1, "bbbb".to_owned())];
@@ -952,6 +1153,7 @@ mod tests {
             state,
             cpu_percent: cpu,
             memory_bytes: mem,
+            services: Vec::new(),
         };
 
         // Stopped contributes exact zeros; complete running values sum.
@@ -986,6 +1188,7 @@ mod tests {
             state: MonitorState::Running,
             cpu_percent: cpu,
             memory_bytes: mem,
+            services: Vec::new(),
         };
 
         // A memory sum beyond u64 must null, never wrap into nonsense;
@@ -1021,6 +1224,7 @@ mod tests {
             state: MonitorState::Running,
             cpu_percent: Some(2.0),
             memory_bytes: Some(1024),
+            services: Vec::new(),
         };
 
         // With a complete inventory the visible rows sum as usual.
@@ -1058,6 +1262,7 @@ mod tests {
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: Some(7),
+                services: Vec::new(),
             }],
             totals: Totals {
                 cpu_percent: None,

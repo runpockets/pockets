@@ -1,0 +1,34 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: nextcloud
+  name: Nextcloud
+  version: "30.0.0"
+  description: Self-hosted personal cloud for files, calendars, and contacts.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: app
+    port: 80
+    healthcheck: /status.php
+  volumeBindings:
+    db:
+      type: managed
+      backupPolicy: auto
+      workload: database
+    nextcloud:
+      type: user-selected
+      backupPolicy: manual
+      description: Nextcloud files and application data
+runtimeVariables:
+  - name: MYSQL_ROOT_PASSWORD
+    kind: secret
+    required: true
+    purpose: MariaDB root password.
+  - name: MYSQL_PASSWORD
+    kind: secret
+    required: true
+    purpose: MariaDB application password for Nextcloud.

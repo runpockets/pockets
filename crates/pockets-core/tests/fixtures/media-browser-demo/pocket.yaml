@@ -1,0 +1,40 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media-browser-demo
+  name: Media Browser Demo
+  version: "0.1.0"
+  description: Exercises managed, user-selected, and read-only external folder mounts.
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: media
+  port: 8080
+  healthcheck: /health
+services:
+  media:
+    build:
+      context: .
+      containerfile: Containerfile
+    volumes:
+      - source: config
+        target: /config
+      - source: library_cache
+        target: /cache
+    externalFolders:
+      - source: media_library
+        target: /media
+        access: read-only
+volumes:
+  config:
+    type: managed
+    backupPolicy: auto
+  library_cache:
+    type: user-selected
+    backupPolicy: exclude
+    description: User-selected cache directory
+externalFolders:
+  media_library:
+    description: Existing media folder accessed read-only
+    access: read-only
+    required: true

@@ -159,3 +159,92 @@ test("runtimeVariables declarations require distinct valid names, kind, and purp
     );
   }
 });
+
+test("v1alpha2 native multi-service and compose manifests validate and reject unsafe fields", async (t) => {
+  const nativeV2 = `apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media-stack
+  name: Media Stack
+  version: "1.0.0"
+  description: Multi-service media stack.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+entrypoint:
+  service: web
+  port: 8080
+  healthcheck: /health
+services:
+  db:
+    image: postgres:17-alpine
+    security:
+      capabilities: [CHOWN, SETUID, SETGID]
+    volumes:
+      - source: db_data
+        target: /var/lib/postgresql/data
+  web:
+    image: nginx:alpine
+    dependsOn:
+      db:
+        condition: started
+    externalFolders:
+      - source: library
+        target: /library
+        access: read-only
+volumes:
+  db_data:
+    type: managed
+    backupPolicy: auto
+    workload: database
+externalFolders:
+  library:
+    description: User photo library
+    access: read-only
+    required: false
+`;
+  const nativePath = await makeTempFile(t, "v2-native.yaml", nativeV2);
+  const nativeRes = await validateManifestFile(nativePath);
+  assert.equal(
+    nativeRes.ok,
+    true,
+    `errors: ${JSON.stringify(nativeRes.errors)}`,
+  );
+
+  const composeV2 = `apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: paperless-stack
+  name: Paperless
+  version: "1.0.0"
+  description: Document management stack.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: webserver
+    port: 8000
+    healthcheck: /
+`;
+  const composePath = await makeTempFile(t, "v2-compose.yaml", composeV2);
+  const composeRes = await validateManifestFile(composePath);
+  assert.equal(
+    composeRes.ok,
+    true,
+    `errors: ${JSON.stringify(composeRes.errors)}`,
+  );
+
+  // Reject unsafe capability, hostPath in manifest, or mixing v1+v2 fields.
+  for (const bad of [
+    nativeV2.replace("SETGID", "SYS_ADMIN"),
+    nativeV2.replace("access: read-only", "hostPath: /Users/alice/Photos"),
+    composeV2 + "storage:\n  name: data\n  path: /data\n",
+    composeV2.replace("file: compose.yaml", "file: ../outside.yaml"),
+  ]) {
+    const badPath = await makeTempFile(t, "v2-bad.yaml", bad);
+    const badRes = await validateManifestFile(badPath);
+    assert.equal(badRes.ok, false, `expected rejection for:\n${bad}`);
+  }
+});

@@ -1,0 +1,33 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: n8n
+  name: n8n
+  version: "1.80.0"
+  description: Workflow automation platform with visual node editor.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: n8n
+    port: 5678
+    healthcheck: /healthz
+  volumeBindings:
+    db_storage:
+      type: managed
+      backupPolicy: auto
+      workload: database
+    n8n_storage:
+      type: managed
+      backupPolicy: auto
+runtimeVariables:
+  - name: POSTGRES_PASSWORD
+    kind: secret
+    required: true
+    purpose: PostgreSQL password for n8n.
+  - name: N8N_ENCRYPTION_KEY
+    kind: secret
+    required: true
+    purpose: Key used by n8n to encrypt saved workflow credentials.

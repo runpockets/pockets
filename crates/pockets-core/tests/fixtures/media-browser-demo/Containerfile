@@ -1,0 +1,7 @@
+FROM docker.io/library/node:24-alpine
+WORKDIR /app
+COPY server.js ./
+RUN mkdir -p /config /cache /media && chown -R node:node /config /cache
+USER node
+EXPOSE 8080
+CMD ["node", "server.js"]

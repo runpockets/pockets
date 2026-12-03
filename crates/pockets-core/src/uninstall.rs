@@ -141,6 +141,8 @@ pub struct UninstallInspection {
     pub registered_pockets_count: usize,
     pub podman_install: PodmanInstallKind,
     pub podman_inventory: Option<PodmanInventory>,
+    pub docker_bin: Option<PathBuf>,
+    pub docker_inventory: Option<crate::engine::EngineInventory>,
 }
 
 /// Result of removing Pockets-managed Podman resources and local data dir.
@@ -181,6 +183,16 @@ pub async fn inspect(ctx: &AppContext) -> UninstallInspection {
         None => None,
     };
 
+    let docker_report = crate::engine::docker::detect_docker().await;
+    let (docker_bin, docker_inventory) = match docker_report.identity {
+        Some(identity) if docker_report.state == runtime::RuntimeState::Ready => {
+            let adapter = crate::engine::DockerAdapter::new(identity.binary_path.clone());
+            let inv = adapter.inventory_pockets_resources().await;
+            (Some(identity.binary_path), Some(inv))
+        }
+        _ => (None, None),
+    };
+
     UninstallInspection {
         install_method,
         data_dir,
@@ -188,6 +200,8 @@ pub async fn inspect(ctx: &AppContext) -> UninstallInspection {
         registered_pockets_count,
         podman_install,
         podman_inventory,
+        docker_bin,
+        docker_inventory,
     }
 }
 
@@ -411,6 +425,57 @@ async fn inspect_podman_inventory(bin: &Path, engine_hint_ready: bool) -> Podman
     }
 
     inventory
+}
+
+/// Removes Pockets-managed containers, volumes, networks, and images on Docker.
+/// Never touches non-Pockets workloads or uninstalls Docker itself.
+pub async fn remove_pockets_docker_resources(
+    docker_bin: Option<&Path>,
+    inventory: Option<&crate::engine::EngineInventory>,
+) -> PocketsDataCleanupReport {
+    let mut report = PocketsDataCleanupReport::default();
+    let (Some(bin), Some(inv)) = (docker_bin, inventory) else {
+        return report;
+    };
+    if !inv.engine_reachable {
+        return report;
+    }
+    for container in &inv.pockets_containers {
+        match runtime::run_with_timeout(bin, &["rm", "-f", container], CLEANUP_CMD_TIMEOUT).await {
+            Ok(_) => report.containers_removed += 1,
+            Err(err) => report.warnings.push(format!(
+                "Could not remove Docker container {container}: {err}"
+            )),
+        }
+    }
+    for volume in &inv.pockets_volumes {
+        match runtime::run_with_timeout(bin, &["volume", "rm", "-f", volume], CLEANUP_CMD_TIMEOUT)
+            .await
+        {
+            Ok(_) => report.volumes_removed += 1,
+            Err(err) => report
+                .warnings
+                .push(format!("Could not remove Docker volume {volume}: {err}")),
+        }
+    }
+    for network in &inv.pockets_networks {
+        match runtime::run_with_timeout(bin, &["network", "rm", network], CLEANUP_CMD_TIMEOUT).await
+        {
+            Ok(_) => report.networks_removed += 1,
+            Err(err) => report
+                .warnings
+                .push(format!("Could not remove Docker network {network}: {err}")),
+        }
+    }
+    for image in &inv.pockets_images {
+        match runtime::run_with_timeout(bin, &["rmi", "-f", image], CLEANUP_CMD_TIMEOUT).await {
+            Ok(_) => report.images_removed += 1,
+            Err(err) => report
+                .warnings
+                .push(format!("Could not remove Docker image {image}: {err}")),
+        }
+    }
+    report
 }
 
 /// Removes Pockets-managed Podman containers, volumes, networks, secrets,

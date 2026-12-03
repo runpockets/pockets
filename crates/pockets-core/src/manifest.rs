@@ -1,17 +1,22 @@
-//! Parsing and validation for the `pockets.dev/v1alpha1` Pocket manifest.
+//! Parsing and validation for `pockets.dev/v1alpha1` and `pockets.dev/v1alpha2`
+//! Pocket manifests.
 //!
-//! Implements the experimental M1 subset documented in `docs/pocket-spec.md`
-//! and `packages/pocket-spec/pocket.schema.json`. Structural rules (required
-//! fields, unknown-field rejection, scalar types) are enforced by serde;
-//! value constraints are enforced by [`Manifest::validate`]. Host
-//! architecture matching is kept out of pure parsing in
-//! [`Manifest::validate_host`].
+//! `v1alpha1` remains the simplest single-container format and is preserved
+//! verbatim for backwards compatibility. `v1alpha2` adds optional multi-service
+//! declarations, Compose-backed Pockets, 3-tier persistent storage policies,
+//! external folder declarations, and bounded per-service resource/security
+//! controls.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The only accepted value of `apiVersion`.
+use crate::engine::EngineKind;
+
+/// Legacy single-container `apiVersion`.
 pub const API_VERSION: &str = "pockets.dev/v1alpha1";
+
+/// Next-generation multi-service / Compose-backed `apiVersion`.
+pub const API_VERSION_V2: &str = "pockets.dev/v1alpha2";
 
 /// The only accepted value of `kind`.
 pub const KIND: &str = "Pocket";
@@ -19,14 +24,23 @@ pub const KIND: &str = "Pocket";
 /// Maximum length of an ID or storage name, per the schema `maxLength`.
 pub(crate) const MAX_ID_LEN: usize = 63;
 pub(crate) const MAX_PREVIEW_APIS: usize = 16;
+pub(crate) const MAX_SERVICES: usize = 16;
+
+/// Narrow Linux capability allowlist permitted for well-known official container
+/// entrypoints (e.g. Postgres/MariaDB/Paperless `gosu`/`su-exec` privilege drop).
+pub const ALLOWED_CAPABILITIES: &[&str] = &["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 
 /// The fixed bundled first-party manifest. M1 restricts execution to exactly
 /// this manifest, so it is embedded at compile time.
 const BUNDLED_MANIFEST: &str = include_str!("../../../examples/hello-pocket/pocket.yaml");
 
-/// A parsed Pocket manifest.
+/// A parsed Pocket manifest (`v1alpha1` or `v1alpha2`).
+///
+/// For `v1alpha2` manifests, `runtime`, `web`, and `storage` are populated as
+/// safe projections of the entrypoint/compatibility/primary storage so existing
+/// callers (`local_sites`, `health`, Hub metadata, dashboard cards) continue
+/// working seamlessly while `v2` retains the full multi-service / Compose spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     #[serde(rename = "apiVersion")]
     pub api_version: String,
@@ -43,6 +57,336 @@ pub struct Manifest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub runtime_variables: Vec<RuntimeVariable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2: Option<ManifestV2>,
+}
+
+/// Strict `v1alpha1` wire representation enforcing `deny_unknown_fields`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifestV1 {
+    #[serde(rename = "apiVersion")]
+    api_version: String,
+    kind: String,
+    metadata: Metadata,
+    runtime: Runtime,
+    web: Web,
+    storage: Storage,
+    #[serde(rename = "previewApis", default)]
+    preview_apis: Vec<PreviewApi>,
+    #[serde(rename = "runtimeVariables", default)]
+    runtime_variables: Vec<RuntimeVariable>,
+}
+
+/// Strict `v1alpha2` wire representation enforcing `deny_unknown_fields`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifestV2 {
+    #[serde(rename = "apiVersion")]
+    api_version: String,
+    kind: String,
+    metadata: Metadata,
+    compatibility: Compatibility,
+    #[serde(default)]
+    entrypoint: Option<Entrypoint>,
+    #[serde(default)]
+    services: BTreeMap<String, ServiceSpec>,
+    #[serde(default)]
+    volumes: BTreeMap<String, VolumeSpec>,
+    #[serde(rename = "externalFolders", default)]
+    external_folders: BTreeMap<String, ExternalFolderSpec>,
+    #[serde(default)]
+    networks: BTreeMap<String, NetworkSpec>,
+    #[serde(default)]
+    compose: Option<ComposeSpec>,
+    #[serde(rename = "previewApis", default)]
+    preview_apis: Vec<PreviewApi>,
+    #[serde(rename = "runtimeVariables", default)]
+    runtime_variables: Vec<RuntimeVariable>,
+}
+
+/// Full lossless `pockets.dev/v1alpha2` specification stored on [`Manifest::v2`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestV2 {
+    pub compatibility: Compatibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Entrypoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, ServiceSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, VolumeSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_folders: BTreeMap<String, ExternalFolderSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub networks: BTreeMap<String, NetworkSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeSpec>,
+}
+
+/// Platform and runtime compatibility declaration for `v1alpha2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Compatibility {
+    pub architectures: Vec<Architecture>,
+    /// Soft preference (e.g. `docker` for upstream Compose stacks). Never forces
+    /// installing or starting a second engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_preference: Option<EngineKind>,
+    /// Hard engine requirement (only set when truly incompatible with the other).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_runtime: Option<EngineKind>,
+}
+
+/// Primary HTTP entrypoint exposed through Pockets' single Pocket URL & QR code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entrypoint {
+    pub service: String,
+    pub port: u16,
+    pub healthcheck: String,
+}
+
+/// Native `v1alpha2` service declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ServiceSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub depends_on: BTreeMap<String, DependencySpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<ServiceVolumeMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_folders: Vec<ServiceExternalFolderMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<HealthcheckSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ServiceResources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<ServiceSecurity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
+}
+
+/// Local container build configuration inside the validated source snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildSpec {
+    #[serde(default = "default_build_context")]
+    pub context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containerfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
+}
+
+fn default_build_context() -> String {
+    ".".to_owned()
+}
+
+impl BuildSpec {
+    /// Returns the relative Containerfile/Dockerfile path inside `context`.
+    pub fn file_name(&self) -> Option<&str> {
+        self.containerfile.as_deref().or(self.dockerfile.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DependencyCondition {
+    #[default]
+    Started,
+    Healthy,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencySpec {
+    #[serde(default)]
+    pub condition: DependencyCondition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ServiceVolumeMount {
+    pub source: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceExternalFolderMount {
+    pub source: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<FolderAccess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HealthcheckSpec {
+    pub test: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_period: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ServiceResources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ServiceSecurity {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_rootfs: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    No,
+    Always,
+    #[default]
+    UnlessStopped,
+    OnFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VolumeType {
+    #[default]
+    Managed,
+    UserSelected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackupPolicy {
+    #[default]
+    Auto,
+    Manual,
+    Exclude,
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkloadKind {
+    #[default]
+    Generic,
+    Database,
+    Media,
+    Cache,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VolumeSpec {
+    #[serde(rename = "type", default)]
+    pub volume_type: VolumeType,
+    #[serde(default)]
+    pub backup_policy: BackupPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<WorkloadKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FolderAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalFolderSpec {
+    pub description: String,
+    #[serde(default)]
+    pub access: FolderAccess,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSpec {
+    #[serde(default)]
+    pub internal: bool,
+}
+
+/// Compose-backed `v1alpha2` configuration referencing an upstream Compose file
+/// inside the Pocket source snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ComposeSpec {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub override_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
+    pub entrypoint: Entrypoint,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volume_bindings: BTreeMap<String, VolumeSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_folder_bindings: BTreeMap<String, ComposeExternalFolderBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ComposeExternalFolderBinding {
+    pub service: String,
+    pub mount_target: String,
+    pub description: String,
+    #[serde(default)]
+    pub access: FolderAccess,
+    #[serde(default)]
+    pub required: bool,
 }
 
 /// Source-controlled declaration of an environment variable accepted by the
@@ -219,20 +563,168 @@ pub fn bundled_manifest() -> Result<Manifest, String> {
     parse_manifest(BUNDLED_MANIFEST)
 }
 
-/// Parses manifest YAML and applies all documented value constraints.
+/// Parses manifest YAML (`pockets.dev/v1alpha1` or `pockets.dev/v1alpha2`)
+/// and applies all documented structural and value constraints.
 pub fn parse_manifest(yaml: &str) -> Result<Manifest, String> {
-    let manifest: Manifest =
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        #[serde(rename = "apiVersion", default)]
+        api_version: String,
+    }
+    let probe: VersionProbe =
         serde_yaml_ng::from_str(yaml).map_err(|err| format!("invalid manifest: {err}"))?;
+    let manifest = match probe.api_version.as_str() {
+        API_VERSION => {
+            let raw: RawManifestV1 =
+                serde_yaml_ng::from_str(yaml).map_err(|err| format!("invalid manifest: {err}"))?;
+            Manifest {
+                api_version: raw.api_version,
+                kind: raw.kind,
+                metadata: raw.metadata,
+                runtime: raw.runtime,
+                web: raw.web,
+                storage: raw.storage,
+                preview_apis: raw.preview_apis,
+                runtime_variables: raw.runtime_variables,
+                v2: None,
+            }
+        }
+        API_VERSION_V2 => {
+            let raw: RawManifestV2 =
+                serde_yaml_ng::from_str(yaml).map_err(|err| format!("invalid manifest: {err}"))?;
+            raw.into_manifest()?
+        }
+        other => {
+            return Err(format!(
+                "apiVersion must be {API_VERSION} or {API_VERSION_V2}, found {other:?}"
+            ));
+        }
+    };
     manifest.validate()?;
     Ok(manifest)
 }
 
+impl RawManifestV2 {
+    fn into_manifest(self) -> Result<Manifest, String> {
+        let has_compose = self.compose.is_some();
+        let has_services = !self.services.is_empty();
+        if has_compose && has_services {
+            return Err(
+                "v1alpha2 manifest cannot define both `compose` and `services`; choose one."
+                    .to_owned(),
+            );
+        }
+        if !has_compose && !has_services {
+            return Err(
+                "v1alpha2 manifest must define either `services` (with `entrypoint`) or `compose`."
+                    .to_owned(),
+            );
+        }
+        if has_compose && self.entrypoint.is_some() {
+            return Err(
+                "v1alpha2 Compose manifest must specify `compose.entrypoint`, not top-level `entrypoint`."
+                    .to_owned(),
+            );
+        }
+        let ep = if let Some(compose) = &self.compose {
+            &compose.entrypoint
+        } else {
+            self.entrypoint
+                .as_ref()
+                .ok_or("v1alpha2 manifest with `services` must specify `entrypoint`.".to_owned())?
+        };
+        let projected_image = if let Some(svc) = self.services.get(&ep.service) {
+            svc.image
+                .clone()
+                .unwrap_or_else(|| format!("localhost/pockets-{}:local", self.metadata.id))
+        } else {
+            format!("localhost/pockets-compose-{}:managed", self.metadata.id)
+        };
+        let projected_storage = self
+            .services
+            .get(&ep.service)
+            .and_then(|svc| svc.volumes.first())
+            .map(|mount| Storage {
+                name: mount.source.clone(),
+                path: mount.target.clone(),
+            })
+            .unwrap_or_else(|| Storage {
+                name: "data".to_owned(),
+                path: "/data".to_owned(),
+            });
+        Ok(Manifest {
+            api_version: self.api_version,
+            kind: self.kind,
+            metadata: self.metadata,
+            runtime: Runtime {
+                image: projected_image,
+                architectures: self.compatibility.architectures.clone(),
+            },
+            web: Web {
+                port: ep.port,
+                healthcheck: ep.healthcheck.clone(),
+            },
+            storage: projected_storage,
+            preview_apis: self.preview_apis,
+            runtime_variables: self.runtime_variables,
+            v2: Some(ManifestV2 {
+                compatibility: self.compatibility,
+                entrypoint: self.entrypoint,
+                services: self.services,
+                volumes: self.volumes,
+                external_folders: self.external_folders,
+                networks: self.networks,
+                compose: self.compose,
+            }),
+        })
+    }
+}
+
 impl Manifest {
-    /// Enforces the value constraints documented in `docs/pocket-spec.md`.
+    /// Returns true if this manifest uses the `pockets.dev/v1alpha2` schema.
+    pub fn is_v2(&self) -> bool {
+        self.api_version == API_VERSION_V2 && self.v2.is_some()
+    }
+
+    /// Returns true if this manifest is backed by an upstream Compose file.
+    pub fn is_compose(&self) -> bool {
+        self.v2.as_ref().is_some_and(|v2| v2.compose.is_some())
+    }
+
+    /// Returns true if this Pocket uses multiple services (or Compose).
+    pub fn is_multi_service(&self) -> bool {
+        match &self.v2 {
+            None => false,
+            Some(v2) => v2.compose.is_some() || v2.services.len() > 1,
+        }
+    }
+
+    /// Returns true if the source folder must contain a root `Containerfile`.
+    /// True for all `v1alpha1` manifests; false for `v1alpha2` manifests that
+    /// rely on prebuilt images, custom build paths, or Compose.
+    pub fn requires_root_containerfile(&self) -> bool {
+        !self.is_v2()
+    }
+
+    /// Soft engine preference (`docker` or `podman`) if declared.
+    pub fn runtime_preference(&self) -> Option<EngineKind> {
+        self.v2
+            .as_ref()
+            .and_then(|v2| v2.compatibility.runtime_preference)
+    }
+
+    /// Hard engine requirement (`docker` or `podman`) if declared.
+    pub fn required_runtime(&self) -> Option<EngineKind> {
+        self.v2
+            .as_ref()
+            .and_then(|v2| v2.compatibility.required_runtime)
+    }
+
+    /// Enforces all value constraints for `v1alpha1` and `v1alpha2`.
     pub fn validate(&self) -> Result<(), String> {
-        if self.api_version != API_VERSION {
+        if self.api_version != API_VERSION && self.api_version != API_VERSION_V2 {
             return Err(format!(
-                "apiVersion must be {API_VERSION}, found {:?}",
+                "apiVersion must be {API_VERSION} or {API_VERSION_V2}, found {:?}",
                 self.api_version
             ));
         }
@@ -245,18 +737,32 @@ impl Manifest {
         validate_nonempty("metadata.version", &self.metadata.version)?;
         validate_nonempty("metadata.description", &self.metadata.description)?;
 
-        validate_image("runtime.image", &self.runtime.image)?;
         validate_architectures(&self.runtime.architectures)?;
 
         if self.web.port == 0 {
             return Err("web.port must be between 1 and 65535".to_string());
         }
         validate_healthcheck("web.healthcheck", &self.web.healthcheck)?;
-
-        validate_id("storage.name", &self.storage.name)?;
-        validate_storage_path("storage.path", &self.storage.path)?;
         validate_preview_apis(&self.preview_apis)?;
         validate_runtime_variables(&self.runtime_variables)?;
+
+        if let Some(v2) = &self.v2 {
+            if self.api_version != API_VERSION_V2 {
+                return Err(format!(
+                    "v2 manifest payload requires apiVersion {API_VERSION_V2}"
+                ));
+            }
+            validate_v2(v2, &self.runtime_variables)?;
+        } else {
+            if self.api_version != API_VERSION {
+                return Err(format!(
+                    "apiVersion {API_VERSION_V2} requires v2 manifest fields"
+                ));
+            }
+            validate_image("runtime.image", &self.runtime.image)?;
+            validate_id("storage.name", &self.storage.name)?;
+            validate_storage_path("storage.path", &self.storage.path)?;
+        }
 
         Ok(())
     }
@@ -313,8 +819,464 @@ fn validate_nonempty(field: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// Resource identifier for services, volumes, external folders, and Compose
+/// networks/configs: lowercase ASCII alphanumeric, hyphen, or underscore,
+/// starting with alphanumeric, max 63 chars.
+pub(crate) fn validate_resource_name(field: &str, value: &str) -> Result<(), String> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_ID_LEN
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must start with a lowercase letter or digit and contain only lowercase \
+             letters, digits, hyphens, or underscores (max {MAX_ID_LEN} chars), found {value:?}"
+        ))
+    }
+}
+
+/// Validates a relative path staying strictly inside the Pocket source snapshot
+/// (no leading `/`, no `..`, no NUL, no backslashes).
+pub(crate) fn validate_relative_snapshot_path(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.starts_with('/') || value.contains('\\') || value.contains('\0') {
+        return Err(format!(
+            "{field} must be a clean relative path inside the Pocket folder, found {value:?}"
+        ));
+    }
+    if value == "." {
+        return Ok(());
+    }
+    for seg in value.split('/') {
+        if seg.is_empty() || seg == ".." {
+            return Err(format!(
+                "{field} must not escape the Pocket folder or contain empty segments, found {value:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates and normalizes a Linux capability against Pockets' narrow
+/// entrypoint allowlist (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`).
+pub(crate) fn normalize_allowed_capability(field: &str, raw: &str) -> Result<String, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let stripped = upper.strip_prefix("CAP_").unwrap_or(&upper);
+    if ALLOWED_CAPABILITIES.contains(&stripped) {
+        Ok(stripped.to_owned())
+    } else {
+        Err(format!(
+            "{field} requests capability {raw:?}, which is not permitted by Pockets. \
+             Only narrow entrypoint capabilities ({}) are allowed.",
+            ALLOWED_CAPABILITIES.join(", ")
+        ))
+    }
+}
+
+/// Validates a container `user` specification (`uid`, `uid:gid`, `name`, `name:group`).
+pub(crate) fn validate_user_spec(field: &str, value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must be a valid container user specification (e.g. \"1000:1000\"), found {value:?}"
+        ))
+    }
+}
+
+/// Parses human memory/size strings (`512m`, `512mb`, `2g`, `128Mi`, `1048576`)
+/// into exact bytes.
+pub fn parse_byte_size(field: &str, raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split);
+    let num: f64 = num_str
+        .parse()
+        .map_err(|_| format!("{field} has invalid numeric size {raw:?}"))?;
+    if !num.is_finite() || num <= 0.0 {
+        return Err(format!("{field} must be a positive size, found {raw:?}"));
+    }
+    let mult: f64 = match unit {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        _ => return Err(format!("{field} has unsupported unit in {raw:?}")),
+    };
+    let bytes = num * mult;
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return Err(format!("{field} overflows byte size: {raw:?}"));
+    }
+    Ok(bytes.round() as u64)
+}
+
+/// Parses Compose/Go-style durations (`5s`, `30s`, `1m30s`, `2m`, `500ms`, or plain seconds).
+pub fn parse_duration_secs(field: &str, raw: &str) -> Result<u32, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if let Ok(plain) = s.parse::<u32>() {
+        return Ok(plain);
+    }
+    let mut total_ms: u64 = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("{field} has invalid duration {raw:?}"));
+        }
+        let val: u64 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("{field} has invalid duration {raw:?}"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let ms = match unit {
+            "ms" => val,
+            "s" => val.saturating_mul(1_000),
+            "m" => val.saturating_mul(60_000),
+            "h" => val.saturating_mul(3_600_000),
+            _ => return Err(format!("{field} has unsupported duration unit in {raw:?}")),
+        };
+        total_ms = total_ms.saturating_add(ms);
+    }
+    let secs = total_ms.div_ceil(1_000);
+    u32::try_from(secs).map_err(|_| format!("{field} duration too large: {raw:?}"))
+}
+
+fn validate_v2(v2: &ManifestV2, runtime_variables: &[RuntimeVariable]) -> Result<(), String> {
+    if let (Some(pref), Some(req)) = (
+        v2.compatibility.runtime_preference,
+        v2.compatibility.required_runtime,
+    ) {
+        if pref != req {
+            return Err(format!(
+                "compatibility.runtimePreference ({pref}) conflicts with compatibility.requiredRuntime ({req})."
+            ));
+        }
+    }
+
+    let declared_vars: BTreeSet<&str> = runtime_variables.iter().map(|v| v.name.as_str()).collect();
+
+    if let Some(compose) = &v2.compose {
+        if !v2.services.is_empty() {
+            return Err(
+                "v1alpha2 manifest cannot define both `compose` and `services`.".to_owned(),
+            );
+        }
+        validate_relative_snapshot_path("compose.file", &compose.file)?;
+        if compose.file == "." {
+            return Err(
+                "compose.file must name a Compose file inside the Pocket folder.".to_owned(),
+            );
+        }
+        for (idx, ov) in compose.override_files.iter().enumerate() {
+            validate_relative_snapshot_path(&format!("compose.overrideFiles[{idx}]"), ov)?;
+            if ov == "." {
+                return Err(format!(
+                    "compose.overrideFiles[{idx}] must name a Compose file inside the Pocket folder."
+                ));
+            }
+        }
+        for (idx, profile) in compose.profiles.iter().enumerate() {
+            validate_resource_name(&format!("compose.profiles[{idx}]"), profile)?;
+        }
+        validate_resource_name("compose.entrypoint.service", &compose.entrypoint.service)?;
+        if compose.entrypoint.port == 0 {
+            return Err("compose.entrypoint.port must be between 1 and 65535".to_owned());
+        }
+        validate_healthcheck(
+            "compose.entrypoint.healthcheck",
+            &compose.entrypoint.healthcheck,
+        )?;
+        for (vol_name, vol_spec) in &compose.volume_bindings {
+            validate_resource_name("compose.volumeBindings key", vol_name)?;
+            if let Some(desc) = &vol_spec.description {
+                validate_display_line(
+                    &format!("compose.volumeBindings.{vol_name}.description"),
+                    desc,
+                    240,
+                )?;
+            }
+        }
+        for (folder_name, binding) in &compose.external_folder_bindings {
+            validate_resource_name("compose.externalFolderBindings key", folder_name)?;
+            validate_resource_name(
+                &format!("compose.externalFolderBindings.{folder_name}.service"),
+                &binding.service,
+            )?;
+            validate_storage_path(
+                &format!("compose.externalFolderBindings.{folder_name}.mountTarget"),
+                &binding.mount_target,
+            )?;
+            validate_display_line(
+                &format!("compose.externalFolderBindings.{folder_name}.description"),
+                &binding.description,
+                240,
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Native multi-service v1alpha2 validation
+    let ep = v2
+        .entrypoint
+        .as_ref()
+        .ok_or("v1alpha2 manifest with `services` requires `entrypoint`.")?;
+    validate_resource_name("entrypoint.service", &ep.service)?;
+    if ep.port == 0 {
+        return Err("entrypoint.port must be between 1 and 65535".to_owned());
+    }
+    validate_healthcheck("entrypoint.healthcheck", &ep.healthcheck)?;
+    if v2.services.is_empty() {
+        return Err("v1alpha2 manifest must define at least one service.".to_owned());
+    }
+    if v2.services.len() > MAX_SERVICES {
+        return Err(format!(
+            "Pockets supports at most {MAX_SERVICES} services per Pocket (found {}).",
+            v2.services.len()
+        ));
+    }
+    if !v2.services.contains_key(&ep.service) {
+        return Err(format!(
+            "entrypoint.service {:?} does not match any declared service.",
+            ep.service
+        ));
+    }
+    for (vol_name, vol_spec) in &v2.volumes {
+        validate_resource_name("volumes key", vol_name)?;
+        if let Some(desc) = &vol_spec.description {
+            validate_display_line(&format!("volumes.{vol_name}.description"), desc, 240)?;
+        }
+    }
+    for (folder_name, folder_spec) in &v2.external_folders {
+        validate_resource_name("externalFolders key", folder_name)?;
+        validate_display_line(
+            &format!("externalFolders.{folder_name}.description"),
+            &folder_spec.description,
+            240,
+        )?;
+    }
+    for net_name in v2.networks.keys() {
+        validate_resource_name("networks key", net_name)?;
+    }
+
+    for (svc_name, svc) in &v2.services {
+        validate_resource_name("services key", svc_name)?;
+        if svc.image.is_none() && svc.build.is_none() {
+            return Err(format!(
+                "services.{svc_name} must specify either `image` or `build`."
+            ));
+        }
+        if let Some(image) = &svc.image {
+            validate_image(&format!("services.{svc_name}.image"), image)?;
+        }
+        if let Some(build) = &svc.build {
+            validate_relative_snapshot_path(
+                &format!("services.{svc_name}.build.context"),
+                &build.context,
+            )?;
+            if let Some(cf) = build.file_name() {
+                validate_relative_snapshot_path(
+                    &format!("services.{svc_name}.build.containerfile"),
+                    cf,
+                )?;
+                if cf == "." {
+                    return Err(format!(
+                        "services.{svc_name}.build containerfile must name a file."
+                    ));
+                }
+            }
+            if let Some(target) = &build.target {
+                validate_nonempty(&format!("services.{svc_name}.build.target"), target)?;
+            }
+        }
+        if let Some(wd) = &svc.working_dir {
+            validate_storage_path(&format!("services.{svc_name}.workingDir"), wd)?;
+        }
+        if let Some(user) = &svc.user {
+            validate_user_spec(&format!("services.{svc_name}.user"), user)?;
+        }
+        for key in svc.environment.keys() {
+            crate::runtime_settings::validate_name(key)
+                .map_err(|e| format!("Invalid services.{svc_name}.environment key {key:?}: {e}"))?;
+        }
+        for secret in &svc.secrets {
+            if !declared_vars.contains(secret.as_str()) {
+                return Err(format!(
+                    "services.{svc_name}.secrets references {secret:?}, which is not declared in runtimeVariables."
+                ));
+            }
+        }
+        for dep_name in svc.depends_on.keys() {
+            if dep_name == svc_name {
+                return Err(format!("services.{svc_name} cannot depend on itself."));
+            }
+            if !v2.services.contains_key(dep_name) {
+                return Err(format!(
+                    "services.{svc_name}.dependsOn references unknown service {dep_name:?}."
+                ));
+            }
+        }
+        let mut mounted_targets = BTreeSet::new();
+        for mount in &svc.volumes {
+            validate_resource_name(
+                &format!("services.{svc_name}.volumes.source"),
+                &mount.source,
+            )?;
+            validate_storage_path(
+                &format!("services.{svc_name}.volumes.target"),
+                &mount.target,
+            )?;
+            if !v2.volumes.contains_key(&mount.source) {
+                return Err(format!(
+                    "services.{svc_name}.volumes references undeclared volume {:?}.",
+                    mount.source
+                ));
+            }
+            if !mounted_targets.insert(mount.target.clone()) {
+                return Err(format!(
+                    "services.{svc_name} mounts duplicate target path {:?}.",
+                    mount.target
+                ));
+            }
+        }
+        for ext in &svc.external_folders {
+            validate_resource_name(
+                &format!("services.{svc_name}.externalFolders.source"),
+                &ext.source,
+            )?;
+            validate_storage_path(
+                &format!("services.{svc_name}.externalFolders.target"),
+                &ext.target,
+            )?;
+            let Some(declared) = v2.external_folders.get(&ext.source) else {
+                return Err(format!(
+                    "services.{svc_name}.externalFolders references undeclared external folder {:?}.",
+                    ext.source
+                ));
+            };
+            if ext.access == Some(FolderAccess::ReadWrite)
+                && declared.access == FolderAccess::ReadOnly
+            {
+                return Err(format!(
+                    "services.{svc_name}.externalFolders.{0} cannot request read-write when top-level externalFolders.{0} is read-only.",
+                    ext.source
+                ));
+            }
+            if !mounted_targets.insert(ext.target.clone()) {
+                return Err(format!(
+                    "services.{svc_name} mounts duplicate target path {:?}.",
+                    ext.target
+                ));
+            }
+        }
+        if let Some(hc) = &svc.healthcheck {
+            if hc.test.is_empty() {
+                return Err(format!(
+                    "services.{svc_name}.healthcheck.test must not be empty."
+                ));
+            }
+            if let Some(v) = &hc.interval {
+                parse_duration_secs(&format!("services.{svc_name}.healthcheck.interval"), v)?;
+            }
+            if let Some(v) = &hc.timeout {
+                parse_duration_secs(&format!("services.{svc_name}.healthcheck.timeout"), v)?;
+            }
+            if let Some(v) = &hc.start_period {
+                parse_duration_secs(&format!("services.{svc_name}.healthcheck.startPeriod"), v)?;
+            }
+        }
+        if let Some(res) = &svc.resources {
+            if let Some(mem) = &res.memory {
+                let bytes = parse_byte_size(&format!("services.{svc_name}.resources.memory"), mem)?;
+                if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&bytes) {
+                    return Err(format!(
+                        "services.{svc_name}.resources.memory must be between 16m and 16g (got {mem:?})."
+                    ));
+                }
+            }
+            if let Some(shm) = &res.shm_size {
+                let bytes =
+                    parse_byte_size(&format!("services.{svc_name}.resources.shmSize"), shm)?;
+                if !(4 * 1024 * 1024..=2 * 1024 * 1024 * 1024).contains(&bytes) {
+                    return Err(format!(
+                        "services.{svc_name}.resources.shmSize must be between 4m and 2g (got {shm:?})."
+                    ));
+                }
+            }
+            if let Some(pids) = res.pids {
+                if !(16..=4096).contains(&pids) {
+                    return Err(format!(
+                        "services.{svc_name}.resources.pids must be between 16 and 4096 (got {pids})."
+                    ));
+                }
+            }
+            if let Some(cpus) = &res.cpus {
+                let parsed: f64 = cpus.parse().map_err(|_| {
+                    format!("services.{svc_name}.resources.cpus must be a positive number (got {cpus:?}).")
+                })?;
+                if !parsed.is_finite() || parsed <= 0.0 || parsed > 16.0 {
+                    return Err(format!(
+                        "services.{svc_name}.resources.cpus must be between 0 and 16 (got {cpus:?})."
+                    ));
+                }
+            }
+        }
+        if let Some(sec) = &svc.security {
+            for cap in &sec.capabilities {
+                normalize_allowed_capability(
+                    &format!("services.{svc_name}.security.capabilities"),
+                    cap,
+                )?;
+            }
+        }
+        if let Some(grace) = &svc.stop_grace_period {
+            let secs = parse_duration_secs(&format!("services.{svc_name}.stopGracePeriod"), grace)?;
+            if secs > 60 {
+                return Err(format!(
+                    "services.{svc_name}.stopGracePeriod must be at most 60s (got {grace:?})."
+                ));
+            }
+        }
+        for net in &svc.networks {
+            if net != "default" && !v2.networks.contains_key(net) {
+                return Err(format!(
+                    "services.{svc_name}.networks references undeclared network {net:?}."
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Schema `^[^\s-][^\s]*$`: nonempty, no whitespace, no leading hyphen.
-fn validate_image(field: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_image(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} must not be empty"));
     }
@@ -371,7 +1333,7 @@ fn validate_healthcheck(field: &str, value: &str) -> Result<(), String> {
 
 /// Absolute container path of ordinary alphanumeric, underscore, dot, or
 /// hyphen segments, with `.` and `..` segments prohibited.
-fn validate_storage_path(field: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_storage_path(field: &str, value: &str) -> Result<(), String> {
     let path_error = || {
         format!(
             "{field} must be an absolute container path of ordinary \

@@ -1,11 +1,11 @@
 ---
 name: create-pocket
-description: Create or develop a single-container Pocket from a user's description, using an existing linked source folder or the local Pockets starter tools.
+description: Create or develop a Pocket (single-container `v1alpha1` or multi-service/Compose `v1alpha2`) from a user's description, using an existing linked source folder or the local Pockets starter tools.
 ---
 
 # Create a Pocket
 
-Use this workflow to create a small, self-hosted HTTP application. The application must run without an AI model after creation.
+Use this workflow to create a small, self-hosted HTTP application (or adapt an existing single- or multi-service app). The application must run without an AI model after creation.
 
 ## Discover the tools
 
@@ -36,7 +36,7 @@ If dependencies are not installed, ask before running `npm ci`. The creation too
    - Non-root execution and a writable data directory in the image.
    - Graceful shutdown, bounded request bodies, validated input, safe text rendering, and useful errors.
    - State-changing browser requests protected against cross-origin writes; do not use GET for mutations.
-4. Keep the manifest within the supported schema. Do not invent secret values, permission, multiple-service, or host-mount fields. If the request requires unsupported features, explain that limitation before proceeding.
+4. Keep the manifest within the supported schema (`pockets.dev/v1alpha1` for single-container apps; `pockets.dev/v1alpha2` for multi-service or Compose-backed apps). Never put secret values, raw host bind paths, or local permission grants inside `pocket.yaml` or Compose files. Declare external folders abstractly under `externalFolders` / `compose.externalFolderBindings` (`read-only` by default) so Pockets prompts the owner locally. Only capabilities in the narrow entrypoint allowlist (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`) are permitted. If the request requires unsupported features (e.g. `privileged`, `network_mode: host`, engine socket access), explain that limitation before proceeding.
 5. The current Pockets preview profile requires a dependency-free root
    `server.js`; declared development tools are not installed in preview.
    Framework build servers are pending. For reads from external APIs, declare
@@ -60,7 +60,7 @@ Before running generated code, dependency installation scripts, image builds, or
 - Never mount the container engine socket, arbitrary host directories, credentials, or the Pockets source tree into the application.
 - Never use privileged mode, host networking, or public/LAN bindings.
 - Never stop, replace, or delete unrelated containers, images, machines, or volumes.
-- Do not install system software, create/start/reconfigure a Podman machine, or alter shell configuration without separate approval.
+- Do not install system software, create/start/reconfigure a Podman machine or Docker engine, or alter shell configuration without separate approval.
 - Do not add built-in model-provider credentials or AI dependencies to the generated application's runtime.
 
 ## Focused verification
@@ -83,7 +83,7 @@ For normal use, hand the generated source project to Pockets:
    **Link project** (or run `pockets link .`) and select the source folder; linking again reuses its Pocket.
 2. Open **Manage** on the Pocket card and choose **Start** in **Workspace preview** to run the isolated Node preview. Saved edits
    refresh automatically while the coding tool is active.
-   Podman must already be operational and the Node preview image cached.
+   The user's configured container runtime (Docker or Podman) must already be operational and the Node preview image cached.
 3. After review choose **Build & start** for initial
    installation or **Update** for an installed Pocket. Build/Update is an
    explicit deployment decision; external edits alone do not install anything.
@@ -130,4 +130,4 @@ Report:
 The default handoff points to **Link project → Manage → Start** (Workspace preview), then explicit
 **Build & start** / **Update** when ready to install. Do not ask for another
 confirmation after the user chooses Build, or claim installation before it
-succeeds. Do not install/start/reconfigure the Podman VM without authorization.
+succeeds. Do not install/start/reconfigure Docker or Podman without authorization.

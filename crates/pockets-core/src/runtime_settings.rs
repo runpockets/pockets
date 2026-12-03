@@ -20,7 +20,7 @@ const MAX_RECORD_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub struct RuntimeSettings(pub tokio::sync::Mutex<()>);
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Environment {
     Preview,

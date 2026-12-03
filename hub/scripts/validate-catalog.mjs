@@ -26,10 +26,20 @@ const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 const REPO_SLUG_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?$/;
 const ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const IMAGE_RE = /^[^\s-][^\s]*$/;
 const HEALTHCHECK_RE = /^\/(?!\/)[^\s?#]*$/;
 const STORAGE_PATH_RE =
   /^\/(?!(?:\.|\.\.)(?:\/|$))[A-Za-z0-9_.-]+(?:\/(?!(?:\.|\.\.)(?:\/|$))[A-Za-z0-9_.-]+)*$/;
+const RELATIVE_PATH_RE =
+  /^(?!\/)(?!\.\.(?:\/|$))(?!.*(?:\/\.\.(?:\/|$)))[^\s\u0000-\u001f]+$/;
+const ALLOWED_CAPABILITIES = new Set([
+  "CHOWN",
+  "DAC_OVERRIDE",
+  "FOWNER",
+  "SETGID",
+  "SETUID",
+]);
 const PREVIEW_HOST_RE =
   /^(?!.*\.(?:localhost|local|internal|test|invalid)$)(?!.*\.home\.arpa$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const ENV_NAME_RE =
@@ -347,6 +357,422 @@ function checkDisplayLine(value, maxLen, field, errors) {
   }
 }
 
+function validateArchitectures(arches, scope, errors) {
+  if (!Array.isArray(arches) || arches.length < 1 || arches.length > 2) {
+    errors.push(
+      `${scope} must contain 1 or 2 architectures ('arm64', 'amd64').`,
+    );
+    return;
+  }
+  const seen = new Set();
+  for (const arch of arches) {
+    if (arch !== "arm64" && arch !== "amd64") {
+      errors.push(`${scope} contains unsupported architecture '${arch}'.`);
+    } else if (seen.has(arch)) {
+      errors.push(`${scope} contains duplicate architecture '${arch}'.`);
+    }
+    seen.add(arch);
+  }
+}
+
+function validateEntrypoint(ep, scope, errors) {
+  if (!ep || typeof ep !== "object" || Array.isArray(ep)) {
+    errors.push(`${scope} must be an object.`);
+    return;
+  }
+  checkNoUnknownKeys(
+    ep,
+    new Set(["service", "port", "healthcheck"]),
+    scope,
+    errors,
+  );
+  if (typeof ep.service !== "string" || !SERVICE_NAME_RE.test(ep.service)) {
+    errors.push(`${scope}.service must be a valid lowercase service name.`);
+  }
+  if (!Number.isInteger(ep.port) || ep.port < 1 || ep.port > 65535) {
+    errors.push(`${scope}.port must be an integer between 1 and 65535.`);
+  }
+  if (
+    typeof ep.healthcheck !== "string" ||
+    !HEALTHCHECK_RE.test(ep.healthcheck)
+  ) {
+    errors.push(
+      `${scope}.healthcheck must be an absolute path like '/health' with no query string or spaces.`,
+    );
+  }
+}
+
+function validateVolumeSpec(vol, scope, errors) {
+  if (!vol || typeof vol !== "object" || Array.isArray(vol)) {
+    errors.push(`${scope} must be an object.`);
+    return;
+  }
+  checkNoUnknownKeys(
+    vol,
+    new Set(["type", "backupPolicy", "workload", "description"]),
+    scope,
+    errors,
+  );
+  if (
+    vol.type !== undefined &&
+    vol.type !== "managed" &&
+    vol.type !== "user-selected"
+  ) {
+    errors.push(`${scope}.type must be 'managed' or 'user-selected'.`);
+  }
+  if (
+    vol.backupPolicy !== undefined &&
+    !["auto", "manual", "exclude", "external"].includes(vol.backupPolicy)
+  ) {
+    errors.push(
+      `${scope}.backupPolicy must be one of 'auto', 'manual', 'exclude', or 'external'.`,
+    );
+  }
+  if (
+    vol.workload !== undefined &&
+    !["generic", "database", "media", "cache"].includes(vol.workload)
+  ) {
+    errors.push(
+      `${scope}.workload must be one of 'generic', 'database', 'media', or 'cache'.`,
+    );
+  }
+  if (vol.description !== undefined) {
+    checkDisplayLine(vol.description, 240, `${scope}.description`, errors);
+  }
+}
+
+function validateV2ManifestBody(manifest, errors) {
+  checkNoUnknownKeys(
+    manifest,
+    new Set([
+      "apiVersion",
+      "kind",
+      "metadata",
+      "compatibility",
+      "entrypoint",
+      "services",
+      "volumes",
+      "externalFolders",
+      "networks",
+      "compose",
+      "previewApis",
+      "runtimeVariables",
+    ]),
+    "pocket.yaml",
+    errors,
+  );
+
+  // compatibility
+  const compat = manifest.compatibility;
+  if (!compat || typeof compat !== "object" || Array.isArray(compat)) {
+    errors.push("compatibility must be an object.");
+  } else {
+    checkNoUnknownKeys(
+      compat,
+      new Set(["architectures", "runtimePreference", "requiredRuntime"]),
+      "compatibility",
+      errors,
+    );
+    validateArchitectures(
+      compat.architectures,
+      "compatibility.architectures",
+      errors,
+    );
+    for (const key of ["runtimePreference", "requiredRuntime"]) {
+      if (
+        compat[key] !== undefined &&
+        compat[key] !== "podman" &&
+        compat[key] !== "docker"
+      ) {
+        errors.push(`compatibility.${key} must be 'podman' or 'docker'.`);
+      }
+    }
+  }
+
+  const hasCompose = manifest.compose !== undefined;
+  const hasNative =
+    manifest.services !== undefined || manifest.entrypoint !== undefined;
+  if (hasCompose && hasNative) {
+    errors.push(
+      "v1alpha2 manifest cannot combine 'compose' with native 'services'/'entrypoint'.",
+    );
+  } else if (!hasCompose && !hasNative) {
+    errors.push(
+      "v1alpha2 manifest must declare either 'compose' or 'entrypoint' + 'services'.",
+    );
+  }
+
+  if (hasCompose) {
+    const c = manifest.compose;
+    if (!c || typeof c !== "object" || Array.isArray(c)) {
+      errors.push("compose must be an object.");
+    } else {
+      checkNoUnknownKeys(
+        c,
+        new Set([
+          "file",
+          "overrideFiles",
+          "profiles",
+          "entrypoint",
+          "volumeBindings",
+          "externalFolderBindings",
+        ]),
+        "compose",
+        errors,
+      );
+      if (typeof c.file !== "string" || !RELATIVE_PATH_RE.test(c.file)) {
+        errors.push("compose.file must be a safe snapshot-relative path.");
+      }
+      if (c.overrideFiles !== undefined) {
+        if (!Array.isArray(c.overrideFiles)) {
+          errors.push("compose.overrideFiles must be an array.");
+        } else {
+          c.overrideFiles.forEach((f, idx) => {
+            if (typeof f !== "string" || !RELATIVE_PATH_RE.test(f)) {
+              errors.push(
+                `compose.overrideFiles[${idx}] must be a safe snapshot-relative path.`,
+              );
+            }
+          });
+        }
+      }
+      validateEntrypoint(c.entrypoint, "compose.entrypoint", errors);
+      if (c.volumeBindings !== undefined) {
+        if (
+          !c.volumeBindings ||
+          typeof c.volumeBindings !== "object" ||
+          Array.isArray(c.volumeBindings)
+        ) {
+          errors.push("compose.volumeBindings must be a mapping.");
+        } else {
+          for (const [k, v] of Object.entries(c.volumeBindings)) {
+            if (!SERVICE_NAME_RE.test(k)) {
+              errors.push(`compose.volumeBindings.${k}: invalid volume name.`);
+            }
+            validateVolumeSpec(v, `compose.volumeBindings.${k}`, errors);
+          }
+        }
+      }
+      if (c.externalFolderBindings !== undefined) {
+        if (
+          !c.externalFolderBindings ||
+          typeof c.externalFolderBindings !== "object" ||
+          Array.isArray(c.externalFolderBindings)
+        ) {
+          errors.push("compose.externalFolderBindings must be a mapping.");
+        } else {
+          for (const [k, v] of Object.entries(c.externalFolderBindings)) {
+            const scope = `compose.externalFolderBindings.${k}`;
+            if (!SERVICE_NAME_RE.test(k)) {
+              errors.push(`${scope}: invalid folder name.`);
+            }
+            if (!v || typeof v !== "object" || Array.isArray(v)) {
+              errors.push(`${scope} must be an object.`);
+              continue;
+            }
+            checkNoUnknownKeys(
+              v,
+              new Set([
+                "service",
+                "mountTarget",
+                "description",
+                "access",
+                "required",
+              ]),
+              scope,
+              errors,
+            );
+            if (
+              typeof v.service !== "string" ||
+              !SERVICE_NAME_RE.test(v.service)
+            ) {
+              errors.push(`${scope}.service must be a valid service name.`);
+            }
+            if (
+              typeof v.mountTarget !== "string" ||
+              !STORAGE_PATH_RE.test(v.mountTarget)
+            ) {
+              errors.push(
+                `${scope}.mountTarget must be a clean absolute container path.`,
+              );
+            }
+            checkDisplayLine(
+              v.description,
+              240,
+              `${scope}.description`,
+              errors,
+            );
+            if (
+              v.access !== undefined &&
+              v.access !== "read-only" &&
+              v.access !== "read-write"
+            ) {
+              errors.push(
+                `${scope}.access must be 'read-only' or 'read-write'.`,
+              );
+            }
+            if (v.required !== undefined && typeof v.required !== "boolean") {
+              errors.push(`${scope}.required must be a boolean.`);
+            }
+          }
+        }
+      }
+    }
+  } else if (hasNative) {
+    validateEntrypoint(manifest.entrypoint, "entrypoint", errors);
+    const svcs = manifest.services;
+    if (!svcs || typeof svcs !== "object" || Array.isArray(svcs)) {
+      errors.push("services must be a non-empty mapping.");
+    } else {
+      const names = Object.keys(svcs);
+      if (names.length < 1 || names.length > 16) {
+        errors.push("services must declare between 1 and 16 services.");
+      }
+      if (
+        manifest.entrypoint &&
+        typeof manifest.entrypoint.service === "string" &&
+        !Object.prototype.hasOwnProperty.call(svcs, manifest.entrypoint.service)
+      ) {
+        errors.push(
+          `entrypoint.service '${manifest.entrypoint.service}' does not exist in services.`,
+        );
+      }
+      for (const [svcName, svc] of Object.entries(svcs)) {
+        const scope = `services.${svcName}`;
+        if (!SERVICE_NAME_RE.test(svcName)) {
+          errors.push(`${scope}: invalid service name.`);
+        }
+        if (!svc || typeof svc !== "object" || Array.isArray(svc)) {
+          errors.push(`${scope} must be an object.`);
+          continue;
+        }
+        checkNoUnknownKeys(
+          svc,
+          new Set([
+            "image",
+            "build",
+            "command",
+            "entrypoint",
+            "workingDir",
+            "user",
+            "environment",
+            "secrets",
+            "dependsOn",
+            "volumes",
+            "externalFolders",
+            "healthcheck",
+            "resources",
+            "security",
+            "stopGracePeriod",
+            "restart",
+            "networks",
+          ]),
+          scope,
+          errors,
+        );
+        if (svc.image === undefined && svc.build === undefined) {
+          errors.push(`${scope} must define 'image' or 'build'.`);
+        }
+        if (
+          svc.image !== undefined &&
+          (typeof svc.image !== "string" || !IMAGE_RE.test(svc.image))
+        ) {
+          errors.push(
+            `${scope}.image must be a valid container image reference.`,
+          );
+        }
+        if (svc.security !== undefined) {
+          if (
+            !svc.security ||
+            typeof svc.security !== "object" ||
+            Array.isArray(svc.security)
+          ) {
+            errors.push(`${scope}.security must be an object.`);
+          } else {
+            checkNoUnknownKeys(
+              svc.security,
+              new Set(["capabilities", "readOnlyRootfs"]),
+              `${scope}.security`,
+              errors,
+            );
+            if (svc.security.capabilities !== undefined) {
+              if (!Array.isArray(svc.security.capabilities)) {
+                errors.push(`${scope}.security.capabilities must be an array.`);
+              } else {
+                for (const cap of svc.security.capabilities) {
+                  if (
+                    typeof cap !== "string" ||
+                    !ALLOWED_CAPABILITIES.has(cap)
+                  ) {
+                    errors.push(
+                      `${scope}.security.capabilities contains disallowed capability '${cap}'.`,
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (manifest.volumes !== undefined) {
+    if (
+      !manifest.volumes ||
+      typeof manifest.volumes !== "object" ||
+      Array.isArray(manifest.volumes)
+    ) {
+      errors.push("volumes must be a mapping.");
+    } else {
+      for (const [k, v] of Object.entries(manifest.volumes)) {
+        if (!SERVICE_NAME_RE.test(k)) {
+          errors.push(`volumes.${k}: invalid volume name.`);
+        }
+        validateVolumeSpec(v, `volumes.${k}`, errors);
+      }
+    }
+  }
+
+  if (manifest.externalFolders !== undefined) {
+    if (
+      !manifest.externalFolders ||
+      typeof manifest.externalFolders !== "object" ||
+      Array.isArray(manifest.externalFolders)
+    ) {
+      errors.push("externalFolders must be a mapping.");
+    } else {
+      for (const [k, v] of Object.entries(manifest.externalFolders)) {
+        const scope = `externalFolders.${k}`;
+        if (!SERVICE_NAME_RE.test(k)) {
+          errors.push(`${scope}: invalid folder name.`);
+        }
+        if (!v || typeof v !== "object" || Array.isArray(v)) {
+          errors.push(`${scope} must be an object.`);
+          continue;
+        }
+        checkNoUnknownKeys(
+          v,
+          new Set(["description", "access", "required"]),
+          scope,
+          errors,
+        );
+        checkDisplayLine(v.description, 240, `${scope}.description`, errors);
+        if (
+          v.access !== undefined &&
+          v.access !== "read-only" &&
+          v.access !== "read-write"
+        ) {
+          errors.push(`${scope}.access must be 'read-only' or 'read-write'.`);
+        }
+        if (v.required !== undefined && typeof v.required !== "boolean") {
+          errors.push(`${scope}.required must be a boolean.`);
+        }
+      }
+    }
+  }
+}
+
 export function validatePocketManifest(yamlText) {
   const errors = [];
   let manifest;
@@ -360,24 +786,11 @@ export function validatePocketManifest(yamlText) {
     };
   }
 
-  checkNoUnknownKeys(
-    manifest,
-    new Set([
-      "apiVersion",
-      "kind",
-      "metadata",
-      "runtime",
-      "web",
-      "storage",
-      "previewApis",
-      "runtimeVariables",
-    ]),
-    "pocket.yaml",
-    errors,
-  );
-
-  if (manifest.apiVersion !== "pockets.dev/v1alpha1") {
-    errors.push("apiVersion must be 'pockets.dev/v1alpha1'.");
+  const isV2 = manifest.apiVersion === "pockets.dev/v1alpha2";
+  if (manifest.apiVersion !== "pockets.dev/v1alpha1" && !isV2) {
+    errors.push(
+      "apiVersion must be 'pockets.dev/v1alpha1' or 'pockets.dev/v1alpha2'.",
+    );
   }
   if (manifest.kind !== "Pocket") {
     errors.push("kind must be 'Pocket'.");
@@ -417,88 +830,86 @@ export function validatePocketManifest(yamlText) {
     }
   }
 
-  // runtime
-  const rt = manifest.runtime;
-  if (!rt || typeof rt !== "object" || Array.isArray(rt)) {
-    errors.push("runtime must be an object.");
+  if (isV2) {
+    validateV2ManifestBody(manifest, errors);
   } else {
     checkNoUnknownKeys(
-      rt,
-      new Set(["image", "architectures"]),
-      "runtime",
+      manifest,
+      new Set([
+        "apiVersion",
+        "kind",
+        "metadata",
+        "runtime",
+        "web",
+        "storage",
+        "previewApis",
+        "runtimeVariables",
+      ]),
+      "pocket.yaml",
       errors,
     );
-    if (typeof rt.image !== "string" || !IMAGE_RE.test(rt.image)) {
-      errors.push(
-        "runtime.image must be a valid non-empty image reference without spaces or leading '-'.",
-      );
-    }
-    if (
-      !Array.isArray(rt.architectures) ||
-      rt.architectures.length < 1 ||
-      rt.architectures.length > 2
-    ) {
-      errors.push(
-        "runtime.architectures must contain 1 or 2 architectures ('arm64', 'amd64').",
-      );
+
+    // runtime
+    const rt = manifest.runtime;
+    if (!rt || typeof rt !== "object" || Array.isArray(rt)) {
+      errors.push("runtime must be an object.");
     } else {
-      const seen = new Set();
-      for (const arch of rt.architectures) {
-        if (arch !== "arm64" && arch !== "amd64") {
-          errors.push(
-            `runtime.architectures contains unsupported architecture '${arch}'.`,
-          );
-        } else if (seen.has(arch)) {
-          errors.push(
-            `runtime.architectures contains duplicate architecture '${arch}'.`,
-          );
-        }
-        seen.add(arch);
+      checkNoUnknownKeys(
+        rt,
+        new Set(["image", "architectures"]),
+        "runtime",
+        errors,
+      );
+      if (typeof rt.image !== "string" || !IMAGE_RE.test(rt.image)) {
+        errors.push(
+          "runtime.image must be a valid non-empty image reference without spaces or leading '-'.",
+        );
+      }
+      validateArchitectures(rt.architectures, "runtime.architectures", errors);
+    }
+
+    // web
+    const web = manifest.web;
+    if (!web || typeof web !== "object" || Array.isArray(web)) {
+      errors.push("web must be an object.");
+    } else {
+      checkNoUnknownKeys(web, new Set(["port", "healthcheck"]), "web", errors);
+      if (!Number.isInteger(web.port) || web.port < 1 || web.port > 65535) {
+        errors.push("web.port must be an integer between 1 and 65535.");
+      }
+      if (
+        typeof web.healthcheck !== "string" ||
+        !HEALTHCHECK_RE.test(web.healthcheck)
+      ) {
+        errors.push(
+          "web.healthcheck must be an absolute path like '/health' with no query string or spaces.",
+        );
       }
     }
-  }
 
-  // web
-  const web = manifest.web;
-  if (!web || typeof web !== "object" || Array.isArray(web)) {
-    errors.push("web must be an object.");
-  } else {
-    checkNoUnknownKeys(web, new Set(["port", "healthcheck"]), "web", errors);
-    if (!Number.isInteger(web.port) || web.port < 1 || web.port > 65535) {
-      errors.push("web.port must be an integer between 1 and 65535.");
-    }
-    if (
-      typeof web.healthcheck !== "string" ||
-      !HEALTHCHECK_RE.test(web.healthcheck)
-    ) {
-      errors.push(
-        "web.healthcheck must be an absolute path like '/health' with no query string or spaces.",
-      );
-    }
-  }
-
-  // storage
-  const storage = manifest.storage;
-  if (!storage || typeof storage !== "object" || Array.isArray(storage)) {
-    errors.push("storage must be an object.");
-  } else {
-    checkNoUnknownKeys(storage, new Set(["name", "path"]), "storage", errors);
-    if (
-      typeof storage.name !== "string" ||
-      !ID_RE.test(storage.name) ||
-      storage.name.length > 63
-    ) {
-      errors.push(
-        "storage.name must be a lowercase alphanumeric slug with single hyphens (max 63 chars).",
-      );
-    }
-    if (
-      typeof storage.path !== "string" ||
-      !STORAGE_PATH_RE.test(storage.path)
-    ) {
-      errors.push(
-        "storage.path must be a clean absolute container path like '/data'.",
-      );
+    // storage
+    const storage = manifest.storage;
+    if (!storage || typeof storage !== "object" || Array.isArray(storage)) {
+      errors.push("storage must be an object.");
+    } else {
+      checkNoUnknownKeys(storage, new Set(["name", "path"]), "storage", errors);
+      if (
+        typeof storage.name !== "string" ||
+        !ID_RE.test(storage.name) ||
+        storage.name.length > 63
+      ) {
+        errors.push(
+          "storage.name must be a lowercase alphanumeric slug with single hyphens (max 63 chars).",
+        );
+      }
+      if (
+        typeof storage.path !== "string" ||
+        !STORAGE_PATH_RE.test(storage.path)
+      ) {
+        errors.push(
+          "storage.path must be a clean absolute container path like '/data'.",
+        );
+      }
     }
   }
 
@@ -706,6 +1117,119 @@ export function validateContainerfile(text) {
   }
 
   return { ok: errors.length === 0, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Strict Compose file security audit for v1alpha2 Hub submissions
+// ---------------------------------------------------------------------------
+
+export function validateComposeFile(text, label = "compose.yaml") {
+  const errors = [];
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return { ok: false, errors: [`${label} must be non-empty.`] };
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_ROOT_CONFIG_BYTES) {
+    errors.push(`${label} exceeds the 128 KiB size limit.`);
+  }
+
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const cleaned = stripYamlComment(lines[i]).trim();
+    if (!cleaned) continue;
+    const lineNo = i + 1;
+
+    if (/^privileged\s*:\s*true\b/i.test(cleaned)) {
+      errors.push(
+        `${label}:${lineNo}: 'privileged: true' is forbidden in Hub Pockets.`,
+      );
+    }
+    if (/^(?:network_mode|pid|ipc|uts)\s*:\s*["']?host["']?\b/i.test(cleaned)) {
+      errors.push(
+        `${label}:${lineNo}: host namespace sharing (${cleaned}) is forbidden.`,
+      );
+    }
+    if (/^devices\s*:/i.test(cleaned)) {
+      errors.push(
+        `${label}:${lineNo}: raw host 'devices' passthrough is forbidden in Hub Pockets.`,
+      );
+    }
+    if (/(?:docker|podman)\.sock\b/i.test(cleaned)) {
+      errors.push(
+        `${label}:${lineNo}: mounting container engine sockets is forbidden.`,
+      );
+    }
+    if (/(?:seccomp|apparmor)\s*[:=]\s*unconfined\b/i.test(cleaned)) {
+      errors.push(
+        `${label}:${lineNo}: disabling seccomp/apparmor is forbidden.`,
+      );
+    }
+    if (/^-\s*["']?(?:\/|~\/|\.\.\/)[^:]*:/.test(cleaned)) {
+      errors.push(
+        `${label}:${lineNo}: raw host bind mounts (${cleaned}) are forbidden in Hub submissions; use named volumes or externalFolderBindings.`,
+      );
+    }
+    const capInline = /^cap_add\s*:\s*\[([^\]]*)\]/i.exec(cleaned);
+    if (capInline) {
+      for (const rawCap of capInline[1].split(",")) {
+        const cap = rawCap
+          .trim()
+          .replace(/^["']|["']$/g, "")
+          .toUpperCase();
+        if (cap && !ALLOWED_CAPABILITIES.has(cap)) {
+          errors.push(
+            `${label}:${lineNo}: disallowed capability '${cap}' in cap_add.`,
+          );
+        }
+      }
+    }
+  }
+
+  // Also check multi-line `cap_add:` blocks.
+  for (let i = 0; i < lines.length; i++) {
+    const cleaned = stripYamlComment(lines[i]);
+    const trimmed = cleaned.trim();
+    if (/^cap_add\s*:\s*$/.test(trimmed)) {
+      const baseIndent = cleaned.length - cleaned.trimStart().length;
+      for (let j = i + 1; j < lines.length; j++) {
+        const nextClean = stripYamlComment(lines[j]);
+        const nextTrim = nextClean.trim();
+        if (!nextTrim) continue;
+        const nextIndent = nextClean.length - nextClean.trimStart().length;
+        if (nextIndent <= baseIndent) break;
+        const m = /^-\s*["']?([A-Za-z0-9_]+)["']?$/.exec(nextTrim);
+        if (m) {
+          const cap = m[1].toUpperCase();
+          if (!ALLOWED_CAPABILITIES.has(cap)) {
+            errors.push(
+              `${label}:${j + 1}: disallowed capability '${cap}' in cap_add.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+function manifestRequiresRootContainerfile(manifest) {
+  if (!manifest || manifest.apiVersion !== "pockets.dev/v1alpha2") {
+    return true;
+  }
+  if (manifest.compose) {
+    return false;
+  }
+  const svcs = manifest.services;
+  if (svcs && typeof svcs === "object") {
+    return Object.values(svcs).some(
+      (s) =>
+        s &&
+        typeof s === "object" &&
+        s.build !== undefined &&
+        (!s.build.context || s.build.context === "."),
+    );
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1486,7 @@ export async function validateRemoteRepo(entry) {
   ]);
 
   let manifestId = null;
+  let parsedManifest = null;
   if (!manifestRes.ok) {
     errors.push(
       `${slug}: missing root pocket.yaml (HTTP ${manifestRes.status}).`,
@@ -972,17 +1497,47 @@ export async function validateRemoteRepo(entry) {
     if (!res.ok) {
       errors.push(...res.errors.map((e) => `${slug}: ${e}`));
     } else {
+      parsedManifest = res.manifest;
       manifestId = res.manifest.metadata.id;
     }
   }
 
+  const requiresCf = manifestRequiresRootContainerfile(parsedManifest);
   if (!cfRes.ok) {
-    errors.push(`${slug}: missing root Containerfile (HTTP ${cfRes.status}).`);
+    if (requiresCf) {
+      errors.push(
+        `${slug}: missing root Containerfile (HTTP ${cfRes.status}).`,
+      );
+    }
   } else {
     const cfText = await cfRes.text();
     const cf = validateContainerfile(cfText);
     if (!cf.ok) {
       errors.push(...cf.errors.map((e) => `${slug}: ${e}`));
+    }
+  }
+
+  if (
+    parsedManifest?.apiVersion === "pockets.dev/v1alpha2" &&
+    parsedManifest.compose
+  ) {
+    const composePaths = [
+      parsedManifest.compose.file,
+      ...(parsedManifest.compose.overrideFiles ?? []),
+    ];
+    for (const relPath of composePaths) {
+      const composeRes = await githubFetch(`${rawBase}/${relPath}`);
+      if (!composeRes.ok) {
+        errors.push(
+          `${slug}: missing Compose file '${relPath}' (HTTP ${composeRes.status}).`,
+        );
+      } else {
+        const composeText = await composeRes.text();
+        const audit = validateComposeFile(composeText, relPath);
+        if (!audit.ok) {
+          errors.push(...audit.errors.map((e) => `${slug}: ${e}`));
+        }
+      }
     }
   }
 
@@ -1065,6 +1620,7 @@ export function validateLocalPocketDir(dir) {
   const manifestPath = path.join(dir, "pocket.yaml");
   const cfPath = path.join(dir, "Containerfile");
 
+  let parsedManifest = null;
   const manifestFile = readBoundedRegularFile(manifestPath, "pocket.yaml");
   if (manifestFile.missing) {
     errors.push("Missing root pocket.yaml.");
@@ -1073,16 +1629,44 @@ export function validateLocalPocketDir(dir) {
   } else {
     const res = validatePocketManifest(manifestFile.content);
     errors.push(...res.errors);
+    if (res.ok) {
+      parsedManifest = res.manifest;
+    }
   }
 
+  const requiresCf = manifestRequiresRootContainerfile(parsedManifest);
   const cfFile = readBoundedRegularFile(cfPath, "Containerfile");
   if (cfFile.missing) {
-    errors.push("Missing root Containerfile.");
+    if (requiresCf) {
+      errors.push("Missing root Containerfile.");
+    }
   } else if (cfFile.error) {
     errors.push(cfFile.error);
   } else {
     const res = validateContainerfile(cfFile.content);
     errors.push(...res.errors);
+  }
+
+  if (
+    parsedManifest?.apiVersion === "pockets.dev/v1alpha2" &&
+    parsedManifest.compose
+  ) {
+    const composePaths = [
+      parsedManifest.compose.file,
+      ...(parsedManifest.compose.overrideFiles ?? []),
+    ];
+    for (const relPath of composePaths) {
+      const fullComposePath = path.join(dir, relPath);
+      const composeFile = readBoundedRegularFile(fullComposePath, relPath);
+      if (composeFile.missing) {
+        errors.push(`Missing referenced Compose file '${relPath}'.`);
+      } else if (composeFile.error) {
+        errors.push(composeFile.error);
+      } else {
+        const audit = validateComposeFile(composeFile.content, relPath);
+        errors.push(...audit.errors);
+      }
+    }
   }
 
   const tree = validateTreeEntries(walkLocalDir(dir));

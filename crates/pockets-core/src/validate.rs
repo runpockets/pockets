@@ -102,19 +102,40 @@ pub fn validate_path(path: &Path) -> ValidationReport {
     let mut total_bytes = 0u64;
     let mut containerfile_text: Option<String> = None;
 
+    let mut audit_containerfile = true;
+
     match source::capture_approved(target_dir, "Pocket folder") {
         Ok((files, parsed_manifest, summary)) => {
             manifest_summary = Some(ManifestSummary::from(&parsed_manifest));
             file_count = summary.files.len();
             total_bytes = summary.total_bytes;
+            audit_containerfile = parsed_manifest.requires_root_containerfile();
             containerfile_text = Some(summary.containerfile);
 
-            let has_root_server_js = files.iter().any(|(rel, _)| rel == "server.js");
-            if !has_root_server_js {
-                warnings.push(
-                    "No root server.js found. Live preview requires a dependency-free root server.js; custom Containerfiles still work for Build & start."
-                        .to_owned(),
-                );
+            if parsed_manifest.is_v2() {
+                match crate::compose::compile_app_plan(
+                    &parsed_manifest,
+                    target_dir,
+                    &std::collections::BTreeMap::new(),
+                    crate::compose::CompileMode::StaticValidation,
+                ) {
+                    Ok(plan) => {
+                        for warn in plan.warnings {
+                            warnings.push(warn);
+                        }
+                    }
+                    Err(plan_err) => {
+                        errors.push(plan_err);
+                    }
+                }
+            } else {
+                let has_root_server_js = files.iter().any(|(rel, _)| rel == "server.js");
+                if !has_root_server_js {
+                    warnings.push(
+                        "No root server.js found. Live preview requires a dependency-free root server.js; custom Containerfiles still work for Build & start."
+                            .to_owned(),
+                    );
+                }
             }
             if parsed_manifest.runtime.architectures.len() < 2 {
                 warnings.push(
@@ -152,10 +173,12 @@ pub fn validate_path(path: &Path) -> ValidationReport {
         }
     }
 
-    if let Some(cf) = containerfile_text.as_deref() {
-        for issue in hub::audit_containerfile(cf) {
-            if !errors.contains(&issue) {
-                errors.push(issue);
+    if audit_containerfile {
+        if let Some(cf) = containerfile_text.as_deref() {
+            for issue in hub::audit_containerfile(cf) {
+                if !errors.contains(&issue) {
+                    errors.push(issue);
+                }
             }
         }
     }
