@@ -227,6 +227,10 @@ pub struct RuntimeCapabilities {
     pub secrets_mode: SecretsDeliveryMode,
     pub native_volume_transfer: bool,
     pub offline_internal_loopback_supported: bool,
+    /// On macOS Podman Machine, whether `/Volumes` (external drives & NAS shares)
+    /// is currently shared into the Linux VM. `None` when not applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_drives_shared: Option<bool>,
 }
 
 impl RuntimeCapabilities {
@@ -245,6 +249,7 @@ impl RuntimeCapabilities {
             },
             native_volume_transfer: matches!(engine, EngineKind::Podman),
             offline_internal_loopback_supported: matches!(engine, EngineKind::Podman),
+            external_drives_shared: None,
         }
     }
 }
@@ -1029,7 +1034,7 @@ static ENGINE_PROBE_CACHE: std::sync::OnceLock<std::sync::Mutex<EngineProbeCache
 const ENGINE_PROBE_CACHE_TTL_READY: Duration = Duration::from_millis(1500);
 const ENGINE_PROBE_CACHE_TTL_UNAVAILABLE: Duration = Duration::from_millis(350);
 
-fn invalidate_engine_probe_cache() {
+pub(crate) fn invalidate_engine_probe_cache() {
     if let Some(lock) = ENGINE_PROBE_CACHE.get() {
         if let Ok(mut guard) = lock.lock() {
             *guard = None;

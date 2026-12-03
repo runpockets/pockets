@@ -350,6 +350,22 @@ export async function invoke<T = unknown>(
     return rpcCall<T>(command, { ...rpcArgs, hostPath });
   }
 
+  if (command === "add_storage_grant" && !args?.hostPath) {
+    const accessLabel =
+      args?.access === "read-write" ? "read-write" : "read-only";
+    const serviceLabel =
+      typeof args?.service === "string" && args.service.trim() !== ""
+        ? ` on ${args.service.trim()}`
+        : "";
+    const hostPath = await pickFolder({
+      title: "Add host folder",
+      description: `Choose an additional host folder to grant ${accessLabel} access${serviceLabel}. Pockets mounts extra folders at a separate sibling path (such as /mnt/<folder>) without modifying your files.`,
+      confirmLabel: "Add folder",
+    });
+    if (hostPath === null) return null as T;
+    return rpcCall<T>(command, { ...args, hostPath });
+  }
+
   if (command === "export_project_data") {
     return downloadBackup(String(args?.id ?? "")) as Promise<T>;
   }

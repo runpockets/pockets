@@ -138,6 +138,38 @@ struct SetStorageGrantArgs {
     workload: Option<pockets_core::manifest::WorkloadKind>,
 }
 
+fn default_folder_access() -> pockets_core::manifest::FolderAccess {
+    pockets_core::manifest::FolderAccess::ReadOnly
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddStorageGrantArgs {
+    id: String,
+    environment: runtime_settings::Environment,
+    #[serde(default)]
+    service: Option<String>,
+    host_path: String,
+    #[serde(default = "default_folder_access")]
+    access: pockets_core::manifest::FolderAccess,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddNasStorageGrantArgs {
+    id: String,
+    environment: runtime_settings::Environment,
+    #[serde(default)]
+    service: Option<String>,
+    share_url: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default = "default_folder_access")]
+    access: pockets_core::manifest::FolderAccess,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RevokeStorageGrantArgs {
@@ -338,6 +370,12 @@ pub async fn dispatch(
                 parse_args(body)?
             };
             to_json(pockets_core::bootstrap_runtime_for_context(ctx, args.engine).await)
+        }
+        "inspect_podman_external_drives_plan" => {
+            to_json(pockets_core::podman_volumes::inspect_podman_external_drives_plan(ctx).await?)
+        }
+        "enable_podman_external_drives" => {
+            to_json(pockets_core::podman_volumes::enable_podman_external_drives(ctx).await?)
         }
         "detect_tailscale" => to_json(pockets_core::detect_tailscale(ctx).await?),
         "pocket_status" => to_json(pockets_core::pocket_status(ctx).await?),
@@ -627,6 +665,36 @@ pub async fn dispatch(
                     fs_browser::expand_tilde(&args.host_path),
                     args.access,
                     args.workload,
+                )
+                .await?,
+            )
+        }
+        "add_storage_grant" => {
+            let args: AddStorageGrantArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::add_project_storage_grant(
+                    ctx,
+                    args.id,
+                    args.environment,
+                    args.service,
+                    fs_browser::expand_tilde(&args.host_path),
+                    args.access,
+                )
+                .await?,
+            )
+        }
+        "add_nas_storage_grant" => {
+            let args: AddNasStorageGrantArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::add_project_nas_grant(
+                    ctx,
+                    args.id,
+                    args.environment,
+                    args.service,
+                    args.share_url,
+                    args.username,
+                    args.password,
+                    args.access,
                 )
                 .await?,
             )

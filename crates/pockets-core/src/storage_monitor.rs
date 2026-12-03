@@ -182,6 +182,25 @@ pub fn database_filesystem_warning(
 
 /// Pre-flight host-side verification of a single [`StorageGrant`] (anti-library-wipe sentinel).
 pub fn verify_grant_on_host(grant: &StorageGrant, mounts: &[ActiveMount]) -> GrantHealthReport {
+    if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
+        return GrantHealthReport {
+            name: grant.name.clone(),
+            service: grant.service.clone(),
+            mount_target: grant.mount_target.clone(),
+            host_path: grant.host_path.clone(),
+            state: GrantHealthState::Disconnected,
+            fs_type: Some("cifs".to_owned()),
+            message: Some(format!(
+                "NAS share {} is waiting for the Podman VM to mount it.",
+                grant
+                    .share_url
+                    .as_deref()
+                    .unwrap_or(&grant.host_path.display().to_string())
+            )),
+            warnings: Vec::new(),
+        };
+    }
+
     let mut warnings = Vec::new();
     let active_mount = longest_mount_for(&grant.host_path, mounts);
     let fs_type = active_mount
@@ -332,6 +351,38 @@ pub async fn verify_grant_full(
     grant: &StorageGrant,
     mounts: &[ActiveMount],
 ) -> GrantHealthReport {
+    if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
+        let label = grant
+            .share_url
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| grant.host_path.display().to_string());
+        if crate::nas_mount::check_network_share_mounted(rt, grant).await {
+            return GrantHealthReport {
+                name: grant.name.clone(),
+                service: grant.service.clone(),
+                mount_target: grant.mount_target.clone(),
+                host_path: grant.host_path.clone(),
+                state: GrantHealthState::Ready,
+                fs_type: Some("cifs".to_owned()),
+                message: None,
+                warnings: Vec::new(),
+            };
+        }
+        return GrantHealthReport {
+            name: grant.name.clone(),
+            service: grant.service.clone(),
+            mount_target: grant.mount_target.clone(),
+            host_path: grant.host_path.clone(),
+            state: GrantHealthState::Disconnected,
+            fs_type: Some("cifs".to_owned()),
+            message: Some(format!(
+                "NAS share {label} is not currently mounted in the Podman VM. Pockets will reconnect it automatically when you start this Pocket."
+            )),
+            warnings: Vec::new(),
+        };
+    }
+
     let mut report = verify_grant_on_host(grant, mounts);
     if report.state != GrantHealthState::Ready {
         return report;
@@ -343,14 +394,33 @@ pub async fn verify_grant_full(
         .await;
     if !vm_probe.visible {
         report.state = GrantHealthState::VmNotShared;
-        report.message = Some(vm_probe.message.unwrap_or_else(|| {
-            format!(
-                "{} cannot see {} inside its Linux container VM. Add this path to your container \
-                 engine's file-sharing settings and try again.",
-                rt.kind().display_name(),
+        let is_network_fs = report
+            .fs_type
+            .as_deref()
+            .is_some_and(|fs| matches!(fs, "smbfs" | "cifs" | "nfs" | "nfs4" | "webdav"));
+        if cfg!(target_os = "macos")
+            && rt.kind() == crate::engine::EngineKind::Podman
+            && is_network_fs
+            && grant.host_path.starts_with("/Volumes/")
+        {
+            report.message = Some(format!(
+                "Podman's macOS VM (virtiofs) cannot traverse macOS network shares (`{}`) mounted \
+                 under `/Volumes` (such as {}). Local USB/SSD drives under `/Volumes` work once \
+                 external drives are enabled, while NAS shares under `/Volumes` require Docker \
+                 Desktop / OrbStack with `/Volumes` shared.",
+                report.fs_type.as_deref().unwrap_or("network"),
                 grant.host_path.display()
-            )
-        }));
+            ));
+        } else {
+            report.message = Some(vm_probe.message.unwrap_or_else(|| {
+                format!(
+                    "{} cannot see {} inside its Linux container VM. Add this path to your container \
+                     engine's file-sharing settings and try again.",
+                    rt.kind().display_name(),
+                    grant.host_path.display()
+                )
+            }));
+        }
     } else if check_rw && vm_probe.writable == Some(false) {
         report.state = GrantHealthState::PermissionDenied;
         report.message = Some(vm_probe.message.unwrap_or_else(|| {
@@ -573,6 +643,8 @@ mod tests {
             mount_dev: Some(99),
             fs_type: Some("apfs".into()),
             is_removable_mount: true,
+            share_url: None,
+            share_username: None,
             granted_at_seconds: 1_700_000_000,
         };
         store

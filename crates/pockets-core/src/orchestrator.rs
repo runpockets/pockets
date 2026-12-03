@@ -22,6 +22,7 @@ use crate::pocket::{
     self, PocketState, PocketStatus, MANAGED_NAME_PREFIX, MANAGED_OWNERSHIP_PREFIX, OWNERSHIP_LABEL,
 };
 use crate::projects::{validate_project_id, NetworkMode};
+use crate::storage_grants::ResolvedPlanGrants;
 
 /// Label recording which logical service inside a multi-service Pocket owns a container.
 pub const SERVICE_LABEL: &str = "dev.pockets.service";
@@ -211,8 +212,7 @@ pub async fn start_plan(
     service_images: &BTreeMap<String, String>,
     entrypoint_host_port: u16,
     runtime_values: &BTreeMap<String, String>,
-    user_volume_mounts: &BTreeMap<String, PathBuf>,
-    external_mounts: &BTreeMap<String, PathBuf>,
+    resolved_grants: &ResolvedPlanGrants,
     snapshot_dir: &Path,
     network_mode: NetworkMode,
     staging_dir: &Path,
@@ -228,7 +228,7 @@ pub async fn start_plan(
 
     // Pre-flight required external folder grants before creating any container.
     for (folder_name, folder_plan) in &plan.external_folders {
-        if folder_plan.required && !external_mounts.contains_key(folder_name) {
+        if folder_plan.required && !resolved_grants.external_folders.contains_key(folder_name) {
             return Err(format!(
                 "External folder {folder_name:?} ({}) must be granted before starting this Pocket.",
                 folder_plan.description
@@ -285,8 +285,7 @@ pub async fn start_plan(
             entrypoint_host_port,
             plan.entrypoint.port,
             runtime_values,
-            user_volume_mounts,
-            external_mounts,
+            resolved_grants,
             snapshot_dir,
             staging_dir,
         )
@@ -785,8 +784,7 @@ async fn launch_service_container(
     entrypoint_host_port: u16,
     entrypoint_container_port: u16,
     runtime_values: &BTreeMap<String, String>,
-    user_volume_mounts: &BTreeMap<String, PathBuf>,
-    external_mounts: &BTreeMap<String, PathBuf>,
+    resolved_grants: &ResolvedPlanGrants,
     snapshot_dir: &Path,
     staging_dir: &Path,
 ) -> Result<(), String> {
@@ -870,65 +868,8 @@ async fn launch_service_container(
         ));
     }
 
-    // Mounts
-    for mount in &svc.mounts {
-        match mount {
-            ServiceMount::Volume {
-                volume_name,
-                target,
-                read_only,
-            } => {
-                let ro_flag = if *read_only { ",readonly" } else { "" };
-                args.push("--mount".to_owned());
-                if let Some(host_path) = user_volume_mounts.get(volume_name) {
-                    let host_str = host_path
-                        .to_str()
-                        .ok_or("User-selected volume host path is not valid UTF-8.")?;
-                    args.push(format!(
-                        "type=bind,source={host_str},target={target}{ro_flag}"
-                    ));
-                } else {
-                    let engine_vol = service_volume_name(project_id, volume_name);
-                    args.push(format!(
-                        "type=volume,source={engine_vol},target={target}{ro_flag}"
-                    ));
-                }
-            }
-            ServiceMount::ReadOnlyConfig {
-                snapshot_rel_path,
-                target,
-            } => {
-                let host_cfg = snapshot_dir.join(snapshot_rel_path);
-                let host_str = host_cfg
-                    .to_str()
-                    .ok_or("Config file path is not valid UTF-8.")?;
-                args.push("--mount".to_owned());
-                args.push(format!(
-                    "type=bind,source={host_str},target={target},readonly"
-                ));
-            }
-            ServiceMount::ExternalFolder {
-                folder_name,
-                target,
-                access,
-            } => {
-                if let Some(host_path) = external_mounts.get(folder_name) {
-                    let host_str = host_path
-                        .to_str()
-                        .ok_or("External folder path is not valid UTF-8.")?;
-                    let ro_flag = if *access == FolderAccess::ReadOnly {
-                        ",readonly"
-                    } else {
-                        ""
-                    };
-                    args.push("--mount".to_owned());
-                    args.push(format!(
-                        "type=bind,source={host_str},target={target}{ro_flag}"
-                    ));
-                }
-            }
-        }
-    }
+    // Mounts (declared volumes, config files, declared external folders, and user-added extra folders)
+    append_service_mount_args(&mut args, project_id, svc, resolved_grants, snapshot_dir)?;
 
     // Build combined env map (plain + secrets). Secrets go through the
     // engine's secret delivery channel (ephemeral 0600 --env-file on Docker;
@@ -1008,6 +949,93 @@ async fn launch_service_container(
         rt.start_container(&cname).await?;
     }
 
+    Ok(())
+}
+
+fn append_service_mount_args(
+    args: &mut Vec<String>,
+    project_id: &str,
+    svc: &ServicePlan,
+    resolved_grants: &ResolvedPlanGrants,
+    snapshot_dir: &Path,
+) -> Result<(), String> {
+    for mount in &svc.mounts {
+        match mount {
+            ServiceMount::Volume {
+                volume_name,
+                target,
+                read_only,
+            } => {
+                let ro_flag = if *read_only { ",readonly" } else { "" };
+                args.push("--mount".to_owned());
+                if let Some(host_path) = resolved_grants.user_volumes.get(volume_name) {
+                    let host_str = host_path
+                        .to_str()
+                        .ok_or("User-selected volume host path is not valid UTF-8.")?;
+                    args.push(format!(
+                        "type=bind,source={host_str},target={target}{ro_flag}"
+                    ));
+                } else {
+                    let engine_vol = service_volume_name(project_id, volume_name);
+                    args.push(format!(
+                        "type=volume,source={engine_vol},target={target}{ro_flag}"
+                    ));
+                }
+            }
+            ServiceMount::ReadOnlyConfig {
+                snapshot_rel_path,
+                target,
+            } => {
+                let host_cfg = snapshot_dir.join(snapshot_rel_path);
+                let host_str = host_cfg
+                    .to_str()
+                    .ok_or("Config file path is not valid UTF-8.")?;
+                args.push("--mount".to_owned());
+                args.push(format!(
+                    "type=bind,source={host_str},target={target},readonly"
+                ));
+            }
+            ServiceMount::ExternalFolder {
+                folder_name,
+                target,
+                access,
+            } => {
+                if let Some(host_path) = resolved_grants.external_folders.get(folder_name) {
+                    let host_str = host_path
+                        .to_str()
+                        .ok_or("External folder path is not valid UTF-8.")?;
+                    let ro_flag = if *access == FolderAccess::ReadOnly {
+                        ",readonly"
+                    } else {
+                        ""
+                    };
+                    args.push("--mount".to_owned());
+                    args.push(format!(
+                        "type=bind,source={host_str},target={target}{ro_flag}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(extras) = resolved_grants.extra_service_mounts.get(&svc.name) {
+        for extra in extras {
+            let host_str = extra
+                .host_path
+                .to_str()
+                .ok_or("Extra folder path is not valid UTF-8.")?;
+            let ro_flag = if extra.access == FolderAccess::ReadOnly {
+                ",readonly"
+            } else {
+                ""
+            };
+            args.push("--mount".to_owned());
+            args.push(format!(
+                "type=bind,source={host_str},target={}{ro_flag}",
+                extra.target
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1214,5 +1242,86 @@ mod tests {
             ]),
             "pg_isready -U 'my user' -d app"
         );
+    }
+
+    #[test]
+    fn append_service_mount_args_includes_declared_and_extra_folders() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media-app
+  name: Media
+  version: "1.0.0"
+  description: Media server
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: jellyfin
+  port: 8096
+  healthcheck: /health
+services:
+  jellyfin:
+    image: docker.io/library/alpine:3.20
+    volumes:
+      - source: config
+        target: /config
+    externalFolders:
+      - source: media
+        target: /media
+volumes:
+  config:
+    type: managed
+externalFolders:
+  media:
+    description: Primary media
+    access: read-only
+    required: true
+"#;
+        let plan = AppPlan::from_manifest(&crate::manifest::parse_manifest(yaml).unwrap()).unwrap();
+        let svc = plan.services.get("jellyfin").unwrap();
+        let mut resolved = ResolvedPlanGrants::default();
+        resolved
+            .external_folders
+            .insert("media".into(), PathBuf::from("/Users/alice/Movies"));
+        resolved.extra_service_mounts.insert(
+            "jellyfin".into(),
+            vec![
+                crate::storage_grants::ExtraBindMount {
+                    name: "ssd-movies".into(),
+                    host_path: PathBuf::from("/Volumes/SSD/Movies"),
+                    target: "/mnt/ssd-movies".into(),
+                    access: FolderAccess::ReadOnly,
+                },
+                crate::storage_grants::ExtraBindMount {
+                    name: "downloads".into(),
+                    host_path: PathBuf::from("/Users/alice/Downloads"),
+                    target: "/mnt/downloads".into(),
+                    access: FolderAccess::ReadWrite,
+                },
+            ],
+        );
+
+        let mut args = Vec::new();
+        append_service_mount_args(
+            &mut args,
+            &"a".repeat(32),
+            svc,
+            &resolved,
+            Path::new("/tmp/snap"),
+        )
+        .unwrap();
+
+        assert!(args.contains(&format!(
+            "type=volume,source=pockets-project-{}-config,target=/config",
+            "a".repeat(32)
+        )));
+        assert!(args
+            .contains(&"type=bind,source=/Users/alice/Movies,target=/media,readonly".to_owned()));
+        assert!(args.contains(
+            &"type=bind,source=/Volumes/SSD/Movies,target=/mnt/ssd-movies,readonly".to_owned()
+        ));
+        assert!(args
+            .contains(&"type=bind,source=/Users/alice/Downloads,target=/mnt/downloads".to_owned()));
     }
 }

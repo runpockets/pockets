@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "./api";
 import AppUpdateModal, { type AppUpdateStatus } from "./AppUpdateModal";
 import AuthGateModal from "./AuthGateModal";
+import { ExternalDrivesControl } from "./ExternalDrivesControl";
 import FolderPickerModal from "./FolderPickerModal";
 import CreationPanel, {
   type LoadState,
@@ -127,6 +128,7 @@ interface EngineCapabilities {
   secretsMode: "nativeEngineSecrets" | "ephemeralEnvFile";
   nativeVolumeTransfer: boolean;
   offlineInternalLoopbackSupported: boolean;
+  externalDrivesShared?: boolean | null;
 }
 
 interface EngineDetection {
@@ -1411,6 +1413,9 @@ export default function App() {
                                 onSelectDefault={(engine) =>
                                   void selectDefaultRuntime(engine)
                                 }
+                                onExternalDrivesEnabled={() => {
+                                  void refreshRuntime();
+                                }}
                               />
                             </details>
                             <details
@@ -1505,6 +1510,7 @@ function RuntimePanel({
   onRefresh,
   onBootstrap,
   onSelectDefault,
+  onExternalDrivesEnabled,
 }: {
   detection: LoadState<DetectionReport>;
   overview: RuntimeOverview | null;
@@ -1514,6 +1520,7 @@ function RuntimePanel({
   onRefresh: () => void;
   onBootstrap: () => void;
   onSelectDefault: (engine: EngineKind) => void;
+  onExternalDrivesEnabled: () => void;
 }) {
   const activeEngine =
     overview?.defaultEngine ??
@@ -1524,6 +1531,11 @@ function RuntimePanel({
     detection.status === "ready" &&
     detection.value.state === "unavailable" &&
     activeEngine === "podman";
+  const podmanEngine = overview?.engines.find((e) => e.engine === "podman");
+  const podmanExternalDrivesShared =
+    podmanEngine?.state === "ready"
+      ? podmanEngine.capabilities.externalDrivesShared
+      : null;
 
   return (
     <section className="card" aria-labelledby="runtime-heading">
@@ -1579,6 +1591,15 @@ function RuntimePanel({
           ))}
         </div>
       )}
+      {podmanExternalDrivesShared !== null &&
+        podmanExternalDrivesShared !== undefined && (
+          <ExternalDrivesControl
+            externalDrivesShared={podmanExternalDrivesShared}
+            mode="settings"
+            disabled={busy}
+            onEnabled={onExternalDrivesEnabled}
+          />
+        )}
       {detection.status === "ready" && (
         <details className="card-details">
           <summary>detail</summary>

@@ -298,6 +298,11 @@ fn find_tag_end(text: &str, start: usize) -> Option<usize> {
 /// Extracts candidate `href` values from `<link rel="...icon..." href="...">`
 /// tags inside an HTML document or JS template string (including strings with
 /// JS-escaped quotes `\"` or `\'` and unencoded `<svg>` tags inside `href`).
+///
+/// Orders standard browser-tab icons (`rel="icon"` / `rel="shortcut icon"`,
+/// preferring SVG) ahead of `apple-touch-icon`, because Apple touch icons
+/// usually bake in an opaque square background for iOS home screens while
+/// browser-tab icons preserve transparency.
 fn extract_icon_hrefs(raw_text: &str) -> Vec<String> {
     let normalized;
     let text = if raw_text.contains("\\\"") || raw_text.contains("\\'") {
@@ -308,7 +313,9 @@ fn extract_icon_hrefs(raw_text: &str) -> Vec<String> {
     };
 
     let lower = text.to_ascii_lowercase();
-    let mut hrefs = Vec::new();
+    let mut svg_icons = Vec::new();
+    let mut standard_icons = Vec::new();
+    let mut touch_icons = Vec::new();
     let mut offset = 0;
     while let Some(idx) = lower[offset..].find("<link") {
         let tag_start = offset + idx;
@@ -325,20 +332,44 @@ fn extract_icon_hrefs(raw_text: &str) -> Vec<String> {
         offset = tag_end + 1;
 
         if let Some(rel) = extract_attr(tag, "rel") {
-            let is_icon = rel.split_whitespace().any(|token| {
-                token.eq_ignore_ascii_case("icon") || token.eq_ignore_ascii_case("apple-touch-icon")
-            });
-            if is_icon {
+            let is_standard_icon = rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("icon"));
+            let is_touch_icon = !is_standard_icon
+                && rel.split_whitespace().any(|token| {
+                    token.eq_ignore_ascii_case("apple-touch-icon")
+                        || token.eq_ignore_ascii_case("apple-touch-icon-precomposed")
+                });
+            if is_standard_icon || is_touch_icon {
                 if let Some(href) = extract_attr(tag, "href") {
                     let trimmed = href.trim();
                     if !trimmed.is_empty() && !trimmed.contains("${") {
-                        hrefs.push(trimmed.to_owned());
+                        if is_standard_icon {
+                            let is_svg = extract_attr(tag, "type")
+                                .is_some_and(|t| t.to_ascii_lowercase().contains("svg"))
+                                || trimmed
+                                    .to_ascii_lowercase()
+                                    .starts_with("data:image/svg+xml")
+                                || trimmed
+                                    .split(['?', '#'])
+                                    .next()
+                                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".svg"));
+                            if is_svg {
+                                svg_icons.push(trimmed.to_owned());
+                            } else {
+                                standard_icons.push(trimmed.to_owned());
+                            }
+                        } else {
+                            touch_icons.push(trimmed.to_owned());
+                        }
                     }
                 }
             }
         }
     }
-    hrefs
+    svg_icons.extend(standard_icons);
+    svg_icons.extend(touch_icons);
+    svg_icons
 }
 
 fn favicon_filename_priority(file_name: &str) -> Option<u8> {
@@ -1147,5 +1178,20 @@ mod tests {
         assert!(read_cached_project_favicon(&data_dir, id).is_none());
         write_cached_project_favicon(&data_dir, id, &asset);
         assert_eq!(read_cached_project_favicon(&data_dir, id), Some(asset));
+    }
+
+    #[test]
+    fn prefers_standard_browser_icons_over_apple_touch_icon() {
+        let html = r#"
+            <head>
+              <link rel="apple-touch-icon" sizes="180x180" href="touchicon.png">
+              <link rel="shortcut icon" href="favicon.ico">
+              <link rel="icon" type="image/svg+xml" href="favicon.svg">
+            </head>
+        "#;
+        assert_eq!(
+            extract_icon_hrefs(html),
+            vec!["favicon.svg", "favicon.ico", "touchicon.png"]
+        );
     }
 }

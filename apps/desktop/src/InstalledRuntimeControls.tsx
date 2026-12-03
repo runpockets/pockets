@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import type { Project, ServiceStatusView } from "./CreationPanel";
+import { ExternalDrivesControl } from "./ExternalDrivesControl";
 
 interface StorageGrant {
-  kind: "user-selected-volume" | "external-folder";
+  kind: "user-selected-volume" | "external-folder" | "network-share";
   name: string;
   service: string;
   mountTarget: string;
   hostPath: string;
   access: "read-only" | "read-write";
   fsType?: string | null;
+  shareUrl?: string | null;
+  shareUsername?: string | null;
 }
 
 interface DeclaredStorageSlot {
@@ -99,11 +102,28 @@ export function InstalledRuntimeControls({
   const copyTimerRef = useRef<number | null>(null);
 
   const [storageLoading, setStorageLoading] = useState(false);
+  const [storageBusy, setStorageBusy] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
+  const [storageRestartNotice, setStorageRestartNotice] = useState(false);
+  const [newFolderAccess, setNewFolderAccess] = useState<
+    "read-only" | "read-write"
+  >("read-only");
+  const [newFolderService, setNewFolderService] = useState<string>("");
+  const [nasFormOpen, setNasFormOpen] = useState(false);
+  const [nasShareUrl, setNasShareUrl] = useState("");
+  const [nasUsername, setNasUsername] = useState("");
+  const [nasPassword, setNasPassword] = useState("");
+  const [nasConnecting, setNasConnecting] = useState(false);
   const [slots, setSlots] = useState<DeclaredStorageSlot[]>([]);
   const [grants, setGrants] = useState<StorageGrant[] | null>(null);
   const [healthReports, setHealthReports] = useState<GrantHealthReport[]>([]);
   const [coverage, setCoverage] = useState<BackupCoverageReport | null>(null);
+  const [podmanExternalDrivesShared, setPodmanExternalDrivesShared] = useState<
+    boolean | null
+  >(null);
+
+  const defaultExtraService =
+    serviceList.find((s) => s.isEntrypoint)?.name ?? serviceList[0]?.name ?? "";
 
   // Clear optimistic override once the parent project prop reflects it.
   useEffect(() => {
@@ -125,7 +145,16 @@ export function InstalledRuntimeControls({
     setGrants(null);
     setHealthReports([]);
     setCoverage(null);
+    setPodmanExternalDrivesShared(null);
     setStorageError(null);
+    setStorageRestartNotice(false);
+    setNewFolderAccess("read-only");
+    setNewFolderService("");
+    setNasFormOpen(false);
+    setNasShareUrl("");
+    setNasUsername("");
+    setNasPassword("");
+    setNasConnecting(false);
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -134,10 +163,11 @@ export function InstalledRuntimeControls({
     };
   }, [project.id]);
 
-  // Once the Pocket is stopped, the new network mode will take effect on next start.
+  // Once the Pocket is stopped, updated network mode and folder mounts take effect on next start.
   useEffect(() => {
     if (!running) {
       setRestartNotice(false);
+      setStorageRestartNotice(false);
     }
   }, [running]);
 
@@ -198,36 +228,53 @@ export function InstalledRuntimeControls({
     setStorageLoading(true);
     setStorageError(null);
     try {
-      const [slotList, grantList, healthList, cov] = await Promise.all([
-        invoke<DeclaredStorageSlot[]>("list_storage_slots", {
-          id: project.id,
-        }).catch(() => [] as DeclaredStorageSlot[]),
-        invoke<StorageGrant[]>("list_storage_grants", {
-          id: project.id,
-          environment: "installed",
-        }),
-        invoke<GrantHealthReport[]>("check_storage_health", {
-          id: project.id,
-          environment: "installed",
-        }),
-        invoke<BackupCoverageReport>("project_backup_coverage", {
-          id: project.id,
-        }),
-      ]);
+      const [slotList, grantList, healthList, cov, runtimeOverview] =
+        await Promise.all([
+          invoke<DeclaredStorageSlot[]>("list_storage_slots", {
+            id: project.id,
+          }).catch(() => [] as DeclaredStorageSlot[]),
+          invoke<StorageGrant[]>("list_storage_grants", {
+            id: project.id,
+            environment: "installed",
+          }),
+          invoke<GrantHealthReport[]>("check_storage_health", {
+            id: project.id,
+            environment: "installed",
+          }),
+          invoke<BackupCoverageReport>("project_backup_coverage", {
+            id: project.id,
+          }),
+          !isDocker
+            ? invoke<{
+                engines?: Array<{
+                  engine: string;
+                  state: string;
+                  capabilities?: { externalDrivesShared?: boolean | null };
+                }>;
+              }>("detect_runtime_overview").catch(() => null)
+            : Promise.resolve(null),
+        ]);
       setSlots(Array.isArray(slotList) ? slotList : []);
       setGrants(grantList);
       setHealthReports(healthList);
       setCoverage(cov);
+      const podman = runtimeOverview?.engines?.find(
+        (e) => e.engine === "podman" && e.state === "ready",
+      );
+      setPodmanExternalDrivesShared(
+        podman?.capabilities?.externalDrivesShared ?? null,
+      );
     } catch (err) {
       setStorageError(errorMessage(err));
     } finally {
       setStorageLoading(false);
     }
-  }, [project.id, storageLoading]);
+  }, [isDocker, project.id, storageLoading]);
 
   const handleGrantSlot = useCallback(
     async (slot: DeclaredStorageSlot) => {
       setStorageError(null);
+      setStorageBusy(true);
       try {
         const result = await invoke<unknown>("set_storage_grant", {
           id: project.id,
@@ -241,17 +288,134 @@ export function InstalledRuntimeControls({
           description: slot.description ?? undefined,
         });
         if (result === null) return; // User cancelled folder picker.
+        if (running) setStorageRestartNotice(true);
         await loadStorageDetails();
         onUpdated();
       } catch (err) {
         setStorageError(errorMessage(err));
+      } finally {
+        setStorageBusy(false);
       }
     },
-    [loadStorageDetails, onUpdated, project.id],
+    [loadStorageDetails, onUpdated, project.id, running],
+  );
+
+  const handleChangeGrant = useCallback(
+    async (grant: StorageGrant) => {
+      setStorageError(null);
+      setStorageBusy(true);
+      try {
+        const result = await invoke<unknown>("set_storage_grant", {
+          id: project.id,
+          environment: "installed",
+          kind: grant.kind,
+          name: grant.name,
+          service: grant.service,
+          mountTarget: grant.mountTarget,
+          access: grant.access,
+          workload: null,
+        });
+        if (result === null) return; // User cancelled folder picker.
+        if (running) setStorageRestartNotice(true);
+        await loadStorageDetails();
+        onUpdated();
+      } catch (err) {
+        setStorageError(errorMessage(err));
+      } finally {
+        setStorageBusy(false);
+      }
+    },
+    [loadStorageDetails, onUpdated, project.id, running],
+  );
+
+  const handleAddExtraFolder = useCallback(async () => {
+    setStorageError(null);
+    setStorageBusy(true);
+    try {
+      const targetService =
+        newFolderService || defaultExtraService || undefined;
+      const args: Record<string, unknown> = {
+        id: project.id,
+        environment: "installed",
+        access: newFolderAccess,
+      };
+      if (targetService) {
+        args.service = targetService;
+      }
+      const result = await invoke<unknown>("add_storage_grant", args);
+      if (result === null) return; // User cancelled folder picker.
+      if (running) setStorageRestartNotice(true);
+      await loadStorageDetails();
+      onUpdated();
+    } catch (err) {
+      setStorageError(errorMessage(err));
+    } finally {
+      setStorageBusy(false);
+    }
+  }, [
+    defaultExtraService,
+    loadStorageDetails,
+    newFolderAccess,
+    newFolderService,
+    onUpdated,
+    project.id,
+    running,
+  ]);
+
+  const handleAddNasShare = useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!nasShareUrl.trim() || nasConnecting) return;
+      setStorageError(null);
+      setStorageBusy(true);
+      setNasConnecting(true);
+      try {
+        const targetService =
+          newFolderService || defaultExtraService || undefined;
+        const args: Record<string, unknown> = {
+          id: project.id,
+          environment: "installed",
+          shareUrl: nasShareUrl.trim(),
+          access: newFolderAccess,
+        };
+        if (targetService) args.service = targetService;
+        if (nasUsername.trim()) args.username = nasUsername.trim();
+        if (nasPassword) args.password = nasPassword;
+
+        await invoke<unknown>("add_nas_storage_grant", args);
+        setNasShareUrl("");
+        setNasUsername("");
+        setNasPassword("");
+        setNasFormOpen(false);
+        if (running) setStorageRestartNotice(true);
+        await loadStorageDetails();
+        onUpdated();
+      } catch (err) {
+        setStorageError(errorMessage(err));
+      } finally {
+        setNasConnecting(false);
+        setStorageBusy(false);
+      }
+    },
+    [
+      defaultExtraService,
+      loadStorageDetails,
+      nasConnecting,
+      nasPassword,
+      nasShareUrl,
+      nasUsername,
+      newFolderAccess,
+      newFolderService,
+      onUpdated,
+      project.id,
+      running,
+    ],
   );
 
   const handleRevokeGrant = useCallback(
     async (grant: StorageGrant) => {
+      setStorageError(null);
+      setStorageBusy(true);
       try {
         await invoke<boolean>("revoke_storage_grant", {
           id: project.id,
@@ -261,13 +425,16 @@ export function InstalledRuntimeControls({
           service: grant.service,
           mountTarget: grant.mountTarget,
         });
+        if (running) setStorageRestartNotice(true);
         await loadStorageDetails();
         onUpdated();
       } catch (err) {
         setStorageError(errorMessage(err));
+      } finally {
+        setStorageBusy(false);
       }
     },
-    [loadStorageDetails, onUpdated, project.id],
+    [loadStorageDetails, onUpdated, project.id, running],
   );
 
   const copyLogs = useCallback(async () => {
@@ -335,9 +502,19 @@ export function InstalledRuntimeControls({
             Storage &amp; Permissions
             <span className="creation-disclosure-meta">
               {grants
-                ? slots.length > 0
-                  ? `${
-                      slots.filter((slot) =>
+                ? (() => {
+                    const extraCount = grants.filter(
+                      (g) =>
+                        !slots.some(
+                          (s) =>
+                            s.kind === g.kind &&
+                            s.name === g.name &&
+                            s.service === g.service &&
+                            s.mountTarget === g.mountTarget,
+                        ),
+                    ).length;
+                    if (slots.length > 0) {
+                      const grantedSlots = slots.filter((slot) =>
                         grants.some(
                           (g) =>
                             g.kind === slot.kind &&
@@ -345,9 +522,14 @@ export function InstalledRuntimeControls({
                             g.service === slot.service &&
                             g.mountTarget === slot.mountTarget,
                         ),
-                      ).length
-                    }/${slots.length} folder${slots.length === 1 ? "" : "s"} granted`
-                  : `${grants.length} host folder${grants.length === 1 ? "" : "s"}`
+                      ).length;
+                      if (extraCount > 0) {
+                        return `${grantedSlots}/${slots.length} + ${extraCount} extra`;
+                      }
+                      return `${grantedSlots}/${slots.length} folder${slots.length === 1 ? "" : "s"} granted`;
+                    }
+                    return `${grants.length} host folder${grants.length === 1 ? "" : "s"}`;
+                  })()
                 : "Managed & external storage"}
             </span>
           </summary>
@@ -381,6 +563,9 @@ export function InstalledRuntimeControls({
                       key={`${slot.kind}-${slot.name}-${slot.service}-${slot.mountTarget}`}
                       className="storage-item"
                       data-granted={String(Boolean(granted))}
+                      data-health={
+                        health?.state ?? (granted ? "ready" : "pending")
+                      }
                     >
                       <div className="storage-item-head">
                         <span className="storage-item-name">{slot.name}</span>
@@ -436,7 +621,7 @@ export function InstalledRuntimeControls({
                       <div className="storage-item-actions">
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || storageBusy}
                           onClick={() => void handleGrantSlot(slot)}
                         >
                           {granted ? "Change folder…" : "Choose folder…"}
@@ -444,7 +629,7 @@ export function InstalledRuntimeControls({
                         {granted && (
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={busy || storageBusy}
                             onClick={() => void handleRevokeGrant(granted)}
                           >
                             Revoke access
@@ -482,10 +667,14 @@ export function InstalledRuntimeControls({
                         key={`${g.kind}-${g.name}-${g.service}-${g.mountTarget}`}
                         className="storage-item"
                         data-granted="true"
+                        data-health={health?.state ?? "ready"}
                       >
                         <div className="storage-item-head">
                           <span className="storage-item-name">{g.name}</span>
                           <span className="storage-tags">
+                            {g.kind === "network-share" && (
+                              <span className="storage-tag">NAS (SMB)</span>
+                            )}
                             <span className="storage-tag">{g.access}</span>
                             {health && (
                               <span
@@ -497,11 +686,25 @@ export function InstalledRuntimeControls({
                           </span>
                         </div>
                         <dl className="storage-item-paths">
-                          <dt>Host</dt>
-                          <dd>
-                            <code>{g.hostPath}</code>
-                            {g.fsType ? ` (${g.fsType})` : ""}
-                          </dd>
+                          {g.kind === "network-share" ? (
+                            <>
+                              <dt>Share</dt>
+                              <dd>
+                                <code>{g.shareUrl ?? g.hostPath}</code>
+                                {g.shareUsername
+                                  ? ` (${g.shareUsername})`
+                                  : " (guest)"}
+                              </dd>
+                            </>
+                          ) : (
+                            <>
+                              <dt>Host</dt>
+                              <dd>
+                                <code>{g.hostPath}</code>
+                                {g.fsType ? ` (${g.fsType})` : ""}
+                              </dd>
+                            </>
+                          )}
                           <dt>Mount</dt>
                           <dd>
                             <code>
@@ -520,9 +723,18 @@ export function InstalledRuntimeControls({
                           </p>
                         ))}
                         <div className="storage-item-actions">
+                          {g.kind !== "network-share" && (
+                            <button
+                              type="button"
+                              disabled={busy || storageBusy}
+                              onClick={() => void handleChangeGrant(g)}
+                            >
+                              Change folder…
+                            </button>
+                          )}
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={busy || storageBusy}
                             onClick={() => void handleRevokeGrant(g)}
                           >
                             Revoke access
@@ -539,10 +751,156 @@ export function InstalledRuntimeControls({
               slots.length === 0 &&
               !storageLoading && (
                 <p className="hint">
-                  No external folders or user-selected host paths are currently
-                  declared for this Pocket.
+                  No host folders are currently granted to this Pocket.
                 </p>
               )}
+            {grants !== null && (
+              <div className="storage-add-row">
+                <span className="storage-add-label">
+                  Grant another host folder
+                </span>
+                <span className="storage-add-controls">
+                  <select
+                    aria-label="Access mode for additional folder"
+                    value={newFolderAccess}
+                    disabled={busy || storageBusy}
+                    onChange={(e) =>
+                      setNewFolderAccess(
+                        e.target.value === "read-write"
+                          ? "read-write"
+                          : "read-only",
+                      )
+                    }
+                  >
+                    <option value="read-only">read-only</option>
+                    <option value="read-write">read-write</option>
+                  </select>
+                  {hasMultipleServices && (
+                    <select
+                      aria-label="Target service for additional folder"
+                      value={newFolderService || defaultExtraService}
+                      disabled={busy || storageBusy}
+                      onChange={(e) => setNewFolderService(e.target.value)}
+                    >
+                      {serviceList.map((svc) => (
+                        <option key={svc.name} value={svc.name}>
+                          {svc.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy || storageBusy}
+                    onClick={() => void handleAddExtraFolder()}
+                  >
+                    + Add folder…
+                  </button>
+                  {!isDocker && (
+                    <button
+                      type="button"
+                      disabled={busy || storageBusy}
+                      onClick={() => {
+                        setStorageError(null);
+                        setNasFormOpen((open) => !open);
+                      }}
+                    >
+                      + Add NAS share…
+                    </button>
+                  )}
+                </span>
+              </div>
+            )}
+            {grants !== null && !isDocker && nasFormOpen && (
+              <form
+                className="storage-nas-form"
+                onSubmit={(e) => void handleAddNasShare(e)}
+              >
+                <div className="storage-nas-head">
+                  <span className="storage-item-name">Connect NAS (SMB)</span>
+                  <span className="storage-tag">{newFolderAccess}</span>
+                </div>
+                <p className="storage-item-desc">
+                  Mounts the SMB share directly inside the Podman VM. Your
+                  password is stored locally with owner-only permissions and
+                  never written to <code>pocket.yaml</code>.
+                </p>
+                <label className="storage-nas-field">
+                  <span>SMB share path</span>
+                  <input
+                    type="text"
+                    required
+                    aria-label="SMB share path"
+                    placeholder="smb://nas.local/Plex_/Movies"
+                    value={nasShareUrl}
+                    disabled={busy || storageBusy}
+                    onChange={(e) => setNasShareUrl(e.target.value)}
+                  />
+                </label>
+                <div className="storage-nas-creds">
+                  <label className="storage-nas-field">
+                    <span>Username (optional)</span>
+                    <input
+                      type="text"
+                      aria-label="NAS username"
+                      placeholder="Leave blank for guest"
+                      autoComplete="username"
+                      value={nasUsername}
+                      disabled={busy || storageBusy}
+                      onChange={(e) => setNasUsername(e.target.value)}
+                    />
+                  </label>
+                  <label className="storage-nas-field">
+                    <span>Password (optional)</span>
+                    <input
+                      type="password"
+                      aria-label="NAS password"
+                      placeholder="Optional"
+                      autoComplete="current-password"
+                      value={nasPassword}
+                      disabled={busy || storageBusy}
+                      onChange={(e) => setNasPassword(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="storage-item-actions">
+                  <button
+                    type="submit"
+                    className="button-primary"
+                    disabled={busy || storageBusy || !nasShareUrl.trim()}
+                  >
+                    {nasConnecting ? "Connecting…" : "Connect & add"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={nasConnecting}
+                    onClick={() => {
+                      setNasFormOpen(false);
+                      setNasPassword("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+            {storageRestartNotice && (
+              <p className="hint" role="status">
+                Restart this Pocket to apply the updated folder mounts inside
+                the running container.
+              </p>
+            )}
+            {!isDocker && podmanExternalDrivesShared !== null && (
+              <ExternalDrivesControl
+                externalDrivesShared={podmanExternalDrivesShared}
+                mode="storage"
+                disabled={busy || storageBusy}
+                onEnabled={() => {
+                  void loadStorageDetails();
+                  onUpdated();
+                }}
+              />
+            )}
             {coverage && (
               <div className="storage-backup">
                 <h4 className="storage-backup-title">Backup coverage</h4>

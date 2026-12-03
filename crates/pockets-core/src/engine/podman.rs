@@ -523,6 +523,23 @@ pub(crate) async fn probe_podman_binary(bin: &Path) -> EngineDetection {
                 } else {
                     format!("machine:{}:{created}", active_machine.name)
                 });
+                if let Ok(mounts_out) = runtime::run_with_timeout(
+                    bin,
+                    &[
+                        "machine",
+                        "ssh",
+                        &active_machine.name,
+                        "--",
+                        "cat",
+                        "/proc/mounts",
+                    ],
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    caps.external_drives_shared =
+                        Some(proc_mounts_shares_volumes(&mounts_out.stdout));
+                }
             }
         }
     }
@@ -639,6 +656,18 @@ struct MachineListItem {
 }
 
 #[cfg(target_os = "macos")]
+/// Returns true when the Podman Linux VM's `/proc/mounts` includes a mount at
+/// `/Volumes` (meaning external drives and macOS-mounted NAS shares under
+/// `/Volumes` are reachable by container bind mounts).
+pub(crate) fn proc_mounts_shares_volumes(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next();
+        matches!(parts.next(), Some("/Volumes"))
+    })
+}
+
 fn parse_active_podman_machine(stdout: &[u8]) -> Option<MachineListItem> {
     let items: Vec<MachineListItem> = serde_json::from_slice(stdout).ok()?;
     items
@@ -873,4 +902,18 @@ pub(crate) async fn read_bounded_logs(
         ));
     }
     Ok(pocket::sanitize_log_text(&log.text()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_mounts_shares_volumes_detects_volumes_mount() {
+        let without = b"a2a0 /Users virtiofs rw 0 0\n7170 /private virtiofs rw 0 0\n";
+        assert!(!proc_mounts_shares_volumes(without));
+
+        let with = b"a2a0 /Users virtiofs rw 0 0\n9999 /Volumes virtiofs rw 0 0\n";
+        assert!(proc_mounts_shares_volumes(with));
+    }
 }

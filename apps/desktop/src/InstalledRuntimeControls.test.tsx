@@ -476,4 +476,400 @@ describe("InstalledRuntimeControls", () => {
       ).toBeTruthy();
     });
   });
+
+  it("lets the owner add additional host folders via + Add folder… and shows a restart notice when running", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-multi",
+          name: "Jellyfin Multi",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+    });
+
+    const extraGrants: Array<Record<string, unknown>> = [];
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_storage_slots") {
+          return Promise.resolve([
+            {
+              kind: "external-folder",
+              name: "media",
+              service: "jellyfin",
+              mountTarget: "/media",
+              access: "read-only",
+              required: false,
+              description: "Primary media folder",
+            },
+          ]);
+        }
+        if (cmd === "list_storage_grants") {
+          return Promise.resolve([
+            {
+              kind: "external-folder",
+              name: "media",
+              service: "jellyfin",
+              mountTarget: "/media",
+              hostPath: "/Users/alice/Movies",
+              access: "read-only",
+            },
+            ...extraGrants,
+          ]);
+        }
+        if (cmd === "check_storage_health") {
+          return Promise.resolve([]);
+        }
+        if (cmd === "project_backup_coverage") {
+          return Promise.resolve({
+            autoVolumes: ["config"],
+            manualVolumes: [],
+            excludedVolumes: [],
+            externalFolders: ["media"],
+            hasDatabaseWorkload: false,
+            notes: [],
+          });
+        }
+        if (cmd === "add_storage_grant") {
+          extraGrants.push({
+            kind: "external-folder",
+            name: "movies",
+            service: args?.service ?? "jellyfin",
+            mountTarget: "/mnt/movies",
+            hostPath: "/Volumes/SSD/Movies",
+            access: args?.access ?? "read-only",
+          });
+          return Promise.resolve({
+            grant: extraGrants[extraGrants.length - 1],
+            health: { state: "ready" },
+          });
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[{ name: "jellyfin", state: "running", isEntrypoint: true }]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      expect(screen.getByText(/\/Users\/alice\/Movies/)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "+ Add folder…" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ Add folder…" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("add_storage_grant", {
+        id: project.id,
+        environment: "installed",
+        service: "jellyfin",
+        access: "read-only",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/\/Volumes\/SSD\/Movies/)).toBeTruthy();
+      expect(screen.getByText("jellyfin:/mnt/movies")).toBeTruthy();
+      expect(screen.getByText("1/1 + 1 extra")).toBeTruthy();
+      expect(
+        screen.getByText(/Restart this Pocket to apply the updated folder/i),
+      ).toBeTruthy();
+    });
+  });
+
+  it("marks unhealthy grants with data-health and offers proactive Podman external drives enablement", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-nas",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+      runtimeBinding: {
+        engine: "podman",
+        provider: "podman-machine-libkrun",
+      },
+    });
+
+    let volumesShared = false;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_storage_slots") return Promise.resolve([]);
+      if (cmd === "list_storage_grants") {
+        return Promise.resolve([
+          {
+            kind: "external-folder",
+            name: "movies",
+            service: "jellyfin",
+            mountTarget: "/mnt/movies",
+            hostPath: "/Volumes/Plex_/Movies",
+            access: "read-only",
+            fsType: "smbfs",
+          },
+        ]);
+      }
+      if (cmd === "check_storage_health") {
+        return Promise.resolve([
+          {
+            name: "movies",
+            service: "jellyfin",
+            mountTarget: "/mnt/movies",
+            hostPath: "/Volumes/Plex_/Movies",
+            state: volumesShared ? "ready" : "vm-not-shared",
+            message: volumesShared
+              ? null
+              : "Podman Machine cannot access /Volumes/Plex_/Movies.",
+          },
+        ]);
+      }
+      if (cmd === "project_backup_coverage") {
+        return Promise.resolve({
+          autoVolumes: ["config"],
+          manualVolumes: [],
+          excludedVolumes: [],
+          externalFolders: [],
+          hasDatabaseWorkload: false,
+          notes: [],
+        });
+      }
+      if (cmd === "detect_runtime_overview") {
+        return Promise.resolve({
+          defaultEngine: "podman",
+          engines: [
+            {
+              engine: "podman",
+              state: "ready",
+              capabilities: { externalDrivesShared: volumesShared },
+            },
+          ],
+        });
+      }
+      if (cmd === "inspect_podman_external_drives_plan") {
+        return Promise.resolve({
+          supported: true,
+          alreadyEnabled: false,
+          machineName: "podman-machine-default",
+          migratedPockets: ["Jellyfin"],
+          otherContainers: [],
+          otherVolumes: [],
+        });
+      }
+      if (cmd === "enable_podman_external_drives") {
+        volumesShared = true;
+        return Promise.resolve({
+          alreadyEnabled: false,
+          migratedPockets: ["Jellyfin"],
+          warnings: [],
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={false}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      const card = container.querySelector(".storage-item");
+      expect(card?.getAttribute("data-health")).toBe("vm-not-shared");
+      expect(
+        screen.getByRole("button", { name: "Enable external drives…" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Enable external drives…" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/Pockets will back up Jellyfin/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable now" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("enable_podman_external_drives");
+      const card = container.querySelector(".storage-item");
+      expect(card?.getAttribute("data-health")).toBe("ready");
+    });
+  });
+
+  it("lets the owner connect a direct SMB NAS share on Podman via + Add NAS share…", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-smb",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+      runtimeBinding: {
+        engine: "podman",
+        provider: "podman-machine-libkrun",
+      },
+    });
+
+    const nasGrants: Array<Record<string, unknown>> = [];
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_storage_slots") return Promise.resolve([]);
+        if (cmd === "list_storage_grants") return Promise.resolve(nasGrants);
+        if (cmd === "check_storage_health") {
+          return Promise.resolve(
+            nasGrants.map((g) => ({
+              name: g.name,
+              service: g.service,
+              mountTarget: g.mountTarget,
+              hostPath: g.hostPath,
+              state: "ready",
+              fsType: "cifs",
+            })),
+          );
+        }
+        if (cmd === "project_backup_coverage") {
+          return Promise.resolve({
+            autoVolumes: ["config"],
+            manualVolumes: [],
+            excludedVolumes: [],
+            externalFolders: [],
+            hasDatabaseWorkload: false,
+            notes: [],
+          });
+        }
+        if (cmd === "detect_runtime_overview") {
+          return Promise.resolve({
+            defaultEngine: "podman",
+            engines: [
+              {
+                engine: "podman",
+                state: "ready",
+                capabilities: { externalDrivesShared: true },
+              },
+            ],
+          });
+        }
+        if (cmd === "add_nas_storage_grant") {
+          nasGrants.push({
+            kind: "network-share",
+            name: "movies",
+            service: args?.service ?? "jellyfin",
+            mountTarget: "/mnt/movies",
+            hostPath: "/run/pockets-nas/proj/movies",
+            access: args?.access ?? "read-only",
+            fsType: "cifs",
+            shareUrl: "//nas.local/Plex_/Movies",
+            shareUsername: args?.username ?? null,
+          });
+          return Promise.resolve({
+            grant: nasGrants[0],
+            health: { state: "ready" },
+          });
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[{ name: "jellyfin", state: "running", isEntrypoint: true }]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "+ Add NAS share…" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ Add NAS share…" }));
+    fireEvent.change(screen.getByLabelText("SMB share path"), {
+      target: { value: "smb://nas.local/Plex_/Movies" },
+    });
+    fireEvent.change(screen.getByLabelText("NAS username"), {
+      target: { value: "ryan" },
+    });
+    fireEvent.change(screen.getByLabelText("NAS password"), {
+      target: { value: "secret123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect & add" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("add_nas_storage_grant", {
+        id: project.id,
+        environment: "installed",
+        service: "jellyfin",
+        shareUrl: "smb://nas.local/Plex_/Movies",
+        username: "ryan",
+        password: "secret123",
+        access: "read-only",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("NAS (SMB)")).toBeTruthy();
+      expect(screen.getByText("//nas.local/Plex_/Movies")).toBeTruthy();
+      expect(screen.getByText("jellyfin:/mnt/movies")).toBeTruthy();
+    });
+  });
 });

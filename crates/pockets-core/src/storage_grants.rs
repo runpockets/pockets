@@ -25,6 +25,8 @@ pub enum GrantKind {
     UserSelectedVolume,
     /// Tier C: Existing host folder granted read-only or read-write access.
     ExternalFolder,
+    /// Direct SMB/CIFS network share mounted inside the container runtime VM.
+    NetworkShare,
 }
 
 /// One user-approved host directory grant scoped to `(project, environment, service, mount_target)`.
@@ -32,13 +34,13 @@ pub enum GrantKind {
 #[serde(rename_all = "camelCase")]
 pub struct StorageGrant {
     pub kind: GrantKind,
-    /// Logical volume name (Tier B) or external folder name (Tier C).
+    /// Logical volume name (Tier B), external folder name (Tier C), or NAS grant name.
     pub name: String,
     /// Service name(s) scoped to receive this mount.
     pub service: String,
     /// Container mount target path (e.g. `/media` or `/usr/src/app/upload`).
     pub mount_target: String,
-    /// Canonical absolute host directory path.
+    /// Canonical absolute host directory path (or VM mount path for `NetworkShare`).
     pub host_path: PathBuf,
     /// Approved access mode (`read-only` or `read-write`).
     pub access: FolderAccess,
@@ -49,12 +51,18 @@ pub struct StorageGrant {
     /// detect disconnected removable/network volumes without false stub mounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_dev: Option<u64>,
-    /// Filesystem type recorded when approved (e.g. `apfs`, `ext4`, `smbfs`, `exfat`).
+    /// Filesystem type recorded when approved (e.g. `apfs`, `ext4`, `smbfs`, `cifs`, `exfat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_type: Option<String>,
     /// Whether the path resides under a removable/network mount root (`/Volumes`, `/mnt`, `/media`).
     #[serde(default)]
     pub is_removable_mount: bool,
+    /// Normalized SMB/CIFS share URL (e.g. `//nas.local/Plex_/Movies`) for `NetworkShare` grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
+    /// Optional SMB username for `NetworkShare` grants (passwords are NEVER stored here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_username: Option<String>,
     /// Unix timestamp (seconds) when the user approved this grant.
     pub granted_at_seconds: i64,
 }
@@ -226,6 +234,7 @@ impl StorageGrantStore {
         access: FolderAccess,
         workload: Option<WorkloadKind>,
     ) -> Result<StorageGrant, String> {
+        validate_container_mount_target(mount_target)?;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let canonical = validate_host_storage_path(raw_host_path, &self.data_dir, home.as_deref())?;
 
@@ -249,6 +258,8 @@ impl StorageGrantStore {
             mount_dev,
             fs_type,
             is_removable_mount: is_removable,
+            share_url: None,
+            share_username: None,
             granted_at_seconds: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -258,6 +269,54 @@ impl StorageGrantStore {
         let mut current = self.load(project_id, env)?;
         current.retain(|g| {
             !(g.kind == kind
+                && g.name == name
+                && g.service == service
+                && g.mount_target == mount_target)
+        });
+        current.push(grant.clone());
+
+        validate_grant_set_no_nested_conflicts(&current)?;
+        self.save(project_id, env, &current)?;
+        Ok(grant)
+    }
+
+    /// Validates and persists one direct SMB/CIFS NAS share grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_network_share_grant(
+        &self,
+        project_id: &str,
+        env: Environment,
+        name: &str,
+        service: &str,
+        mount_target: &str,
+        vm_mount_path: PathBuf,
+        share_url: String,
+        share_username: Option<String>,
+        access: FolderAccess,
+    ) -> Result<StorageGrant, String> {
+        validate_container_mount_target(mount_target)?;
+        let grant = StorageGrant {
+            kind: GrantKind::NetworkShare,
+            name: name.to_owned(),
+            service: service.to_owned(),
+            mount_target: mount_target.to_owned(),
+            host_path: vm_mount_path,
+            access,
+            workload: None,
+            mount_dev: None,
+            fs_type: Some("cifs".to_owned()),
+            is_removable_mount: true,
+            share_url: Some(share_url),
+            share_username,
+            granted_at_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+        };
+
+        let mut current = self.load(project_id, env)?;
+        current.retain(|g| {
+            !(g.kind == GrantKind::NetworkShare
                 && g.name == name
                 && g.service == service
                 && g.mount_target == mount_target)
@@ -303,6 +362,8 @@ impl StorageGrantStore {
                 let _ = std::fs::remove_file(&path);
             }
         }
+        crate::nas_mount::NasCredentialStore::new(self.data_dir.clone())
+            .forget_project(project_id)?;
         Ok(())
     }
 
@@ -654,54 +715,221 @@ pub fn declared_storage_slots(plan: &AppPlan) -> Vec<DeclaredStorageSlot> {
     slots
 }
 
-pub type ResolvedPlanGrants = (BTreeMap<String, PathBuf>, BTreeMap<String, PathBuf>);
+/// One user-added host folder bind mount attached to a service in addition to
+/// the slots declared in `pocket.yaml` / `compose.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraBindMount {
+    pub name: String,
+    pub host_path: PathBuf,
+    pub target: String,
+    pub access: FolderAccess,
+}
 
-/// Checks whether a candidate `AppPlan` has all required Tier B (`user-selected`)
-/// and Tier C (`externalFolders`) grants satisfied, and resolves them into
-/// lookup maps ready for [`crate::orchestrator::start_plan`].
-pub fn resolve_plan_grants(
-    plan: &AppPlan,
-    grants: &[StorageGrant],
-) -> Result<ResolvedPlanGrants, String> {
-    validate_grant_set_no_nested_conflicts(grants)?;
+/// Resolved Tier B (`user-selected` volumes), declared Tier C (`externalFolders`),
+/// and user-added extra host folder mounts ready for [`crate::orchestrator::start_plan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedPlanGrants {
+    pub user_volumes: BTreeMap<String, PathBuf>,
+    pub external_folders: BTreeMap<String, PathBuf>,
+    /// Per-service extra host folder mounts keyed by service name.
+    pub extra_service_mounts: BTreeMap<String, Vec<ExtraBindMount>>,
+}
 
-    let mut user_volumes: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut external_folders: BTreeMap<String, PathBuf> = BTreeMap::new();
-
-    // Index grants by (kind, name)
-    for g in grants {
-        match g.kind {
-            GrantKind::UserSelectedVolume => {
-                user_volumes.insert(g.name.clone(), g.host_path.clone());
-            }
-            GrantKind::ExternalFolder => {
-                // Verify the grant's access level is not weaker than requested (or enforce the narrower!).
-                external_folders.insert(g.name.clone(), g.host_path.clone());
-            }
-        }
+/// Validates that a container mount target path is clean, absolute, non-root,
+/// free of `..` traversal, and safe to serialize into a `--mount` CSV spec.
+pub fn validate_container_mount_target(target: &str) -> Result<(), String> {
+    if target.is_empty() || target.contains('\0') {
+        return Err("Container mount target must not be empty or contain NUL bytes.".to_owned());
     }
-
-    // Verify all required external folders have grants.
-    let mut missing = Vec::new();
-    for (name, folder) in &plan.external_folders {
-        if folder.required && !external_folders.contains_key(name) {
-            missing.push(format!("external folder {name:?} ({})", folder.description));
-        }
-    }
-    // Verify all user-selected volumes have chosen host paths (or fall back only if not required? User-selected volumes ALWAYS need a chosen path!).
-    for (name, vol) in &plan.volumes {
-        if vol.volume_type == VolumeType::UserSelected && !user_volumes.contains_key(name) {
-            missing.push(format!("storage location for volume {name:?}"));
-        }
-    }
-    if !missing.is_empty() {
+    if target.contains(',') {
         return Err(format!(
-            "This Pocket needs user-approved storage before starting: {}.",
-            missing.join(", ")
+            "Container mount target {target:?} must not contain commas."
         ));
     }
+    let path = Path::new(target);
+    if !path.is_absolute() {
+        return Err(format!(
+            "Container mount target must be an absolute path, got {target:?}."
+        ));
+    }
+    if path == Path::new("/") {
+        return Err(
+            "Mounting a host folder directly at container root `/` is forbidden.".to_owned(),
+        );
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "Container mount target must not contain '..' traversal segments: {target:?}."
+            ));
+        }
+    }
+    Ok(())
+}
 
-    // Verify container-level nested mount conflicts across ALL mounts (managed + user-selected + external + config).
+/// Returns true when `grant` matches a Tier B or Tier C slot explicitly declared
+/// on `plan`. Grants that return false are treated as user-added extra folders.
+pub fn matches_declared_slot(plan: &AppPlan, grant: &StorageGrant) -> bool {
+    let Some(svc) = plan.services.get(&grant.service) else {
+        return false;
+    };
+    svc.mounts.iter().any(|m| match (grant.kind, m) {
+        (
+            GrantKind::UserSelectedVolume,
+            ServiceMount::Volume {
+                volume_name,
+                target,
+                ..
+            },
+        ) => volume_name == &grant.name && target == &grant.mount_target,
+        (
+            GrantKind::ExternalFolder,
+            ServiceMount::ExternalFolder {
+                folder_name,
+                target,
+                ..
+            },
+        ) => folder_name == &grant.name && target == &grant.mount_target,
+        _ => false,
+    })
+}
+
+fn slugify_folder_name(host_path: &Path) -> String {
+    let raw = host_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("folder");
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "folder".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Allocates a unique, non-nested `(name, mount_target)` pair for an extra
+/// user-added host folder on `service` (for example `("movies", "/mnt/movies")`
+/// or `("movies-2", "/mnt/movies-2")`).
+pub fn allocate_extra_folder_slot(
+    plan: &AppPlan,
+    existing_grants: &[StorageGrant],
+    service: &str,
+    host_path: &Path,
+) -> Result<(String, String), String> {
+    let svc = plan
+        .services
+        .get(service)
+        .ok_or_else(|| format!("Unknown service {service:?} in this Pocket."))?;
+
+    let mut existing_targets: Vec<PathBuf> = svc
+        .mounts
+        .iter()
+        .map(|m| match m {
+            ServiceMount::Volume { target, .. }
+            | ServiceMount::ExternalFolder { target, .. }
+            | ServiceMount::ReadOnlyConfig { target, .. } => PathBuf::from(target),
+        })
+        .collect();
+    for g in existing_grants {
+        if g.service == service {
+            existing_targets.push(PathBuf::from(&g.mount_target));
+        }
+    }
+
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    for k in plan.external_folders.keys() {
+        used_names.insert(k.clone());
+    }
+    for k in plan.volumes.keys() {
+        used_names.insert(k.clone());
+    }
+    for g in existing_grants {
+        used_names.insert(g.name.clone());
+    }
+
+    // Choose a sibling root prefix that is not itself inside any existing mount.
+    let prefix = ["/mnt", "/extra", "/pockets-folders"]
+        .into_iter()
+        .find(|root| {
+            let root_path = Path::new(root);
+            existing_targets
+                .iter()
+                .all(|t| t != root_path && !root_path.starts_with(t))
+        })
+        .ok_or_else(|| {
+            format!(
+                "Could not find an available container mount prefix for service {service:?} without nesting inside an existing mount."
+            )
+        })?;
+
+    let base_slug = slugify_folder_name(host_path);
+    for suffix in 1u32..=9999 {
+        let candidate_name = if suffix == 1 {
+            base_slug.clone()
+        } else {
+            format!("{base_slug}-{suffix}")
+        };
+        let candidate_target = format!("{prefix}/{candidate_name}");
+        let candidate_path = Path::new(&candidate_target);
+        if used_names.contains(&candidate_name) {
+            continue;
+        }
+        if existing_targets
+            .iter()
+            .any(|t| paths_overlap(t, candidate_path))
+        {
+            continue;
+        }
+        return Ok((candidate_name, candidate_target));
+    }
+
+    Err(format!(
+        "Could not allocate a unique container mount path for {}.",
+        host_path.display()
+    ))
+}
+
+/// Validates that `grants` have valid container mount targets and do not nest
+/// inside any declared volume, external folder, config mount, or other grant
+/// on the same service. Does NOT require all required slots to be granted yet.
+pub fn validate_grants_against_plan_mounts(
+    plan: &AppPlan,
+    grants: &[StorageGrant],
+) -> Result<(), String> {
+    validate_grant_set_no_nested_conflicts(grants)?;
+
+    let mut extra_targets_by_service: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
+    for g in grants {
+        validate_container_mount_target(&g.mount_target)?;
+        if matches_declared_slot(plan, g) {
+            continue;
+        }
+        if matches!(g.kind, GrantKind::ExternalFolder | GrantKind::NetworkShare)
+            && plan.services.contains_key(&g.service)
+        {
+            extra_targets_by_service
+                .entry(g.service.as_str())
+                .or_default()
+                .push(PathBuf::from(&g.mount_target));
+        }
+    }
+
+    // Verify container-level nested mount conflicts across ALL mounts
+    // (managed + user-selected + declared external + config + user-added extra folders).
     for (svc_name, svc) in &plan.services {
         let mut target_paths: BTreeSet<PathBuf> = BTreeSet::new();
         for mount in &svc.mounts {
@@ -722,9 +950,102 @@ pub fn resolve_plan_grants(
             }
             target_paths.insert(target);
         }
+        if let Some(extras) = extra_targets_by_service.get(svc_name.as_str()) {
+            for target in extras {
+                for existing in &target_paths {
+                    if paths_overlap(existing, target) {
+                        return Err(format!(
+                            "Service {svc_name:?} has overlapping nested mount targets {} and {}; \
+                             rejecting to preserve read-only mount guarantees.",
+                            existing.display(),
+                            target.display()
+                        ));
+                    }
+                }
+                target_paths.insert(target.clone());
+            }
+        }
     }
 
-    Ok((user_volumes, external_folders))
+    Ok(())
+}
+
+/// Checks whether a candidate `AppPlan` has all required Tier B (`user-selected`)
+/// and Tier C (`externalFolders`) grants satisfied, and resolves them (along with
+/// any user-added extra host folders) into lookup maps ready for
+/// [`crate::orchestrator::start_plan`].
+pub fn resolve_plan_grants(
+    plan: &AppPlan,
+    grants: &[StorageGrant],
+) -> Result<ResolvedPlanGrants, String> {
+    validate_grants_against_plan_mounts(plan, grants)?;
+
+    let mut resolved = ResolvedPlanGrants::default();
+
+    for g in grants {
+        match g.kind {
+            GrantKind::UserSelectedVolume => {
+                resolved
+                    .user_volumes
+                    .insert(g.name.clone(), g.host_path.clone());
+            }
+            GrantKind::ExternalFolder => {
+                if matches_declared_slot(plan, g) || plan.external_folders.contains_key(&g.name) {
+                    resolved
+                        .external_folders
+                        .insert(g.name.clone(), g.host_path.clone());
+                } else if plan.services.contains_key(&g.service) {
+                    resolved
+                        .extra_service_mounts
+                        .entry(g.service.clone())
+                        .or_default()
+                        .push(ExtraBindMount {
+                            name: g.name.clone(),
+                            host_path: g.host_path.clone(),
+                            target: g.mount_target.clone(),
+                            access: g.access,
+                        });
+                }
+            }
+            GrantKind::NetworkShare => {
+                if plan.services.contains_key(&g.service) {
+                    resolved
+                        .extra_service_mounts
+                        .entry(g.service.clone())
+                        .or_default()
+                        .push(ExtraBindMount {
+                            name: g.name.clone(),
+                            host_path: g.host_path.clone(),
+                            target: g.mount_target.clone(),
+                            access: g.access,
+                        });
+                }
+            }
+        }
+    }
+
+    // Verify all required external folders have grants.
+    let mut missing = Vec::new();
+    for (name, folder) in &plan.external_folders {
+        if folder.required && !resolved.external_folders.contains_key(name) {
+            missing.push(format!("external folder {name:?} ({})", folder.description));
+        }
+    }
+    // Verify all user-selected volumes have chosen host paths.
+    for (name, vol) in &plan.volumes {
+        if vol.volume_type == VolumeType::UserSelected && !resolved.user_volumes.contains_key(name)
+        {
+            missing.push(format!("storage location for volume {name:?}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "This Pocket needs user-approved storage before starting: {}.",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(resolved)
 }
 
 pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -951,5 +1272,222 @@ externalFolders:
         let diff = diff_storage_permissions(&prev, &cand);
         assert!(diff.requires_approval());
         assert_eq!(diff.escalated_to_read_write, vec!["media"]);
+    }
+
+    #[test]
+    fn allocate_extra_folder_slot_deduplicates_basenames_and_avoids_nested_mounts() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media-app
+  name: Media
+  version: "1.0.0"
+  description: Media server
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: jellyfin
+  port: 8096
+  healthcheck: /health
+services:
+  jellyfin:
+    image: docker.io/library/alpine:3.20
+    volumes:
+      - source: config
+        target: /config
+    externalFolders:
+      - source: media
+        target: /media
+volumes:
+  config:
+    type: managed
+externalFolders:
+  media:
+    description: Primary media
+    access: read-only
+    required: false
+"#;
+        let plan = AppPlan::from_manifest(&crate::manifest::parse_manifest(yaml).unwrap()).unwrap();
+        let mut grants = vec![StorageGrant {
+            kind: GrantKind::ExternalFolder,
+            name: "media".to_owned(),
+            service: "jellyfin".to_owned(),
+            mount_target: "/media".to_owned(),
+            host_path: PathBuf::from("/Users/alice/Movies"),
+            access: FolderAccess::ReadOnly,
+            workload: None,
+            mount_dev: None,
+            fs_type: None,
+            is_removable_mount: false,
+            share_url: None,
+            share_username: None,
+            granted_at_seconds: 1,
+        }];
+
+        let (name1, target1) = allocate_extra_folder_slot(
+            &plan,
+            &grants,
+            "jellyfin",
+            Path::new("/Volumes/SSD/Movies"),
+        )
+        .unwrap();
+        assert_eq!(name1, "movies");
+        assert_eq!(target1, "/mnt/movies");
+
+        grants.push(StorageGrant {
+            kind: GrantKind::ExternalFolder,
+            name: name1,
+            service: "jellyfin".to_owned(),
+            mount_target: target1,
+            host_path: PathBuf::from("/Volumes/SSD/Movies"),
+            access: FolderAccess::ReadOnly,
+            workload: None,
+            mount_dev: None,
+            fs_type: None,
+            is_removable_mount: true,
+            share_url: None,
+            share_username: None,
+            granted_at_seconds: 2,
+        });
+
+        let (name2, target2) = allocate_extra_folder_slot(
+            &plan,
+            &grants,
+            "jellyfin",
+            Path::new("/Volumes/Archive/Movies"),
+        )
+        .unwrap();
+        assert_eq!(name2, "movies-2");
+        assert_eq!(target2, "/mnt/movies-2");
+
+        let (name3, target3) = allocate_extra_folder_slot(
+            &plan,
+            &grants,
+            "jellyfin",
+            Path::new("/Users/alice/TV Shows"),
+        )
+        .unwrap();
+        assert_eq!(name3, "tv-shows");
+        assert_eq!(target3, "/mnt/tv-shows");
+
+        // When a manifest already mounts `/mnt`, extra folders fall back to `/extra/<slug>`.
+        let mnt_yaml = yaml.replace("target: /media", "target: /mnt");
+        let mnt_plan =
+            AppPlan::from_manifest(&crate::manifest::parse_manifest(&mnt_yaml).unwrap()).unwrap();
+        let (fallback_name, fallback_target) = allocate_extra_folder_slot(
+            &mnt_plan,
+            &[],
+            "jellyfin",
+            Path::new("/Volumes/SSD/Movies"),
+        )
+        .unwrap();
+        assert_eq!(fallback_name, "movies");
+        assert_eq!(fallback_target, "/extra/movies");
+    }
+
+    #[test]
+    fn resolve_plan_grants_includes_extra_folders_and_rejects_nested_targets() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media-app
+  name: Media
+  version: "1.0.0"
+  description: Media server
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: jellyfin
+  port: 8096
+  healthcheck: /health
+services:
+  jellyfin:
+    image: docker.io/library/alpine:3.20
+    volumes:
+      - source: config
+        target: /config
+    externalFolders:
+      - source: media
+        target: /media
+volumes:
+  config:
+    type: managed
+externalFolders:
+  media:
+    description: Primary media
+    access: read-only
+    required: true
+"#;
+        let plan = AppPlan::from_manifest(&crate::manifest::parse_manifest(yaml).unwrap()).unwrap();
+        let declared_grant = StorageGrant {
+            kind: GrantKind::ExternalFolder,
+            name: "media".to_owned(),
+            service: "jellyfin".to_owned(),
+            mount_target: "/media".to_owned(),
+            host_path: PathBuf::from("/Users/alice/Movies"),
+            access: FolderAccess::ReadOnly,
+            workload: None,
+            mount_dev: None,
+            fs_type: None,
+            is_removable_mount: false,
+            share_url: None,
+            share_username: None,
+            granted_at_seconds: 1,
+        };
+        let extra_grant = StorageGrant {
+            kind: GrantKind::ExternalFolder,
+            name: "ssd-movies".to_owned(),
+            service: "jellyfin".to_owned(),
+            mount_target: "/mnt/ssd-movies".to_owned(),
+            host_path: PathBuf::from("/Volumes/SSD/Movies"),
+            access: FolderAccess::ReadOnly,
+            workload: None,
+            mount_dev: None,
+            fs_type: None,
+            is_removable_mount: true,
+            share_url: None,
+            share_username: None,
+            granted_at_seconds: 2,
+        };
+
+        let resolved =
+            resolve_plan_grants(&plan, &[declared_grant.clone(), extra_grant]).expect("resolves");
+        assert_eq!(
+            resolved.external_folders.get("media"),
+            Some(&PathBuf::from("/Users/alice/Movies"))
+        );
+        let extras = resolved
+            .extra_service_mounts
+            .get("jellyfin")
+            .expect("extra mounts for jellyfin");
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].target, "/mnt/ssd-movies");
+        assert_eq!(extras[0].host_path, PathBuf::from("/Volumes/SSD/Movies"));
+        assert_eq!(extras[0].access, FolderAccess::ReadOnly);
+
+        // An extra grant attempting to nest under `/config` must be rejected.
+        let nested_under_config = StorageGrant {
+            kind: GrantKind::ExternalFolder,
+            name: "bad".to_owned(),
+            service: "jellyfin".to_owned(),
+            mount_target: "/config/nested".to_owned(),
+            host_path: PathBuf::from("/Volumes/SSD/Other"),
+            access: FolderAccess::ReadOnly,
+            workload: None,
+            mount_dev: None,
+            fs_type: None,
+            is_removable_mount: true,
+            share_url: None,
+            share_username: None,
+            granted_at_seconds: 3,
+        };
+        let err = resolve_plan_grants(&plan, &[declared_grant, nested_under_config])
+            .expect_err("nested extra mount under /config must fail");
+        assert!(
+            err.contains("overlapping nested mount targets"),
+            "got: {err}"
+        );
     }
 }

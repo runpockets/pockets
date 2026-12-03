@@ -478,6 +478,20 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
                     crate::runtime_settings::Environment::Installed,
                 )?;
                 crate::runtime_env::clear(rt.binary(), &scope).await?;
+                let grant_store =
+                    crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+                for env in [
+                    crate::runtime_settings::Environment::Installed,
+                    crate::runtime_settings::Environment::Preview,
+                ] {
+                    if let Ok(grants) = grant_store.load(&id, env) {
+                        for grant in grants {
+                            if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
+                                crate::nas_mount::unmount_network_share(rt, &grant.host_path).await;
+                            }
+                        }
+                    }
+                }
             }
         }
         tailscale::cleanup_on_delete(&cleanup_store, &ctx.tailscale_portal, &id).await;
@@ -741,6 +755,37 @@ pub async fn set_project_storage_grant(
     let store = ctx.store();
     let project = store.load(&id)?;
     let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            &store,
+            &project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let mut candidate = grant_store.load(&id, environment)?;
+        candidate.retain(|g| {
+            !(g.kind == kind
+                && g.name == name
+                && g.service == service
+                && g.mount_target == mount_target)
+        });
+        candidate.push(crate::storage_grants::StorageGrant {
+            kind,
+            name: name.clone(),
+            service: service.clone(),
+            mount_target: mount_target.clone(),
+            host_path: host_path.clone(),
+            access,
+            workload,
+            mount_dev: None,
+            fs_type: None,
+            is_removable_mount: false,
+            share_url: None,
+            share_username: None,
+            granted_at_seconds: 0,
+        });
+        crate::storage_grants::validate_grants_against_plan_mounts(&plan, &candidate)?;
+    }
     let grant = grant_store.upsert_grant(
         &id,
         environment,
@@ -760,6 +805,193 @@ pub async fn set_project_storage_grant(
     Ok(SetStorageGrantResult { grant, health })
 }
 
+/// Adds an extra user-approved host directory grant to a `v1alpha2` Pocket,
+/// automatically assigning a unique non-nested container mount target (such as
+/// `/mnt/movies` or `/mnt/movies-2`) on the chosen service (defaulting to the
+/// Pocket's entrypoint service).
+pub async fn add_project_storage_grant(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+    service: Option<String>,
+    host_path: std::path::PathBuf,
+    access: crate::manifest::FolderAccess,
+) -> Result<SetStorageGrantResult, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    if !project.installed_manifest().is_v2() {
+        return Err(
+            "Additional host folder grants are only supported on multi-service / Compose Pockets."
+                .to_owned(),
+        );
+    }
+    let plan = compile_installed_plan(
+        &store,
+        &project,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )?;
+    let target_service = service
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| plan.entrypoint.service.clone());
+
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let canonical = crate::storage_grants::validate_host_storage_path(
+        &host_path,
+        ctx.data_dir(),
+        home.as_deref(),
+    )?;
+
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    let existing = grant_store.load(&id, environment)?;
+    if let Some(dup) = existing
+        .iter()
+        .find(|g| g.service == target_service && g.host_path == canonical)
+    {
+        return Err(format!(
+            "Folder {} is already granted to service {:?} at {:?}.",
+            canonical.display(),
+            target_service,
+            dup.mount_target
+        ));
+    }
+
+    let (name, mount_target) = crate::storage_grants::allocate_extra_folder_slot(
+        &plan,
+        &existing,
+        &target_service,
+        &canonical,
+    )?;
+
+    let grant = grant_store.upsert_grant(
+        &id,
+        environment,
+        crate::storage_grants::GrantKind::ExternalFolder,
+        &name,
+        &target_service,
+        &mount_target,
+        &canonical,
+        access,
+        None,
+    )?;
+    let mounts = crate::storage_monitor::read_active_mounts();
+    let health = match resolve_project_runtime(&project).await {
+        Ok((rt, _)) => crate::storage_monitor::verify_grant_full(&rt, &grant, &mounts).await,
+        Err(_) => crate::storage_monitor::verify_grant_on_host(&grant, &mounts),
+    };
+    Ok(SetStorageGrantResult { grant, health })
+}
+
+/// Connects and persists a direct SMB/CIFS NAS share grant on a `v1alpha2`
+/// Pocket, mounting it directly inside the Podman Linux VM before saving so
+/// connection or credential errors surface immediately.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_project_nas_grant(
+    ctx: &AppContext,
+    id: String,
+    environment: crate::runtime_settings::Environment,
+    service: Option<String>,
+    share_url: String,
+    username: Option<String>,
+    password: Option<String>,
+    access: crate::manifest::FolderAccess,
+) -> Result<SetStorageGrantResult, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    if !project.installed_manifest().is_v2() {
+        return Err(
+            "NAS share mounts are only supported on multi-service / Compose Pockets.".to_owned(),
+        );
+    }
+
+    let parsed = crate::nas_mount::parse_smb_share_url(&share_url)?;
+    let clean_user = username
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let clean_pass = password.filter(|s| !s.is_empty());
+    if let Some(ref u) = clean_user {
+        crate::nas_mount::validate_smb_credential_field("Username", u)?;
+    }
+    if let Some(ref p) = clean_pass {
+        crate::nas_mount::validate_smb_credential_field("Password", p)?;
+    }
+
+    let plan = compile_installed_plan(
+        &store,
+        &project,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )?;
+    let target_service = service
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| plan.entrypoint.service.clone());
+
+    let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+    let existing = grant_store.load(&id, environment)?;
+    if let Some(dup) = existing.iter().find(|g| {
+        g.kind == crate::storage_grants::GrantKind::NetworkShare
+            && g.service == target_service
+            && g.share_url.as_deref() == Some(parsed.unc.as_str())
+    }) {
+        return Err(format!(
+            "NAS share {} is already attached to service {:?} at {:?}.",
+            parsed.unc, target_service, dup.mount_target
+        ));
+    }
+
+    let (name, mount_target) = crate::storage_grants::allocate_extra_folder_slot(
+        &plan,
+        &existing,
+        &target_service,
+        Path::new(&parsed.leaf_name),
+    )?;
+    let vm_mount = crate::nas_mount::vm_mount_path(&id, &name);
+    let creds = crate::nas_mount::NasCredentials {
+        username: clean_user.clone(),
+        password: clean_pass,
+    };
+
+    let (rt, _) = resolve_project_runtime(&project).await?;
+    let probe_grant = crate::storage_grants::StorageGrant {
+        kind: crate::storage_grants::GrantKind::NetworkShare,
+        name: name.clone(),
+        service: target_service.clone(),
+        mount_target: mount_target.clone(),
+        host_path: vm_mount.clone(),
+        access,
+        workload: None,
+        mount_dev: None,
+        fs_type: Some("cifs".to_owned()),
+        is_removable_mount: true,
+        share_url: Some(parsed.unc.clone()),
+        share_username: clean_user.clone(),
+        granted_at_seconds: 0,
+    };
+
+    // Test mounting the SMB share live inside the VM BEFORE saving anything!
+    crate::nas_mount::ensure_network_share_mounted(&rt, &probe_grant, &creds).await?;
+
+    let grant = grant_store.upsert_network_share_grant(
+        &id,
+        environment,
+        &name,
+        &target_service,
+        &mount_target,
+        vm_mount,
+        parsed.unc,
+        clean_user,
+        access,
+    )?;
+    let cred_store = crate::nas_mount::NasCredentialStore::new(ctx.data_dir().to_path_buf());
+    cred_store.set(&id, environment, &name, creds)?;
+
+    let mounts = crate::storage_monitor::read_active_mounts();
+    let health = crate::storage_monitor::verify_grant_full(&rt, &grant, &mounts).await;
+    Ok(SetStorageGrantResult { grant, health })
+}
+
 /// Revokes a single storage grant (never deletes or alters user host files).
 pub async fn revoke_project_storage_grant(
     ctx: &AppContext,
@@ -771,9 +1003,19 @@ pub async fn revoke_project_storage_grant(
     mount_target: String,
 ) -> Result<bool, String> {
     let store = ctx.store();
-    let _ = store.load(&id)?;
+    let project = store.load(&id)?;
     let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
-    grant_store.revoke_grant(&id, environment, kind, &name, &service, &mount_target)
+    let revoked =
+        grant_store.revoke_grant(&id, environment, kind, &name, &service, &mount_target)?;
+    if kind == crate::storage_grants::GrantKind::NetworkShare {
+        let cred_store = crate::nas_mount::NasCredentialStore::new(ctx.data_dir().to_path_buf());
+        let _ = cred_store.remove(&id, environment, &name);
+        if let Ok((rt, _)) = resolve_project_runtime(&project).await {
+            let vm_mount = crate::nas_mount::vm_mount_path(&id, &name);
+            crate::nas_mount::unmount_network_share(&rt, &vm_mount).await;
+        }
+    }
+    Ok(revoked)
 }
 
 /// Checks host mountpoint and container VM visibility health for all grants of a Pocket.
@@ -977,11 +1219,23 @@ pub(crate) async fn start_v2_with_runtime(
         .parent()
         .unwrap_or_else(|| store.root())
         .to_path_buf();
-    let grant_store = crate::storage_grants::StorageGrantStore::new(data_dir);
+    let grant_store = crate::storage_grants::StorageGrantStore::new(data_dir.clone());
+    let cred_store = crate::nas_mount::NasCredentialStore::new(data_dir);
     let grants = grant_store.load(id, crate::runtime_settings::Environment::Installed)?;
-    let (user_volumes, external_folders) =
-        crate::storage_grants::resolve_plan_grants(&plan, &grants)?;
+    let resolved_grants = crate::storage_grants::resolve_plan_grants(&plan, &grants)?;
     if !grants.is_empty() {
+        for grant in &grants {
+            if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
+                let creds = cred_store
+                    .get(
+                        id,
+                        crate::runtime_settings::Environment::Installed,
+                        &grant.name,
+                    )
+                    .unwrap_or_default();
+                crate::nas_mount::ensure_network_share_mounted(rt, grant, &creds).await?;
+            }
+        }
         let active_mounts = crate::storage_monitor::read_active_mounts();
         for grant in &grants {
             let health = crate::storage_monitor::verify_grant_full(rt, grant, &active_mounts).await;
@@ -1005,8 +1259,7 @@ pub(crate) async fn start_v2_with_runtime(
         &service_images,
         address.port,
         values,
-        &user_volumes,
-        &external_folders,
+        &resolved_grants,
         &snapshot_dir,
         project.network_mode,
         staging_dir,

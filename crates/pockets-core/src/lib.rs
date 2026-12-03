@@ -38,9 +38,11 @@ mod managed_live;
 pub mod manifest;
 #[cfg(test)]
 mod multi_service_live;
+pub mod nas_mount;
 pub mod orchestrator;
 pub mod pocket;
 pub mod pocketize;
+pub mod podman_volumes;
 pub mod preview;
 pub mod preview_egress;
 pub mod preview_proxy;

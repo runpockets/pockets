@@ -262,17 +262,51 @@ pub async fn detect_runtime() -> DetectionReport {
 /// Ensures the local Podman engine is initialized and started when a Podman
 /// machine VM is required (macOS), then returns a fresh detection report. On
 /// Linux, Podman runs natively without a VM so this probes directly.
+/// Builds the `-v <src>:<dst>` arguments for `podman machine init` on macOS.
+///
+/// Passing `-v` to `podman machine init` replaces Podman's default mount array,
+/// so we always preserve all standard macOS mounts (`/Users`, `/private`,
+/// `/var/folders`, and `$HOME/.config/containers`) and append `/Volumes:/Volumes`
+/// when `include_volumes` is `true`.
+pub(crate) fn macos_podman_init_volume_args(
+    home: Option<&str>,
+    include_volumes: bool,
+) -> Vec<String> {
+    let mut mounts = vec![
+        "/Users:/Users".to_owned(),
+        "/private:/private".to_owned(),
+        "/var/folders:/var/folders".to_owned(),
+    ];
+    if let Some(h) = home.filter(|s| !s.trim().is_empty()) {
+        let trimmed = h.trim_end_matches('/');
+        mounts.push(format!("{trimmed}/.config/containers:/etc/containers"));
+    }
+    if include_volumes {
+        mounts.push("/Volumes:/Volumes".to_owned());
+    }
+    let mut args = Vec::with_capacity(mounts.len() * 2);
+    for m in mounts {
+        args.push("-v".to_owned());
+        args.push(m);
+    }
+    args
+}
+
 /// Attempts to bring Podman into a ready state without prompting.
-/// Never shares `/Volumes` on macOS without explicit user disclosure & consent
-/// (call [`bootstrap_podman_with_volumes_consent`] after explicit consent).
+///
+/// When initializing a **brand-new** Podman VM on macOS (none exists yet),
+/// includes `/Volumes:/Volumes` alongside standard macOS VM mounts so external
+/// drives and NAS shares work out of the box when the user explicitly grants a
+/// folder. Existing Podman VMs are never modified or recreated automatically.
 pub async fn bootstrap_runtime() -> DetectionReport {
-    bootstrap_podman_with_volumes_consent(false).await
+    bootstrap_podman_with_volumes_consent(true).await
 }
 
 /// Initializes (if no machine exists yet) and starts Podman.
 /// When `share_volumes_consent` is `true` on macOS AND no Podman machine
-/// exists yet, passes `-v $HOME:$HOME -v /Volumes:/Volumes` to `podman machine init`
-/// (falling back cleanly if unsupported). Never recreates an existing machine.
+/// exists yet, passes standard macOS mounts plus `-v /Volumes:/Volumes` to
+/// `podman machine init` (falling back cleanly if unsupported). Never recreates
+/// an existing machine.
 pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) -> DetectionReport {
     let initial = detect_runtime().await;
     if initial.state == RuntimeState::Ready || initial.state == RuntimeState::Missing {
@@ -312,35 +346,22 @@ pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) 
         if !has_machine {
             // Initial machine setup may download a ~500MB VM image on first run.
             let init_res = if share_volumes_consent {
-                if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-                    let home_mount = format!("{home}:{home}");
-                    let with_volumes = run_detached_with_timeout(
-                        &bin,
-                        &[
-                            "machine",
-                            "init",
-                            "-v",
-                            &home_mount,
-                            "-v",
-                            "/Volumes:/Volumes",
-                        ],
-                        Duration::from_secs(300),
-                    )
-                    .await;
-                    match with_volumes {
-                        Ok(out) => Ok(out),
-                        Err(_) => {
-                            run_detached_with_timeout(
-                                &bin,
-                                &["machine", "init"],
-                                Duration::from_secs(300),
-                            )
-                            .await
-                        }
-                    }
-                } else {
-                    run_detached_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300))
+                let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok());
+                let vol_args = macos_podman_init_volume_args(home.as_deref(), true);
+                let mut full_args: Vec<&str> = vec!["machine", "init"];
+                full_args.extend(vol_args.iter().map(String::as_str));
+                let with_volumes =
+                    run_detached_with_timeout(&bin, &full_args, Duration::from_secs(300)).await;
+                match with_volumes {
+                    Ok(out) => Ok(out),
+                    Err(_) => {
+                        run_detached_with_timeout(
+                            &bin,
+                            &["machine", "init"],
+                            Duration::from_secs(300),
+                        )
                         .await
+                    }
                 }
             } else {
                 run_detached_with_timeout(&bin, &["machine", "init"], Duration::from_secs(300))
@@ -388,7 +409,7 @@ pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) 
 /// `gvproxy` during `podman machine start`) are never killed when the parent
 /// `pockets` CLI or `npm run dev` receives `SIGINT` / `SIGTERM`.
 #[cfg(target_os = "macos")]
-async fn run_detached_with_timeout(
+pub(crate) async fn run_detached_with_timeout(
     bin: &Path,
     args: &[&str],
     timeout: Duration,
