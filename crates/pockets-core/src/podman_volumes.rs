@@ -16,19 +16,33 @@
 //!   Never silently deletes non-Pockets workloads and never touches host files
 //!   or external folders.
 
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", test))]
+use serde::Deserialize;
+use serde::Serialize;
 
+#[cfg(target_os = "macos")]
 use crate::backup_v2::{self, BackupScope};
+#[cfg(target_os = "macos")]
 use crate::builder::{self, BuildProgressHandle};
+#[cfg(target_os = "macos")]
 use crate::compose::{self, CompileMode};
-use crate::engine::{self, EngineKind, PocketRuntimeBinding, RuntimeOverview};
+#[cfg(target_os = "macos")]
+use crate::engine::PocketRuntimeBinding;
+use crate::engine::{self, EngineKind, RuntimeOverview};
+#[cfg(target_os = "macos")]
 use crate::manifest::{BackupPolicy, VolumeType};
+#[cfg(target_os = "macos")]
 use crate::nas_mount;
+#[cfg(target_os = "macos")]
 use crate::orchestrator;
+#[cfg(target_os = "macos")]
 use crate::pocket::{self, PocketState, Target};
 use crate::projects::Project;
 use crate::runtime;
@@ -70,6 +84,7 @@ pub struct EnableExternalDrivesResult {
     pub warnings: Vec<String>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PodmanMachineSettings {
     pub name: String,
@@ -80,10 +95,12 @@ pub(crate) struct PodmanMachineSettings {
     pub user_mode_networking: Option<bool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Deserialize)]
 struct RawMachineInspect {
     #[serde(rename = "Name", default)]
     name: String,
+    #[cfg(target_os = "macos")]
     #[serde(rename = "State", default)]
     state: String,
     #[serde(rename = "Resources", default)]
@@ -94,6 +111,7 @@ struct RawMachineInspect {
     user_mode_networking: Option<bool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Deserialize)]
 struct RawMachineResources {
     #[serde(rename = "CPUs", default)]
@@ -104,6 +122,7 @@ struct RawMachineResources {
     disk_size: Option<u64>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_podman_machine_inspect(
     stdout: &[u8],
     fallback_name: &str,
@@ -140,6 +159,7 @@ pub(crate) fn parse_podman_machine_inspect(
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn build_podman_reinit_args(
     settings: &PodmanMachineSettings,
     home: Option<&str>,

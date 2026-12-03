@@ -495,12 +495,15 @@ pub(crate) async fn probe_podman_binary(bin: &Path) -> EngineDetection {
     caps.native_volume_transfer = true;
     caps.offline_internal_loopback_supported = true;
 
+    #[allow(unused_mut)]
     let mut provider = if cfg!(target_os = "macos") {
         Some("podman-machine".to_owned())
     } else {
         Some("podman-native".to_owned())
     };
+    #[allow(unused_mut)]
     let mut context: Option<String> = None;
+    #[allow(unused_mut)]
     let mut instance_id = parsed
         .graph_root
         .as_ref()
@@ -655,7 +658,7 @@ struct MachineListItem {
     vm_type: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 /// Returns true when the Podman Linux VM's `/proc/mounts` includes a mount at
 /// `/Volumes` (meaning external drives and macOS-mounted NAS shares under
 /// `/Volumes` are reachable by container bind mounts).
@@ -668,6 +671,7 @@ pub(crate) fn proc_mounts_shares_volumes(stdout: &[u8]) -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn parse_active_podman_machine(stdout: &[u8]) -> Option<MachineListItem> {
     let items: Vec<MachineListItem> = serde_json::from_slice(stdout).ok()?;
     items

@@ -296,6 +296,7 @@ pub(crate) fn host_memory_bytes() -> Option<u64> {
 /// Recommends a default Podman VM memory size in MiB for brand-new macOS VMs:
 /// 4096 MiB on Macs with >= 16 GiB physical RAM (avoiding cramped 2 GiB defaults
 /// for real self-hosted Compose apps), leaving Podman's default on smaller Macs.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn recommended_podman_vm_memory_mib(host_bytes: Option<u64>) -> Option<u64> {
     let bytes = host_bytes?;
     const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
@@ -312,6 +313,7 @@ pub(crate) fn recommended_podman_vm_memory_mib(host_bytes: Option<u64>) -> Optio
 /// so we always preserve all standard macOS mounts (`/Users`, `/private`,
 /// `/var/folders`, and `$HOME/.config/containers`) and append `/Volumes:/Volumes`
 /// when `include_volumes` is `true`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn macos_podman_init_volume_args(
     home: Option<&str>,
     include_volumes: bool,
@@ -352,6 +354,8 @@ pub async fn bootstrap_runtime() -> DetectionReport {
 /// `podman machine init` (falling back cleanly if unsupported). Never recreates
 /// an existing machine.
 pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) -> DetectionReport {
+    #[cfg(not(target_os = "macos"))]
+    let _ = share_volumes_consent;
     let initial = detect_runtime().await;
     if initial.state == RuntimeState::Ready || initial.state == RuntimeState::Missing {
         return initial;
