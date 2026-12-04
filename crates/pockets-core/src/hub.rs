@@ -728,23 +728,28 @@ pub async fn check_hub_submission(
 ) -> Result<HubSubmissionReport, String> {
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, git_info, audit_root) = tokio::task::spawn_blocking(move || {
+    let (project, git_info, linked_dir, audit_root) = tokio::task::spawn_blocking(move || {
         let project = store.load(&pid)?;
         let linked = development::linked_folder(&store, &project.id)
             .ok()
-            .flatten();
-        let git_info = linked
-            .as_deref()
-            .filter(|dir| dir.is_dir())
-            .map(inspect_local_git)
-            .unwrap_or_default();
+            .flatten()
+            .filter(|dir| dir.is_dir());
+        let git_info = linked.as_deref().map(inspect_local_git).unwrap_or_default();
         let audit_root = linked
-            .filter(|dir| dir.is_dir())
+            .clone()
             .unwrap_or_else(|| store.source_path(&project.id).unwrap_or_default());
-        Ok::<_, String>((project, git_info, audit_root))
+        Ok::<_, String>((project, git_info, linked, audit_root))
     })
     .await
     .map_err(|_| "Checking Hub submission readiness was interrupted.".to_owned())??;
+
+    // For Compose wrappers (whose icon normally lives inside the upstream
+    // container image), persist the live-probed/cached favicon into the linked
+    // folder so Pockets Hub cards display the icon once committed and pushed.
+    let saved_favicon = match linked_dir.as_deref() {
+        Some(dir) => crate::favicon::ensure_static_favicon_in_folder(ctx, &project.id, dir).await,
+        None => None,
+    };
 
     let detected_repo = git_info.standalone_repo;
     let nested_in_parent_prefix = git_info.nested_in_parent_prefix;
@@ -925,11 +930,17 @@ pub async fn check_hub_submission(
     }
 
     if hygiene_issues.is_empty() {
+        let detail = match saved_favicon.as_deref() {
+            Some(file) => format!(
+                "README.md and LICENSE present; no committed secrets or symlinks. Saved {file} for Pockets Hub — remember to commit and push it."
+            ),
+            None => "README.md and LICENSE present; no committed secrets or symlinks.".into(),
+        };
         checks.push(SubmissionCheck {
             id: "hygiene".into(),
             label: "Repository hygiene".into(),
             status: "pass".into(),
-            detail: "README.md and LICENSE present; no committed secrets or symlinks.".into(),
+            detail,
         });
     } else {
         checks.push(SubmissionCheck {

@@ -679,17 +679,25 @@
   gap: var(--space-4);
   border-bottom: 1px solid var(--border);
   max-width: 42rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.new-project-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .new-project-tab {
   margin: 0 0 -1px;
-  padding: var(--space-8) var(--space-12);
+  padding: var(--space-8) var(--space-10);
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-dim);
   font-family: var(--font-mono);
   font-size: var(--font-size-base);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 

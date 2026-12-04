@@ -423,7 +423,7 @@ describe("New project", () => {
     expect(repoLink.getAttribute("target")).toBe("_blank");
     expect(repoLink.getAttribute("rel")).toBe("noopener noreferrer");
     expect(within(hubPanel).queryByText(/web service|setting/)).toBeNull();
-    expect(within(hubPanel).getByText(/with Podman/)).toBeTruthy();
+    expect(within(hubPanel).getByText(/Runs locally on this/)).toBeTruthy();
 
     await act(async () => {
       fireEvent.click(

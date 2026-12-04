@@ -527,6 +527,14 @@ pub(crate) async fn run_with_timeout(
 /// Errors on spawn failure, timeout, or a non-zero exit status with a
 /// truncated, user-safe message built from the command's stderr.
 pub(crate) async fn run(bin: &Path, args: &[&str]) -> Result<Output, String> {
+    run_with_env(bin, args, &[]).await
+}
+
+pub(crate) async fn run_with_env(
+    bin: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<Output, String> {
     let label = command_label(bin, args);
 
     let mut command = Command::new(bin);
@@ -536,6 +544,9 @@ pub(crate) async fn run(bin: &Path, args: &[&str]) -> Result<Output, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
 
     let child = command
         .spawn()

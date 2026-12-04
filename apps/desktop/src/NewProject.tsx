@@ -149,10 +149,15 @@ function isMacHost(): boolean {
   return false;
 }
 
-function hostRuntimeNote(): string {
-  return isMacHost()
-    ? "Runs on this Mac with Podman"
-    : "Runs on this computer with Podman";
+function hostRuntimeNote(activeEngine?: "podman" | "docker" | null): string {
+  const host = isMacHost() ? "this Mac" : "this computer";
+  if (activeEngine === "docker") {
+    return `Runs on ${host} with Docker`;
+  }
+  if (activeEngine === "podman") {
+    return `Runs on ${host} with Podman`;
+  }
+  return `Runs locally on ${host}`;
 }
 
 type ExistingTab = "hub" | "github" | "compose" | "folder";
@@ -221,12 +226,14 @@ function HubPocketFavicon({
 
 function HubPocketCard({
   pocket,
+  activeEngine,
   busy,
   isPulling,
   onPullRepo,
   onSelectProject,
 }: {
   pocket: HubPocket;
+  activeEngine?: "podman" | "docker" | null;
   busy: boolean;
   isPulling: boolean;
   onPullRepo: (repo: string) => void;
@@ -302,7 +309,7 @@ function HubPocketCard({
               </span>
             ) : (
               <span className="new-project-hub-foot-hint">
-                {hostRuntimeNote()}
+                {hostRuntimeNote(activeEngine)}
               </span>
             )}
             <button
@@ -323,6 +330,7 @@ function HubPocketCard({
 export default function NewProject({
   sidebarCollapsed,
   previewCollapsed,
+  activeEngine,
   onToggleSidebar,
   onTogglePreview,
   onCreated,
@@ -330,6 +338,7 @@ export default function NewProject({
 }: {
   sidebarCollapsed: boolean;
   previewCollapsed: boolean;
+  activeEngine?: "podman" | "docker" | null;
   onToggleSidebar: () => void;
   onTogglePreview: () => void;
   onCreated: (project: Project, pocketizeSource?: PocketizeSourceInfo) => void;
@@ -992,6 +1001,7 @@ export default function NewProject({
                       <HubPocketCard
                         key={pocket.repo}
                         pocket={pocket}
+                        activeEngine={activeEngine}
                         busy={busy}
                         isPulling={pullingRepo === pocket.repo}
                         onPullRepo={(repo) => void pullGitHubRepo(repo)}

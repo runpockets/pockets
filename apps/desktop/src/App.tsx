@@ -138,7 +138,7 @@ interface RuntimeOverview {
 const STATE_LABELS: Record<DetectionReport["state"], string> = {
   ready: "Ready",
   unavailable: "Unavailable",
-  missing: "Missing",
+  missing: "Not installed",
 };
 
 /**
@@ -1178,6 +1178,13 @@ export default function App() {
                         <NewProject
                           sidebarCollapsed={layout.sidebarCollapsed}
                           previewCollapsed={layout.previewCollapsed}
+                          activeEngine={
+                            runtimeOverview?.defaultEngine ??
+                            (detection.status === "ready"
+                              ? detection.value.engine
+                              : null) ??
+                            null
+                          }
                           onToggleSidebar={toggleSidebar}
                           onTogglePreview={togglePreview}
                           onCreated={handleDevelopmentCreated}
@@ -1847,14 +1854,23 @@ function RuntimePanel({
                     eng.capabilities.secretsMode === "nativeEngineSecrets"
                       ? "Native engine secrets"
                       : "Ephemeral 0600 env-file";
-                  const meta = [cpus, mem, isolation, secrets]
-                    .filter(Boolean)
-                    .join(" · ");
+                  const meta =
+                    eng.state === "missing"
+                      ? ""
+                      : [cpus, mem, isolation, secrets]
+                          .filter(Boolean)
+                          .join(" · ");
+                  const badgeClass =
+                    eng.state === "missing" &&
+                    detection.status === "ready" &&
+                    detection.value.state === "ready"
+                      ? "badge badge-stopped"
+                      : `badge badge-${eng.state}`;
                   return (
                     <div key={eng.engine} className="runtime-engine-item">
                       <div>
                         <strong>{formatEngineLabel(eng.engine)}</strong>{" "}
-                        <span className={`badge badge-${eng.state}`}>
+                        <span className={badgeClass}>
                           {STATE_LABELS[eng.state]}
                         </span>
                         {isDefault && (

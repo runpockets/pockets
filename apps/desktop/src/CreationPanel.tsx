@@ -1306,7 +1306,7 @@ export default function CreationPanel({
         id: target.id,
         tone: "ok",
         message:
-          "Data reset. Podman will create a fresh volume the next time this Pocket starts.",
+          "Data reset. A fresh volume will be created the next time this Pocket starts.",
       });
       const opener = resetReturnFocusRef.current;
       resetReturnFocusRef.current = null;
@@ -1756,9 +1756,9 @@ export default function CreationPanel({
           repeated on every unbuilt card. */}
       {page === "drafts" && pageProjects.some((p) => !isBuilt(p)) && (
         <p className="hint creation-page-note">
-          Build and start packages the draft with Podman — it may download
-          dependencies — and then starts it, in one step. Your original project
-          files are never changed.
+          Build and start packages the draft into a local container — it may
+          download dependencies — and then starts it, in one step. Your original
+          project files are never changed.
         </p>
       )}
 
@@ -1947,7 +1947,7 @@ export default function CreationPanel({
               </h3>
               <p className="creation-modal-warning">
                 This stops the Pocket if it is running and permanently deletes
-                all data stored in its Podman volume. The Pocket app and your
+                all data stored in its container volume. The Pocket app and your
                 source folder are not touched.
               </p>
               {resetError && <p className="error">{resetError}</p>}
@@ -1994,8 +1994,8 @@ export default function CreationPanel({
               </h3>
               <p className="creation-modal-warning">
                 Choosing a backup archive stops the Pocket if it is running and
-                replaces all data currently in its Podman volume. The Pocket app
-                and your source folder are not touched.
+                replaces all data currently in its container volume. The Pocket
+                app and your source folder are not touched.
               </p>
               {restoreDataError && <p className="error">{restoreDataError}</p>}
               <div className="creation-modal-actions">
@@ -3122,8 +3122,10 @@ function ProjectCard({
               <div className="creation-data-body">
                 <p className="hint creation-data-note">
                   {built
-                    ? "Saved inside Podman, separate from your source folder. Removed if you delete this Pocket."
-                    : "Podman creates a local volume when built, separate from your source folder and preview data."}
+                    ? project.runtimeBinding?.engine === "docker"
+                      ? "Saved inside Docker, separate from your source folder. Removed if you delete this Pocket."
+                      : "Saved inside Podman, separate from your source folder. Removed if you delete this Pocket."
+                    : "A local container volume is created when built, separate from your source folder and preview data."}
                 </p>
                 {built && (
                   <>

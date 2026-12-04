@@ -41,6 +41,7 @@ const REMOTE_STATIC_FAVICON_PATHS: &[&str] = &[
     "favicon.png",
     "public/favicon.ico",
     "favicon.ico",
+    "favicon.webp",
     "static/favicon.svg",
     "web/favicon.svg",
     "src/favicon.svg",
@@ -758,6 +759,60 @@ pub async fn resolve_project_favicon(ctx: &AppContext, id: &str) -> Option<Favic
     cached_asset
 }
 
+/// Ensures `folder` has a static favicon file that Pockets Hub can fetch from
+/// GitHub. When `folder` does not already contain a static favicon (common for
+/// Compose wrappers whose icon lives inside the upstream container image),
+/// resolves the live-probed or cached favicon for `project_id` and saves it as
+/// `<folder>/favicon.<ext>`. Never overwrites an existing file or symlink.
+/// Returns the saved filename (e.g. `"favicon.png"`) when a new file was written.
+pub async fn ensure_static_favicon_in_folder(
+    ctx: &AppContext,
+    project_id: &str,
+    folder: &Path,
+) -> Option<String> {
+    let dir = folder.to_path_buf();
+    let already_present = tokio::task::spawn_blocking(move || {
+        !dir.is_dir() || resolve_from_directory(&dir).is_some()
+    })
+    .await
+    .ok()?;
+    if already_present {
+        return None;
+    }
+
+    let asset = resolve_project_favicon(ctx, project_id).await?;
+    let ext = match asset.content_type {
+        "image/svg+xml" => "svg",
+        "image/png" => "png",
+        "image/x-icon" => "ico",
+        "image/webp" => "webp",
+        _ => return None,
+    };
+    let filename = format!("favicon.{ext}");
+    let target_dir = folder.to_path_buf();
+    let filename_clone = filename.clone();
+    let bytes = asset.bytes;
+    let wrote = tokio::task::spawn_blocking(move || {
+        let dest = target_dir.join(&filename_clone);
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            return false;
+        }
+        let tmp = target_dir.join(format!(".{filename_clone}.pockets-tmp"));
+        if std::fs::write(&tmp, &bytes).is_err() {
+            return false;
+        }
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    })
+    .await
+    .ok()?;
+
+    wrote.then_some(filename)
+}
+
 struct CachedRemoteFavicon {
     fetched_at: Instant,
     asset: Option<FaviconAsset>,
@@ -1192,6 +1247,46 @@ mod tests {
         assert_eq!(
             extract_icon_hrefs(html),
             vec!["favicon.svg", "favicon.ico", "touchicon.png"]
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_static_favicon_saves_cached_icon_without_overwriting_existing() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let pocket_dir = temp.path().join("jellyfin-pocket");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&pocket_dir).unwrap();
+        std::fs::write(
+            pocket_dir.join("pocket.yaml"),
+            include_str!("../tests/fixtures/compose/jellyfin/pocket.yaml"),
+        )
+        .unwrap();
+        std::fs::write(
+            pocket_dir.join("compose.yaml"),
+            include_str!("../tests/fixtures/compose/jellyfin/compose.yaml"),
+        )
+        .unwrap();
+
+        let ctx = AppContext::new(data_dir.clone());
+        let project = development::link(&ctx.store(), None, &pocket_dir).expect("link pocket");
+        let cached_ico = FaviconAsset {
+            bytes: vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10],
+            content_type: "image/x-icon",
+        };
+        write_cached_project_favicon(&data_dir, &project.id, &cached_ico);
+
+        let saved = ensure_static_favicon_in_folder(&ctx, &project.id, &pocket_dir).await;
+        assert_eq!(saved.as_deref(), Some("favicon.ico"));
+        assert_eq!(
+            std::fs::read(pocket_dir.join("favicon.ico")).unwrap(),
+            cached_ico.bytes
+        );
+
+        // Second run detects the static favicon and does not rewrite it.
+        assert_eq!(
+            ensure_static_favicon_in_folder(&ctx, &project.id, &pocket_dir).await,
+            None
         );
     }
 }

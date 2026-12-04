@@ -278,8 +278,23 @@ pub(crate) async fn detect_tailscale(portal: &TailscalePortal) -> TailscaleRepor
     report
 }
 
+/// Runs the Tailscale CLI with `TERM=dumb` when `TERM` is unset.
+///
+/// On macOS, `/Applications/Tailscale.app/Contents/MacOS/Tailscale` is a dual
+/// GUI/CLI binary that checks for `TERM` to enter CLI mode; background services
+/// launched by `launchd` (`brew services`) have no `TERM`, causing it to try to
+/// launch the GUI app and exit 0 with an error string instead of JSON.
+async fn run_tailscale(bin: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let needs_term = std::env::var_os("TERM").is_none_or(|v| v.is_empty());
+    if needs_term {
+        runtime::run_with_env(bin, args, &[("TERM", "dumb")]).await
+    } else {
+        runtime::run(bin, args).await
+    }
+}
+
 async fn detect_with_bin(bin: &Path) -> TailscaleReport {
-    let output = match runtime::run(bin, &["status", "--json"]).await {
+    let output = match run_tailscale(bin, &["status", "--json"]).await {
         Ok(output) => output,
         Err(err) => {
             return TailscaleReport::new(
@@ -1006,7 +1021,7 @@ async fn disable_all_pockets_routes_with_bin(
     for (external_port, target_port) in targets {
         if route_ownership(&serve, dns_name, external_port, target_port) == RouteOwnership::Owned {
             let https_flag = format!("--https={external_port}");
-            match runtime::run(bin, &["serve", &https_flag, "off"]).await {
+            match run_tailscale(bin, &["serve", &https_flag, "off"]).await {
                 Ok(_) => removed += 1,
                 Err(err) => errors.push(format_serve_error(err)),
             }
@@ -1046,7 +1061,7 @@ fn format_serve_error(err: String) -> String {
 }
 
 async fn inspect_serve_with_bin(bin: &Path) -> Result<ServeStatusJson, String> {
-    let output = runtime::run(bin, &["serve", "status", "--json"]).await?;
+    let output = run_tailscale(bin, &["serve", "status", "--json"]).await?;
     if output.stdout.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(ServeStatusJson::default());
     }
@@ -1074,7 +1089,7 @@ async fn enable_serve_route(
 
     let https_flag = format!("--https={external_port}");
     let target = format!("http://127.0.0.1:{target_port}");
-    runtime::run(bin, &["serve", "--bg", "--yes", &https_flag, &target])
+    run_tailscale(bin, &["serve", "--bg", "--yes", &https_flag, &target])
         .await
         .map_err(format_serve_error)?;
 
@@ -1099,7 +1114,7 @@ async fn disable_serve_route(
         RouteOwnership::Owned => {}
     }
     let https_flag = format!("--https={external_port}");
-    runtime::run(bin, &["serve", &https_flag, "off"])
+    run_tailscale(bin, &["serve", &https_flag, "off"])
         .await
         .map_err(format_serve_error)?;
     Ok(())
