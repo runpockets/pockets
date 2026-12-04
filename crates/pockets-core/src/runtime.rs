@@ -513,6 +513,34 @@ fn augmented_path_for_bin(bin: &Path, existing_path: Option<&OsStr>) -> Option<s
     std::env::join_paths(dirs).ok()
 }
 
+/// Spawns `command`, briefly retrying on Linux `ETXTBSY` (`os error 26`), which
+/// can occur transiently when one thread writes and immediately executes a
+/// freshly created script while another thread forks a subprocess before
+/// `O_CLOEXEC` closes inherited writable file descriptors.
+pub(crate) async fn spawn_retrying_etxtbsy(
+    command: &mut Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(target_os = "linux")]
+    {
+        const ETXTBSY: i32 = 26;
+        let mut attempts = 0u32;
+        loop {
+            match command.spawn() {
+                Ok(child) => return Ok(child),
+                Err(err) if err.raw_os_error() == Some(ETXTBSY) && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * u64::from(attempts))).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        command.spawn()
+    }
+}
+
 /// Runs a runtime command inside its own process group (`process_group(0)` on
 /// Unix) so long-lived VM daemons it spawns (such as macOS `krunkit` and
 /// `gvproxy` during `podman machine start`) are never killed when the parent
@@ -533,8 +561,8 @@ pub(crate) async fn run_detached_with_timeout(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let child = command
-        .spawn()
+    let child = spawn_retrying_etxtbsy(&mut command)
+        .await
         .map_err(|err| format!("{label} could not be started: {err}"))?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
@@ -559,8 +587,8 @@ pub(crate) async fn run_with_timeout(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = command
-        .spawn()
+    let child = spawn_retrying_etxtbsy(&mut command)
+        .await
         .map_err(|err| format!("{label} could not be started: {err}"))?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
@@ -599,8 +627,8 @@ pub(crate) async fn run_with_env(
         command.env(key, value);
     }
 
-    let child = command
-        .spawn()
+    let child = spawn_retrying_etxtbsy(&mut command)
+        .await
         .map_err(|err| format!("{label} could not be started: {err}"))?;
 
     // Dropping the timeout future drops the child, which `kill_on_drop` kills.
@@ -653,8 +681,8 @@ pub(crate) async fn run_to_file(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
+    let mut child = spawn_retrying_etxtbsy(&mut command)
+        .await
         .map_err(|err| format!("{label} could not be started: {err}"))?;
     let mut stdout = child
         .stdout
@@ -817,8 +845,8 @@ pub(crate) async fn run_from_file(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
+    let mut child = spawn_retrying_etxtbsy(&mut command)
+        .await
         .map_err(|err| format!("{label} could not be started: {err}"))?;
     let mut stdin = child
         .stdin
@@ -901,7 +929,8 @@ pub(crate) async fn run_private(bin: &Path, args: &[&str], input: Option<&[u8]>)
     use tokio::io::AsyncWriteExt;
 
     let operation = async {
-        let mut child = command_for_bin(bin)
+        let mut command = command_for_bin(bin);
+        command
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -910,8 +939,8 @@ pub(crate) async fn run_private(bin: &Path, args: &[&str], input: Option<&[u8]>)
             })
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        let mut child = spawn_retrying_etxtbsy(&mut command).await?;
         if let Some((data, mut stdin)) = input.zip(child.stdin.take()) {
             stdin.write_all(data).await?;
         }

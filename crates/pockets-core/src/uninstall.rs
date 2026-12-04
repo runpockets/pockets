@@ -724,8 +724,8 @@ async fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<Str
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = cmd
-        .spawn()
+    let child = crate::runtime::spawn_retrying_etxtbsy(&mut cmd)
+        .await
         .map_err(|err| format!("Could not run {}: {err}", bin.display()))?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
