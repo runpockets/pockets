@@ -462,6 +462,57 @@ pub async fn bootstrap_podman_with_volumes_consent(share_volumes_consent: bool) 
     detect_runtime().await
 }
 
+/// Builds a [`Command`] for `bin` with `PATH` augmented to include `bin`'s own
+/// directory (and its canonical symlink target directory, plus standard macOS
+/// helper locations).
+///
+/// Under minimal service environments like Homebrew `launchd` (`brew services`),
+/// `PATH` omits `/usr/local/bin` and `/Applications/Docker.app/Contents/Resources/bin`,
+/// causing `docker pull` / `docker build` to fail looking up `docker-credential-desktop`.
+pub(crate) fn command_for_bin(bin: &Path) -> Command {
+    let mut command = Command::new(bin);
+    if let Some(augmented) = augmented_path_for_bin(bin, std::env::var_os("PATH").as_deref()) {
+        command.env("PATH", augmented);
+    }
+    command
+}
+
+fn augmented_path_for_bin(bin: &Path, existing_path: Option<&OsStr>) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(parent) = bin.parent() {
+        push_dir(parent.to_path_buf());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(bin) {
+        if let Some(parent) = canonical.parent() {
+            push_dir(parent.to_path_buf());
+        }
+    }
+    if let Some(existing) = existing_path {
+        for dir in std::env::split_paths(existing) {
+            push_dir(dir);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for fallback in [
+            "/Applications/Docker.app/Contents/Resources/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+        ] {
+            let candidate = PathBuf::from(fallback);
+            if candidate.is_dir() {
+                push_dir(candidate);
+            }
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Runs a runtime command inside its own process group (`process_group(0)` on
 /// Unix) so long-lived VM daemons it spawns (such as macOS `krunkit` and
 /// `gvproxy` during `podman machine start`) are never killed when the parent
@@ -473,7 +524,7 @@ pub(crate) async fn run_detached_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     let label = command_label(bin, args);
-    let mut command = Command::new(bin);
+    let mut command = command_for_bin(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -501,7 +552,7 @@ pub(crate) async fn run_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     let label = command_label(bin, args);
-    let mut command = Command::new(bin);
+    let mut command = command_for_bin(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -537,7 +588,7 @@ pub(crate) async fn run_with_env(
 ) -> Result<Output, String> {
     let label = command_label(bin, args);
 
-    let mut command = Command::new(bin);
+    let mut command = command_for_bin(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -594,7 +645,7 @@ pub(crate) async fn run_to_file(
         uuid::Uuid::new_v4().simple()
     ));
 
-    let mut command = Command::new(bin);
+    let mut command = command_for_bin(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -758,7 +809,7 @@ pub(crate) async fn run_from_file(
         .await
         .map_err(|err| format!("Could not open the backup file: {err}"))?;
 
-    let mut command = Command::new(bin);
+    let mut command = command_for_bin(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::piped())
@@ -850,7 +901,7 @@ pub(crate) async fn run_private(bin: &Path, args: &[&str], input: Option<&[u8]>)
     use tokio::io::AsyncWriteExt;
 
     let operation = async {
-        let mut child = Command::new(bin)
+        let mut child = command_for_bin(bin)
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -1155,5 +1206,34 @@ mod tests {
             recommended_podman_vm_memory_mib(Some(32 * 1024 * 1024 * 1024)),
             Some(4096)
         );
+    }
+
+    #[test]
+    fn augmented_path_prepends_binary_and_symlink_target_dirs() {
+        let dir = temp_dir("augmented-path");
+        let real_bin_dir = dir.join("app-bin");
+        let link_bin_dir = dir.join("usr-local-bin");
+        std::fs::create_dir_all(&real_bin_dir).unwrap();
+        std::fs::create_dir_all(&link_bin_dir).unwrap();
+
+        let real_docker = real_bin_dir.join("docker");
+        std::fs::write(&real_docker, "#!/bin/sh\n").unwrap();
+        let linked_docker = link_bin_dir.join("docker");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_docker, &linked_docker).unwrap();
+
+        let joined = augmented_path_for_bin(&linked_docker, Some(OsStr::new("/usr/bin:/bin")))
+            .expect("augmented PATH");
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+
+        assert_eq!(parts[0], link_bin_dir);
+        let canonical_real_dir = std::fs::canonicalize(&real_bin_dir).unwrap();
+        assert!(
+            parts.contains(&canonical_real_dir),
+            "symlink target dir must be in PATH so credential helpers resolve: {parts:?}"
+        );
+        assert!(parts.contains(&PathBuf::from("/usr/bin")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

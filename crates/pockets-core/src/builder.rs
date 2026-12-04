@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 /// Hard limit for a whole build: spawn, output streaming, exit and ID read.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -261,7 +260,7 @@ pub(crate) async fn run_build_command(
     engine_label: &str,
     progress: &BuildProgressHandle,
 ) -> Result<String, String> {
-    let mut command = Command::new(bin);
+    let mut command = crate::runtime::command_for_bin(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
