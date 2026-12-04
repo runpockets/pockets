@@ -498,20 +498,129 @@ fn redact_cifs_password(text: &str) -> String {
     out
 }
 
-async fn check_smb_tcp_reachable(ip_str: &str, timeout: Duration) -> Result<(), String> {
-    let ip: std::net::IpAddr = ip_str
-        .parse()
-        .map_err(|_| format!("Invalid resolved NAS IP address {ip_str:?}."))?;
+enum SmbTcpStatus {
+    Reachable,
+    /// On macOS 15+, background LaunchAgents (`brew services`) are denied direct
+    /// LAN sockets by macOS Local Network Privacy (`EHOSTUNREACH` / `os error 65`
+    /// or `EPERM` / `EACCES`), even when Docker Desktop.app itself can reach the NAS.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    BlockedByHostPrivacy,
+    Unreachable(String),
+}
+
+fn is_macos_local_network_privacy_errno(raw_os_error: Option<i32>) -> bool {
+    // macOS: EHOSTUNREACH = 65, EPERM = 1, EACCES = 13.
+    matches!(raw_os_error, Some(65 | 1 | 13))
+}
+
+async fn check_smb_tcp_status(ip_str: &str, timeout: Duration) -> SmbTcpStatus {
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return SmbTcpStatus::Unreachable(format!("Invalid resolved NAS IP address {ip_str:?}."));
+    };
     let addr = std::net::SocketAddr::new(ip, 445);
     match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(err)) => Err(format!(
-            "Could not reach SMB port 445 on {ip_str}: {err}. Check that the NAS is online and SMB file sharing is enabled."
-        )),
-        Err(_) => Err(format!(
+        Ok(Ok(_)) => SmbTcpStatus::Reachable,
+        Ok(Err(err)) => {
+            if cfg!(target_os = "macos") && is_macos_local_network_privacy_errno(err.raw_os_error())
+            {
+                return SmbTcpStatus::BlockedByHostPrivacy;
+            }
+            SmbTcpStatus::Unreachable(format!(
+                "Could not reach SMB port 445 on {ip_str}: {err}. Check that the NAS is online and SMB file sharing is enabled."
+            ))
+        }
+        Err(_) => SmbTcpStatus::Unreachable(format!(
             "Timed out connecting to SMB port 445 on {ip_str}. Check the NAS IP/hostname and network."
         )),
     }
+}
+
+fn docker_cifs_probe_succeeded(exit_success: bool, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    let mount_failed = lower.contains("failed to mount local volume")
+        || lower.contains("error while mounting volume")
+        || lower.contains("failed to populate volume");
+    if mount_failed {
+        return false;
+    }
+    exit_success || stderr.contains("pockets-cifs-probe-nonexistent")
+}
+
+/// Live-verifies a Docker CIFS volume mount using any already-present local
+/// image (zero pulls). Returns `Ok(true)` if Docker mounted the volume cleanly,
+/// `Ok(false)` if no local image was available to probe with, or `Err(msg)` if
+/// Docker failed or timed out mounting the SMB share.
+async fn probe_docker_cifs_volume(
+    rt: &ContainerRuntime,
+    vol_name: &str,
+    unc: &str,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let local_image = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::runtime::command_for_bin(rt.binary())
+            .args(["images", "--format", "{{.ID}}"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|o| o.status.success())
+    .and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    });
+
+    let Some(img_id) = local_image else {
+        return Ok(false);
+    };
+
+    let mount_spec = format!("type=volume,source={vol_name},target=/pockets-probe,readonly");
+    let probe_out = tokio::time::timeout(
+        timeout,
+        crate::runtime::command_for_bin(rt.binary())
+            .args([
+                "run",
+                "--rm",
+                "--entrypoint",
+                "/pockets-cifs-probe-nonexistent",
+                "--mount",
+                &mount_spec,
+                &img_id,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Timed out mounting NAS share {unc} in Docker. Check the NAS IP/hostname and credentials."
+        )
+    })?
+    .map_err(|e| format!("Could not probe Docker NAS mount: {e}"))?;
+
+    let stderr = String::from_utf8_lossy(&probe_out.stderr);
+    if !docker_cifs_probe_succeeded(probe_out.status.success(), &stderr) {
+        let sanitized = redact_cifs_password(stderr.trim());
+        let first_line = sanitized
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("check the share path, username, and password");
+        return Err(format!(
+            "Could not mount NAS share {unc} in Docker: {first_line}"
+        ));
+    }
+    Ok(true)
 }
 
 async fn ensure_docker_cifs_volume(
@@ -540,7 +649,6 @@ async fn ensure_docker_cifs_volume(
             )
         })?;
 
-    check_smb_tcp_reachable(&resolved_ip, Duration::from_secs(5)).await?;
     let mount_opts = build_docker_cifs_mount_options(grant.access, &resolved_ip, creds)?;
 
     // Check whether an identical Docker CIFS volume already exists.
@@ -644,66 +752,35 @@ async fn ensure_docker_cifs_volume(
         }
     }
 
-    // Live-verify the kernel CIFS mount using any already-present local image
-    // (zero pulls). Docker mounts the volume before attempting to exec the
-    // entrypoint, so bad credentials or nonexistent shares fail immediately.
-    let local_image = tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::runtime::command_for_bin(rt.binary())
-            .args(["images", "--format", "{{.ID}}"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|o| o.status.success())
-    .and_then(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(str::to_owned)
-    });
-
-    if let Some(img_id) = local_image {
-        let mount_spec = format!("type=volume,source={vol_name},target=/pockets-probe,readonly");
-        let probe_out = tokio::time::timeout(
-            NAS_MOUNT_TIMEOUT,
-            crate::runtime::command_for_bin(rt.binary())
-                .args([
-                    "run",
-                    "--rm",
-                    "--entrypoint",
-                    "/pockets-cifs-probe-nonexistent",
-                    "--mount",
-                    &mount_spec,
-                    &img_id,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "Timed out mounting NAS share {} in Docker. Check the NAS IP/hostname and credentials.",
-                parsed.unc
-            )
-        })?
-        .map_err(|e| format!("Could not probe Docker NAS mount: {e}"))?;
-
-        let stderr = String::from_utf8_lossy(&probe_out.stderr);
-        let lower = stderr.to_ascii_lowercase();
-        let mount_failed = lower.contains("failed to mount local volume")
-            || lower.contains("error while mounting volume")
-            || lower.contains("failed to populate volume");
-        if mount_failed {
+    // Live-verify the kernel CIFS mount inside Docker itself (bypassing macOS
+    // launchd Local Network Privacy restrictions on the pockets daemon).
+    match probe_docker_cifs_volume(rt, &vol_name, &parsed.unc, NAS_MOUNT_TIMEOUT).await {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            // No local Docker image exists yet to probe with (e.g. before first
+            // Build & start); do a best-effort host TCP check unless blocked by
+            // macOS Local Network Privacy.
+            match check_smb_tcp_status(&resolved_ip, Duration::from_secs(5)).await {
+                SmbTcpStatus::Reachable | SmbTcpStatus::BlockedByHostPrivacy => Ok(()),
+                SmbTcpStatus::Unreachable(msg) => {
+                    if needs_create {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            crate::runtime::command_for_bin(rt.binary())
+                                .args(["volume", "rm", &vol_name])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .kill_on_drop(true)
+                                .status(),
+                        )
+                        .await;
+                    }
+                    Err(msg)
+                }
+            }
+        }
+        Err(err) => {
             if needs_create {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(6),
@@ -717,19 +794,9 @@ async fn ensure_docker_cifs_volume(
                 )
                 .await;
             }
-            let sanitized = redact_cifs_password(stderr.trim());
-            let first_line = sanitized
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("check the share path, username, and password");
-            return Err(format!(
-                "Could not mount NAS share {} in Docker: {}",
-                parsed.unc, first_line
-            ));
+            Err(err)
         }
     }
-
-    Ok(())
 }
 
 /// Ensures a `GrantKind::NetworkShare` grant is mounted and readable inside the
@@ -887,16 +954,24 @@ pub async fn check_network_share_mounted(rt: &ContainerRuntime, grant: &StorageG
         let Ok(parsed) = parse_smb_share_url(raw_share) else {
             return false;
         };
-        let host = parsed.host;
+        let host = parsed.host.clone();
         let resolved_ip = tokio::task::spawn_blocking(move || resolve_nas_host_ip(&host))
             .await
             .ok()
             .flatten();
-        return match resolved_ip {
-            Some(ip) => check_smb_tcp_reachable(&ip, Duration::from_secs(3))
-                .await
-                .is_ok(),
-            None => false,
+        let Some(ip) = resolved_ip else {
+            return false;
+        };
+        return match check_smb_tcp_status(&ip, Duration::from_secs(2)).await {
+            SmbTcpStatus::Reachable => true,
+            SmbTcpStatus::BlockedByHostPrivacy => {
+                // On macOS 15+, brew services LaunchAgents cannot open LAN
+                // sockets directly; verify the CIFS volume through Docker itself.
+                probe_docker_cifs_volume(rt, &vol_name, &parsed.unc, Duration::from_secs(8))
+                    .await
+                    .is_ok()
+            }
+            SmbTcpStatus::Unreachable(_) => false,
         };
     }
     if rt.kind() != EngineKind::Podman || !cfg!(target_os = "macos") {
@@ -1126,5 +1201,25 @@ mod tests {
         let redacted = redact_cifs_password(raw);
         assert!(!redacted.contains("TopSecret123!"));
         assert!(redacted.contains("username=alice,password=***,soft"));
+    }
+
+    #[test]
+    fn classifies_docker_cifs_probe_results_and_macos_local_network_errnos() {
+        assert!(docker_cifs_probe_succeeded(
+            false,
+            "docker: Error response from daemon: failed to create task for container: exec: \"/pockets-cifs-probe-nonexistent\": stat /pockets-cifs-probe-nonexistent: no such file or directory"
+        ));
+        assert!(!docker_cifs_probe_succeeded(
+            false,
+            "docker: Error response from daemon: failed to mount local volume: mount //192.168.50.34/Plex_, data: addr=192.168.50.34: permission denied"
+        ));
+        assert!(!docker_cifs_probe_succeeded(
+            false,
+            "docker: Cannot connect to the Docker daemon"
+        ));
+
+        assert!(is_macos_local_network_privacy_errno(Some(65)));
+        assert!(is_macos_local_network_privacy_errno(Some(1)));
+        assert!(!is_macos_local_network_privacy_errno(Some(61)));
     }
 }
