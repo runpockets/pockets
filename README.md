@@ -38,6 +38,8 @@ Already using Podman Desktop or the official macOS installer? Run `brew install 
 
 Bookmark `http://pockets.localhost:18786/` (or use Safari **File → Add to Dock…** / Chrome **Install App**). From then on, your saved URL just works.
 
+**Running headless on a Mac mini or accessing from another device?** Enable private Tailscale HTTPS access with `pockets tailscale on` — it publishes the dashboard on your tailnet (`https://<mac>.<tailnet>.ts.net:18786`) and prints a one-time sign-in link.
+
 ### Linux (Desktop, Raspberry Pi, Homelab, Cloud VM / VPS)
 
 ```sh

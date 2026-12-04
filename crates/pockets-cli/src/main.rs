@@ -901,6 +901,16 @@ async fn run_url(ctx: AppContext, rotate: bool, origin: Option<String>) -> Resul
             } else {
                 let code = server::request_bootstrap_code(existing.port, &token).await?;
                 println!("{}", server::bootstrap_code_url(existing.port, &code));
+                if is_headless_session() {
+                    let target = ssh_target_hint();
+                    eprintln!(
+                        "Tip: SSH session detected. To open Pockets from another device over Tailscale HTTPS, run:\n  \
+                         pockets tailscale on\n\
+                         Or forward the local port over SSH:\n  \
+                         ssh -N -L {0}:127.0.0.1:{0} {target}",
+                        existing.port
+                    );
+                }
             }
             return Ok(());
         }

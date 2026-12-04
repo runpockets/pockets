@@ -63,6 +63,10 @@ class Pockets < Formula
       After opening once in your browser, bookmark http://pockets.localhost:18786/
       (or use Safari "Add to Dock" / Chrome "Install App").
 
+      Running headless on a Mac mini or accessing from another device?
+      Enable private Tailscale HTTPS access and print a sign-in link:
+        pockets tailscale on
+
       To uninstall Pockets later (and optionally remove its data and Podman):
         pockets uninstall
     EOS
