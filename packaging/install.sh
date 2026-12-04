@@ -169,7 +169,79 @@ if [ "$OS" = "Linux" ]; then
     "$INSTALL_DIR/pockets" service install || true
   fi
 fi
+add_path_to_rc() {
+  rc_file="$1"
+  rc_line="$2"
+  rc_match="$3"
+  if [ -f "$rc_file" ] && grep -Fq "$rc_match" "$rc_file" 2>/dev/null; then
+    return 1
+  fi
+  rc_parent="$(dirname "$rc_file")"
+  mkdir -p "$rc_parent"
+  # Ensure a leading newline when appending to an existing non-empty file.
+  if [ -s "$rc_file" ]; then
+    printf '\n%s\n' "$rc_line" >> "$rc_file"
+  else
+    printf '%s\n' "$rc_line" >> "$rc_file"
+  fi
+  return 0
+}
+
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
-  *) echo "Add $INSTALL_DIR to your PATH, then run: pockets" ;;
+  *)
+    if [ "${POCKETS_NO_MODIFY_PATH:-0}" = "1" ]; then
+      echo "Add $INSTALL_DIR to your PATH, then run: pockets"
+    else
+      if [ "$INSTALL_DIR" = "$HOME/.local/bin" ]; then
+        POSIX_DIR='$HOME/.local/bin'
+        MATCH_TOKEN='.local/bin'
+      else
+        POSIX_DIR="$INSTALL_DIR"
+        MATCH_TOKEN="$INSTALL_DIR"
+      fi
+      POSIX_LINE="case \":\$PATH:\" in *\":$POSIX_DIR:\"*) ;; *) export PATH=\"$POSIX_DIR:\$PATH\" ;; esac # Added by Pockets installer"
+      USER_SHELL="$(basename "${SHELL:-sh}")"
+      UPDATED_RC=""
+      RELOAD_HINT=""
+
+      case "$USER_SHELL" in
+        bash)
+          if add_path_to_rc "$HOME/.bashrc" "$POSIX_LINE" "$MATCH_TOKEN"; then
+            UPDATED_RC="$HOME/.bashrc"
+          fi
+          RELOAD_HINT="source $HOME/.bashrc"
+          ;;
+        zsh)
+          if add_path_to_rc "$HOME/.zshrc" "$POSIX_LINE" "$MATCH_TOKEN"; then
+            UPDATED_RC="$HOME/.zshrc"
+          fi
+          RELOAD_HINT="source $HOME/.zshrc"
+          ;;
+        fish)
+          FISH_RC="$HOME/.config/fish/config.fish"
+          FISH_LINE="fish_add_path \"$INSTALL_DIR\" # Added by Pockets installer"
+          if add_path_to_rc "$FISH_RC" "$FISH_LINE" "$MATCH_TOKEN"; then
+            UPDATED_RC="$FISH_RC"
+          fi
+          RELOAD_HINT="source $FISH_RC"
+          ;;
+        *)
+          if add_path_to_rc "$HOME/.profile" "$POSIX_LINE" "$MATCH_TOKEN"; then
+            UPDATED_RC="$HOME/.profile"
+          fi
+          RELOAD_HINT=". $HOME/.profile"
+          ;;
+      esac
+
+      if [ -n "$UPDATED_RC" ]; then
+        echo "Added $INSTALL_DIR to PATH in $UPDATED_RC."
+      fi
+      if [ -n "$RELOAD_HINT" ]; then
+        echo "Run '$RELOAD_HINT' (or open a new terminal) to use 'pockets' in this shell."
+      else
+        echo "Add $INSTALL_DIR to your PATH, then run: pockets"
+      fi
+    fi
+    ;;
 esac

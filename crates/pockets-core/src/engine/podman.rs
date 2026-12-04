@@ -442,6 +442,26 @@ pub async fn detect_podman() -> EngineDetection {
 
 pub(crate) async fn probe_podman_binary(bin: &Path) -> EngineDetection {
     let mut caps = RuntimeCapabilities::empty(EngineKind::Podman);
+    // Inspect CONTAINER_HOST before running `podman info` so we never touch a
+    // remote ssh:// or tcp:// daemon.
+    if let Ok(container_host) = std::env::var("CONTAINER_HOST") {
+        if !container_host.trim().is_empty() && !crate::engine::is_local_endpoint(&container_host) {
+            if let Ok(output) = runtime::run(bin, &["--version"]).await {
+                caps.version = runtime::parse_version(&output.stdout);
+            }
+            return EngineDetection {
+                engine: EngineKind::Podman,
+                state: RuntimeState::Unavailable,
+                message: format!(
+                    "CONTAINER_HOST points to a remote endpoint ({container_host}). Pockets \
+                     currently supports local Podman engines and local Podman machines only."
+                ),
+                identity: None,
+                capabilities: caps,
+                warnings: Vec::new(),
+            };
+        }
+    }
     #[cfg(target_os = "macos")]
     let (version_res, info_res, machine_res) = tokio::join!(
         runtime::run(bin, &["--version"]),
@@ -473,12 +493,17 @@ pub(crate) async fn probe_podman_binary(bin: &Path) -> EngineDetection {
         Ok(output) => output,
         Err(err) => {
             let label = version.as_deref().unwrap_or("Podman");
+            let guidance = if cfg!(target_os = "macos") {
+                "If you use a Podman machine, start it and try again."
+            } else {
+                "Check that Podman can run locally for your user (for example `podman info`) and try again."
+            };
             return EngineDetection {
                 engine: EngineKind::Podman,
                 state: RuntimeState::Unavailable,
                 message: format!(
                     "{label} is installed but the container engine is not responding. \
-                     If you use a Podman machine, start it and try again. {err}"
+                     {guidance} {err}"
                 ),
                 identity: None,
                 capabilities: caps,
@@ -938,5 +963,106 @@ mod tests {
         assert_eq!(sample.cpu_percent, Some(3.25));
         assert_eq!(sample.memory_bytes, Some(57_430_016));
         assert_eq!(sample.memory_limit_bytes, Some(2 * 1024 * 1024 * 1024));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_podman(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("podman");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_probe_accepts_native_linux_socket_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_fake_podman(
+            dir.path(),
+            r#"#!/bin/sh
+case "$1" in
+  --version)
+    echo "podman version 4.9.3"
+    ;;
+  info)
+    echo '{"host":{"cpus":4,"memTotal":8589934592,"security":{"rootless":true},"remoteSocket":{"exists":false,"path":"/run/user/1000/podman/podman.sock"}},"store":{"graphRoot":"/home/ubuntu/.local/share/containers/storage"}}'
+    ;;
+  machine)
+    echo '[]'
+    ;;
+esac
+"#,
+        );
+        let det = probe_podman_binary(&bin).await;
+        assert_eq!(det.state, RuntimeState::Ready, "{}", det.message);
+        assert_eq!(det.capabilities.version.as_deref(), Some("4.9.3"));
+        assert_eq!(det.capabilities.cpu_cores, Some(4));
+        assert_eq!(det.capabilities.memory_bytes, Some(8_589_934_592));
+        assert_eq!(det.capabilities.rootless, Some(true));
+        let identity = det.identity.expect("identity");
+        assert_eq!(
+            identity.endpoint.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
+        assert_eq!(
+            identity.instance_id.as_deref(),
+            Some("native:/home/ubuntu/.local/share/containers/storage")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_probe_accepts_rootful_linux_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_fake_podman(
+            dir.path(),
+            r#"#!/bin/sh
+case "$1" in
+  --version)
+    echo "podman version 4.9.3"
+    ;;
+  info)
+    echo '{"host":{"cpus":2,"memTotal":4294967296,"security":{"rootless":false},"remoteSocket":{"exists":true,"path":"/run/podman/podman.sock"}},"store":{"graphRoot":"/var/lib/containers/storage"}}'
+    ;;
+  machine)
+    echo '[]'
+    ;;
+esac
+"#,
+        );
+        let det = probe_podman_binary(&bin).await;
+        assert_eq!(det.state, RuntimeState::Ready, "{}", det.message);
+        assert_eq!(det.capabilities.rootless, Some(false));
+        let identity = det.identity.expect("identity");
+        assert_eq!(
+            identity.endpoint.as_deref(),
+            Some("/run/podman/podman.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_probe_rejects_remote_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = write_fake_podman(
+            dir.path(),
+            r#"#!/bin/sh
+case "$1" in
+  --version)
+    echo "podman version 4.9.3"
+    ;;
+  info)
+    echo '{"host":{"cpus":2,"memTotal":4294967296,"security":{"rootless":true},"remoteSocket":{"exists":true,"path":"ssh://user@remote-host/run/podman/podman.sock"}},"store":{"graphRoot":"/var/lib/containers/storage"}}'
+    ;;
+  machine)
+    echo '[]'
+    ;;
+esac
+"#,
+        );
+        let det = probe_podman_binary(&bin).await;
+        assert_eq!(det.state, RuntimeState::Unavailable);
+        assert!(det.message.contains("remote endpoint"));
     }
 }

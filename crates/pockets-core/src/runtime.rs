@@ -510,6 +510,15 @@ fn augmented_path_for_bin(bin: &Path, existing_path: Option<&OsStr>) -> Option<s
             }
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for fallback in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let candidate = PathBuf::from(fallback);
+            if candidate.is_dir() {
+                push_dir(candidate);
+            }
+        }
+    }
     std::env::join_paths(dirs).ok()
 }
 

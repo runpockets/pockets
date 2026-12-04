@@ -454,16 +454,23 @@ pub fn dual_vm_warning(overview: &RuntimeOverview) -> Option<String> {
     }
 }
 
-/// Validates that a container engine endpoint is local (Unix domain socket or
-/// empty/default local socket). Rejects remote `ssh://`, `tcp://`, `http://`,
-/// and `https://` endpoints.
+/// Validates that a container engine endpoint is local (Unix domain socket
+/// URI, bare absolute Unix socket path, or empty/default local socket).
+/// Rejects remote `ssh://`, `tcp://`, `http://`, and `https://` endpoints.
 pub fn is_local_endpoint(endpoint: &str) -> bool {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("unix://")
+    if lower.starts_with("unix://") {
+        return true;
+    }
+    // Native Podman `info --format json` reports `host.remoteSocket.path` as a
+    // bare absolute filesystem path (e.g. `/run/user/1000/podman/podman.sock`
+    // or `/run/podman/podman.sock`) rather than a `unix://` URI. Accept
+    // single-slash absolute paths only (reject `//host/...` and any `://`).
+    trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains("://")
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,8 +1398,14 @@ mod tests {
         assert!(is_local_endpoint(
             "unix:///Users/me/.orbstack/run/docker.sock"
         ));
+        assert!(is_local_endpoint("/run/user/1000/podman/podman.sock"));
+        assert!(is_local_endpoint("/run/podman/podman.sock"));
+        assert!(is_local_endpoint("/tmp/podman-run-1000/podman/podman.sock"));
+        assert!(!is_local_endpoint("//remote-host/podman.sock"));
+        assert!(!is_local_endpoint("relative/podman.sock"));
         assert!(!is_local_endpoint("ssh://user@remote-host"));
         assert!(!is_local_endpoint("tcp://192.168.1.50:2375"));
+        assert!(!is_local_endpoint("http://127.0.0.1:2375"));
         assert!(!is_local_endpoint("https://docker.example.com:2376"));
     }
 }
