@@ -38,15 +38,31 @@ jobs:
       - name: Build and package archives
         shell: bash
         env:
+          COPYFILE_DISABLE: "1"
           MACOSX_DEPLOYMENT_TARGET: "13.0"
           POCKETS_VERSION: ${{ github.ref_name }}
           TARGETS: ${{ matrix.targets }}
         run: |
           mkdir -p release
+          VERSION="${GITHUB_REF_NAME#v}"
           for target in $(echo "$TARGETS" | tr ',' ' '); do
             cargo build --release --target "$target" -p pockets-cli
             tar -czf "release/pockets-${GITHUB_REF_NAME}-${target}.tar.gz" \
               -C "target/${target}/release" pockets
+            case "$target" in
+              aarch64-apple-darwin) BOTTLE_TAG="arm64_ventura" ;;
+              x86_64-apple-darwin) BOTTLE_TAG="ventura" ;;
+              aarch64-unknown-linux-gnu) BOTTLE_TAG="arm64_linux" ;;
+              x86_64-unknown-linux-gnu) BOTTLE_TAG="x86_64_linux" ;;
+              *) echo "Unknown target for Homebrew bottle: $target" >&2; exit 1 ;;
+            esac
+            BOTTLE_STAGE="bottle-stage/${target}"
+            rm -rf "$BOTTLE_STAGE"
+            mkdir -p "${BOTTLE_STAGE}/pockets/${VERSION}/bin"
+            cp "target/${target}/release/pockets" "${BOTTLE_STAGE}/pockets/${VERSION}/bin/pockets"
+            chmod 0755 "${BOTTLE_STAGE}/pockets/${VERSION}/bin/pockets"
+            tar -czf "release/pockets-${VERSION}.${BOTTLE_TAG}.bottle.tar.gz" \
+              -C "$BOTTLE_STAGE" "pockets/${VERSION}"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -217,13 +233,22 @@ jobs:
           X64_MAC=$(sha256sum "artifacts/pockets-v${VERSION}-x86_64-apple-darwin.tar.gz" | awk '{print $1}')
           ARM64_LINUX=$(sha256sum "artifacts/pockets-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz" | awk '{print $1}')
           X64_LINUX=$(sha256sum "artifacts/pockets-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')
+          BOTTLE_ARM64_MAC=$(sha256sum "artifacts/pockets-${VERSION}.arm64_ventura.bottle.tar.gz" | awk '{print $1}')
+          BOTTLE_X64_MAC=$(sha256sum "artifacts/pockets-${VERSION}.ventura.bottle.tar.gz" | awk '{print $1}')
+          BOTTLE_ARM64_LINUX=$(sha256sum "artifacts/pockets-${VERSION}.arm64_linux.bottle.tar.gz" | awk '{print $1}')
+          BOTTLE_X64_LINUX=$(sha256sum "artifacts/pockets-${VERSION}.x86_64_linux.bottle.tar.gz" | awk '{print $1}')
           mkdir -p homebrew-tap/Formula
           cp pockets/packaging/homebrew/pockets.rb homebrew-tap/Formula/pockets.rb
           sed -i "s/version \"[^\"]*\"/version \"${VERSION}\"/" homebrew-tap/Formula/pockets.rb
+          sed -i "s/REPLACE_WITH_VERSION/${VERSION}/g" homebrew-tap/Formula/pockets.rb
           sed -i "s/REPLACE_WITH_ARM64_SHA256/${ARM64_MAC}/" homebrew-tap/Formula/pockets.rb
           sed -i "s/REPLACE_WITH_X86_64_SHA256/${X64_MAC}/" homebrew-tap/Formula/pockets.rb
           sed -i "s/REPLACE_WITH_LINUX_ARM64_SHA256/${ARM64_LINUX}/" homebrew-tap/Formula/pockets.rb
           sed -i "s/REPLACE_WITH_LINUX_X86_64_SHA256/${X64_LINUX}/" homebrew-tap/Formula/pockets.rb
+          sed -i "s/REPLACE_WITH_BOTTLE_ARM64_MAC_SHA256/${BOTTLE_ARM64_MAC}/" homebrew-tap/Formula/pockets.rb
+          sed -i "s/REPLACE_WITH_BOTTLE_X86_64_MAC_SHA256/${BOTTLE_X64_MAC}/" homebrew-tap/Formula/pockets.rb
+          sed -i "s/REPLACE_WITH_BOTTLE_ARM64_LINUX_SHA256/${BOTTLE_ARM64_LINUX}/" homebrew-tap/Formula/pockets.rb
+          sed -i "s/REPLACE_WITH_BOTTLE_X86_64_LINUX_SHA256/${BOTTLE_X64_LINUX}/" homebrew-tap/Formula/pockets.rb
           cd homebrew-tap
           git config user.name "runpockets-bot"
           git config user.email "bot@users.noreply.github.com"

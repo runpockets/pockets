@@ -7,6 +7,14 @@ class Pockets < Formula
   version "0.1.0"
   license "Apache-2.0"
 
+  bottle do
+    root_url "https://github.com/runpockets/pockets/releases/download/vREPLACE_WITH_VERSION"
+    sha256 cellar: :any_skip_relocation, arm64_ventura: "REPLACE_WITH_BOTTLE_ARM64_MAC_SHA256"
+    sha256 cellar: :any_skip_relocation, ventura:       "REPLACE_WITH_BOTTLE_X86_64_MAC_SHA256"
+    sha256 cellar: :any_skip_relocation, arm64_linux:   "REPLACE_WITH_BOTTLE_ARM64_LINUX_SHA256"
+    sha256 cellar: :any_skip_relocation, x86_64_linux:  "REPLACE_WITH_BOTTLE_X86_64_LINUX_SHA256"
+  end
+
   on_macos do
     on_arm do
       url "https://github.com/runpockets/pockets/releases/download/v#{version}/pockets-v#{version}-aarch64-apple-darwin.tar.gz"
