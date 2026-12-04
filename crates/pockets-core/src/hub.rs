@@ -1095,12 +1095,32 @@ pub async fn check_hub_submission(
     let ready_to_submit =
         !has_failures && resolved_repo.is_some() && !already_in_hub && !submitted_parent_repo;
 
+    #[derive(Serialize)]
+    struct CatalogEntrySnippet<'a> {
+        repo: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        verified: bool,
+    }
+
+    fn clean_catalog_line(raw: &str, max_chars: usize) -> Option<String> {
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        Some(collapsed.chars().take(max_chars).collect())
+    }
+
     let catalog_entry_json = resolved_repo.as_deref().map(|slug| {
-        serde_json::to_string_pretty(&serde_json::json!({
-            "repo": slug,
-            "verified": false,
-        }))
-        .unwrap_or_default()
+        let snippet = CatalogEntrySnippet {
+            repo: slug,
+            name: clean_catalog_line(&project.manifest.metadata.name, 80),
+            description: clean_catalog_line(&project.manifest.metadata.description, 240),
+            verified: false,
+        };
+        serde_json::to_string_pretty(&snippet).unwrap_or_default()
     });
 
     let pr_edit_url = format!("{HUB_REPO_URL}/edit/main/catalog.json");
@@ -1526,6 +1546,21 @@ storage:
         assert_eq!(sec_check.label, "Compose security");
         assert_eq!(sec_check.status, "pass", "detail: {}", sec_check.detail);
         assert!(report.ready_to_submit, "checks: {:?}", report.checks);
+        let snippet_raw = report
+            .catalog_entry_json
+            .as_deref()
+            .expect("catalog entry snippet");
+        let snippet: serde_json::Value =
+            serde_json::from_str(snippet_raw).expect("valid snippet json");
+        assert_eq!(snippet["repo"], "alice/jellyfin-pocket");
+        assert_eq!(snippet["name"], "Jellyfin");
+        assert!(
+            snippet["description"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty()),
+            "snippet: {snippet_raw}"
+        );
+        assert_eq!(snippet["verified"], false);
 
         // Unsafe Compose directive (privileged: true) must fail Compose security.
         let unsafe_compose = include_str!("../tests/fixtures/compose/jellyfin/compose.yaml")
