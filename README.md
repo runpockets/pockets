@@ -30,11 +30,9 @@ brew services start pockets
 pockets
 ```
 
-1. Installs `pockets` and `podman` automatically.
-2. Runs Pockets in the background (`brew services`) and initialises/starts your Podman VM automatically on first run.
+1. Installs the prebuilt `pockets` binary (works with either Docker or Podman; if neither is installed yet, run `brew install podman`).
+2. Runs Pockets in the background (`brew services`) and detects your container runtime automatically.
 3. Opens `http://pockets.localhost:18786/` in your default browser already signed in.
-
-Already using Podman Desktop or the official macOS installer? Run `brew install --ignore-dependencies runpockets/tap/pockets` to reuse your existing Podman.
 
 Bookmark `http://pockets.localhost:18786/` (or use Safari **File → Add to Dock…** / Chrome **Install App**). From then on, your saved URL just works.
 

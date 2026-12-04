@@ -5,10 +5,8 @@
 //! rate limit and offline machines still see their local version cleanly.
 //!
 //! Applying an update respects the user's install method:
-//! - Homebrew installs run `brew update && brew upgrade [--ignore-dependencies] pockets`
-//!   (automatically preserving `--ignore-dependencies` when Homebrew's `podman`
-//!   is not installed so Podman Desktop setups are never disturbed) and restart
-//!   the background service.
+//! - Homebrew installs run `brew update && brew upgrade runpockets/tap/pockets`
+//!   and restart the background service.
 //! - Standalone Unix binary installs (e.g. `packaging/install.sh`) download the
 //!   matching release archive + `SHA256SUMS.txt`, verify SHA-256 before
 //!   extracting, atomically replace the running binary, and restart the service.
@@ -64,14 +62,10 @@ impl InstallMethod {
 
     fn manual_command(&self) -> String {
         match self {
-            Self::Homebrew {
-                has_brew_podman: true,
-                ..
-            } => "brew update && brew upgrade pockets && brew services restart pockets".to_owned(),
-            Self::Homebrew {
-                has_brew_podman: false,
-                ..
-            } => "brew update && brew upgrade --ignore-dependencies pockets && brew services restart pockets".to_owned(),
+            Self::Homebrew { .. } => {
+                "brew update && brew upgrade runpockets/tap/pockets && brew services restart pockets"
+                    .to_owned()
+            }
             Self::Binary { .. } => {
                 "curl -fsSL https://raw.githubusercontent.com/runpockets/pockets/main/packaging/install.sh | sh".to_owned()
             }
@@ -251,11 +245,8 @@ pub async fn apply_update() -> Result<ApplyUpdateResult, String> {
 
     let method = current_install_method();
     match method {
-        InstallMethod::Homebrew {
-            prefix,
-            has_brew_podman,
-        } => {
-            upgrade_homebrew(&prefix, has_brew_podman, &target_version).await?;
+        InstallMethod::Homebrew { prefix, .. } => {
+            upgrade_homebrew(&prefix, &target_version).await?;
             clear_cache().await;
             schedule_restart(RestartStrategy::Homebrew { prefix });
             Ok(ApplyUpdateResult {
@@ -455,7 +446,8 @@ async fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<Str
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let raw_detail = if !stderr.is_empty() { stderr } else { stdout };
+        let detail = summarize_command_error(&raw_detail);
         return Err(format!(
             "`{} {}` failed: {}",
             bin.file_name()
@@ -470,6 +462,31 @@ async fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<Str
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn summarize_command_error(raw: &str) -> String {
+    const MAX_CHARS: usize = 400;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Prefer explicit `Error:` lines over trailing CLI usage/help manuals.
+    let error_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("Error:") || line.starts_with("error:"))
+        .collect();
+    let preferred = if !error_lines.is_empty() {
+        error_lines.join(" ")
+    } else {
+        trimmed.to_owned()
+    };
+    if preferred.chars().count() <= MAX_CHARS {
+        preferred
+    } else {
+        let truncated: String = preferred.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…")
+    }
 }
 
 fn parse_installed_cli_version(stdout: &str) -> Option<String> {
@@ -509,23 +526,19 @@ async fn verify_installed_version(bin: &Path, target_version: &str) -> Result<()
     ))
 }
 
-async fn upgrade_homebrew(
-    prefix: &Path,
-    has_brew_podman: bool,
-    target_version: &str,
-) -> Result<(), String> {
+async fn upgrade_homebrew(prefix: &Path, target_version: &str) -> Result<(), String> {
     let brew = find_brew(prefix).ok_or_else(|| {
-        "Could not locate `brew`. Run `brew update && brew upgrade pockets` in your terminal."
+        "Could not locate `brew`. Run `brew update && brew upgrade runpockets/tap/pockets` in your terminal."
             .to_owned()
     })?;
 
     run_bounded(&brew, &["update"], Duration::from_secs(120)).await?;
-    let upgrade_args: &[&str] = if has_brew_podman {
-        &["upgrade", "runpockets/tap/pockets"]
-    } else {
-        &["upgrade", "--ignore-dependencies", "runpockets/tap/pockets"]
-    };
-    run_bounded(&brew, upgrade_args, Duration::from_secs(180)).await?;
+    run_bounded(
+        &brew,
+        &["upgrade", "runpockets/tap/pockets"],
+        Duration::from_secs(180),
+    )
+    .await?;
 
     let installed_bin = resolve_restart_binary(&RestartStrategy::Homebrew {
         prefix: prefix.to_path_buf(),

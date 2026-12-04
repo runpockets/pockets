@@ -30,7 +30,7 @@ const UPDATE_AVAILABLE: AppUpdateStatus = {
   installMethod: "homebrew",
   canAutoUpdate: true,
   manualCommand:
-    "brew update && brew upgrade --ignore-dependencies pockets && brew services restart pockets",
+    "brew update && brew upgrade runpockets/tap/pockets && brew services restart pockets",
   error: null,
 };
 
