@@ -202,9 +202,7 @@ async fn sample_store(store: Result<Store, String>) -> ResourceSnapshot {
             }
         },
         Err(err) => {
-            warnings.push(format!(
-                "Pockets could not open the project store. {err}"
-            ));
+            warnings.push(format!("Pockets could not open the project store. {err}"));
             false
         }
     };

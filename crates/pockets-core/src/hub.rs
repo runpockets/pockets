@@ -1513,11 +1513,12 @@ storage:
         std::fs::create_dir_all(&pocket_dir).unwrap();
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        std::fs::write(
-            pocket_dir.join("pocket.yaml"),
-            include_str!("../tests/fixtures/compose/jellyfin/pocket.yaml"),
-        )
-        .unwrap();
+        // Use a synthetic id and name so this unit test never collides with a
+        // live Jellyfin entry in the public Pockets Hub catalog.
+        let manifest_yaml = include_str!("../tests/fixtures/compose/jellyfin/pocket.yaml")
+            .replace("id: jellyfin", "id: jellyfin-test-fixture")
+            .replace("name: Jellyfin", "name: Jellyfin Test Fixture");
+        std::fs::write(pocket_dir.join("pocket.yaml"), manifest_yaml).unwrap();
         std::fs::write(
             pocket_dir.join("compose.yaml"),
             include_str!("../tests/fixtures/compose/jellyfin/compose.yaml"),
@@ -1553,7 +1554,7 @@ storage:
         let snippet: serde_json::Value =
             serde_json::from_str(snippet_raw).expect("valid snippet json");
         assert_eq!(snippet["repo"], "alice/jellyfin-pocket");
-        assert_eq!(snippet["name"], "Jellyfin");
+        assert_eq!(snippet["name"], "Jellyfin Test Fixture");
         assert!(
             snippet["description"]
                 .as_str()
