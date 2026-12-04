@@ -370,6 +370,10 @@ pub async fn verify_grant_full(
                 warnings: Vec::new(),
             };
         }
+        let runtime_label = match rt.kind() {
+            crate::engine::EngineKind::Docker => "Docker",
+            crate::engine::EngineKind::Podman => "the Podman VM",
+        };
         return GrantHealthReport {
             name: grant.name.clone(),
             service: grant.service.clone(),
@@ -378,7 +382,7 @@ pub async fn verify_grant_full(
             state: GrantHealthState::Disconnected,
             fs_type: Some("cifs".to_owned()),
             message: Some(format!(
-                "NAS share {label} is not currently mounted in the Podman VM. Pockets will reconnect it automatically when you start this Pocket."
+                "NAS share {label} is not currently connected in {runtime_label}. Pockets will reconnect it automatically when you start this Pocket."
             )),
             warnings: Vec::new(),
         };

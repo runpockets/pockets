@@ -143,6 +143,39 @@ pub fn vm_mount_path(project_id: &str, grant_name: &str) -> PathBuf {
     PathBuf::from(format!("{VM_NAS_MOUNT_ROOT}/{project_id}/{grant_name}"))
 }
 
+/// Deterministic Docker CIFS named volume for one NAS share grant.
+pub fn docker_nas_volume_name(project_id: &str, grant_name: &str) -> String {
+    let sanitized: String = grant_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    let slug = if trimmed.is_empty() { "share" } else { trimmed };
+    format!("pockets-nas-{project_id}-{slug}")
+}
+
+fn split_vm_mount_path(mount_path: &Path) -> Option<(String, String)> {
+    let raw = mount_path.to_str()?;
+    let rest = raw.strip_prefix(VM_NAS_MOUNT_ROOT)?.strip_prefix('/')?;
+    let (project_id, grant_name) = rest.split_once('/')?;
+    if project_id.is_empty() || grant_name.is_empty() || grant_name.contains('/') {
+        return None;
+    }
+    Some((project_id.to_owned(), grant_name.to_owned()))
+}
+
+/// Derives the Docker CIFS volume name from a persisted NAS `vm_mount_path`.
+pub fn docker_nas_volume_name_from_mount_path(mount_path: &Path) -> Option<String> {
+    let (project_id, grant_name) = split_vm_mount_path(mount_path)?;
+    Some(docker_nas_volume_name(&project_id, &grant_name))
+}
+
 /// Validates that an optional SMB username or password contains no line breaks
 /// or NUL bytes (preventing injection into line-oriented CIFS credentials files).
 pub fn validate_smb_credential_field(label: &str, value: &str) -> Result<(), String> {
@@ -403,17 +436,317 @@ fn build_podman_ssh_script_command(script: &str, label: &str, args: &[&str]) -> 
     cmd
 }
 
+fn build_docker_cifs_mount_options(
+    access: FolderAccess,
+    resolved_ip: &str,
+    creds: &NasCredentials,
+) -> Result<String, String> {
+    let mut opts: Vec<String> = vec![format!("addr={resolved_ip}")];
+    match access {
+        FolderAccess::ReadOnly => {
+            opts.push("ro".to_owned());
+            opts.push("file_mode=0444".to_owned());
+            opts.push("dir_mode=0555".to_owned());
+        }
+        FolderAccess::ReadWrite => {
+            opts.push("rw".to_owned());
+            opts.push("file_mode=0666".to_owned());
+            opts.push("dir_mode=0777".to_owned());
+        }
+    }
+    if let Some(user) = creds
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if user.contains(',') {
+            return Err(
+                "NAS username must not contain commas (`,`) when mounting on Docker.".to_owned(),
+            );
+        }
+        opts.push(format!("username={user}"));
+        let pass = creds.password.as_deref().unwrap_or("");
+        if pass.contains(',') {
+            return Err(
+                "NAS password must not contain commas (`,`) when mounting on Docker.".to_owned(),
+            );
+        }
+        opts.push(format!("password={pass}"));
+    } else {
+        opts.push("guest".to_owned());
+    }
+    opts.push("noserverino".to_owned());
+    opts.push("nobrl".to_owned());
+    opts.push("soft".to_owned());
+    Ok(opts.join(","))
+}
+
+fn redact_cifs_password(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("password=") {
+        out.push_str(&rest[..idx + "password=".len()]);
+        let after = &rest[idx + "password=".len()..];
+        let end = after
+            .find(|c: char| c == ',' || c.is_whitespace() || c == ':' || c == '\'' || c == '"')
+            .unwrap_or(after.len());
+        out.push_str("***");
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn check_smb_tcp_reachable(ip_str: &str, timeout: Duration) -> Result<(), String> {
+    let ip: std::net::IpAddr = ip_str
+        .parse()
+        .map_err(|_| format!("Invalid resolved NAS IP address {ip_str:?}."))?;
+    let addr = std::net::SocketAddr::new(ip, 445);
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(format!(
+            "Could not reach SMB port 445 on {ip_str}: {err}. Check that the NAS is online and SMB file sharing is enabled."
+        )),
+        Err(_) => Err(format!(
+            "Timed out connecting to SMB port 445 on {ip_str}. Check the NAS IP/hostname and network."
+        )),
+    }
+}
+
+async fn ensure_docker_cifs_volume(
+    rt: &ContainerRuntime,
+    grant: &StorageGrant,
+    creds: &NasCredentials,
+) -> Result<(), String> {
+    let raw_share = grant
+        .share_url
+        .as_deref()
+        .ok_or_else(|| format!("NAS grant {:?} is missing its SMB share URL.", grant.name))?;
+    let parsed = parse_smb_share_url(raw_share)?;
+    let (project_id, grant_name) = split_vm_mount_path(&grant.host_path)
+        .ok_or_else(|| format!("Unexpected NAS mount path {:?}.", grant.host_path))?;
+    let vol_name = docker_nas_volume_name(&project_id, &grant_name);
+
+    let host_for_dns = parsed.host.clone();
+    let resolved_ip = tokio::task::spawn_blocking(move || resolve_nas_host_ip(&host_for_dns))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "Could not resolve NAS host {:?}. Check the hostname or enter its IP address (e.g. smb://192.168.1.10/Share).",
+                parsed.host
+            )
+        })?;
+
+    check_smb_tcp_reachable(&resolved_ip, Duration::from_secs(5)).await?;
+    let mount_opts = build_docker_cifs_mount_options(grant.access, &resolved_ip, creds)?;
+
+    // Check whether an identical Docker CIFS volume already exists.
+    let mut needs_create = true;
+    let inspect_out = tokio::time::timeout(
+        Duration::from_secs(6),
+        crate::runtime::command_for_bin(rt.binary())
+            .args([
+                "volume",
+                "inspect",
+                "--format",
+                "{{.Options.device}}\n{{.Options.o}}",
+                &vol_name,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+
+    if let Some(out) = inspect_out {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines();
+            let existing_device = lines.next().unwrap_or("");
+            let existing_opts = lines.next().unwrap_or("");
+            if existing_device == parsed.unc && existing_opts == mount_opts {
+                needs_create = false;
+            } else {
+                // Remove stale volume definition before recreating with updated options.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    crate::runtime::command_for_bin(rt.binary())
+                        .args(["volume", "rm", &vol_name])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await;
+            }
+        }
+    }
+
+    if needs_create {
+        let managed_label = format!(
+            "{}={}{}",
+            crate::pocket::OWNERSHIP_LABEL,
+            crate::pocket::MANAGED_OWNERSHIP_PREFIX,
+            project_id
+        );
+        let device_opt = format!("device={}", parsed.unc);
+        let o_opt = format!("o={mount_opts}");
+        let create_out = tokio::time::timeout(
+            NAS_MOUNT_TIMEOUT,
+            crate::runtime::command_for_bin(rt.binary())
+                .args([
+                    "volume",
+                    "create",
+                    "--driver",
+                    "local",
+                    "--label",
+                    &managed_label,
+                    "--label",
+                    "dev.pockets.nas=1",
+                    "--opt",
+                    "type=cifs",
+                    "--opt",
+                    &device_opt,
+                    "--opt",
+                    &o_opt,
+                    &vol_name,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Timed out creating Docker CIFS volume for NAS share {}.",
+                parsed.unc
+            )
+        })?
+        .map_err(|e| format!("Could not invoke Docker to create NAS volume: {e}"))?;
+
+        if !create_out.status.success() {
+            let detail = redact_cifs_password(&String::from_utf8_lossy(&create_out.stderr));
+            return Err(format!(
+                "Could not configure Docker NAS share {}: {}",
+                parsed.unc,
+                detail.trim()
+            ));
+        }
+    }
+
+    // Live-verify the kernel CIFS mount using any already-present local image
+    // (zero pulls). Docker mounts the volume before attempting to exec the
+    // entrypoint, so bad credentials or nonexistent shares fail immediately.
+    let local_image = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::runtime::command_for_bin(rt.binary())
+            .args(["images", "--format", "{{.ID}}"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|o| o.status.success())
+    .and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    });
+
+    if let Some(img_id) = local_image {
+        let mount_spec = format!("type=volume,source={vol_name},target=/pockets-probe,readonly");
+        let probe_out = tokio::time::timeout(
+            NAS_MOUNT_TIMEOUT,
+            crate::runtime::command_for_bin(rt.binary())
+                .args([
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "/pockets-cifs-probe-nonexistent",
+                    "--mount",
+                    &mount_spec,
+                    &img_id,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Timed out mounting NAS share {} in Docker. Check the NAS IP/hostname and credentials.",
+                parsed.unc
+            )
+        })?
+        .map_err(|e| format!("Could not probe Docker NAS mount: {e}"))?;
+
+        let stderr = String::from_utf8_lossy(&probe_out.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        let mount_failed = lower.contains("failed to mount local volume")
+            || lower.contains("error while mounting volume")
+            || lower.contains("failed to populate volume");
+        if mount_failed {
+            if needs_create {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    crate::runtime::command_for_bin(rt.binary())
+                        .args(["volume", "rm", &vol_name])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await;
+            }
+            let sanitized = redact_cifs_password(stderr.trim());
+            let first_line = sanitized
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("check the share path, username, and password");
+            return Err(format!(
+                "Could not mount NAS share {} in Docker: {}",
+                parsed.unc, first_line
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Ensures a `GrantKind::NetworkShare` grant is mounted and readable inside the
-/// Podman Linux VM. Idempotent: if already mounted and readable, returns immediately.
+/// container engine (Podman Linux VM via `mount.cifs`, or Docker via its native
+/// `local` CIFS volume driver). Idempotent when already configured and reachable.
 pub async fn ensure_network_share_mounted(
     rt: &ContainerRuntime,
     grant: &StorageGrant,
     creds: &NasCredentials,
 ) -> Result<(), String> {
+    if rt.kind() == EngineKind::Docker {
+        return ensure_docker_cifs_volume(rt, grant, creds).await;
+    }
     if rt.kind() != EngineKind::Podman || !cfg!(target_os = "macos") {
         return Err(
-            "Direct SMB NAS mounts in Pockets are currently supported on macOS Podman Pockets. \
-             On Docker Desktop or Linux, mount the NAS on the host and add it via `+ Add folder…`."
+            "Direct SMB NAS mounts in Pockets are supported on Docker and macOS Podman Pockets. \
+             On Linux Podman, mount the NAS on the host and add it via `+ Add a folder`."
                 .to_owned(),
         );
     }
@@ -525,8 +858,47 @@ ls "$MNT" >/dev/null
 }
 
 /// Checks whether a `GrantKind::NetworkShare` mount is currently active and
-/// readable inside the Podman VM (non-mutating health check).
+/// reachable (non-mutating health check).
 pub async fn check_network_share_mounted(rt: &ContainerRuntime, grant: &StorageGrant) -> bool {
+    if rt.kind() == EngineKind::Docker {
+        let Some(vol_name) = docker_nas_volume_name_from_mount_path(&grant.host_path) else {
+            return false;
+        };
+        let exists = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::runtime::command_for_bin(rt.binary())
+                .args(["volume", "inspect", &vol_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success());
+        if !exists {
+            return false;
+        }
+        let Some(raw_share) = grant.share_url.as_deref() else {
+            return true;
+        };
+        let Ok(parsed) = parse_smb_share_url(raw_share) else {
+            return false;
+        };
+        let host = parsed.host;
+        let resolved_ip = tokio::task::spawn_blocking(move || resolve_nas_host_ip(&host))
+            .await
+            .ok()
+            .flatten();
+        return match resolved_ip {
+            Some(ip) => check_smb_tcp_reachable(&ip, Duration::from_secs(3))
+                .await
+                .is_ok(),
+            None => false,
+        };
+    }
     if rt.kind() != EngineKind::Podman || !cfg!(target_os = "macos") {
         return false;
     }
@@ -555,9 +927,25 @@ pub async fn check_network_share_mounted(rt: &ContainerRuntime, grant: &StorageG
         .is_some_and(|s| s.success())
 }
 
-/// Best-effort unmount of a `GrantKind::NetworkShare` mountpoint inside the
-/// Podman VM (never touches the remote NAS files!).
+/// Best-effort unmount/removal of a `GrantKind::NetworkShare` mount definition
+/// (never touches the remote NAS files!).
 pub async fn unmount_network_share(rt: &ContainerRuntime, mount_path: &Path) {
+    if rt.kind() == EngineKind::Docker {
+        if let Some(vol_name) = docker_nas_volume_name_from_mount_path(mount_path) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(6),
+                crate::runtime::command_for_bin(rt.binary())
+                    .args(["volume", "rm", &vol_name])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await;
+        }
+        return;
+    }
     if rt.kind() != EngineKind::Podman || !cfg!(target_os = "macos") {
         return;
     }
@@ -680,5 +1068,63 @@ mod tests {
         let rw_auth = build_cifs_mount_options(FolderAccess::ReadWrite, None, true);
         assert!(rw_auth.contains("rw,file_mode=0666,dir_mode=0777"));
         assert!(!rw_auth.contains("guest"));
+    }
+
+    #[test]
+    fn docker_nas_volume_names_round_trip_vm_mount_path() {
+        let pid = "a".repeat(32);
+        let path = vm_mount_path(&pid, "Media_Library");
+        let expected = format!("pockets-nas-{pid}-media_library");
+        assert_eq!(docker_nas_volume_name(&pid, "Media_Library"), expected);
+        assert_eq!(
+            docker_nas_volume_name_from_mount_path(&path).as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(docker_nas_volume_name_from_mount_path(Path::new("/Volumes/Media")).is_none());
+    }
+
+    #[test]
+    fn docker_cifs_mount_options_omit_selinux_and_reject_commas() {
+        let ro_guest = build_docker_cifs_mount_options(
+            FolderAccess::ReadOnly,
+            "192.168.1.50",
+            &NasCredentials::default(),
+        )
+        .unwrap();
+        assert!(ro_guest.contains("addr=192.168.1.50"));
+        assert!(ro_guest.contains("ro,file_mode=0444,dir_mode=0555"));
+        assert!(ro_guest.contains("guest"));
+        assert!(!ro_guest.contains("context="));
+
+        let rw_auth = build_docker_cifs_mount_options(
+            FolderAccess::ReadWrite,
+            "192.168.1.50",
+            &NasCredentials {
+                username: Some("alice".into()),
+                password: Some("s3cret!".into()),
+            },
+        )
+        .unwrap();
+        assert!(rw_auth.contains("rw,file_mode=0666,dir_mode=0777"));
+        assert!(rw_auth.contains("username=alice,password=s3cret!"));
+        assert!(!rw_auth.contains("guest"));
+
+        let bad_pass = build_docker_cifs_mount_options(
+            FolderAccess::ReadOnly,
+            "192.168.1.50",
+            &NasCredentials {
+                username: Some("alice".into()),
+                password: Some("bad,pass".into()),
+            },
+        );
+        assert!(bad_pass.is_err());
+    }
+
+    #[test]
+    fn redacts_cifs_passwords_in_docker_error_output() {
+        let raw = "failed to mount local volume: mount //nas/media, data: addr=10.0.0.5,username=alice,password=TopSecret123!,soft: permission denied";
+        let redacted = redact_cifs_password(raw);
+        assert!(!redacted.contains("TopSecret123!"));
+        assert!(redacted.contains("username=alice,password=***,soft"));
     }
 }

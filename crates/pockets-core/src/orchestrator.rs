@@ -869,7 +869,14 @@ async fn launch_service_container(
     }
 
     // Mounts (declared volumes, config files, declared external folders, and user-added extra folders)
-    append_service_mount_args(&mut args, project_id, svc, resolved_grants, snapshot_dir)?;
+    append_service_mount_args(
+        &mut args,
+        rt.kind(),
+        project_id,
+        svc,
+        resolved_grants,
+        snapshot_dir,
+    )?;
 
     // Build combined env map (plain + secrets). Secrets go through the
     // engine's secret delivery channel (ephemeral 0600 --env-file on Docker;
@@ -954,6 +961,7 @@ async fn launch_service_container(
 
 fn append_service_mount_args(
     args: &mut Vec<String>,
+    engine_kind: EngineKind,
     project_id: &str,
     svc: &ServicePlan,
     resolved_grants: &ResolvedPlanGrants,
@@ -1020,20 +1028,37 @@ fn append_service_mount_args(
 
     if let Some(extras) = resolved_grants.extra_service_mounts.get(&svc.name) {
         for extra in extras {
-            let host_str = extra
-                .host_path
-                .to_str()
-                .ok_or("Extra folder path is not valid UTF-8.")?;
             let ro_flag = if extra.access == FolderAccess::ReadOnly {
                 ",readonly"
             } else {
                 ""
             };
             args.push("--mount".to_owned());
-            args.push(format!(
-                "type=bind,source={host_str},target={}{ro_flag}",
-                extra.target
-            ));
+            if extra.is_network_share && engine_kind == EngineKind::Docker {
+                let vol_name =
+                    crate::nas_mount::docker_nas_volume_name_from_mount_path(&extra.host_path)
+                        .unwrap_or_else(|| {
+                            crate::nas_mount::docker_nas_volume_name(project_id, &extra.name)
+                        });
+                let nocopy_flag = if extra.access == FolderAccess::ReadWrite {
+                    ",volume-nocopy"
+                } else {
+                    ""
+                };
+                args.push(format!(
+                    "type=volume,source={vol_name},target={}{ro_flag}{nocopy_flag}",
+                    extra.target
+                ));
+            } else {
+                let host_str = extra
+                    .host_path
+                    .to_str()
+                    .ok_or("Extra folder path is not valid UTF-8.")?;
+                args.push(format!(
+                    "type=bind,source={host_str},target={}{ro_flag}",
+                    extra.target
+                ));
+            }
         }
     }
     Ok(())
@@ -1284,6 +1309,7 @@ externalFolders:
         resolved
             .external_folders
             .insert("media".into(), PathBuf::from("/Users/alice/Movies"));
+        let project_id = "a".repeat(32);
         resolved.extra_service_mounts.insert(
             "jellyfin".into(),
             vec![
@@ -1292,36 +1318,72 @@ externalFolders:
                     host_path: PathBuf::from("/Volumes/SSD/Movies"),
                     target: "/mnt/ssd-movies".into(),
                     access: FolderAccess::ReadOnly,
+                    is_network_share: false,
                 },
                 crate::storage_grants::ExtraBindMount {
                     name: "downloads".into(),
                     host_path: PathBuf::from("/Users/alice/Downloads"),
                     target: "/mnt/downloads".into(),
                     access: FolderAccess::ReadWrite,
+                    is_network_share: false,
+                },
+                crate::storage_grants::ExtraBindMount {
+                    name: "nas-movies".into(),
+                    host_path: crate::nas_mount::vm_mount_path(&project_id, "nas-movies"),
+                    target: "/mnt/nas-movies".into(),
+                    access: FolderAccess::ReadOnly,
+                    is_network_share: true,
+                },
+                crate::storage_grants::ExtraBindMount {
+                    name: "nas-uploads".into(),
+                    host_path: crate::nas_mount::vm_mount_path(&project_id, "nas-uploads"),
+                    target: "/mnt/nas-uploads".into(),
+                    access: FolderAccess::ReadWrite,
+                    is_network_share: true,
                 },
             ],
         );
 
-        let mut args = Vec::new();
+        let mut podman_args = Vec::new();
         append_service_mount_args(
-            &mut args,
-            &"a".repeat(32),
+            &mut podman_args,
+            EngineKind::Podman,
+            &project_id,
             svc,
             &resolved,
             Path::new("/tmp/snap"),
         )
         .unwrap();
 
-        assert!(args.contains(&format!(
-            "type=volume,source=pockets-project-{}-config,target=/config",
-            "a".repeat(32)
+        assert!(podman_args.contains(&format!(
+            "type=volume,source=pockets-project-{project_id}-config,target=/config"
         )));
-        assert!(args
+        assert!(podman_args
             .contains(&"type=bind,source=/Users/alice/Movies,target=/media,readonly".to_owned()));
-        assert!(args.contains(
+        assert!(podman_args.contains(
             &"type=bind,source=/Volumes/SSD/Movies,target=/mnt/ssd-movies,readonly".to_owned()
         ));
-        assert!(args
+        assert!(podman_args
             .contains(&"type=bind,source=/Users/alice/Downloads,target=/mnt/downloads".to_owned()));
+        assert!(podman_args.contains(&format!(
+            "type=bind,source=/run/pockets-nas/{project_id}/nas-movies,target=/mnt/nas-movies,readonly"
+        )));
+
+        let mut docker_args = Vec::new();
+        append_service_mount_args(
+            &mut docker_args,
+            EngineKind::Docker,
+            &project_id,
+            svc,
+            &resolved,
+            Path::new("/tmp/snap"),
+        )
+        .unwrap();
+        assert!(docker_args.contains(&format!(
+            "type=volume,source=pockets-nas-{project_id}-nas-movies,target=/mnt/nas-movies,readonly"
+        )));
+        assert!(docker_args.contains(&format!(
+            "type=volume,source=pockets-nas-{project_id}-nas-uploads,target=/mnt/nas-uploads,volume-nocopy"
+        )));
     }
 }

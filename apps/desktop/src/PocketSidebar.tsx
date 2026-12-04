@@ -150,13 +150,17 @@ function statusView(
     };
   }
   if (entry.value.state === "running") {
-    return entry.value.ready
-      ? { tone: "ok", word: "Running", detail: null }
-      : {
-          tone: "warn",
-          word: "Starting",
-          detail: entry.value.message || null,
-        };
+    if (entry.value.ready) {
+      return { tone: "ok", word: "Running", detail: null };
+    }
+    const rawDetail = entry.value.message?.trim() || "";
+    const redundantRunningCopy =
+      /^running\b/i.test(rawDetail) || /\bis running\.?$/i.test(rawDetail);
+    return {
+      tone: "warn",
+      word: "Starting",
+      detail: rawDetail && !redundantRunningCopy ? rawDetail : null,
+    };
   }
   if (entry.value.state === "degraded") {
     return {

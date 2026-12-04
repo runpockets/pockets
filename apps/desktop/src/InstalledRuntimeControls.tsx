@@ -1130,7 +1130,7 @@ export function InstalledRuntimeControls({
                   </div>
                 )}
 
-                {grants !== null && !isDocker && nasFormOpen && (
+                {grants !== null && nasFormOpen && (
                   <form
                     className="storage-nas-form"
                     onSubmit={(e) => void handleAddNasShare(e)}
@@ -1229,20 +1229,18 @@ export function InstalledRuntimeControls({
                       >
                         + Add a folder
                       </button>
-                      {!isDocker && (
-                        <button
-                          type="button"
-                          className="storage-add-link"
-                          disabled={busy || storageBusy}
-                          onClick={() => {
-                            setStorageError(null);
-                            setNewFolderAccess("read-only");
-                            setNasFormOpen(true);
-                          }}
-                        >
-                          + Add a NAS share
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="storage-add-link"
+                        disabled={busy || storageBusy}
+                        onClick={() => {
+                          setStorageError(null);
+                          setNewFolderAccess("read-only");
+                          setNasFormOpen(true);
+                        }}
+                      >
+                        + Add a NAS share
+                      </button>
                     </div>
                   )}
 

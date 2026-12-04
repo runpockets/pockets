@@ -715,14 +715,15 @@ pub fn declared_storage_slots(plan: &AppPlan) -> Vec<DeclaredStorageSlot> {
     slots
 }
 
-/// One user-added host folder bind mount attached to a service in addition to
-/// the slots declared in `pocket.yaml` / `compose.yaml`.
+/// One user-added host folder or NAS share mount attached to a service in
+/// addition to the slots declared in `pocket.yaml` / `compose.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtraBindMount {
     pub name: String,
     pub host_path: PathBuf,
     pub target: String,
     pub access: FolderAccess,
+    pub is_network_share: bool,
 }
 
 /// Resolved Tier B (`user-selected` volumes), declared Tier C (`externalFolders`),
@@ -1004,6 +1005,7 @@ pub fn resolve_plan_grants(
                             host_path: g.host_path.clone(),
                             target: g.mount_target.clone(),
                             access: g.access,
+                            is_network_share: false,
                         });
                 }
             }
@@ -1018,6 +1020,7 @@ pub fn resolve_plan_grants(
                             host_path: g.host_path.clone(),
                             target: g.mount_target.clone(),
                             access: g.access,
+                            is_network_share: true,
                         });
                 }
             }

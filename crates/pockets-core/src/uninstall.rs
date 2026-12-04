@@ -785,6 +785,7 @@ pub(crate) fn is_pockets_volume(name: &str, labels: &BTreeMap<String, String>) -
         || name == "pockets-hello-pocket-data"
         || name.starts_with("pockets-project-")
         || name.starts_with("pockets-preview-")
+        || name.starts_with("pockets-nas-")
 }
 
 pub(crate) fn is_pockets_network(name: &str, labels: &BTreeMap<String, String>) -> bool {

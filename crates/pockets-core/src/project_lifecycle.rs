@@ -504,17 +504,17 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
                     crate::runtime_settings::Environment::Installed,
                 )?;
                 crate::runtime_env::clear(rt.binary(), &scope).await?;
-                let grant_store =
-                    crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
-                for env in [
-                    crate::runtime_settings::Environment::Installed,
-                    crate::runtime_settings::Environment::Preview,
-                ] {
-                    if let Ok(grants) = grant_store.load(&id, env) {
-                        for grant in grants {
-                            if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
-                                crate::nas_mount::unmount_network_share(rt, &grant.host_path).await;
-                            }
+            }
+            let grant_store =
+                crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+            for env in [
+                crate::runtime_settings::Environment::Installed,
+                crate::runtime_settings::Environment::Preview,
+            ] {
+                if let Ok(grants) = grant_store.load(&id, env) {
+                    for grant in grants {
+                        if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
+                            crate::nas_mount::unmount_network_share(rt, &grant.host_path).await;
                         }
                     }
                 }

@@ -532,6 +532,7 @@ impl DockerAdapter {
             for v in vols {
                 let is_ours = v.starts_with("pockets-project-")
                     || v.starts_with("pockets-preview-")
+                    || v.starts_with("pockets-nas-")
                     || v == "pockets-hello-pocket-data"
                     || self
                         .volume_inspect(&v)

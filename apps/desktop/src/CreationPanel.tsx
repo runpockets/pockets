@@ -1546,6 +1546,87 @@ export default function CreationPanel({
         });
     }
   }, [page, installedProjects, statuses, thumbs]);
+  // Quietly re-probe installed Pockets that are running their container(s) but
+  // haven't passed their HTTP health check yet (`Starting`), so both the card
+  // and sidebar flip to `Running` automatically without a manual page refresh.
+  const startingIdsKey = installedProjects
+    .filter((project) => {
+      const entry = statuses[project.id];
+      return (
+        entry?.status === "ready" &&
+        entry.value.state === "running" &&
+        !entry.value.ready
+      );
+    })
+    .map((project) => project.id)
+    .join(",");
+
+  useEffect(() => {
+    if (!runtimeReady || lifecycleRunning || !startingIdsKey) return;
+    const ids = startingIdsKey.split(",");
+    let cancelled = false;
+    let timer: number | null = null;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 45;
+
+    const schedule = () => {
+      if (cancelled || attempts >= MAX_ATTEMPTS) return;
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      timer = window.setTimeout(() => void poll(), 2000);
+    };
+
+    const poll = async () => {
+      if (cancelled) return;
+      attempts += 1;
+      const seq = statusSeqRef.current;
+      const results = await Promise.allSettled(
+        ids.map((id) => invoke<PocketStatus>("project_status", { id })),
+      );
+      if (cancelled || seq !== statusSeqRef.current) return;
+      let stillStarting = false;
+      setStatuses((current) => {
+        const next = { ...current };
+        results.forEach((result, index) => {
+          if (result.status === "fulfilled") {
+            next[ids[index]] = { status: "ready", value: result.value };
+            if (result.value.state === "running" && !result.value.ready) {
+              stillStarting = true;
+            }
+          } else {
+            stillStarting = true;
+          }
+        });
+        return next;
+      });
+      if (stillStarting) {
+        schedule();
+      }
+    };
+
+    const onVisibility = () => {
+      if (
+        !cancelled &&
+        document.visibilityState === "visible" &&
+        timer === null
+      ) {
+        schedule();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    schedule();
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [runtimeReady, lifecycleRunning, startingIdsKey]);
+
   // Subtitle honesty (v2 §8): counts come only from what this component
   // actually knows — the loaded list plus trustworthy `project_status`
   // reads. The live page counts the installed records and their running

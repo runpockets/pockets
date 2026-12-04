@@ -1092,4 +1092,117 @@ describe("InstalledRuntimeControls", () => {
       expect(onUpdated).toHaveBeenCalled();
     });
   });
+
+  it("lets Docker Pockets attach a direct SMB NAS share without a Finder mount", async () => {
+    const project = sampleProject({
+      runtimeBinding: {
+        engine: "docker",
+      },
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-docker-nas",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "ghcr.io/jellyfin/jellyfin:12.4",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+    });
+
+    const nasGrants: Array<Record<string, unknown>> = [];
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_declared_external_folders") {
+          return Promise.resolve([]);
+        }
+        if (cmd === "list_storage_grants") {
+          return Promise.resolve([...nasGrants]);
+        }
+        if (cmd === "check_storage_health") {
+          return Promise.resolve(
+            nasGrants.map((g) => ({
+              name: g.name,
+              service: g.service,
+              mountTarget: g.mountTarget,
+              hostPath: g.hostPath,
+              state: "ready",
+              fsType: "cifs",
+            })),
+          );
+        }
+        if (cmd === "project_backup_coverage") {
+          return Promise.resolve({
+            autoVolumes: ["config"],
+            manualVolumes: [],
+            excludedVolumes: [],
+            externalFolders: [],
+            hasDatabaseWorkload: false,
+            notes: [],
+          });
+        }
+        if (cmd === "add_nas_storage_grant") {
+          nasGrants.push({
+            kind: "network-share",
+            name: "media",
+            service: args?.service ?? "jellyfin",
+            mountTarget: "/mnt/media",
+            hostPath: "/run/pockets-nas/proj/media",
+            access: args?.access ?? "read-only",
+            fsType: "cifs",
+            shareUrl: "//192.168.1.50/Media",
+            shareUsername: args?.username ?? null,
+          });
+          return Promise.resolve({
+            grant: nasGrants[0],
+            health: { state: "ready" },
+          });
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[{ name: "jellyfin", state: "running", isEntrypoint: true }]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    const addNasBtn = await screen.findByRole("button", {
+      name: "+ Add a NAS share",
+    });
+    fireEvent.click(addNasBtn);
+
+    fireEvent.change(screen.getByLabelText("SMB share path"), {
+      target: { value: "smb://192.168.1.50/Media" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("add_nas_storage_grant", {
+        id: project.id,
+        environment: "installed",
+        service: "jellyfin",
+        shareUrl: "smb://192.168.1.50/Media",
+        access: "read-only",
+      });
+      expect(screen.getByText("//192.168.1.50/Media")).toBeTruthy();
+    });
+  });
 });
