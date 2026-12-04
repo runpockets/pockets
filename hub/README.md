@@ -15,13 +15,16 @@ Each Pocket lives in its own independent GitHub repository. This repository only
    ```sh
    node scripts/validate-catalog.mjs --local /path/to/your-pocket
    ```
-3. Open a Pull Request adding your repository to `catalog.json` with `"verified": false`:
+3. Open a Pull Request adding your repository to `catalog.json` with `"verified": false` (Pockets pre-fills this snippet for you under **Manage → Submit to Pockets Hub**):
    ```json
    {
      "repo": "your-username/your-pocket",
+     "name": "Your Pocket",
+     "description": "Short one-line description of what your Pocket does.",
      "verified": false
    }
    ```
+   (`name` and `description` are optional fallback fields used if the repo is unreachable — Pockets automatically pulls the live values from your `pocket.yaml`.)
 
 Automated CI validates every pull request against the strict validator in `scripts/validate-catalog.mjs` before maintainer review.
 
