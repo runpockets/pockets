@@ -775,60 +775,12 @@ button.section-disclosure:hover:not(:disabled) {
   color: var(--text-dim);
 }
 
-.pocket-heading {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.pocket-name {
-  margin: 0;
-  font-size: var(--font-size-card-title);
-  font-weight: 600;
-}
-
-.pocket-description {
-  margin: 6px 0 0;
-  color: var(--text-2);
-}
-
-.facts {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 6px 12px;
-  margin: 10px 0 0;
-}
-
-.facts dt {
-  color: var(--text-dim);
-}
-
-.facts dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
 .note {
   margin: 10px 0 0;
   padding: 10px 12px;
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text-dim);
-}
-
-.lifecycle {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-
-.lifecycle p {
-  margin: 0;
-}
-
-.lifecycle p + p {
-  margin-top: 8px;
 }
 
 .actions {

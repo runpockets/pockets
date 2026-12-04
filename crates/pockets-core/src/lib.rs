@@ -199,59 +199,9 @@ pub struct PocketView {
     pub services: Vec<orchestrator::ServiceStatusView>,
 }
 
-impl PocketView {
-    fn for_site(
-        mut self,
-        store: &projects::Store,
-        site: local_sites::Site<'_>,
-    ) -> Result<Self, String> {
-        self.status.url = if self.ready {
-            Some(
-                site.running_address(store, self.status.url.as_deref())?
-                    .url(),
-            )
-        } else {
-            None
-        };
-        Ok(self)
-    }
-}
-
 /// Locates Podman or returns an OS-specific install instruction.
 pub fn require_podman() -> Result<PathBuf, String> {
     runtime::find_podman().ok_or_else(runtime::missing_podman_message)
-}
-
-/// Reconciles the bundled Pocket status from the active container runtime and probes `/health`.
-pub(crate) async fn read_status_with_runtime(
-    rt: &engine::ContainerRuntime,
-) -> Result<PocketView, String> {
-    let status = pocket::inspect_target_with_runtime(rt, &pocket::Target::bundled()).await?;
-    let ready = match &status.url {
-        Some(url) if status.state == pocket::PocketState::Running => {
-            let manifest = manifest::bundled_manifest()?;
-            health::is_ready(url, &manifest.web.healthcheck).await?
-        }
-        _ => false,
-    };
-    Ok(PocketView {
-        status,
-        ready,
-        tailscale: None,
-        services: Vec::new(),
-    })
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) async fn read_status(bin: &Path) -> Result<PocketView, String> {
-    read_status_with_runtime(&engine::ContainerRuntime::podman(bin)).await
-}
-
-pub fn get_manifest() -> Result<manifest::Manifest, String> {
-    let manifest = manifest::bundled_manifest()?;
-    manifest.validate_host()?;
-    Ok(manifest)
 }
 
 /// Probes all supported runtimes and returns the active engine's legacy-compatible
@@ -306,85 +256,6 @@ pub async fn bootstrap_runtime_for_context(
 
 pub async fn detect_tailscale(ctx: &AppContext) -> Result<tailscale::TailscaleReport, String> {
     Ok(tailscale::detect_tailscale(&ctx.tailscale_portal).await)
-}
-
-pub async fn pocket_status(ctx: &AppContext) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
-    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
-    let store = ctx.store();
-    read_status_with_runtime(&rt)
-        .await?
-        .for_site(&store, local_sites::Site::Bundled)
-}
-
-pub async fn start_pocket(ctx: &AppContext) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
-    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
-    let manifest = manifest::bundled_manifest()?;
-    let store = ctx.store();
-    let staging_dir = ctx.staging_dir()?;
-    let status = pocket::start_target_with_runtime(
-        &rt,
-        &pocket::Target::bundled(),
-        &Default::default(),
-        &store,
-        local_sites::Site::Bundled,
-        &staging_dir,
-    )
-    .await?;
-    let url = match &status.url {
-        Some(url) if status.state == pocket::PocketState::Running => url.clone(),
-        _ => return Err(format!("The Pocket did not start. {}", status.message)),
-    };
-    health::wait_ready(&url, &manifest.web.healthcheck).await?;
-    read_status_with_runtime(&rt)
-        .await?
-        .for_site(&store, local_sites::Site::Bundled)
-}
-
-pub async fn stop_pocket(ctx: &AppContext) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
-    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
-    let status = pocket::stop_target_with_runtime(&rt, &pocket::Target::bundled()).await?;
-    Ok(PocketView {
-        status,
-        ready: false,
-        tailscale: None,
-        services: Vec::new(),
-    })
-}
-
-pub async fn open_pocket(
-    ctx: &AppContext,
-    open_host_browser: bool,
-    prefer_remote: bool,
-) -> Result<String, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
-    let (rt, _) = engine::resolve_default_runtime(ctx.data_dir()).await?;
-    let view = read_status_with_runtime(&rt).await?;
-    if !view.ready {
-        return Err(
-            "The Pocket is not reachable yet. Start it and wait until it reports ready.".to_owned(),
-        );
-    }
-    let store = ctx.store();
-    let address = local_sites::Site::Bundled.running_address(&store, view.status.url.as_deref())?;
-    let url = if prefer_remote {
-        tailscale::enable_port_serve(address.port).await.map_err(|err| {
-            format!(
-                "Could not open this Pocket remotely over Tailscale ({err}). \
-                 Local address on the host is {} (forward port {} over SSH if not using Tailscale).",
-                address.url(),
-                address.port
-            )
-        })?
-    } else {
-        address.url()
-    };
-    if open_host_browser {
-        open_in_browser(&url).await?;
-    }
-    Ok(url)
 }
 
 /// Opens a validated local URL in the host OS's default browser without a shell.

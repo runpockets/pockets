@@ -533,7 +533,6 @@ describe("App shell in the browser (no Tauri runtime)", () => {
     ).toBe(true);
 
     // Boot commands fire against the local daemon.
-    expect(invokeMock).toHaveBeenCalledWith("get_manifest");
     expect(invokeMock).toHaveBeenCalledWith("detect_runtime");
   });
 
@@ -688,35 +687,11 @@ describe("App shell in the native workspace", () => {
     const nativeInvoke = vi.mocked(api.invoke);
     nativeInvoke.mockImplementation(async (cmd) => {
       switch (cmd) {
-        case "get_manifest":
-          return {
-            apiVersion: "1",
-            kind: "pocket",
-            metadata: {
-              id: "example-note",
-              name: "Example Note",
-              version: "0.1.0",
-              description: "A tiny note Pocket.",
-            },
-            runtime: {
-              image: "pockets/example-note:0.1.0",
-              architectures: ["arm64"],
-            },
-            web: { port: 3179, healthcheck: "/healthz" },
-            storage: { name: "example-note-data", path: "/data" },
-          };
         case "detect_runtime":
           return {
             state: "ready",
             message: "podman 5.4.2 detected",
             version: "5.4.2",
-          };
-        case "pocket_status":
-          return {
-            state: "stopped",
-            url: null,
-            message: "the Pocket is stopped",
-            ready: false,
           };
         case "project_preview_status":
           return {
@@ -841,7 +816,6 @@ describe("App shell in the native workspace", () => {
     const { container, nativeInvoke } = await renderNativeApp();
 
     // Native boot commands fire.
-    expect(nativeInvoke).toHaveBeenCalledWith("get_manifest");
     expect(nativeInvoke).toHaveBeenCalledWith("detect_runtime");
 
     // Standard browser chrome — no macOS Tauri native-chrome flag.
@@ -933,14 +907,16 @@ describe("App shell in the native workspace", () => {
     const summaries = Array.from(
       container.querySelectorAll(".pockets-secondary summary"),
     ).map((node) => node.textContent);
-    // The four management sections, each with its own nested detail folds.
+    // The management sections, each with its own nested detail folds.
     expect(summaries).toEqual(
       expect.arrayContaining([
+        "Appearance",
         "Container runtime",
-        "Example Pocket",
+        "Tailscale",
         "Resource monitor",
       ]),
     );
+    expect(summaries).not.toContain("Example Pocket");
   });
 
   it("titles the management page in its own title row", async () => {

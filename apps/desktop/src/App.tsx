@@ -7,7 +7,6 @@ import FolderPickerModal from "./FolderPickerModal";
 import CreationPanel, {
   type LoadState,
   type PocketCatalog,
-  type PocketStatus,
   type Project,
 } from "./CreationPanel";
 import PocketSidebar, {
@@ -68,7 +67,6 @@ import { ColumnDivider } from "./ColumnDivider";
 import { FullscreenProvider, useFullscreen } from "./useFullscreen";
 import { OverlayProvider } from "./OverlayContext";
 import { formatMemoryCap } from "./formatBytes";
-import { formatVersionTag } from "./formatVersion";
 import {
   CHAT_MIN_WIDTH,
   PREVIEW_MIN_WIDTH,
@@ -85,30 +83,6 @@ import {
   type ResolvedTheme,
   type ThemeMode,
 } from "./theme";
-
-/** Bundled manifest returned by the native `get_manifest` command. */
-interface PocketManifest {
-  apiVersion: string;
-  kind: string;
-  metadata: {
-    id: string;
-    name: string;
-    version: string;
-    description: string;
-  };
-  runtime: {
-    image: string;
-    architectures: string[];
-  };
-  web: {
-    port: number;
-    healthcheck: string;
-  };
-  storage: {
-    name: string;
-    path: string;
-  };
-}
 
 type EngineKind = "podman" | "docker";
 
@@ -160,26 +134,6 @@ interface RuntimeOverview {
   active: EngineDetection;
   warnings?: string[];
 }
-
-/**
- * `LoadState` and `PocketStatus` are shared with the catalog (`pocket_status`
- * and `project_status` return the same shape). The native `open_*` commands
- * open the local site in the system browser.
- */
-
-type PocketOperation = "starting" | "stopping" | "opening";
-
-const OPERATION_COMMANDS: Record<PocketOperation, string> = {
-  starting: "start_pocket",
-  stopping: "stop_pocket",
-  opening: "open_pocket",
-};
-
-const OPERATION_LABELS: Record<PocketOperation, string> = {
-  starting: "Starting…",
-  stopping: "Stopping…",
-  opening: "Opening…",
-};
 
 const STATE_LABELS: Record<DetectionReport["state"], string> = {
   ready: "Ready",
@@ -433,21 +387,13 @@ export default function App() {
   // read per-row by TitleBar itself.
   const fullscreen = useFullscreen();
 
-  const [manifest, setManifest] = useState<LoadState<PocketManifest>>({
-    status: "loading",
-  });
   const [detection, setDetection] = useState<LoadState<DetectionReport>>({
     status: "loading",
   });
-  const [pocket, setPocket] = useState<LoadState<PocketStatus>>({
-    status: "loading",
-  });
   const [refreshingRuntime, setRefreshingRuntime] = useState(false);
-  const [refreshingStatus, setRefreshingStatus] = useState(false);
-  // Only one lifecycle operation may be in flight at a time; `busy` below
-  // serializes every user-initiated native call.
-  const [operation, setOperation] = useState<PocketOperation | null>(null);
-  const [operationError, setOperationError] = useState<string | null>(null);
+  const [runtimeSwitchError, setRuntimeSwitchError] = useState<string | null>(
+    null,
+  );
 
   // Mirrors of the catalog CreationPanel publishes (its page stays mounted,
   // hidden on the workspace, so builds and lifecycle ops survive navigation).
@@ -531,7 +477,7 @@ export default function App() {
     setUsageByProject(next);
   }, []);
 
-  const busy = operation !== null || refreshingRuntime || refreshingStatus;
+  const busy = refreshingRuntime;
   const runtimeReady =
     detection.status === "ready" && detection.value.state === "ready";
 
@@ -676,18 +622,6 @@ export default function App() {
     };
   }, [paneHidden, previewProjectId]);
 
-  const refreshPocketStatus = useCallback(async () => {
-    setRefreshingStatus(true);
-    try {
-      const value = await invoke<PocketStatus>("pocket_status");
-      setPocket({ status: "ready", value });
-    } catch (err) {
-      setPocket({ status: "error", message: errorMessage(err) });
-    } finally {
-      setRefreshingStatus(false);
-    }
-  }, []);
-
   const [runtimeOverview, setRuntimeOverview] =
     useState<RuntimeOverview | null>(null);
   const [switchingRuntime, setSwitchingRuntime] = useState(false);
@@ -704,57 +638,49 @@ export default function App() {
   }, []);
 
   const refreshRuntime = useCallback(async () => {
-    setOperationError(null);
+    setRuntimeSwitchError(null);
     setRefreshingRuntime(true);
     try {
       const value = await invoke<DetectionReport>("detect_runtime");
       setDetection({ status: "ready", value });
       void refreshRuntimeOverview();
-      // Pocket status is only meaningful while the runtime is ready, so a
-      // runtime refresh doubles as the status refresh whenever it is.
-      if (value.state === "ready") await refreshPocketStatus();
     } catch (err) {
       setDetection({ status: "error", message: errorMessage(err) });
     } finally {
       setRefreshingRuntime(false);
     }
-  }, [refreshPocketStatus, refreshRuntimeOverview]);
+  }, [refreshRuntimeOverview]);
 
   const bootstrapRuntime = useCallback(async () => {
-    setOperationError(null);
+    setRuntimeSwitchError(null);
     setRefreshingRuntime(true);
     try {
       const value = await invoke<DetectionReport>("bootstrap_runtime");
       setDetection({ status: "ready", value });
       void refreshRuntimeOverview();
-      if (value.state === "ready") await refreshPocketStatus();
     } catch (err) {
       setDetection({ status: "error", message: errorMessage(err) });
     } finally {
       setRefreshingRuntime(false);
     }
-  }, [refreshPocketStatus, refreshRuntimeOverview]);
+  }, [refreshRuntimeOverview]);
 
-  const selectDefaultRuntime = useCallback(
-    async (engine: EngineKind) => {
-      setOperationError(null);
-      setSwitchingRuntime(true);
-      try {
-        const overview = await invoke<RuntimeOverview>("set_default_runtime", {
-          engine,
-        });
-        setRuntimeOverview(overview);
-        const value = await invoke<DetectionReport>("detect_runtime");
-        setDetection({ status: "ready", value });
-        if (value.state === "ready") await refreshPocketStatus();
-      } catch (err) {
-        setOperationError(errorMessage(err));
-      } finally {
-        setSwitchingRuntime(false);
-      }
-    },
-    [refreshPocketStatus],
-  );
+  const selectDefaultRuntime = useCallback(async (engine: EngineKind) => {
+    setRuntimeSwitchError(null);
+    setSwitchingRuntime(true);
+    try {
+      const overview = await invoke<RuntimeOverview>("set_default_runtime", {
+        engine,
+      });
+      setRuntimeOverview(overview);
+      const value = await invoke<DetectionReport>("detect_runtime");
+      setDetection({ status: "ready", value });
+    } catch (err) {
+      setRuntimeSwitchError(errorMessage(err));
+    } finally {
+      setSwitchingRuntime(false);
+    }
+  }, []);
 
   const refreshTailscale = useCallback(async () => {
     setRefreshingTailscale(true);
@@ -770,22 +696,7 @@ export default function App() {
 
   useEffect(() => {
     if (!inTauri) return;
-    let cancelled = false;
-
-    invoke<PocketManifest>("get_manifest")
-      .then((value) => {
-        if (!cancelled) setManifest({ status: "ready", value });
-      })
-      .catch((err) => {
-        if (!cancelled)
-          setManifest({ status: "error", message: errorMessage(err) });
-      });
-
     void refreshRuntime();
-
-    return () => {
-      cancelled = true;
-    };
   }, [refreshRuntime]);
 
   const [runtimeAutoPolling, setRuntimeAutoPolling] = useState(false);
@@ -829,7 +740,6 @@ export default function App() {
         void refreshRuntimeOverview();
         if (value.state === "ready") {
           setRuntimeAutoPolling(false);
-          await refreshPocketStatus();
           return;
         }
         if (value.state !== "unavailable") {
@@ -856,44 +766,7 @@ export default function App() {
       if (timer !== null) window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [runtimeStateForPoll, refreshPocketStatus, refreshRuntimeOverview]);
-
-  const runPocketOperation = useCallback(
-    async (next: PocketOperation) => {
-      setOperation(next);
-      setOperationError(null);
-      try {
-        if (next === "opening") {
-          // Native validates readiness and opens the URL itself; the
-          // frontend never navigates to or links the returned URL.
-          await invoke<void>(OPERATION_COMMANDS[next]);
-        } else {
-          const value = await invoke<PocketStatus>(OPERATION_COMMANDS[next]);
-          setPocket({ status: "ready", value });
-        }
-      } catch (err) {
-        setOperationError(errorMessage(err));
-        // Re-read the real status so a started-but-unhealthy container can
-        // still be stopped after a failed operation.
-        await refreshPocketStatus();
-      } finally {
-        setOperation(null);
-      }
-    },
-    [refreshPocketStatus],
-  );
-
-  const handleOperation = useCallback(
-    (next: PocketOperation) => {
-      void runPocketOperation(next);
-    },
-    [runPocketOperation],
-  );
-
-  const handleRefreshStatus = useCallback(() => {
-    setOperationError(null);
-    void refreshPocketStatus();
-  }, [refreshPocketStatus]);
+  }, [runtimeStateForPoll, refreshRuntimeOverview]);
 
   const handleCatalogChange = useCallback((next: PocketCatalog) => {
     setDevelopmentHandoff((current) =>
@@ -1531,6 +1404,7 @@ export default function App() {
                                 installedEngines={installedEngines}
                                 refreshing={refreshingRuntime}
                                 switching={switchingRuntime}
+                                switchError={runtimeSwitchError}
                                 busy={busy || switchingRuntime}
                                 onRefresh={refreshRuntime}
                                 onBootstrap={bootstrapRuntime}
@@ -1558,21 +1432,6 @@ export default function App() {
                                 report={tailscaleReport}
                                 refreshing={refreshingTailscale}
                                 onRefresh={() => void refreshTailscale()}
-                              />
-                            </details>
-                            <details className="pane-details">
-                              <summary>Example Pocket</summary>
-                              <PocketPanel
-                                manifest={manifest}
-                                pocket={pocket}
-                                runtimeReady={runtimeReady}
-                                runtimeChecking={detection.status === "loading"}
-                                refreshingStatus={refreshingStatus}
-                                busy={busy}
-                                operation={operation}
-                                operationError={operationError}
-                                onOperation={handleOperation}
-                                onRefreshStatus={handleRefreshStatus}
                               />
                             </details>
                             <details
@@ -1676,6 +1535,7 @@ function RuntimePanel({
   installedEngines,
   refreshing,
   switching,
+  switchError,
   busy,
   onRefresh,
   onBootstrap,
@@ -1687,6 +1547,7 @@ function RuntimePanel({
   installedEngines: Set<EngineKind>;
   refreshing: boolean;
   switching: boolean;
+  switchError: string | null;
   busy: boolean;
   onRefresh: () => void;
   onBootstrap: () => void;
@@ -2023,201 +1884,7 @@ function RuntimePanel({
           </div>
         </details>
       )}
-    </section>
-  );
-}
-
-function PocketPanel({
-  manifest,
-  pocket,
-  runtimeReady,
-  runtimeChecking,
-  refreshingStatus,
-  busy,
-  operation,
-  operationError,
-  onOperation,
-  onRefreshStatus,
-}: {
-  manifest: LoadState<PocketManifest>;
-  pocket: LoadState<PocketStatus>;
-  runtimeReady: boolean;
-  runtimeChecking: boolean;
-  refreshingStatus: boolean;
-  busy: boolean;
-  operation: PocketOperation | null;
-  operationError: string | null;
-  onOperation: (operation: PocketOperation) => void;
-  onRefreshStatus: () => void;
-}) {
-  const status = pocket.status === "ready" ? pocket.value : null;
-  const running = status?.state === "running";
-  const canStart =
-    !busy &&
-    manifest.status === "ready" &&
-    runtimeReady &&
-    status?.state === "stopped";
-  const canOpen =
-    !busy && status !== null && status.state === "running" && status.ready;
-  // Native Stop validates container ownership itself, so it stays available
-  // even when status inspection failed (e.g. an unsafe or missing port
-  // mapping) and the container is known to be Pockets-owned. Start and Open
-  // stay disabled until a trustworthy status is available.
-  const canStop =
-    !busy &&
-    runtimeReady &&
-    (status?.state === "running" || pocket.status === "error");
-  const canRefresh = !busy && runtimeReady && pocket.status !== "loading";
-
-  return (
-    <section className="card" aria-labelledby="pocket-heading">
-      <h2 id="pocket-heading" className="visually-hidden">
-        Example Pocket
-      </h2>
-
-      {manifest.status === "loading" && (
-        <p className="muted">Loading the bundled Pocket…</p>
-      )}
-      {manifest.status === "error" && (
-        <p className="error">
-          Could not load the bundled Pocket manifest. {manifest.message}
-        </p>
-      )}
-      {manifest.status === "ready" && (
-        <>
-          <div className="pocket-heading">
-            <h3 className="pocket-name">{manifest.value.metadata.name}</h3>
-            <span className="chip">
-              {formatVersionTag(manifest.value.metadata.version)}
-            </span>
-          </div>
-          <p className="pocket-description">
-            {manifest.value.metadata.description}
-          </p>
-          {/* Manifest facts and the volume note are reference detail: they
-              belong on the management page but not in its first screenful. */}
-          <details className="card-details">
-            <summary>pocket details</summary>
-            <dl className="facts">
-              <dt>Identifier</dt>
-              <dd>
-                <code>{manifest.value.metadata.id}</code>
-              </dd>
-              <dt>Image</dt>
-              <dd>
-                <code>{manifest.value.runtime.image}</code>
-              </dd>
-              <dt>Architectures</dt>
-              <dd>{manifest.value.runtime.architectures.join(", ")}</dd>
-              <dt>Web</dt>
-              <dd>
-                port <code>{manifest.value.web.port}</code>, healthcheck{" "}
-                <code>{manifest.value.web.healthcheck}</code>
-              </dd>
-              <dt>Storage</dt>
-              <dd>
-                volume <code>{manifest.value.storage.name}</code> mounted at{" "}
-                <code>{manifest.value.storage.path}</code>
-              </dd>
-            </dl>
-            <p className="note">
-              The <code>{manifest.value.storage.name}</code> volume is a
-              dedicated local persistent volume: the Pocket&apos;s data survives
-              container restarts.
-            </p>
-          </details>
-        </>
-      )}
-
-      <div className="lifecycle" aria-live="polite" aria-busy={busy}>
-        {!runtimeReady && (
-          <p className="hint">
-            {runtimeChecking
-              ? "Checking the container runtime before querying the Pocket…"
-              : "Pocket controls appear once the container runtime is ready."}
-          </p>
-        )}
-        {runtimeReady && pocket.status === "loading" && (
-          <p className="hint">Checking the Pocket…</p>
-        )}
-        {runtimeReady && pocket.status === "error" && (
-          <>
-            <p className="error">
-              Could not load the Pocket status. {pocket.message}
-            </p>
-            <p className="hint">
-              You can try Stop to safely stop a Pockets-owned container;
-              unrelated containers will not be changed.
-            </p>
-          </>
-        )}
-        {runtimeReady && status && (
-          <p>
-            <span className={`badge badge-${status.state}`}>
-              {running ? "Running" : "Stopped"}
-            </span>{" "}
-            {status.message}
-            {running && !status.ready && (
-              <span className="muted"> (not answering HTTP yet)</span>
-            )}
-          </p>
-        )}
-        {runtimeReady && status?.ready && status.url && (
-          <p>
-            <code>{status.url}</code>
-          </p>
-        )}
-        {operation && (
-          <p className="hint strong">
-            {OPERATION_LABELS[operation]}
-            {operation === "starting" &&
-              " — waiting for the Pocket's HTTP health check, which can take about 30 seconds."}
-          </p>
-        )}
-        {operationError && (
-          <p className="error">The operation failed. {operationError}</p>
-        )}
-
-        {runtimeReady && (
-          <div className="actions">
-            <button
-              type="button"
-              onClick={() => onOperation("starting")}
-              disabled={!canStart}
-            >
-              {operation === "starting" ? OPERATION_LABELS.starting : "Start"}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOperation("opening")}
-              disabled={!canOpen}
-            >
-              {operation === "opening" ? OPERATION_LABELS.opening : "Open"}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOperation("stopping")}
-              disabled={!canStop}
-            >
-              {operation === "stopping" ? OPERATION_LABELS.stopping : "Stop"}
-            </button>
-            <button
-              type="button"
-              onClick={onRefreshStatus}
-              disabled={!canRefresh}
-            >
-              {refreshingStatus ? "Refreshing…" : "Refresh"}
-            </button>
-          </div>
-        )}
-        {runtimeReady && (
-          <p className="hint">
-            Closing this window does not stop a running Pocket — use Stop.
-            Stopping keeps the Pocket&apos;s dedicated volume, so its data is
-            preserved.
-          </p>
-        )}
-      </div>
+      {switchError && <p className="error">{switchError}</p>}
     </section>
   );
 }

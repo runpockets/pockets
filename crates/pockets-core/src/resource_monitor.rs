@@ -2,9 +2,8 @@
 //! frontend inputs, no mutations anywhere.
 //!
 //! The snapshot answers "what is this costing" with the freshest readable
-//! numbers for exactly the
-//! Pockets Pockets owns: the fixed bundled Hello example plus every
-//! *installed* record in the authoritative [`Store`] (drafts are excluded;
+//! numbers for every *installed* record in the authoritative [`Store`]
+//! (drafts are excluded;
 //! [`Store::load`] already projects a persisted built image onto
 //! [`Phase::Installed`]). Nothing is ever taken from the frontend — not an
 //! id, name, path, or container — and the [`Controller`](crate::Controller)
@@ -33,25 +32,19 @@
 //! through the bounded [`runtime::run`].
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::manifest;
 use crate::pocket;
 use crate::projects::{Phase, Project, Store};
 #[cfg(test)]
 use crate::runtime;
-
-/// Contract id of the bundled Hello Pocket. Pinned to the bundled
-/// manifest's `metadata.id` by a test so the two cannot drift.
-const BUNDLED_ID: &str = "hello-pocket";
-
-/// Fallback display name used only if the bundled manifest fails to
-/// parse; normally the name comes from the manifest itself.
-const BUNDLED_NAME: &str = "Hello Pocket";
 
 /// Raw `podman stats` line template. The default `--format json` rounds
 /// CPU to a display string and renders memory as human text, so the
@@ -150,21 +143,6 @@ struct PocketTarget {
     is_v2: bool,
 }
 
-/// The bundled Hello target: fixed name and ownership from
-/// [`pocket`], display name from the bundled manifest.
-fn hello_target(engine: crate::engine::EngineKind) -> PocketTarget {
-    PocketTarget {
-        id: BUNDLED_ID.to_owned(),
-        name: manifest::bundled_manifest()
-            .map(|m| m.metadata.name)
-            .unwrap_or_else(|_| BUNDLED_NAME.to_owned()),
-        container_name: pocket::CONTAINER_NAME.to_owned(),
-        ownership: pocket::OWNERSHIP_VALUE.to_owned(),
-        engine,
-        is_v2: false,
-    }
-}
-
 /// Targets for installed records only — a draft has no container to
 /// monitor and is deliberately absent (never even reconciled). Identity
 /// mirrors [`pocket::Target::managed`] exactly, from the same constants.
@@ -189,26 +167,19 @@ fn installed_targets(projects: &[Project]) -> Vec<PocketTarget> {
 
 pub async fn resource_snapshot(ctx: &crate::AppContext) -> Result<ResourceSnapshot, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    Ok(sample_for_context(ctx.data_dir(), Ok(ctx.store())).await)
+    Ok(sample_store(Ok(ctx.store())).await)
 }
 
 #[cfg(test)]
 pub(crate) async fn sample(store: Result<Store, String>) -> ResourceSnapshot {
-    let fallback_dir = std::env::temp_dir();
-    sample_for_context(&fallback_dir, store).await
+    sample_store(store).await
 }
 
-async fn sample_for_context(data_dir: &Path, store: Result<Store, String>) -> ResourceSnapshot {
+async fn sample_store(store: Result<Store, String>) -> ResourceSnapshot {
     let mut warnings = Vec::new();
     let sampled_at_ms = now_ms();
 
-    let default_engine = crate::engine::RuntimeConfig::load(data_dir)
-        .ok()
-        .flatten()
-        .map(|cfg| cfg.default_engine)
-        .unwrap_or(crate::engine::EngineKind::Podman);
-
-    let mut targets = vec![hello_target(default_engine)];
+    let mut targets = Vec::new();
     let inventory_complete = match store {
         Ok(store) => match tokio::task::spawn_blocking(move || store.list()).await {
             Ok(Ok(projects)) => {
@@ -217,16 +188,14 @@ async fn sample_for_context(data_dir: &Path, store: Result<Store, String>) -> Re
             }
             Ok(Err(err)) => {
                 warnings.push(format!(
-                    "Pockets could not read your installed Pockets, so only \
-                     the bundled Pocket is listed. {err}"
+                    "Pockets could not read your installed Pockets. {err}"
                 ));
                 false
             }
             Err(_) => {
                 warnings.push(
                     "Pockets could not finish reading your installed Pockets; \
-                     the file operation was interrupted. Only the bundled \
-                     Pocket is listed."
+                     the file operation was interrupted."
                         .to_owned(),
                 );
                 false
@@ -234,8 +203,7 @@ async fn sample_for_context(data_dir: &Path, store: Result<Store, String>) -> Re
         },
         Err(err) => {
             warnings.push(format!(
-                "Pockets could not open the project store, so only the \
-                 bundled Pocket is listed. {err}"
+                "Pockets could not open the project store. {err}"
             ));
             false
         }
@@ -923,21 +891,6 @@ mod tests {
     const ID: &str = "c15e1e008c3f7a888a837e8fea4958b7e934ef09d0082fe1749a0b88fb5b6029";
 
     #[test]
-    fn bundled_identity_matches_manifest_and_lifecycle_constants() {
-        let manifest = manifest::bundled_manifest().expect("bundled manifest");
-        assert_eq!(
-            BUNDLED_ID, manifest.metadata.id,
-            "contract id is the manifest id"
-        );
-        assert_eq!(
-            pocket::CONTAINER_NAME,
-            format!("pockets-{BUNDLED_ID}"),
-            "bundled container name derives from the same id"
-        );
-        assert_eq!(pocket::OWNERSHIP_VALUE, BUNDLED_ID);
-    }
-
-    #[test]
     fn installed_targets_exclude_drafts_and_carry_manifest_names() {
         let dir = tempfile::TempDir::new().expect("temp root");
         let draft = installed(dir.path(), false);
@@ -1265,10 +1218,10 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_store_inventory_nulls_totals_but_keeps_hello_row() {
-        let hello = PocketUsage {
-            id: BUNDLED_ID.to_owned(),
-            name: BUNDLED_NAME.to_owned(),
+    fn incomplete_store_inventory_nulls_totals() {
+        let sample_pocket = PocketUsage {
+            id: "sample-pocket".to_owned(),
+            name: "Sample Pocket".to_owned(),
             state: MonitorState::Running,
             cpu_percent: Some(2.0),
             memory_bytes: Some(1024),
@@ -1278,14 +1231,14 @@ mod tests {
         };
 
         // With a complete inventory the visible rows sum as usual.
-        let totals = totals_for(true, std::slice::from_ref(&hello));
+        let totals = totals_for(true, std::slice::from_ref(&sample_pocket));
         assert_eq!(totals.cpu_percent, Some(2.0));
         assert_eq!(totals.memory_bytes, Some(1024));
 
-        // Store unreadable: the pocket list is knowingly partial (Hello
-        // only), so the totals must not claim to cover every Pocket even
-        // though the single visible row has complete metrics.
-        let totals = totals_for(false, std::slice::from_ref(&hello));
+        // Store unreadable: the pocket list is knowingly partial, so the
+        // totals must not claim to cover every Pocket even though the visible
+        // row has complete metrics.
+        let totals = totals_for(false, std::slice::from_ref(&sample_pocket));
         assert_eq!(totals.cpu_percent, None);
         assert_eq!(totals.memory_bytes, None);
 
@@ -1295,7 +1248,7 @@ mod tests {
             state: MonitorState::Stopped,
             cpu_percent: Some(0.0),
             memory_bytes: Some(0),
-            ..hello
+            ..sample_pocket
         };
         let totals = totals_for(false, std::slice::from_ref(&stopped));
         assert_eq!(totals.cpu_percent, None);
@@ -1307,8 +1260,8 @@ mod tests {
         let snapshot = ResourceSnapshot {
             sampled_at_ms: 1795064828687,
             pockets: vec![PocketUsage {
-                id: BUNDLED_ID.into(),
-                name: BUNDLED_NAME.into(),
+                id: "sample-pocket".into(),
+                name: "Sample Pocket".into(),
                 state: MonitorState::Running,
                 cpu_percent: None,
                 memory_bytes: Some(7),
@@ -1356,12 +1309,10 @@ mod tests {
 
     /// Opt-in read-only live check against the real engine: samples
     /// through the production [`sample`] helper with an empty temporary
-    /// project store, so the only monitored Pocket is the bundled Hello.
-    /// It starts, stops, and removes nothing — Podman is only ever asked
-    /// `ps`, plus `stats` for owned running containers — and never touches
-    /// the real store.
+    /// project store. It starts, stops, and removes nothing and never
+    /// touches the real store.
     #[tokio::test]
-    #[ignore = "requires operational Podman (read-only; the bundled Hello may or may not be running)"]
+    #[ignore = "requires operational Podman (read-only)"]
     async fn live_resource_snapshot_is_readable() {
         let dir = tempfile::TempDir::new().expect("temp store root");
         let store = Store::new(dir.path().join("projects"));
@@ -1371,13 +1322,11 @@ mod tests {
             serde_json::to_string_pretty(&snapshot).expect("snapshot serializes")
         );
 
-        assert_eq!(
-            snapshot.pockets.len(),
-            1,
-            "an empty store leaves only the bundled Hello: {:?}",
+        assert!(
+            snapshot.pockets.is_empty(),
+            "an empty store has no installed pockets: {:?}",
             snapshot.pockets
         );
-        assert_eq!(snapshot.pockets[0].id, BUNDLED_ID);
         assert!(
             snapshot.warnings.is_empty(),
             "an operational engine must sample cleanly: {:?}",

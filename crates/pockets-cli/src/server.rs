@@ -2285,7 +2285,7 @@ mod tests {
         let stale_cookie_resp = raw_http(
             port,
             &format!(
-                "POST /api/rpc/get_manifest HTTP/1.1\r\nHost: pockets.localhost:{port}\r\nCookie: pockets_session={initial_token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST /api/rpc/detect_runtime HTTP/1.1\r\nHost: pockets.localhost:{port}\r\nCookie: pockets_session={initial_token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
         )
         .await;

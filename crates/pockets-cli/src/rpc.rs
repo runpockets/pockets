@@ -383,7 +383,6 @@ pub async fn dispatch(
             to_json(pockets_core::app_update::check_for_update(args.force).await)
         }
         "apply_app_update" => to_json(pockets_core::app_update::apply_update().await?),
-        "get_manifest" => to_json(pockets_core::get_manifest()?),
         "detect_runtime" => to_json(pockets_core::detect_runtime_for_context(ctx).await),
         "detect_runtime_overview" => to_json(pockets_core::detect_runtime_overview(ctx).await),
         "set_default_runtime" => {
@@ -421,10 +420,6 @@ pub async fn dispatch(
             )
         }
         "detect_tailscale" => to_json(pockets_core::detect_tailscale(ctx).await?),
-        "pocket_status" => to_json(pockets_core::pocket_status(ctx).await?),
-        "start_pocket" => to_json(pockets_core::start_pocket(ctx).await?),
-        "stop_pocket" => to_json(pockets_core::stop_pocket(ctx).await?),
-        "open_pocket" => to_json(pockets_core::open_pocket(ctx, false, remote_client).await?),
 
         "list_projects" => to_json(creation::list_projects(ctx).await?),
         "import_project" => {
