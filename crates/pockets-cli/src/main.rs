@@ -1152,6 +1152,13 @@ async fn run_doctor(ctx: AppContext, bootstrap: bool, json_output: bool) -> Resu
         overview.default_engine, overview.active.state
     );
     for engine in &overview.engines {
+        if engine.state == RuntimeState::Missing && overview.active.state == RuntimeState::Ready {
+            println!(
+                "  {}: Not installed (optional — using {})",
+                engine.engine, overview.default_engine
+            );
+            continue;
+        }
         let provider = engine
             .identity
             .as_ref()
@@ -1249,6 +1256,7 @@ async fn run_tailscale(
         }
         TailscaleAction::On => {
             let ts_url = tailscale::enable_port_serve(port).await?;
+            server::write_tailscale_dashboard_origin(&ctx, port, &ts_url)?;
             let token = server::load_or_create_session_token(&ctx)?;
             let mut restarted_service = false;
             if let Ok(path) = service::service_file_path() {
@@ -1287,7 +1295,9 @@ async fn run_tailscale(
             }
             if let Some(daemon_port) = running_port {
                 if !restarted_service {
-                    if let Err(err) = server::notify_tailscale_change(daemon_port, &token).await {
+                    if let Err(err) =
+                        server::notify_tailscale_change(daemon_port, &token, Some(&ts_url)).await
+                    {
                         eprintln!("warning: {err}");
                     }
                 }
@@ -1305,6 +1315,7 @@ async fn run_tailscale(
         }
         TailscaleAction::Off => {
             tailscale::disable_port_serve(port).await?;
+            server::clear_tailscale_dashboard_origin(&ctx);
             let mut restarted_service = false;
             if let Ok(path) = service::service_file_path() {
                 if path.exists() {
@@ -1332,7 +1343,7 @@ async fn run_tailscale(
                 ) {
                     if server::probe_running_daemon(&existing).await {
                         if let Err(err) =
-                            server::notify_tailscale_change(existing.port, &token).await
+                            server::notify_tailscale_change(existing.port, &token, None).await
                         {
                             eprintln!("warning: {err}");
                         }

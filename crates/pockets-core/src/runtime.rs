@@ -155,11 +155,11 @@ pub fn find_all_podman() -> Vec<PathBuf> {
 pub fn missing_podman_message() -> String {
     #[cfg(target_os = "macos")]
     {
-        "Podman was not found on this computer. Install Pockets with Homebrew (`brew install runpockets/tap/pockets`) or run `brew install podman`, then retry.".to_owned()
+        "Podman was not found on this Mac. Run `brew install podman` if you want to use Podman, or use Docker.".to_owned()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        "Podman was not found on this computer. Install it via your package manager (e.g. `sudo apt install podman` or `sudo dnf install podman`), then retry.".to_owned()
+        "Podman was not found on this computer. Install it via your package manager (e.g. `sudo apt install podman` or `sudo dnf install podman`) if you want to use Podman, or use Docker.".to_owned()
     }
 }
 

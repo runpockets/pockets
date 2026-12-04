@@ -533,6 +533,92 @@ pub fn remove_daemon_record(ctx: &AppContext, pid: u32) {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TailscaleDashboardRecord {
+    port: u16,
+    origin: String,
+}
+
+fn tailscale_dashboard_record_path(ctx: &AppContext) -> PathBuf {
+    ctx.data_dir().join("tailscale-dashboard.json")
+}
+
+/// Persists the Tailscale HTTPS dashboard origin written by `pockets tailscale on`
+/// (`0600` perms) so `brew services` / `launchd` daemons keep trusting the
+/// tailnet host across reloads and restarts even when the background service
+/// cannot query the macOS Tailscale app CLI directly.
+pub fn write_tailscale_dashboard_origin(
+    ctx: &AppContext,
+    port: u16,
+    raw_origin: &str,
+) -> Result<TrustedOrigin, String> {
+    let parsed = parse_trusted_origin(raw_origin)?;
+    if !parsed.is_https {
+        return Err(format!(
+            "Tailscale dashboard origin '{}' must use https://.",
+            parsed.origin
+        ));
+    }
+    std::fs::create_dir_all(ctx.data_dir())
+        .map_err(|err| format!("Could not create Pockets data directory: {err}"))?;
+    let path = tailscale_dashboard_record_path(ctx);
+    let temp = ctx.data_dir().join(format!(
+        ".tailscale-dashboard-{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    let record = TailscaleDashboardRecord {
+        port,
+        origin: parsed.origin.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|err| format!("Could not serialize Tailscale dashboard config: {err}"))?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|err| format!("Could not write Tailscale dashboard config: {err}"))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| {
+                let _ = std::fs::remove_file(&temp);
+                format!("Could not flush Tailscale dashboard config: {err}")
+            })?;
+    }
+    std::fs::rename(&temp, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        format!("Could not publish Tailscale dashboard config: {err}")
+    })?;
+    Ok(parsed)
+}
+
+pub fn read_tailscale_dashboard_origin(ctx: &AppContext, port: u16) -> Option<TrustedOrigin> {
+    let bytes = std::fs::read(tailscale_dashboard_record_path(ctx)).ok()?;
+    let record: TailscaleDashboardRecord = serde_json::from_slice(&bytes).ok()?;
+    if record.port != port {
+        return None;
+    }
+    let parsed = parse_trusted_origin(&record.origin).ok()?;
+    parsed.is_https.then_some(parsed)
+}
+
+pub fn clear_tailscale_dashboard_origin(ctx: &AppContext) {
+    let _ = std::fs::remove_file(tailscale_dashboard_record_path(ctx));
+}
+
+async fn resolve_active_tailscale_origin(ctx: &AppContext, port: u16) -> Option<TrustedOrigin> {
+    if let Some(url) = tailscale::active_port_serve_url(port).await {
+        if let Ok(parsed) = parse_trusted_origin(&url) {
+            return Some(parsed);
+        }
+    }
+    read_tailscale_dashboard_origin(ctx, port)
+}
+
 /// Checks whether a previously recorded daemon is still answering `/api/health`.
 pub async fn probe_running_daemon(record: &DaemonRecord) -> bool {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), record.port);
@@ -566,7 +652,11 @@ pub async fn probe_running_daemon(record: &DaemonRecord) -> bool {
 
 /// Notifies a running local daemon to reload its active Tailscale Serve
 /// origin into its Host/Origin allowlist and `daemon.json` without restarting.
-pub async fn notify_tailscale_change(port: u16, session_token: &str) -> Result<(), String> {
+pub async fn notify_tailscale_change(
+    port: u16,
+    session_token: &str,
+    expected_remote_url: Option<&str>,
+) -> Result<(), String> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut stream =
         tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
@@ -608,6 +698,23 @@ pub async fn notify_tailscale_change(port: u16, session_token: &str) -> Result<(
         return Err(format!(
             "Running Pockets daemon did not reload Tailscale origin ({status_line})."
         ));
+    }
+    if let Some(expected) = expected_remote_url {
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .or_else(|| text.split_once("\n\n").map(|(_, b)| b))
+            .unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let active = parsed
+            .get("remoteUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        if active.is_none() {
+            return Err(format!(
+                "Running Pockets daemon acknowledged reload, but did not activate Tailscale origin '{expected}'. Restart the daemon (e.g. `brew services restart pockets`) and retry."
+            ));
+        }
     }
     Ok(())
 }
@@ -728,6 +835,7 @@ pub async fn run_daemon(
         match tailscale::enable_port_serve(bound_port).await {
             Ok(ts_url) => {
                 if let Ok(parsed) = parse_trusted_origin(&ts_url) {
+                    let _ = write_tailscale_dashboard_origin(&ctx, bound_port, &parsed.origin);
                     if primary_remote_url.is_none() {
                         primary_remote_url = Some(parsed.origin.clone());
                     }
@@ -740,6 +848,13 @@ pub async fn run_daemon(
                 eprintln!("warning: could not publish Pockets dashboard on Tailscale yet ({err})");
                 needs_tailscale_retry = true;
             }
+        }
+    } else if let Some(parsed) = resolve_active_tailscale_origin(&ctx, bound_port).await {
+        if primary_remote_url.is_none() {
+            primary_remote_url = Some(parsed.origin.clone());
+        }
+        if !initial_origins.contains(&parsed) {
+            initial_origins.push(parsed);
         }
     }
 
@@ -1319,15 +1434,14 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     if let Some(public) = state.public_origin.clone() {
                         next_origins.push(public);
                     }
-                    let ts_url = tailscale::active_port_serve_url(state.port).await;
-                    if let Some(url) = ts_url.as_deref() {
-                        if let Ok(parsed) = parse_trusted_origin(url) {
-                            if primary_remote.is_none() {
-                                primary_remote = Some(parsed.origin.clone());
-                            }
-                            if !next_origins.contains(&parsed) {
-                                next_origins.push(parsed);
-                            }
+                    if let Some(parsed) =
+                        resolve_active_tailscale_origin(&state.ctx, state.port).await
+                    {
+                        if primary_remote.is_none() {
+                            primary_remote = Some(parsed.origin.clone());
+                        }
+                        if !next_origins.contains(&parsed) {
+                            next_origins.push(parsed);
                         }
                     }
                     if let Ok(mut guard) = state.extra_origins.write() {
@@ -2315,6 +2429,142 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tailscale_dashboard_origin_reloads_and_persists_across_restarts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn raw_http(port: u16, request: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect test daemon");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().to_path_buf());
+        let token = load_or_create_session_token(&ctx).unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let daemon_ctx = ctx.clone();
+        let daemon_token = token.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run_daemon(
+                daemon_ctx,
+                DaemonOptions {
+                    port: 0,
+                    dev_origin: None,
+                    public_url: None,
+                    enable_tailscale: false,
+                    token: daemon_token,
+                    token_from_env: false,
+                },
+                Some(tx),
+            )
+            .await;
+        });
+
+        let ready = rx.await.expect("daemon should become ready");
+        let port = ready.port;
+        let ts_host = format!("mac-mini.tail05bb5.ts.net:{port}");
+        let ts_origin = format!("https://{ts_host}");
+
+        // Before enabling Tailscale, the tailnet Host header is refused.
+        let before_resp = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: {ts_host}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            before_resp.starts_with("HTTP/1.1 403"),
+            "unconfigured tailnet host must be refused: {before_resp}"
+        );
+
+        // Persisting the origin (as `pockets tailscale on` does) + live reload
+        // immediately allows the tailnet Host header and updates daemon.json.
+        write_tailscale_dashboard_origin(&ctx, port, &ts_origin).unwrap();
+        notify_tailscale_change(port, &token, Some(&ts_origin))
+            .await
+            .expect("reload should activate persisted tailscale origin");
+
+        let code = request_bootstrap_code(port, &token)
+            .await
+            .expect("mint bootstrap code");
+        let boot_resp = raw_http(
+            port,
+            &format!(
+                "GET /auth/bootstrap?code={code} HTTP/1.1\r\nHost: {ts_host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            boot_resp.starts_with("HTTP/1.1 302"),
+            "reloaded tailnet host must be allowed: {boot_resp}"
+        );
+        assert!(
+            boot_resp.contains("; Secure;"),
+            "tailnet HTTPS session cookie must be Secure: {boot_resp}"
+        );
+        assert_eq!(
+            read_daemon_record(&ctx).and_then(|r| r.remote_url),
+            Some(ts_origin.clone())
+        );
+
+        // Clearing the origin + live reload revokes the tailnet Host header.
+        clear_tailscale_dashboard_origin(&ctx);
+        notify_tailscale_change(port, &token, None)
+            .await
+            .expect("reload after clear should succeed");
+        let revoked_resp = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: {ts_host}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            revoked_resp.starts_with("HTTP/1.1 403"),
+            "revoked tailnet host must be refused again: {revoked_resp}"
+        );
+
+        // Re-persisting and restarting the daemon WITHOUT `--tailscale` (the
+        // `brew services` path) automatically restores the tailnet Host header.
+        handle.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        write_tailscale_dashboard_origin(&ctx, port, &ts_origin).unwrap();
+
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let daemon_ctx2 = ctx.clone();
+        let daemon_token2 = token.clone();
+        let handle2 = tokio::spawn(async move {
+            let _ = run_daemon(
+                daemon_ctx2,
+                DaemonOptions {
+                    port,
+                    dev_origin: None,
+                    public_url: None,
+                    enable_tailscale: false,
+                    token: daemon_token2,
+                    token_from_env: false,
+                },
+                Some(tx2),
+            )
+            .await;
+        });
+        let ready2 = rx2.await.expect("restarted daemon should become ready");
+        assert_eq!(ready2.remote_url.as_deref(), Some(ts_origin.as_str()));
+        let after_restart_resp = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: {ts_host}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            after_restart_resp.starts_with("HTTP/1.1 200"),
+            "persisted tailnet host must survive daemon restart: {after_restart_resp}"
+        );
+        handle2.abort();
     }
 
     struct ChunkedTestBody {
