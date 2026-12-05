@@ -38,6 +38,17 @@
   color: var(--text-2);
 }
 
+.development-remote {
+  display: grid;
+  gap: var(--space-8);
+}
+
+.development-remote-cmd code {
+  font-size: 12px;
+  color: var(--text-2);
+  user-select: all;
+}
+
 .development-content .actions {
   margin-top: 0;
   flex-wrap: wrap;

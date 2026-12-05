@@ -372,6 +372,7 @@ pub async fn dispatch(
     command: &str,
     body: Value,
     remote_client: bool,
+    request_host: Option<&str>,
 ) -> Result<Value, String> {
     match command {
         "check_app_update" => {
@@ -439,7 +440,16 @@ pub async fn dispatch(
 
         "development_status" => {
             let args: IdArg = parse_args(body)?;
-            to_json(development_commands::development_status(ctx, args.id).await?)
+            let mut status = development_commands::development_status(ctx, args.id).await?;
+            if remote_client || is_headless_host() {
+                status.remote_host = true;
+                let remote_hostname = remote_client
+                    .then_some(request_host)
+                    .flatten()
+                    .map(strip_host_port);
+                status.ssh_target = Some(ssh_target_hint(remote_hostname));
+            }
+            to_json(status)
         }
         "create_development_project" => {
             let args: CreateDevArgs = parse_args(body)?;
@@ -916,3 +926,101 @@ trait Pipe: Sized {
 }
 
 impl<T> Pipe for T {}
+
+fn is_headless_host() -> bool {
+    let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_CLIENT").is_some_and(|v| !v.is_empty());
+    #[cfg(target_os = "macos")]
+    {
+        has_ssh
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        has_ssh || !has_display
+    }
+}
+
+fn strip_host_port(host_header: &str) -> &str {
+    let trimmed = host_header.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((v6, _)) = rest.split_once(']') {
+            return v6;
+        }
+    }
+    trimmed
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(host, _)| host)
+        .unwrap_or(trimmed)
+}
+
+fn is_safe_ssh_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
+fn ssh_target_hint(remote_hostname: Option<&str>) -> String {
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| is_safe_ssh_token(u))
+        .or_else(|| {
+            std::env::var("LOGNAME")
+                .ok()
+                .filter(|u| is_safe_ssh_token(u))
+        })
+        .unwrap_or_else(|| "user".to_owned());
+    let host = remote_hostname
+        .map(str::trim)
+        .filter(|h| is_safe_ssh_token(h))
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|h| is_safe_ssh_token(h))
+        })
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|h| is_safe_ssh_token(h))
+        })
+        .unwrap_or_else(|| "<vm-host>".to_owned());
+    format!("{user}@{host}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_host_port_handles_ipv4_hostname_and_ipv6() {
+        assert_eq!(
+            strip_host_port("minipc.tail1234.ts.net:18786"),
+            "minipc.tail1234.ts.net"
+        );
+        assert_eq!(
+            strip_host_port("minipc.tail1234.ts.net"),
+            "minipc.tail1234.ts.net"
+        );
+        assert_eq!(strip_host_port("192.168.1.50:18786"), "192.168.1.50");
+        assert_eq!(
+            strip_host_port("[fd7a:115c:a1e0::1]:18786"),
+            "fd7a:115c:a1e0::1"
+        );
+    }
+
+    #[test]
+    fn ssh_target_hint_prefers_valid_remote_hostname_and_rejects_shell_chars() {
+        let valid = ssh_target_hint(Some("minipc.tail1234.ts.net"));
+        assert!(valid.ends_with("@minipc.tail1234.ts.net"), "got {valid}");
+        let unsafe_host = ssh_target_hint(Some("bad host;rm -rf /"));
+        assert!(!unsafe_host.contains("rm"));
+        assert!(!unsafe_host.contains(' '));
+    }
+}

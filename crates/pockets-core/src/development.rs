@@ -40,11 +40,22 @@ struct Link {
 #[serde(rename_all = "camelCase")]
 pub struct DevelopmentStatus {
     pub linked: bool,
-    /// Deliberately disclosed user-selected development location. Managed
-    /// source paths, secret locations and AI workspaces are never returned.
+    /// Deliberately disclosed user-selected development location (home-abbreviated
+    /// for display). Managed source paths, secret locations and AI workspaces are
+    /// never returned.
     pub folder: Option<String>,
+    /// Full canonical path of the linked folder for copyable shell/SSH commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_path: Option<String>,
     pub available: bool,
     pub error: Option<String>,
+    /// True when accessed from a remote browser client or running on a headless
+    /// host where local desktop file managers are unavailable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_host: bool,
+    /// Best-effort `user@host` SSH target when `remote_host` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
 }
 
 fn metadata_path(store: &Store, id: &str) -> Result<PathBuf, String> {
@@ -158,8 +169,11 @@ pub(crate) fn status(store: &Store, id: &str) -> Result<DevelopmentStatus, Strin
         return Ok(DevelopmentStatus {
             linked: false,
             folder: None,
+            full_path: None,
             available: false,
             error: None,
+            remote_host: false,
+            ssh_target: None,
         });
     };
     let error = checked_folder(store, &link).err();
@@ -169,8 +183,15 @@ pub(crate) fn status(store: &Store, id: &str) -> Result<DevelopmentStatus, Strin
             .folder
             .as_deref()
             .map(crate::fs_browser::abbreviate_home_dir),
+        full_path: link
+            .folder
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .map(str::to_owned),
         available: error.is_none(),
         error,
+        remote_host: false,
+        ssh_target: None,
     })
 }
 
@@ -451,11 +472,14 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         let status = status(&reopened, &first.id).unwrap();
         assert!(status.linked && status.available);
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
         assert_eq!(
             status.folder,
-            Some(crate::fs_browser::abbreviate_home_dir(
-                &std::fs::canonicalize(&root).unwrap()
-            ))
+            Some(crate::fs_browser::abbreviate_home_dir(&canonical_root))
+        );
+        assert_eq!(
+            status.full_path,
+            Some(canonical_root.to_str().unwrap().to_owned())
         );
         assert!(!serde_json::to_string(&first)
             .unwrap()

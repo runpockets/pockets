@@ -139,10 +139,17 @@ describe("New project", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Create project…" }));
     await waitFor(() =>
-      expect(onCreated).toHaveBeenCalledWith({
-        ...project,
-        developmentLinked: true,
-      }),
+      expect(onCreated).toHaveBeenCalledWith(
+        {
+          ...project,
+          developmentLinked: true,
+        },
+        {
+          kind: "starter",
+          folderPath: "",
+          folderName: "my-portfolio",
+        },
+      ),
     );
     expect(native).toHaveBeenCalledWith("create_development_project", {
       name: "My portfolio",

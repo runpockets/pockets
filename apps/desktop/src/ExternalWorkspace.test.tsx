@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -9,10 +10,22 @@ import {
 import ExternalWorkspace, {
   PLACEHOLDER_CONTAINERFILE_MARKER,
 } from "./ExternalWorkspace";
+import type { DevelopmentStatus } from "./DevelopmentPanel";
 import type { PreviewApiAccess } from "./useProjectPreview";
 
+let mockedDevStatus: DevelopmentStatus | null = null;
+
 vi.mock("./DevelopmentPanel", () => ({
-  default: () => <div data-testid="dev-panel" />,
+  default: ({
+    onStatusChange,
+  }: {
+    onStatusChange?: (status: DevelopmentStatus | null) => void;
+  }) => {
+    useEffect(() => {
+      onStatusChange?.(mockedDevStatus);
+    }, [onStatusChange]);
+    return <div data-testid="dev-panel" />;
+  },
 }));
 vi.mock("./RuntimeSettings", () => ({
   default: () => <div data-testid="runtime-settings" />,
@@ -172,6 +185,7 @@ describe("ExternalWorkspace manage header favicon", () => {
 
 describe("ExternalWorkspace pocketize handoff card", () => {
   afterEach(() => {
+    mockedDevStatus = null;
     cleanup();
     vi.restoreAllMocks();
   });
@@ -362,5 +376,97 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     );
     expect(screen.getByText("Runtime configuration")).toBeTruthy();
     expect(screen.queryByText("Preview logs")).toBeNull();
+  });
+
+  it("shows a dismissible starter next-steps card with copyable AI prompt for newly created Pockets", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const onDismiss = vi.fn();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    render(
+      <ExternalWorkspace
+        projectId="proj-new"
+        projectName="Habit Tracker"
+        linked
+        pocketizeSource={{
+          kind: "starter",
+          folderPath: "",
+          folderName: "habit-tracker",
+        }}
+        onDismissPocketizeSource={onDismiss}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByRole("region", { name: "Next steps" });
+    expect(card.getAttribute("data-tone")).toBe("starter");
+    expect(card.textContent).toContain("Starter Pocket created");
+    expect(card.textContent).toContain("Starter ready");
+    expect(card.textContent).toContain("AGENTS.md");
+    expect(card.textContent).toContain("POCKETS.md");
+    expect(card.textContent).toContain("Open folder");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy AI prompt" }));
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "Read AGENTS.md and POCKETS.md in this folder first so you know Pockets' runtime contract, security rules, and when to use v1alpha1 (single container / Live Preview) vs v1alpha2 (multi-service / Compose). Then help me plan and build Habit Tracker here.",
+      ),
+    );
+    expect(screen.getByText("Copied prompt")).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss setup prompt" }),
+    );
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("tailors starter next steps for remote hosts with SSH guidance", () => {
+    mockedDevStatus = {
+      linked: true,
+      folder: "~/pockets/habit-tracker",
+      fullPath: "/home/ryan/pockets/habit-tracker",
+      available: true,
+      error: null,
+      remoteHost: true,
+      sshTarget: "ryan@minipc",
+    };
+
+    render(
+      <ExternalWorkspace
+        projectId="proj-new"
+        projectName="Habit Tracker"
+        linked
+        pocketizeSource={{
+          kind: "starter",
+          folderPath: "",
+          folderName: "habit-tracker",
+        }}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByRole("region", { name: "Next steps" });
+    expect(card.textContent).toContain("ryan@minipc");
+    expect(card.textContent).toContain("SSH or Remote-SSH");
+    expect(card.textContent).not.toContain("Open folder");
   });
 });

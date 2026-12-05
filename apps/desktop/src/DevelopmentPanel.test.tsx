@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { invoke } from "./api";
-import DevelopmentPanel from "./DevelopmentPanel";
+import DevelopmentPanel, { buildRemoteSshCommand } from "./DevelopmentPanel";
 
 vi.mock("./api", () => ({ invoke: vi.fn() }));
 const invokeMock = vi.mocked(invoke);
@@ -234,5 +234,75 @@ describe("External development", () => {
     await screen.findByText(/Export this Pocket’s saved source/);
     await act(async () => resolveFirst(linked));
     expect(screen.queryByText("/projects/tracker")).toBeNull();
+  });
+
+  it("hides Open folder and shows a copyable SSH command on remote hosts", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const remoteLinked = {
+      linked: true,
+      folder: "~/pockets/tracker",
+      fullPath: "/home/ryan/pockets/tracker",
+      available: true,
+      error: null,
+      remoteHost: true,
+      sshTarget: "ryan@minipc.tail.ts.net",
+    };
+    const onStatusChange = vi.fn();
+    invokeMock.mockImplementation(async (command) =>
+      command === "development_status" ? remoteLinked : undefined,
+    );
+
+    render(
+      <DevelopmentPanel
+        projectId="project-one"
+        disabled={false}
+        onSourceChanged={vi.fn()}
+        onStatusChange={onStatusChange}
+      />,
+    );
+    await expand();
+
+    await screen.findByText("Folder connected (remote host)");
+    expect(screen.queryByRole("button", { name: "Open folder" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Copy folder path" }),
+    ).toBeTruthy();
+    expect(screen.getByText("ryan@minipc.tail.ts.net")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "ssh -t ryan@minipc.tail.ts.net 'cd /home/ryan/pockets/tracker && exec $SHELL -l'",
+      ),
+    ).toBeTruthy();
+    expect(onStatusChange).toHaveBeenCalledWith(remoteLinked);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy SSH command" }));
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      "ssh -t ryan@minipc.tail.ts.net 'cd /home/ryan/pockets/tracker && exec $SHELL -l'",
+    );
+    expect(await screen.findByText("SSH command copied.")).toBeTruthy();
+  });
+
+  it("safely quotes remote folder paths with spaces and shell characters", () => {
+    expect(
+      buildRemoteSshCommand("ryan@minipc", "/home/ryan/pockets/habit-tracker"),
+    ).toBe(
+      "ssh -t ryan@minipc 'cd /home/ryan/pockets/habit-tracker && exec $SHELL -l'",
+    );
+    expect(
+      buildRemoteSshCommand("ryan@minipc", "/home/ryan/my pockets/app"),
+    ).toBe(
+      "ssh -t ryan@minipc 'cd \"/home/ryan/my pockets/app\" && exec $SHELL -l'",
+    );
+    expect(
+      buildRemoteSshCommand("ryan@minipc", "/home/ryan/it's $HOME/app"),
+    ).toBe(
+      "ssh -t ryan@minipc 'cd \"/home/ryan/it'\\''s \\$HOME/app\" && exec $SHELL -l'",
+    );
   });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
-import DevelopmentPanel from "./DevelopmentPanel";
+import DevelopmentPanel, { type DevelopmentStatus } from "./DevelopmentPanel";
 import HubSubmissionPanel from "./HubSubmissionPanel";
 import RuntimeSettings from "./RuntimeSettings";
 import PreviewNetworkSettings from "./PreviewNetworkSettings";
@@ -23,6 +23,8 @@ export const PLACEHOLDER_CONTAINERFILE_MARKER =
 export interface PocketizeSourceInfo {
   folderPath: string;
   folderName: string;
+  /** `"starter"` for a brand-new scaffolded Pocket; omitted for Pocketize / import flows. */
+  kind?: "starter" | "pocketize";
   detectedStack?: string | null;
   /** Non-null when the new Pocket folder was created inside the source repo (e.g. `"pocket"`). */
   targetSubfolder?: string | null;
@@ -34,6 +36,10 @@ export interface PocketizeSourceInfo {
   importMode?: "compose_config" | "source_snapshot" | null;
   /** Detected Compose file when imported from a Compose repository. */
   composeFile?: string | null;
+}
+
+export function buildStarterPrompt(projectName: string): string {
+  return `Read AGENTS.md and POCKETS.md in this folder first so you know Pockets' runtime contract, security rules, and when to use v1alpha1 (single container / Live Preview) vs v1alpha2 (multi-service / Compose). Then help me plan and build ${projectName} here. Keep metadata.id in pocket.yaml unchanged, verify with \`pockets validate\` and tests when done, and add a one-line summary to POCKETS_CHANGES.md.\n\nHere is what I want to build: `;
 }
 
 export function buildCleanRoomPocketizePrompt(
@@ -178,6 +184,7 @@ export default function ExternalWorkspace({
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [promptCopied, setPromptCopied] = useState(false);
   const [promptCopyError, setPromptCopyError] = useState<string | null>(null);
+  const [devStatus, setDevStatus] = useState<DevelopmentStatus | null>(null);
   const promptCopyTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -191,23 +198,28 @@ export default function ExternalWorkspace({
     };
   }, [projectId]);
 
-  const isCleanRoomPocketize = Boolean(pocketizeSource);
+  const isStarterHandoff = pocketizeSource?.kind === "starter";
+  const isCleanRoomPocketize = Boolean(pocketizeSource) && !isStarterHandoff;
   const isComposePocketize =
-    isV2 ||
-    pocketizeSource?.importMode === "compose_config" ||
-    Boolean(pocketizeSource?.composeFile);
+    !isStarterHandoff &&
+    (isV2 ||
+      pocketizeSource?.importMode === "compose_config" ||
+      Boolean(pocketizeSource?.composeFile));
   const isInPlacePlaceholder =
+    !isStarterHandoff &&
     !isCleanRoomPocketize &&
     linked &&
     typeof containerfile === "string" &&
     containerfile.includes(PLACEHOLDER_CONTAINERFILE_MARKER);
-  const pocketizePrompt = pocketizeSource?.aiPrompt
-    ? pocketizeSource.aiPrompt
-    : pocketizeSource
-      ? buildCleanRoomPocketizePrompt(projectName, pocketizeSource)
-      : isInPlacePlaceholder
-        ? buildPocketizePrompt(projectName, projectFiles)
-        : null;
+  const pocketizePrompt = isStarterHandoff
+    ? buildStarterPrompt(projectName)
+    : pocketizeSource?.aiPrompt
+      ? pocketizeSource.aiPrompt
+      : pocketizeSource
+        ? buildCleanRoomPocketizePrompt(projectName, pocketizeSource)
+        : isInPlacePlaceholder
+          ? buildPocketizePrompt(projectName, projectFiles)
+          : null;
 
   async function copyPocketizePrompt() {
     if (!pocketizePrompt) return;
@@ -277,29 +289,82 @@ export default function ExternalWorkspace({
         {pocketizePrompt && (
           <section
             className="external-workspace-pocketize"
-            aria-label="Finish setup"
+            data-tone={isStarterHandoff ? "starter" : undefined}
+            aria-label={isStarterHandoff ? "Next steps" : "Finish setup"}
           >
             <div className="external-workspace-pocketize-header">
               <h2 className="external-workspace-pocketize-title">
-                Finish setup in your coding tool
+                {isStarterHandoff
+                  ? "Starter Pocket created"
+                  : "Finish setup in your coding tool"}
               </h2>
-              {typeof readyToBuild === "boolean" && (
-                <StatusPip
-                  tone={readyToBuild ? "ok" : "warn"}
-                  word={readyToBuild ? "Ready to build" : "Not ready to build"}
-                />
+              {isStarterHandoff ? (
+                <StatusPip tone="ok" word="Starter ready" />
+              ) : (
+                typeof readyToBuild === "boolean" && (
+                  <StatusPip
+                    tone={readyToBuild ? "ok" : "warn"}
+                    word={
+                      readyToBuild ? "Ready to build" : "Not ready to build"
+                    }
+                  />
+                )
               )}
-              {isCleanRoomPocketize && onDismissPocketizeSource && (
-                <IconButton
-                  label="Dismiss setup prompt"
-                  className="external-workspace-pocketize-dismiss"
-                  onClick={onDismissPocketizeSource}
-                >
-                  <IconClose size={14} />
-                </IconButton>
-              )}
+              {(isStarterHandoff || isCleanRoomPocketize) &&
+                onDismissPocketizeSource && (
+                  <IconButton
+                    label="Dismiss setup prompt"
+                    className="external-workspace-pocketize-dismiss"
+                    onClick={onDismissPocketizeSource}
+                  >
+                    <IconClose size={14} />
+                  </IconButton>
+                )}
             </div>
-            {pocketizeSource ? (
+            {isStarterHandoff ? (
+              <>
+                <p className="hint">
+                  Pockets scaffolded a runnable Node starter (
+                  <code>server.js</code>, <code>pocket.yaml</code>,{" "}
+                  <code>Containerfile</code>, and tests) plus coding-tool
+                  instructions (<code>AGENTS.md</code> and{" "}
+                  <code>POCKETS.md</code>) in the linked folder below.
+                </p>
+                <ol className="external-workspace-starter-steps">
+                  <li>
+                    {devStatus?.remoteHost ? (
+                      <>
+                        Connect your coding tool to the folder on{" "}
+                        {devStatus.sshTarget ? (
+                          <code>{devStatus.sshTarget}</code>
+                        ) : (
+                          "your Pockets host"
+                        )}{" "}
+                        via SSH or Remote-SSH (see the path and SSH command
+                        under <strong>External development</strong> below).
+                      </>
+                    ) : (
+                      <>
+                        Open the linked folder in your coding tool using{" "}
+                        <strong>Open folder</strong> or{" "}
+                        <strong>Copy folder path</strong> under{" "}
+                        <strong>External development</strong> below.
+                      </>
+                    )}
+                  </li>
+                  <li>
+                    Paste this starter prompt into your AI coding tool and
+                    describe what you want to build.
+                  </li>
+                  <li>
+                    Use <strong>Start</strong> in the <strong>Preview</strong>{" "}
+                    pane for live edits (dependency-free Node starter), or click{" "}
+                    <strong>Build &amp; start</strong> when you&rsquo;re ready
+                    to build and install.
+                  </li>
+                </ol>
+              </>
+            ) : pocketizeSource ? (
               pocketizeSource.aiPrompt ? (
                 <p className="hint">
                   {isComposePocketize ? (
@@ -370,25 +435,26 @@ export default function ExternalWorkspace({
                 {promptCopyError}
               </p>
             )}
-            {isComposePocketize ? (
-              <p className="hint">
-                Once adapted and validated, click{" "}
-                <strong>Build &amp; start</strong> below. Compose Pockets run
-                directly rather than through Live Preview.
-              </p>
-            ) : pocketizeSource && !pocketizeSource.aiPrompt ? (
-              <p className="hint">
-                Start <strong>Preview</strong> to watch live edits as your
-                coding tool builds it, then click{" "}
-                <strong>Build &amp; start</strong> when ready.
-              </p>
-            ) : (
-              <p className="hint">
-                Once finished, click <strong>Build &amp; start</strong> below.
-                Live Preview is for dependency-free root <code>server.js</code>{" "}
-                apps.
-              </p>
-            )}
+            {!isStarterHandoff &&
+              (isComposePocketize ? (
+                <p className="hint">
+                  Once adapted and validated, click{" "}
+                  <strong>Build &amp; start</strong> below. Compose Pockets run
+                  directly rather than through Live Preview.
+                </p>
+              ) : pocketizeSource && !pocketizeSource.aiPrompt ? (
+                <p className="hint">
+                  Start <strong>Preview</strong> to watch live edits as your
+                  coding tool builds it, then click{" "}
+                  <strong>Build &amp; start</strong> when ready.
+                </p>
+              ) : (
+                <p className="hint">
+                  Once finished, click <strong>Build &amp; start</strong> below.
+                  Live Preview is for dependency-free root{" "}
+                  <code>server.js</code> apps.
+                </p>
+              ))}
           </section>
         )}
         <div className="external-workspace-section">
@@ -397,6 +463,7 @@ export default function ExternalWorkspace({
             projectId={projectId}
             disabled={building}
             onSourceChanged={onSourceChanged}
+            onStatusChange={setDevStatus}
             initiallyExpanded
             isV2={isV2}
           />

@@ -4,11 +4,29 @@ import { IconCheck, IconCopy, IconFolderOpen } from "./Icons";
 import { IconButton, StatusPip } from "./Status";
 import "./DevelopmentPanel.css";
 
-interface DevelopmentStatus {
+export interface DevelopmentStatus {
   linked: boolean;
   folder: string | null;
+  fullPath?: string | null;
   available: boolean;
   error: string | null;
+  remoteHost?: boolean;
+  sshTarget?: string | null;
+}
+
+const SAFE_SHELL_PATH_RE = /^(?:~\/)?[A-Za-z0-9_./:-]+$/;
+
+/** Builds a POSIX-safe SSH command that opens a login shell inside the remote Pocket folder. */
+export function buildRemoteSshCommand(
+  sshTarget: string,
+  folderPath: string,
+): string {
+  const quotedDir = SAFE_SHELL_PATH_RE.test(folderPath)
+    ? folderPath
+    : `"${folderPath.replace(/[\\"$`]/g, "\\$&")}"`;
+  const remoteCmd = `cd ${quotedDir} && exec $SHELL -l`;
+  const singleQuoted = remoteCmd.replace(/'/g, "'\\''");
+  return `ssh -t ${sshTarget} '${singleQuoted}'`;
 }
 
 /** Persistent source connection and explicit installation-snapshot capture.
@@ -17,12 +35,14 @@ export default function DevelopmentPanel({
   projectId,
   disabled,
   onSourceChanged,
+  onStatusChange,
   initiallyExpanded = false,
   isV2 = false,
 }: {
   projectId: string;
   disabled: boolean;
   onSourceChanged: () => void;
+  onStatusChange?: (status: DevelopmentStatus | null) => void;
   initiallyExpanded?: boolean;
   isV2?: boolean;
 }) {
@@ -32,22 +52,39 @@ export default function DevelopmentPanel({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [sshCopied, setSshCopied] = useState(false);
   const copiedTimer = useRef<number | null>(null);
+  const sshCopiedTimer = useRef<number | null>(null);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
   const epoch = useRef(0);
   const lifetime = useRef(0);
 
   useEffect(() => {
+    onStatusChangeRef.current?.(status);
+  }, [status]);
+
+  useEffect(() => {
     setBusy(false);
     setCopied(false);
+    setSshCopied(false);
     if (copiedTimer.current !== null) {
       window.clearTimeout(copiedTimer.current);
       copiedTimer.current = null;
+    }
+    if (sshCopiedTimer.current !== null) {
+      window.clearTimeout(sshCopiedTimer.current);
+      sshCopiedTimer.current = null;
     }
     return () => {
       lifetime.current++;
       if (copiedTimer.current !== null) {
         window.clearTimeout(copiedTimer.current);
         copiedTimer.current = null;
+      }
+      if (sshCopiedTimer.current !== null) {
+        window.clearTimeout(sshCopiedTimer.current);
+        sshCopiedTimer.current = null;
       }
     };
   }, [projectId]);
@@ -118,6 +155,37 @@ export default function DevelopmentPanel({
     }
   }
 
+  const remoteFolderPath = status?.fullPath ?? status?.folder ?? null;
+  const sshCommand =
+    status?.remoteHost &&
+    status.available &&
+    status.sshTarget &&
+    remoteFolderPath
+      ? buildRemoteSshCommand(status.sshTarget, remoteFolderPath)
+      : null;
+
+  async function copySshCommand() {
+    if (!sshCommand) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await navigator.clipboard.writeText(sshCommand);
+      setNotice("SSH command copied.");
+      setSshCopied(true);
+      if (sshCopiedTimer.current !== null) {
+        window.clearTimeout(sshCopiedTimer.current);
+      }
+      sshCopiedTimer.current = window.setTimeout(() => {
+        sshCopiedTimer.current = null;
+        setSshCopied(false);
+      }, 2000);
+    } catch {
+      setError(
+        "Could not access clipboard automatically. Select and copy the SSH command above.",
+      );
+    }
+  }
+
   const blocked = disabled || busy;
   return (
     <details
@@ -139,13 +207,15 @@ export default function DevelopmentPanel({
               <div className="development-folder">
                 <code>{status.folder}</code>
                 <div className="development-folder-actions">
-                  <IconButton
-                    label="Open folder"
-                    disabled={blocked || !status.available}
-                    onClick={() => void act("open_development_folder")}
-                  >
-                    <IconFolderOpen />
-                  </IconButton>
+                  {!status.remoteHost && (
+                    <IconButton
+                      label="Open folder"
+                      disabled={blocked || !status.available}
+                      onClick={() => void act("open_development_folder")}
+                    >
+                      <IconFolderOpen />
+                    </IconButton>
+                  )}
                   <IconButton
                     label="Copy folder path"
                     title={copied ? "Folder path copied" : "Copy folder path"}
@@ -164,10 +234,51 @@ export default function DevelopmentPanel({
                 <StatusPip
                   tone={status.available ? "ok" : "warn"}
                   word={
-                    status.available ? "Folder connected" : "Folder unavailable"
+                    status.available
+                      ? status.remoteHost
+                        ? "Folder connected (remote host)"
+                        : "Folder connected"
+                      : "Folder unavailable"
                   }
                 />
               </p>
+              {status.remoteHost && status.available && (
+                <div className="development-remote">
+                  <p className="hint">
+                    This folder lives on{" "}
+                    {status.sshTarget ? (
+                      <code>{status.sshTarget}</code>
+                    ) : (
+                      "the Pockets host"
+                    )}
+                    . Connect your coding tool over SSH or Remote-SSH to edit it
+                    here.
+                  </p>
+                  {sshCommand && (
+                    <div className="development-folder development-remote-cmd">
+                      <code>{sshCommand}</code>
+                      <div className="development-folder-actions">
+                        <IconButton
+                          label="Copy SSH command"
+                          title={
+                            sshCopied
+                              ? "SSH command copied"
+                              : "Copy SSH command"
+                          }
+                          disabled={blocked}
+                          onClick={() => void copySshCommand()}
+                        >
+                          {sshCopied ? (
+                            <IconCheck className="tone-live" />
+                          ) : (
+                            <IconCopy />
+                          )}
+                        </IconButton>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               {status.error && <p className="error">{status.error}</p>}
               <p className="hint">
                 {isV2

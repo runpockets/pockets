@@ -61,6 +61,27 @@
   min-width: 0;
 }
 
+.external-workspace-pocketize[data-tone="starter"] {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+}
+
+.external-workspace-starter-steps {
+  margin: 0;
+  padding-left: var(--space-20);
+  display: grid;
+  gap: var(--space-6);
+  font-family: var(--font-sans);
+  font-size-adjust: 0.55;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.external-workspace-starter-steps strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .external-workspace-pocketize-header {
   display: flex;
   align-items: flex-start;

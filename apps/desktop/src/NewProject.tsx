@@ -439,7 +439,18 @@ export default function NewProject({
       );
       // Registration still deserves a catalog refresh if the user navigated
       // away during the native picker; App decides whether to navigate.
-      if (project !== null) onCreated({ ...project, developmentLinked: true });
+      if (project !== null) {
+        onCreated(
+          { ...project, developmentLinked: true },
+          link
+            ? undefined
+            : {
+                kind: "starter",
+                folderPath: "",
+                folderName: folder || project.manifest.metadata.id,
+              },
+        );
+      }
     } catch (failure) {
       if (mounted.current) setError(String(failure));
     } finally {

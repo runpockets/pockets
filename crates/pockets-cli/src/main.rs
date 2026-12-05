@@ -1527,12 +1527,20 @@ async fn run_new(
         None,
     )
     .await?;
+    let dest = parent_dir.join(&folder_slug);
     println!(
         "Created Pocket '{}' (id: {}) at {}",
         project.manifest.metadata.name,
         project.id,
-        parent_dir.join(folder_slug).display()
+        dest.display()
     );
+    println!("Next steps:");
+    println!(
+        "  1. Open {} in your coding tool (read AGENTS.md and POCKETS.md).",
+        dest.display()
+    );
+    println!("  2. Run `pockets validate` and `npm test` as you iterate, and start Preview in the dashboard.");
+    println!("  3. Click Build & start in Pockets when ready to install.");
     Ok(())
 }
 

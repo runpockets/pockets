@@ -1591,7 +1591,14 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                                 json_response(StatusCode::BAD_REQUEST, json!({ "error": err }))
                             }
                             Ok(body) => {
-                                match rpc::dispatch(&state.ctx, &command, body, remote_client).await
+                                match rpc::dispatch(
+                                    &state.ctx,
+                                    &command,
+                                    body,
+                                    remote_client,
+                                    Some(host),
+                                )
+                                .await
                                 {
                                     Ok(result) => json_response(
                                         StatusCode::OK,

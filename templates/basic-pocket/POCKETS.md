@@ -6,11 +6,30 @@ and self-hosted installation.
 Inspect the source before changing it. Work in this folder and keep this project's
 identity; do not generate a separate project or edit Pockets' managed snapshots.
 
+## Choosing the right runtime shape
+
+Pick the simplest shape that fits what the user wants to build:
+
+- **Live Preview starter (`pockets.dev/v1alpha1`, dependency-free root `server.js`):**
+  Best for lightweight web apps and prototypes where instant live reload in the
+  Pockets Preview pane is helpful. Standard Node modules and browser APIs are
+  available, with no package installation or build step needed.
+- **Custom single-container app (`pockets.dev/v1alpha1`):**
+  Use any language, package manager, or frontend build step by updating
+  `Containerfile` into a clean non-root multi-stage build. Live Preview does not
+  run custom stacks or build servers; the user tests and deploys via
+  **Build & start** / **Update**.
+- **Multi-service or Compose app (`pockets.dev/v1alpha2`):**
+  Use `pockets.dev/v1alpha2` (native `services` or `compose:`) when the app
+  needs companion services such as a database, cache, or worker. See the
+  `v1alpha2` section below.
+
 ## Current runtime contract
 
-- Keep a root `server.js` and a dependency-free Node runtime for this initial
-  development profile. Standard Node modules and browser APIs are available.
-  Package installation and framework build servers are not supported yet.
+- Keep a dependency-free root `server.js` if you want to stay compatible with
+  Pockets' Live Preview pane. If the project needs external packages, a
+  frontend build step, or another runtime, adapt `Containerfile` (and tell the
+  user to use **Build & start** / **Update** instead of Live Preview).
 - Bind the server to `HOST` and `PORT` provided by Pockets, with container
   defaults `0.0.0.0` and `8080`. Keep the manifest health endpoint working.
 - Persist app data and temporary files under `DATA_DIR` (default `/data`),
@@ -89,11 +108,17 @@ identity; do not generate a separate project or edit Pockets' managed snapshots.
 ## Iterate and verify
 
 1. Review the files, then implement the requested app in this folder.
-2. Run `pockets validate` (or `pockets validate --json`), `node --check server.js`, and `npm test` when authorized by the user's
-   session. The starter tests and server require no dependency installation, and `pockets validate` checks `pocket.yaml`, snapshot hygiene, and `Containerfile` security without executing app code.
-3. In Pockets, open **Manage** on the Pocket card and click **Start** in **Workspace preview**. Saved edits refresh automatically;
-   CSS swaps live and other changes reload after the health check. Broken code
-   reports an error and retries after a fix. Use `pockets logs --preview` (or `pockets status --json`) from this folder to inspect diagnostics, and use the preview to review design.
+2. Run `pockets validate` (or `pockets validate --json`) and the project's test
+   suite (for the Node starter: `node --check server.js` and `npm test`) when
+   authorized by the user's session. `pockets validate` checks `pocket.yaml`,
+   snapshot hygiene, and `Containerfile` security without executing app code.
+3. For dependency-free root `server.js` apps, the user can click **Start** in
+   **Workspace preview** to watch saved edits refresh automatically (CSS swaps
+   live and other changes reload after the health check). Broken code reports an
+   error and retries after a fix. Use `pockets logs --preview` (or
+   `pockets status --json`) from this folder to inspect diagnostics. For custom
+   stacks or `v1alpha2` apps, verify with tests and `pockets validate`, then let
+   the user run **Build & start** / **Update**.
 4. Pockets validates the manifest/source on Start and **Sync source**. After
    reviewing the result, the user chooses **Build & start** / **Update** to
    capture and install the current version. Further external edits do not deploy it.
