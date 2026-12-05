@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
-import { formatBytes, formatPercent } from "./formatBytes";
+import { formatBytes, formatPercent, normalizeCpuPercent } from "./formatBytes";
 import "./ResourceMonitor.css";
 
 interface ServiceUsage {
@@ -52,10 +52,13 @@ function errorMessage(err: unknown): string {
   return "The request failed for an unknown reason.";
 }
 
-/** Formatted percent, or `null` for unavailable values. */
-function percentText(value: number | null): string | null {
+/** Formatted percent (normalized across `cpuCores` when known), or `null` for unavailable values. */
+function percentText(
+  value: number | null,
+  cpuCores?: number | null,
+): string | null {
   if (value === null || !Number.isFinite(value)) return null;
-  return formatPercent(value);
+  return formatPercent(normalizeCpuPercent(value, cpuCores));
 }
 
 /** "1.5 GiB of 8 GiB" when the total is known, else just the used amount. */
@@ -107,14 +110,22 @@ function Dash() {
  */
 export default function ResourceMonitor({
   controlledOpen,
+  cpuCores,
   embedded = false,
 }: {
   /** When provided (e.g. inside a parent `<details>` disclosure), sampling
    *  follows the disclosure directly instead of requiring a second click. */
   controlledOpen?: boolean;
+  /** Number of virtual CPU cores available to the container runtime, used to
+   *  normalize CPU into a 0–100% share of total capacity. */
+  cpuCores?: number | null;
   /** Hides the redundant inner card header when wrapped in a labelled disclosure. */
   embedded?: boolean;
 } = {}) {
+  const usableCpuCores =
+    typeof cpuCores === "number" && Number.isFinite(cpuCores) && cpuCores > 0
+      ? Math.round(cpuCores)
+      : null;
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = controlledOpen ?? uncontrolledOpen;
   const [snapshot, setSnapshot] = useState<ResourceSnapshot | null>(null);
@@ -300,7 +311,10 @@ export default function ResourceMonitor({
               title="Pockets total"
               subtitle="Sum across the Pockets below"
               cpuLabel="CPU"
-              cpu={percentText(snapshot?.totals.cpuPercent ?? null)}
+              cpu={percentText(
+                snapshot?.totals.cpuPercent ?? null,
+                usableCpuCores,
+              )}
               memory={snapshot ? memoryText(snapshot.totals.memoryBytes) : null}
               foot="Covers only the managed containers listed below — not Pockets itself, the Podman machine, or other workloads on this computer."
             />
@@ -326,7 +340,9 @@ export default function ResourceMonitor({
                             CPU
                             <span className="resource-col-note">
                               {" "}
-                              (100% = one core)
+                              {usableCpuCores !== null
+                                ? `(% of ${usableCpuCores} ${usableCpuCores === 1 ? "core" : "cores"})`
+                                : "(100% = one core)"}
                             </span>
                           </th>
                           <th scope="col" className="resource-col-num">
@@ -345,7 +361,10 @@ export default function ResourceMonitor({
                                 </span>
                               </td>
                               <td className="resource-col-num">
-                                {percentText(pocket.cpuPercent) ?? <Dash />}
+                                {percentText(
+                                  pocket.cpuPercent,
+                                  usableCpuCores,
+                                ) ?? <Dash />}
                               </td>
                               <td className="resource-col-num">
                                 {memoryText(pocket.memoryBytes) ?? <Dash />}
@@ -375,7 +394,10 @@ export default function ResourceMonitor({
                                     </span>
                                   </td>
                                   <td className="resource-col-num">
-                                    {percentText(svc.cpuPercent) ?? <Dash />}
+                                    {percentText(
+                                      svc.cpuPercent,
+                                      usableCpuCores,
+                                    ) ?? <Dash />}
                                   </td>
                                   <td className="resource-col-num">
                                     {memoryText(svc.memoryBytes) ?? <Dash />}
@@ -388,11 +410,13 @@ export default function ResourceMonitor({
                     </table>
                   </div>
                   <p className="hint">
-                    Pocket CPU is Podman&apos;s single-shot stats report for
-                    each container and may reflect the average since that Pocket
-                    started — it is not a synchronized five-second rate. 100%
-                    means one virtual core fully used, so a Pocket can exceed
-                    100%.
+                    Pocket CPU is your container runtime&apos;s single-shot
+                    stats report for each container and may reflect the average
+                    since that Pocket started — it is not a synchronized
+                    five-second rate.{" "}
+                    {usableCpuCores !== null
+                      ? `Normalized across ${usableCpuCores} available ${usableCpuCores === 1 ? "core" : "cores"} (100% = all ${usableCpuCores === 1 ? "CPU" : `${usableCpuCores} cores`} fully used).`
+                      : "100% means one virtual core fully used, so a Pocket can exceed 100%."}
                   </p>
                 </>
               )

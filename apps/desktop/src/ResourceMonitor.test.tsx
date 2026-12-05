@@ -197,6 +197,17 @@ describe("ResourceMonitor rendering", () => {
     expect(screen.queryByText(/Nothing is sampled/)).toBeNull();
   });
 
+  it("normalizes CPU percentages across available cores when cpuCores is provided", async () => {
+    invokeMock.mockImplementation(async () => snapshotFixture());
+    render(<ResourceMonitor controlledOpen={true} cpuCores={8} />);
+
+    // 120% raw across 8 cores = 15% of total CPU.
+    expect((await screen.findAllByText("15%")).length).toBeGreaterThanOrEqual(
+      2,
+    );
+    expect(screen.getByText("(% of 8 cores)")).toBeTruthy();
+  });
+
   it("renders unavailable nulls as em dashes, never as zero", async () => {
     invokeMock.mockImplementation(async () =>
       snapshotFixture({

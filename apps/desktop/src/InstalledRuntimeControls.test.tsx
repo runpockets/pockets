@@ -1205,4 +1205,153 @@ describe("InstalledRuntimeControls", () => {
       expect(screen.getByText("//192.168.1.50/Media")).toBeTruthy();
     });
   });
+
+  it("hides + Add a NAS share on native Linux Podman installs", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-linux",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+      runtimeBinding: {
+        engine: "podman",
+        provider: "podman-native",
+      },
+    });
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_storage_slots") return Promise.resolve([]);
+      if (cmd === "list_storage_grants") return Promise.resolve([]);
+      if (cmd === "check_storage_health") return Promise.resolve([]);
+      if (cmd === "project_backup_coverage") {
+        return Promise.resolve({
+          autoVolumes: ["config"],
+          manualVolumes: [],
+          excludedVolumes: [],
+          externalFolders: [],
+          hasDatabaseWorkload: false,
+          notes: [],
+        });
+      }
+      if (cmd === "detect_runtime_overview") {
+        return Promise.resolve({
+          engines: [
+            {
+              engine: "podman",
+              state: "ready",
+              capabilities: { vmIsolated: false, externalDrivesShared: null },
+            },
+          ],
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[{ name: "jellyfin", state: "running", isEntrypoint: true }]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    await screen.findByRole("button", { name: "+ Add a folder" });
+    expect(
+      screen.queryByRole("button", { name: "+ Add a NAS share" }),
+    ).toBeNull();
+  });
+
+  it("clears a stale storage error when the user cancels or stops the Pocket", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-err",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+      runtimeBinding: {
+        engine: "podman",
+        provider: "podman-native",
+      },
+    });
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_storage_slots") return Promise.resolve([]);
+      if (cmd === "list_storage_grants") return Promise.resolve([]);
+      if (cmd === "check_storage_health") return Promise.resolve([]);
+      if (cmd === "project_backup_coverage") {
+        return Promise.resolve({
+          autoVolumes: ["config"],
+          manualVolumes: [],
+          excludedVolumes: [],
+          externalFolders: [],
+          hasDatabaseWorkload: false,
+          notes: [],
+        });
+      }
+      if (cmd === "pick_storage_folder") {
+        return Promise.resolve("/mnt/plex/Movies");
+      }
+      if (cmd === "add_storage_grant") {
+        return Promise.reject(new Error("Temporary mount failure"));
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[{ name: "jellyfin", state: "running", isEntrypoint: true }]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "+ Add a folder" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Grant" }));
+    await screen.findByText("Temporary mount failure");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Temporary mount failure")).toBeNull();
+    });
+  });
 });

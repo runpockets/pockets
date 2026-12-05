@@ -1341,6 +1341,7 @@ export default function App() {
                           onNewPocket={newPocket}
                           refreshKey={refreshKey}
                           usageByProject={usageByProject}
+                          cpuCores={sidebarCapacity.cpuCores}
                           workspace={
                             selectedProject && workspaceControls
                               ? {
@@ -1451,6 +1452,7 @@ export default function App() {
                               <summary>Resource monitor</summary>
                               <ResourceMonitor
                                 controlledOpen={resourceMonitorOpen}
+                                cpuCores={sidebarCapacity.cpuCores}
                                 embedded
                               />
                             </details>

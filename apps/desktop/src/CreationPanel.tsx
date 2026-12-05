@@ -10,7 +10,13 @@ import { createPortal } from "react-dom";
 import RevisionHistory from "./RevisionHistory";
 import UpstreamUpdates from "./UpstreamUpdates";
 import Versions from "./Versions";
-import { formatBytes, formatMemoryCap, formatPercent } from "./formatBytes";
+import {
+  formatBytes,
+  formatCoreUsage,
+  formatMemoryCap,
+  formatPercent,
+  normalizeCpuPercent,
+} from "./formatBytes";
 import { useOverlay } from "./OverlayContext";
 import type { PocketUsage } from "./PocketSidebar";
 import { type PipTone } from "./Status";
@@ -389,8 +395,8 @@ export function formatCapturedFull(capturedAt: number): string {
   });
 }
 
-/** CPU above this share of one core is called out next to the status. */
-const HIGH_CPU_PERCENT = 25;
+/** CPU above this share of total available CPU is called out in amber next to the status. */
+const HIGH_CPU_PERCENT = 50;
 
 /** A Pocket address without the scheme: "pocket-x.localhost:18788". */
 export function displayAddress(url: string): string {
@@ -536,6 +542,9 @@ export interface CreationPanelProps {
    *  the shell's shared `resource_snapshot` poll. Absent entries render no
    *  metrics — never fabricated zeros. */
   usageByProject?: Record<string, PocketUsage>;
+  /** Number of virtual CPU cores available to the container runtime, used to
+   *  normalize per-Pocket CPU into a 0–100% share of total capacity. */
+  cpuCores?: number | null;
   workspace?: { project: Project; host: HTMLElement };
 }
 
@@ -569,6 +578,7 @@ export default function CreationPanel({
   onNewPocket,
   refreshKey = 0,
   usageByProject,
+  cpuCores,
   workspace,
 }: CreationPanelProps) {
   const { setOverlay } = useOverlay();
@@ -1021,6 +1031,9 @@ export default function CreationPanel({
     async (project: Project, openAfter: boolean) => {
       const seq = ++buildSeqRef.current;
       stopPolling();
+      setLifecycleError((current) =>
+        current && current.id === project.id ? null : current,
+      );
       setActiveBuild({
         id: project.id,
         running: true,
@@ -1163,6 +1176,51 @@ export default function CreationPanel({
   useEffect(() => {
     setFilterQuery("");
   }, [page]);
+
+  // Clear stale lifecycle errors as soon as the Pocket reaches the state the
+  // user wanted (e.g. a "not reachable yet" error after Start/Open once polling
+  // reports the Pocket running & ready, or a Stop error once it is stopped).
+  useEffect(() => {
+    if (!lifecycleError) return;
+    const entry = statuses[lifecycleError.id];
+    if (entry?.status !== "ready") return;
+    const progressed =
+      ((lifecycleError.operation === "starting" ||
+        lifecycleError.operation === "opening") &&
+        entry.value.state === "running" &&
+        entry.value.ready) ||
+      (lifecycleError.operation === "stopping" &&
+        entry.value.state === "stopped");
+    if (progressed) {
+      setLifecycleError(null);
+    }
+  }, [lifecycleError, statuses]);
+
+  // Auto-dismiss transient operation errors and feedback banners so old alerts
+  // do not stay pinned indefinitely until a manual page refresh.
+  useEffect(() => {
+    if (!lifecycleError) return;
+    const timer = window.setTimeout(() => {
+      setLifecycleError(null);
+    }, 12_000);
+    return () => window.clearTimeout(timer);
+  }, [lifecycleError]);
+
+  useEffect(() => {
+    if (!tailscaleError) return;
+    const timer = window.setTimeout(() => {
+      setTailscaleError(null);
+    }, 12_000);
+    return () => window.clearTimeout(timer);
+  }, [tailscaleError]);
+
+  useEffect(() => {
+    if (!dataFeedback) return;
+    const timer = window.setTimeout(() => {
+      setDataFeedback(null);
+    }, 12_000);
+    return () => window.clearTimeout(timer);
+  }, [dataFeedback]);
 
   // Step the native preview pane aside while any modal dialog is open (e.g.,
   // deleting, restoring, resetting, or showing a Tailscale QR code).
@@ -1735,6 +1793,7 @@ export default function CreationPanel({
       build={activeBuild && activeBuild.id === project.id ? activeBuild : null}
       status={statuses[project.id]}
       usage={usageByProject?.[project.id] ?? null}
+      cpuCores={cpuCores ?? null}
       operation={
         lifecycle && lifecycle.id === project.id ? lifecycle.operation : null
       }
@@ -2203,6 +2262,7 @@ function ProjectCard({
   build,
   status,
   usage,
+  cpuCores,
   operation,
   startingOnly,
   operationError,
@@ -2254,6 +2314,7 @@ function ProjectCard({
   build: ActiveBuild | null;
   status: LoadState<PocketStatus> | undefined;
   usage: PocketUsage | null;
+  cpuCores: number | null;
   operation: LifecycleOperation | null;
   startingOnly: boolean;
   operationError: {
@@ -2440,12 +2501,20 @@ function ProjectCard({
     (operation === "starting" && !startingOnly) || operation === "opening";
   const visitWord = running && statusValue?.ready === true ? "Visit" : "Open";
   const usageRunning = running && usage?.state === "running";
-  const usageCpu =
+  const rawUsageCpu =
     usageRunning &&
     typeof usage.cpuPercent === "number" &&
     Number.isFinite(usage.cpuPercent) &&
     usage.cpuPercent >= 0
       ? usage.cpuPercent
+      : null;
+  const usableCpuCores =
+    typeof cpuCores === "number" && Number.isFinite(cpuCores) && cpuCores > 0
+      ? Math.round(cpuCores)
+      : null;
+  const usageCpu =
+    rawUsageCpu !== null
+      ? normalizeCpuPercent(rawUsageCpu, usableCpuCores)
       : null;
   const usageMemory =
     usageRunning &&
@@ -2583,10 +2652,14 @@ function ProjectCard({
               className="creation-usage"
               aria-label="Resource usage"
             >
-              {usageCpu !== null && (
+              {usageCpu !== null && rawUsageCpu !== null && (
                 <div
                   className="creation-usage-item"
-                  title="Container CPU (100% = one core)"
+                  title={
+                    usableCpuCores !== null
+                      ? `${formatPercent(usageCpu)} of ${usableCpuCores} ${usableCpuCores === 1 ? "core" : "cores"} (${formatCoreUsage(rawUsageCpu)} / ${usableCpuCores} cores)`
+                      : "Container CPU (100% = one core)"
+                  }
                 >
                   <dt>CPU</dt>
                   <dd>{formatPercent(usageCpu)}</dd>

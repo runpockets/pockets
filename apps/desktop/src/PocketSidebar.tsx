@@ -2,7 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "./api";
 import type { AppUpdateStatus } from "./AppUpdateModal";
 import type { PocketCatalog } from "./CreationPanel";
-import { formatBytes, formatMemoryCap, formatPercent } from "./formatBytes";
+import {
+  formatBytes,
+  formatCoreUsage,
+  formatMemoryCap,
+  formatPercent,
+  normalizeCpuPercent,
+} from "./formatBytes";
 import { groupByLineage } from "./projectLineage";
 import {
   IconChevronDown,
@@ -187,33 +193,35 @@ function usableCoreCount(value: number | null | undefined): number | null {
 }
 
 /**
- * Plain-language tooltip explaining Podman's per-core CPU scale (100% = 1 core)
- * and, when known, how many cores Podman (and the host) have available.
+ * Plain-language tooltip explaining the sidebar CPU percentage and how many
+ * cores the container runtime (and host) have available.
  */
 function cpuTooltipCopy(
-  cpu: number,
+  rawCpu: number,
   podmanCores: number | null,
   hostCores: number | null,
 ): { scale: string; capacity: string } {
-  const scale = "Percentage of 1 core (100% = 1 full core).";
   if (podmanCores !== null && hostCores !== null && podmanCores < hostCores) {
     return {
-      scale,
-      capacity: `Podman is allocated ${podmanCores} of ${hostCores} host cores (${formatPercent(cpu / podmanCores)} of Podman, ${formatPercent(cpu / hostCores)} of host).`,
+      scale: `Share of ${podmanCores} available cores (${formatCoreUsage(rawCpu)} / ${podmanCores} cores).`,
+      capacity: `Runtime uses ${podmanCores} of ${hostCores} host cores (${formatPercent(rawCpu / podmanCores)} of runtime, ${formatPercent(rawCpu / hostCores)} of host).`,
     };
   }
   if (podmanCores !== null) {
     return {
-      scale,
+      scale:
+        podmanCores === 1
+          ? "Share of 1 available core (100% = 1 full core)."
+          : `Share of ${podmanCores} available cores (${formatCoreUsage(rawCpu)} / ${podmanCores} cores).`,
       capacity:
         podmanCores === 1
-          ? "1 core available to Podman."
-          : `${podmanCores} cores available to Podman (${formatPercent(cpu / podmanCores)} of total).`,
+          ? "1 core available to the container runtime."
+          : `${podmanCores} cores available (${formatPercent(rawCpu)} of 1 core).`,
     };
   }
   if (hostCores !== null) {
     return {
-      scale,
+      scale: "Percentage of 1 core (100% = 1 full core).",
       capacity:
         hostCores === 1
           ? "1 core on this computer."
@@ -221,7 +229,7 @@ function cpuTooltipCopy(
     };
   }
   return {
-    scale,
+    scale: "Percentage of 1 core (100% = 1 full core).",
     capacity: "Multi-core workloads can exceed 100%.",
   };
 }
@@ -340,12 +348,13 @@ export default function PocketSidebar({
     };
   }, [inTauri]);
 
-  const cpu = usableValue(totals?.cpuPercent);
+  const rawCpu = usableValue(totals?.cpuPercent);
   const memory = usableValue(totals?.memoryBytes);
   const podmanCores = usableCoreCount(cpuCores);
   const hostCores = usableCoreCount(hostCpuCores);
+  const cpu = rawCpu !== null ? normalizeCpuPercent(rawCpu, podmanCores) : null;
   const cpuTooltip =
-    cpu !== null ? cpuTooltipCopy(cpu, podmanCores, hostCores) : null;
+    rawCpu !== null ? cpuTooltipCopy(rawCpu, podmanCores, hostCores) : null;
 
   // Section-row counts (v3 §3.1): a plain tally of the persisted `phase`
   // over the same catalog the list renders — two honest numbers from the

@@ -2755,4 +2755,194 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     expect(within(card).getByRole("button", { name: "Stop" })).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Start" })).toBeNull();
   });
+
+  it("clears a stale startup failure once status polling reports the Pocket ready", async () => {
+    const site = "http://timer.localhost:18788/";
+    let statusCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [
+            {
+              id: "p-3",
+              manifest: {
+                metadata: {
+                  id: "jellyfin",
+                  name: "Jellyfin",
+                  version: "0.1.0",
+                  description: "Media server.",
+                },
+                runtime: { image: "jellyfin/jellyfin:latest" },
+                web: { port: 8096, healthcheck: "/health" },
+              },
+              sourceDigest: "d".repeat(64),
+              phase: "installed",
+              installed: {
+                imageId: "sha256:1234",
+                sourceDigest: "d".repeat(64),
+                manifest: {
+                  metadata: {
+                    id: "jellyfin",
+                    name: "Jellyfin",
+                    version: "0.1.0",
+                    description: "Media server.",
+                  },
+                  runtime: { image: "jellyfin/jellyfin:latest" },
+                  web: { port: 8096, healthcheck: "/health" },
+                },
+              },
+            },
+          ];
+        case "project_status":
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return {
+              state: "stopped",
+              url: null,
+              message: "Not running.",
+              ready: false,
+            };
+          }
+          if (statusCalls === 2) {
+            return {
+              state: "running",
+              url: site,
+              message: "Starting up.",
+              ready: false,
+            };
+          }
+          return {
+            state: "running",
+            url: site,
+            message: "Answering HTTP health checks.",
+            ready: true,
+          };
+        case "start_project":
+          throw new Error(
+            "The Pocket is not reachable yet. Start it and wait until it reports ready.",
+          );
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        case "project_revisions":
+        case "project_versions":
+          return [];
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Jellyfin" });
+    await within(card).findByText("Stopped");
+
+    fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+    await within(card).findByText(/The operation failed\./);
+
+    // Health polling ticks after 2s and sees the Pocket become ready; the stale
+    // error must disappear automatically without a manual page refresh.
+    await within(card).findByText("Running", {}, { timeout: 5000 });
+    await waitFor(() => {
+      expect(within(card).queryByText(/The operation failed\./)).toBeNull();
+    });
+  });
+
+  it("normalizes card CPU against available cores so light multi-core usage stays calm", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [
+            {
+              id: "p-cpu",
+              manifest: {
+                metadata: {
+                  id: "jellyfin",
+                  name: "Jellyfin",
+                  version: "0.1.0",
+                  description: "Media server.",
+                },
+                runtime: { image: "jellyfin/jellyfin:latest" },
+                web: { port: 8096, healthcheck: "/health" },
+              },
+              sourceDigest: "e".repeat(64),
+              phase: "installed",
+              installed: {
+                imageId: "sha256:5678",
+                sourceDigest: "e".repeat(64),
+                manifest: {
+                  metadata: {
+                    id: "jellyfin",
+                    name: "Jellyfin",
+                    version: "0.1.0",
+                    description: "Media server.",
+                  },
+                  runtime: { image: "jellyfin/jellyfin:latest" },
+                  web: { port: 8096, healthcheck: "/health" },
+                },
+              },
+            },
+          ];
+        case "project_status":
+          return {
+            state: "running",
+            url: "http://jellyfin.localhost:18788/",
+            message: "Answering HTTP health checks.",
+            ready: true,
+          };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        case "project_revisions":
+        case "project_versions":
+          return [];
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    // 57.3% of 1 core on an 8-core machine is 7.2% total — must stay calm and
+    // show memory rather than an amber CPU warning.
+    const { rerender } = render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        cpuCores={8}
+        usageByProject={{
+          "p-cpu": {
+            id: "p-cpu",
+            name: "Jellyfin",
+            state: "running",
+            cpuPercent: 57.3,
+            memoryBytes: 350 * 1024 * 1024,
+          },
+        }}
+      />,
+    );
+
+    const card = await screen.findByRole("article", { name: "Jellyfin" });
+    await within(card).findByText("Running");
+    expect(within(card).queryByText(/^· CPU /)).toBeNull();
+    expect(within(card).getByText("7.2%")).toBeTruthy();
+
+    // 480% raw on an 8-core machine is 60% of total CPU (>= 50%) — calls out amber CPU.
+    rerender(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        cpuCores={8}
+        usageByProject={{
+          "p-cpu": {
+            id: "p-cpu",
+            name: "Jellyfin",
+            state: "running",
+            cpuPercent: 480,
+            memoryBytes: 350 * 1024 * 1024,
+          },
+        }}
+      />,
+    );
+    const figure = await within(card).findByText(/^· CPU /);
+    expect(figure.textContent).toBe("· CPU 60%");
+    expect(figure.getAttribute("data-tone")).toBe("warn");
+  });
 });

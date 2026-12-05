@@ -211,6 +211,19 @@ export function InstalledRuntimeControls({
   const [podmanExternalDrivesShared, setPodmanExternalDrivesShared] = useState<
     boolean | null
   >(null);
+  const [podmanVmIsolated, setPodmanVmIsolated] = useState<boolean | null>(
+    null,
+  );
+  const wasRunningRef = useRef(running);
+
+  // Direct SMB NAS mounts in Pockets are supported on Docker (built-in CIFS
+  // volume driver) and macOS Podman Machine (VM-side mount.cifs). Native Linux
+  // Podman mounts SMB shares on the host and grants them via `+ Add a folder`.
+  const isNativeLinuxPodman =
+    !isDocker &&
+    (project.runtimeBinding?.provider === "podman-native" ||
+      podmanVmIsolated === false);
+  const supportsDirectNasShare = isDocker || !isNativeLinuxPodman;
 
   const defaultExtraService =
     serviceList.find((s) => s.isEntrypoint)?.name ?? serviceList[0]?.name ?? "";
@@ -248,6 +261,7 @@ export function InstalledRuntimeControls({
     setHealthReports([]);
     setCoverage(null);
     setPodmanExternalDrivesShared(null);
+    setPodmanVmIsolated(null);
     setStorageError(null);
     setStorageRestartNotice(false);
     setNewFolderAccess("read-only");
@@ -274,7 +288,28 @@ export function InstalledRuntimeControls({
       setMemoryRestartNotice(false);
       setStorageRestartNotice(false);
     }
+    setStorageError(null);
   }, [running]);
+
+  // Auto-dismiss transient inline errors so warnings do not stay stuck until a
+  // manual page refresh.
+  useEffect(() => {
+    if (!storageError) return;
+    const timer = window.setTimeout(() => setStorageError(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [storageError]);
+
+  useEffect(() => {
+    if (!networkError) return;
+    const timer = window.setTimeout(() => setNetworkError(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [networkError]);
+
+  useEffect(() => {
+    if (!memoryError) return;
+    const timer = window.setTimeout(() => setMemoryError(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [memoryError]);
 
   const effectiveMode = pendingMode ?? serverMode;
   const isOffline = effectiveMode === "offline";
@@ -398,7 +433,10 @@ export function InstalledRuntimeControls({
                 engines?: Array<{
                   engine: string;
                   state: string;
-                  capabilities?: { externalDrivesShared?: boolean | null };
+                  capabilities?: {
+                    externalDrivesShared?: boolean | null;
+                    vmIsolated?: boolean;
+                  };
                 }>;
               }>("detect_runtime_overview").catch(() => null)
             : Promise.resolve(null),
@@ -413,12 +451,27 @@ export function InstalledRuntimeControls({
       setPodmanExternalDrivesShared(
         podman?.capabilities?.externalDrivesShared ?? null,
       );
+      setPodmanVmIsolated(
+        typeof podman?.capabilities?.vmIsolated === "boolean"
+          ? podman.capabilities.vmIsolated
+          : null,
+      );
     } catch (err) {
       setStorageError(errorMessage(err));
     } finally {
       setStorageLoading(false);
     }
   }, [isDocker, project.id, storageLoading]);
+
+  // Re-check folder mount health automatically when a Pocket finishes starting
+  // (e.g. after the user restarts it to apply newly granted folders).
+  useEffect(() => {
+    const wasRunning = wasRunningRef.current;
+    wasRunningRef.current = running;
+    if (!wasRunning && running && grants !== null && !storageLoading) {
+      void loadStorageDetails();
+    }
+  }, [grants, loadStorageDetails, running, storageLoading]);
 
   const handleGrantSlot = useCallback(
     async (slot: DeclaredStorageSlot) => {
@@ -762,11 +815,11 @@ export function InstalledRuntimeControls({
             <details
               className="creation-storage"
               onToggle={(event) => {
-                if (
-                  event.currentTarget.open &&
-                  grants === null &&
-                  !storageLoading
-                ) {
+                if (!event.currentTarget.open) {
+                  setStorageError(null);
+                  return;
+                }
+                if (grants === null && !storageLoading) {
                   void loadStorageDetails();
                 }
               }}
@@ -1113,7 +1166,10 @@ export function InstalledRuntimeControls({
                         <button
                           type="button"
                           disabled={storageBusy}
-                          onClick={() => setPendingFolderPath(null)}
+                          onClick={() => {
+                            setPendingFolderPath(null);
+                            setStorageError(null);
+                          }}
                         >
                           Cancel
                         </button>
@@ -1130,7 +1186,7 @@ export function InstalledRuntimeControls({
                   </div>
                 )}
 
-                {grants !== null && nasFormOpen && (
+                {grants !== null && supportsDirectNasShare && nasFormOpen && (
                   <form
                     className="storage-nas-form"
                     onSubmit={(e) => void handleAddNasShare(e)}
@@ -1201,6 +1257,7 @@ export function InstalledRuntimeControls({
                           onClick={() => {
                             setNasFormOpen(false);
                             setNasPassword("");
+                            setStorageError(null);
                           }}
                         >
                           Cancel
@@ -1229,18 +1286,20 @@ export function InstalledRuntimeControls({
                       >
                         + Add a folder
                       </button>
-                      <button
-                        type="button"
-                        className="storage-add-link"
-                        disabled={busy || storageBusy}
-                        onClick={() => {
-                          setStorageError(null);
-                          setNewFolderAccess("read-only");
-                          setNasFormOpen(true);
-                        }}
-                      >
-                        + Add a NAS share
-                      </button>
+                      {supportsDirectNasShare && (
+                        <button
+                          type="button"
+                          className="storage-add-link"
+                          disabled={busy || storageBusy}
+                          onClick={() => {
+                            setStorageError(null);
+                            setNewFolderAccess("read-only");
+                            setNasFormOpen(true);
+                          }}
+                        >
+                          + Add a NAS share
+                        </button>
+                      )}
                     </div>
                   )}
 

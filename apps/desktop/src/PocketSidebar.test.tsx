@@ -994,25 +994,35 @@ describe("PocketSidebar footer meters", () => {
     );
   });
 
-  it("shows Podman and host core counts in the CPU tooltip when Podman uses a subset of host cores", async () => {
+  it("normalizes CPU and bar width to available cores and shows runtime/host core counts in the tooltip", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     asTauri();
     invokeMock.mockImplementation(async () =>
       resourceSnapshotFixture({ cpuPercent: 30, memoryBytes: null }),
     );
-    renderSidebar(makeCatalog(), { cpuCores: 9, hostCpuCores: 18 });
+    const { container } = renderSidebar(makeCatalog(), {
+      cpuCores: 9,
+      hostCpuCores: 18,
+    });
     await settle();
+
+    // 30% of 1 core across 9 available cores = 3.3% of available CPU.
+    expect(screen.getByText("3.3%")).toBeTruthy();
+    const fill = container.querySelector(
+      ".pocket-sidebar-meter-cpu .pocket-sidebar-meter-fill",
+    ) as HTMLElement;
+    expect(fill.style.width).toBe("3.3%");
 
     const tooltip = screen.getByRole("tooltip", { hidden: true });
     expect(tooltip.textContent).toContain(
-      "Percentage of 1 core (100% = 1 full core).",
+      "Share of 9 available cores (0.3 / 9 cores).",
     );
     expect(tooltip.textContent).toContain(
-      "Podman is allocated 9 of 18 host cores (3.3% of Podman, 1.7% of host).",
+      "Runtime uses 9 of 18 host cores (3.3% of runtime, 1.7% of host).",
     );
   });
 
-  it("shows Podman core count when Podman has all host cores or host count is absent", async () => {
+  it("shows normalized CPU and core counts when runtime has all host cores", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     asTauri();
     invokeMock.mockImplementation(async () =>
@@ -1021,16 +1031,19 @@ describe("PocketSidebar footer meters", () => {
     renderSidebar(makeCatalog(), { cpuCores: 6, hostCpuCores: 6 });
     await settle();
 
+    expect(screen.getByText("5%")).toBeTruthy();
     const tooltip = screen.getByRole("tooltip", { hidden: true });
     expect(tooltip.textContent).toContain(
-      "6 cores available to Podman (5% of total).",
+      "Share of 6 available cores (0.3 / 6 cores).",
     );
+    expect(tooltip.textContent).toContain("6 cores available (30% of 1 core).");
 
     cleanup();
     renderSidebar(makeCatalog(), { cpuCores: 1, hostCpuCores: 1 });
     await settle();
+    expect(screen.getByText("30%")).toBeTruthy();
     expect(screen.getByRole("tooltip", { hidden: true }).textContent).toContain(
-      "1 core available to Podman.",
+      "1 core available to the container runtime.",
     );
   });
 });

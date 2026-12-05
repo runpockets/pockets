@@ -22,6 +22,33 @@ export function formatPercent(value: number): string {
   return `${text}%`;
 }
 
+/**
+ * Normalizes container engine CPU % (where 100% = 1 full core) into a 0–100%
+ * share of total available CPU capacity when `cpuCores` is known.
+ * Falls back to the raw value if `cpuCores` is absent or invalid.
+ */
+export function normalizeCpuPercent(
+  rawPercent: number,
+  cpuCores?: number | null,
+): number {
+  if (
+    typeof cpuCores === "number" &&
+    Number.isFinite(cpuCores) &&
+    cpuCores > 0
+  ) {
+    return rawPercent / cpuCores;
+  }
+  return rawPercent;
+}
+
+/** Formats core count derived from raw engine CPU % (e.g. 57.3% -> "0.6"). */
+export function formatCoreUsage(rawPercent: number): string {
+  const cores = Math.max(0, rawPercent / 100);
+  if (cores > 0 && cores < 0.05) return cores.toFixed(2);
+  const rounded = Math.round(cores * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
 /** Compact IEC cap label ("512 MiB", "2 GiB", "1.9 GiB") without noisy `.0`. */
 export function formatMemoryCap(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown size";
