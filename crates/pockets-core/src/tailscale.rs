@@ -795,6 +795,7 @@ async fn sync_portal_with_bin(
                 name: manifest.metadata.name.clone(),
                 description: manifest.metadata.description.clone(),
                 port: record.port,
+                favicon: crate::favicon::resolve_static_project_favicon(store, &project.id),
             });
         }
     }

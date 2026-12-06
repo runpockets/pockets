@@ -966,7 +966,9 @@ pub async fn run_daemon(
                     let io = TokioIo::new(stream);
                     let service = service_fn(move |req| {
                         let state = state.clone();
-                        async move { Ok::<_, Infallible>(handle_request(state, req).await) }
+                        async move {
+                            Ok::<_, Infallible>(Box::pin(handle_request(state, req)).await)
+                        }
                     });
                     if let Err(err) = http1::Builder::new()
                         .timer(hyper_util::rt::TokioTimer::new())
@@ -1591,13 +1593,13 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                                 json_response(StatusCode::BAD_REQUEST, json!({ "error": err }))
                             }
                             Ok(body) => {
-                                match rpc::dispatch(
+                                match Box::pin(rpc::dispatch(
                                     &state.ctx,
                                     &command,
                                     body,
                                     remote_client,
                                     Some(host),
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(result) => json_response(
@@ -1709,7 +1711,8 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
             }
         }
 
-        (&Method::GET, p) if !p.starts_with("/api/") => serve_static_asset(p),
+        (&Method::GET, p) if !p.starts_with("/api/") => serve_static_asset(p, false),
+        (&Method::HEAD, p) if !p.starts_with("/api/") => serve_static_asset(p, true),
 
         _ => json_response(
             StatusCode::NOT_FOUND,
@@ -1989,12 +1992,14 @@ async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u
     Ok(out)
 }
 
-fn serve_static_asset(request_path: &str) -> Response<ResponseBody> {
+fn serve_static_asset(request_path: &str, head_only: bool) -> Response<ResponseBody> {
     let trimmed = request_path.trim_start_matches('/');
-    let lookup = if trimmed.is_empty() {
-        "index.html"
-    } else {
-        trimmed
+    let lookup = match trimmed {
+        "" => "index.html",
+        "apple-touch-icon-precomposed.png"
+        | "apple-touch-icon-180x180.png"
+        | "apple-touch-icon-180x180-precomposed.png" => "apple-touch-icon.png",
+        other => other,
     };
     let asset = WEB_ASSETS
         .iter()
@@ -2010,30 +2015,50 @@ fn serve_static_asset(request_path: &str) -> Response<ResponseBody> {
 
     if let Some((path, bytes)) = asset {
         let content_type = mime_for_path(path);
-        let cache = if *path == "index.html" {
+        let cache = if *path == "index.html" || *path == "manifest.webmanifest" {
             "no-cache"
-        } else {
+        } else if path.starts_with("assets/") {
             "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=86400"
+        };
+        let body = if head_only {
+            ResponseBody::empty()
+        } else {
+            ResponseBody::full(Bytes::from_static(bytes))
         };
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, bytes.len().to_string())
             .header(header::CACHE_CONTROL, cache)
-            .body(ResponseBody::full(Bytes::from_static(bytes)))
+            .body(body)
             .unwrap()
     } else if WEB_ASSETS.is_empty() {
+        let msg: &'static [u8] = b"Pockets web UI assets were not bundled in this build. Run `npm run build:web` before `cargo build`.";
+        let body = if head_only {
+            ResponseBody::empty()
+        } else {
+            ResponseBody::full(Bytes::from_static(msg))
+        };
         Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(ResponseBody::full(Bytes::from_static(
-                b"Pockets web UI assets were not bundled in this build. Run `npm run build:web` before `cargo build`.",
-            )))
+            .header(header::CONTENT_LENGTH, msg.len().to_string())
+            .body(body)
             .unwrap()
     } else {
+        let msg: &'static [u8] = b"Not found";
+        let body = if head_only {
+            ResponseBody::empty()
+        } else {
+            ResponseBody::full(Bytes::from_static(msg))
+        };
         Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(ResponseBody::full(Bytes::from_static(b"Not found")))
+            .header(header::CONTENT_LENGTH, msg.len().to_string())
+            .body(body)
             .unwrap()
     }
 }
@@ -2733,5 +2758,51 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("http://pockets.localhost:18786/")
         );
+    }
+
+    #[tokio::test]
+    async fn static_icon_and_manifest_routes_serve_home_screen_assets() {
+        if WEB_ASSETS.is_empty() {
+            return;
+        }
+        for (path, expected_mime) in [
+            ("/favicon.svg", "image/svg+xml"),
+            ("/favicon.ico", "image/x-icon"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/apple-touch-icon-precomposed.png", "image/png"),
+            ("/apple-touch-icon-180x180.png", "image/png"),
+            ("/icon-192.png", "image/png"),
+            ("/icon-512.png", "image/png"),
+            (
+                "/manifest.webmanifest",
+                "application/manifest+json; charset=utf-8",
+            ),
+        ] {
+            let get_resp = serve_static_asset(path, false);
+            assert_eq!(get_resp.status(), StatusCode::OK, "GET {path}");
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_mime),
+                "GET {path}"
+            );
+            let body = get_resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(!body.is_empty(), "GET {path} body should not be empty");
+
+            let head_resp = serve_static_asset(path, true);
+            assert_eq!(head_resp.status(), StatusCode::OK, "HEAD {path}");
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok()),
+                Some(body.len().to_string()).as_deref(),
+                "HEAD {path} content-length"
+            );
+            let head_body = head_resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(head_body.is_empty(), "HEAD {path} body should be empty");
+        }
     }
 }

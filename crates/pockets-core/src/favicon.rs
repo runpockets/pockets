@@ -117,7 +117,11 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        let head = &trimmed[..trimmed.len().min(512)];
+        let mut end = trimmed.len().min(512);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let head = &trimmed[..end];
         let head_lower = head.to_ascii_lowercase();
         if head_lower.contains("<svg")
             && !head_lower.contains("<html")
@@ -558,7 +562,7 @@ fn is_same_loopback_port(url: &reqwest::Url, port: u16) -> bool {
         && url.port() == Some(port)
 }
 
-async fn probe_running_pocket_favicon(port: u16) -> Option<FaviconAsset> {
+pub(crate) async fn probe_running_pocket_favicon(port: u16) -> Option<FaviconAsset> {
     let client = reqwest::Client::builder()
         .timeout(LIVE_PROBE_TIMEOUT)
         .user_agent(format!("pockets/{APP_VERSION}"))
@@ -711,6 +715,30 @@ fn write_cached_project_favicon(data_dir: &Path, project_id: &str, asset: &Favic
         }
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+/// Resolves a Pocket's favicon from static project files or the on-disk favicon
+/// cache without performing any network I/O.
+pub(crate) fn resolve_static_project_favicon(
+    store: &crate::projects::Store,
+    project_id: &str,
+) -> Option<FaviconAsset> {
+    let mut roots = Vec::new();
+    if let Ok(source_dir) = store.source_path(project_id) {
+        roots.push(source_dir);
+    }
+    if let Ok(Some(dev_folder)) = development::linked_folder(store, project_id) {
+        roots.push(dev_folder);
+    }
+    for root in roots {
+        if let Some(asset) = resolve_from_directory(&root) {
+            return Some(asset);
+        }
+    }
+    if let Some(data_dir) = store.root().parent() {
+        return read_cached_project_favicon(data_dir, project_id);
+    }
+    None
 }
 
 /// Resolves the browser-tab logo for persisted project `id`, if one exists.
@@ -1288,5 +1316,19 @@ mod tests {
             ensure_static_favicon_in_folder(&ctx, &project.id, &pocket_dir).await,
             None
         );
+    }
+
+    #[test]
+    fn sniff_svg_handles_multibyte_utf8_across_head_boundary() {
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+        // Place the 3-byte '₿' character across byte index 512 (bytes 510..513).
+        while svg.len() < 510 {
+            svg.push(' ');
+        }
+        svg.push('₿');
+        svg.push_str("</svg>");
+        assert!(svg.len() > 512);
+        assert!(!svg.is_char_boundary(512));
+        assert_eq!(sniff_image_mime(svg.as_bytes()), Some("image/svg+xml"));
     }
 }

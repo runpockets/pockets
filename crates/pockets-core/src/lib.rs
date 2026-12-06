@@ -101,15 +101,69 @@ pub struct AppContext {
 
 impl AppContext {
     pub fn new(data_dir: PathBuf) -> Self {
+        let controller = Controller::default();
+        let runtime_settings = Arc::new(runtime_settings::RuntimeSettings::default());
+        let build_jobs = Arc::new(creation::BuildJobs::default());
+        let previews = preview::Previews::default();
+        let project_previews = project_preview::ProjectPreviews::default();
+        let tailscale_portal = Arc::new(tailscale_portal::TailscalePortal::default());
+        let tailscale_preview_shares = tailscale::PreviewShares::default();
+
+        let weak_portal = Arc::downgrade(&tailscale_portal);
+        let cb_data_dir = data_dir.clone();
+        let cb_controller = controller.clone();
+        let cb_runtime_settings = Arc::clone(&runtime_settings);
+        let cb_build_jobs = Arc::clone(&build_jobs);
+        let cb_previews = previews.clone();
+        let cb_project_previews = project_previews.clone();
+        let cb_preview_shares = tailscale_preview_shares.clone();
+        tailscale_portal.set_lifecycle_handler(Arc::new(move |project_id, action| {
+            let weak_portal = weak_portal.clone();
+            let data_dir = cb_data_dir.clone();
+            let controller = cb_controller.clone();
+            let runtime_settings = Arc::clone(&cb_runtime_settings);
+            let build_jobs = Arc::clone(&cb_build_jobs);
+            let previews = cb_previews.clone();
+            let project_previews = cb_project_previews.clone();
+            let tailscale_preview_shares = cb_preview_shares.clone();
+            Box::pin(async move {
+                let portal = weak_portal
+                    .upgrade()
+                    .ok_or_else(|| "Pockets portal is no longer active.".to_owned())?;
+                let ctx = AppContext {
+                    data_dir,
+                    controller,
+                    runtime_settings,
+                    build_jobs,
+                    previews,
+                    project_previews,
+                    tailscale_portal: portal,
+                    tailscale_preview_shares,
+                };
+                match action {
+                    tailscale_portal::PortalAction::Start => {
+                        project_lifecycle::start_project(&ctx, project_id)
+                            .await
+                            .map(|_| ())
+                    }
+                    tailscale_portal::PortalAction::Stop => {
+                        project_lifecycle::stop_project(&ctx, project_id)
+                            .await
+                            .map(|_| ())
+                    }
+                }
+            })
+        }));
+
         Self {
             data_dir,
-            controller: Controller::default(),
-            runtime_settings: Arc::new(runtime_settings::RuntimeSettings::default()),
-            build_jobs: Arc::new(creation::BuildJobs::default()),
-            previews: preview::Previews::default(),
-            project_previews: project_preview::ProjectPreviews::default(),
-            tailscale_portal: Arc::new(tailscale_portal::TailscalePortal::default()),
-            tailscale_preview_shares: tailscale::PreviewShares::default(),
+            controller,
+            runtime_settings,
+            build_jobs,
+            previews,
+            project_previews,
+            tailscale_portal,
+            tailscale_preview_shares,
         }
     }
 
