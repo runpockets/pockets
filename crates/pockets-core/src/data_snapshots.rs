@@ -257,6 +257,110 @@ pub(crate) async fn capture_pre_update_with_runtime(
     capture_pre_update_with_limit(store, rt, project, target, MAX_AUTO_SNAPSHOT_BYTES).await
 }
 
+pub(crate) async fn capture_pre_update_v2_with_runtime(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    project: &Project,
+    source_dir: &Path,
+) -> Result<Option<DataSnapshot>, String> {
+    let plan = crate::compose::compile_app_plan(
+        project.installed_manifest(),
+        source_dir,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )?;
+    let has_auto = plan.volumes.values().any(|v| {
+        v.volume_type == crate::manifest::VolumeType::Managed
+            && v.backup_policy == crate::manifest::BackupPolicy::Auto
+    });
+    if !has_auto {
+        return Ok(None);
+    }
+    let root_dir = backups_root(store);
+    let dir = project_backup_dir(store, &project.id)?;
+    let prepare_root = root_dir.clone();
+    let prepare_dir = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        ensure_private_dir(&prepare_root)?;
+        ensure_private_dir(&prepare_dir)
+    })
+    .await
+    .map_err(|_| "Preparing data snapshot directory was interrupted.".to_owned())??;
+
+    let snapshot_id = Uuid::new_v4().simple().to_string();
+    let dest = dir.join(format!("{snapshot_id}.tar"));
+    let staging_dir = store
+        .root()
+        .parent()
+        .unwrap_or_else(|| store.root())
+        .join("tmp");
+    let _ = std::fs::create_dir_all(&staging_dir);
+    match crate::backup_v2::export_plan_backup(
+        rt,
+        &project.id,
+        &plan,
+        &dest,
+        &staging_dir,
+        crate::backup_v2::BackupScope::AutoPreUpdate,
+        None,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(err) if err.contains("no initialized managed data volumes") => {
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Ok(None);
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err(err);
+        }
+    }
+    let bytes = tokio::fs::metadata(&dest)
+        .await
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let created_at_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (version, revision_id) = match &project.installed {
+        Some(installed) => (
+            installed.manifest.metadata.version.clone(),
+            installed.revision_id.clone(),
+        ),
+        None => (project.manifest.metadata.version.clone(), None),
+    };
+    let entry = DataSnapshot {
+        id: snapshot_id,
+        created_at_seconds,
+        bytes,
+        version: Some(version),
+        revision_id,
+        reason: "Before update".to_owned(),
+    };
+    let entry_for_index = entry.clone();
+    let index_dir = dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut index = read_index(&index_dir);
+        index.snapshots.push(entry_for_index);
+        index
+            .snapshots
+            .sort_by_key(|item| std::cmp::Reverse(item.created_at_seconds));
+        while index.snapshots.len() > MAX_RETAINED_SNAPSHOTS {
+            if let Some(evicted) = index.snapshots.pop() {
+                if validate_snapshot_id(&evicted.id).is_ok() {
+                    let _ = std::fs::remove_file(index_dir.join(format!("{}.tar", evicted.id)));
+                }
+            }
+        }
+        write_index(&index_dir, &index)
+    })
+    .await
+    .map_err(|_| "Recording data snapshot index was interrupted.".to_owned())??;
+    Ok(Some(entry))
+}
+
 async fn capture_pre_update_with_limit(
     store: &Store,
     rt: &crate::engine::ContainerRuntime,
@@ -266,102 +370,7 @@ async fn capture_pre_update_with_limit(
 ) -> Result<Option<DataSnapshot>, String> {
     if project.installed_manifest().is_v2() {
         let snapshot_dir = store.source_path(&project.id)?;
-        let plan = crate::compose::compile_app_plan(
-            project.installed_manifest(),
-            &snapshot_dir,
-            &Default::default(),
-            crate::compose::CompileMode::StaticValidation,
-        )?;
-        let has_auto = plan.volumes.values().any(|v| {
-            v.volume_type == crate::manifest::VolumeType::Managed
-                && v.backup_policy == crate::manifest::BackupPolicy::Auto
-        });
-        if !has_auto {
-            return Ok(None);
-        }
-        let root_dir = backups_root(store);
-        let dir = project_backup_dir(store, &project.id)?;
-        let prepare_root = root_dir.clone();
-        let prepare_dir = dir.clone();
-        tokio::task::spawn_blocking(move || {
-            ensure_private_dir(&prepare_root)?;
-            ensure_private_dir(&prepare_dir)
-        })
-        .await
-        .map_err(|_| "Preparing data snapshot directory was interrupted.".to_owned())??;
-
-        let snapshot_id = Uuid::new_v4().simple().to_string();
-        let dest = dir.join(format!("{snapshot_id}.tar"));
-        let staging_dir = store
-            .root()
-            .parent()
-            .unwrap_or_else(|| store.root())
-            .join("tmp");
-        let _ = std::fs::create_dir_all(&staging_dir);
-        match crate::backup_v2::export_plan_backup(
-            rt,
-            &project.id,
-            &plan,
-            &dest,
-            &staging_dir,
-            crate::backup_v2::BackupScope::AutoPreUpdate,
-            None,
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(err) if err.contains("no initialized managed data volumes") => {
-                let _ = tokio::fs::remove_file(&dest).await;
-                return Ok(None);
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&dest).await;
-                return Err(err);
-            }
-        }
-        let bytes = tokio::fs::metadata(&dest)
-            .await
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        let created_at_seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let (version, revision_id) = match &project.installed {
-            Some(installed) => (
-                installed.manifest.metadata.version.clone(),
-                installed.revision_id.clone(),
-            ),
-            None => (project.manifest.metadata.version.clone(), None),
-        };
-        let entry = DataSnapshot {
-            id: snapshot_id,
-            created_at_seconds,
-            bytes,
-            version: Some(version),
-            revision_id,
-            reason: "Before update".to_owned(),
-        };
-        let entry_for_index = entry.clone();
-        let index_dir = dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let mut index = read_index(&index_dir);
-            index.snapshots.push(entry_for_index);
-            index
-                .snapshots
-                .sort_by_key(|item| std::cmp::Reverse(item.created_at_seconds));
-            while index.snapshots.len() > MAX_RETAINED_SNAPSHOTS {
-                if let Some(evicted) = index.snapshots.pop() {
-                    if validate_snapshot_id(&evicted.id).is_ok() {
-                        let _ = std::fs::remove_file(index_dir.join(format!("{}.tar", evicted.id)));
-                    }
-                }
-            }
-            write_index(&index_dir, &index)
-        })
-        .await
-        .map_err(|_| "Recording data snapshot index was interrupted.".to_owned())??;
-        return Ok(Some(entry));
+        return capture_pre_update_v2_with_runtime(store, rt, project, &snapshot_dir).await;
     }
 
     if !pocket::has_owned_volume_with_runtime(rt, target).await? {

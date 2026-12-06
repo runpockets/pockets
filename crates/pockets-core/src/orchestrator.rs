@@ -106,28 +106,53 @@ pub async fn prepare_plan_images(
     validate_project_id(project_id)?;
     let mut service_images = BTreeMap::new();
 
-    for svc_name in &plan.startup_order {
+    let total_services = plan.startup_order.len();
+    for (idx, svc_name) in plan.startup_order.iter().enumerate() {
+        let svc_index = idx + 1;
         let svc = plan
             .services
             .get(svc_name)
             .ok_or_else(|| format!("service {svc_name:?} missing from AppPlan"))?;
         match &svc.source {
             ServiceImageSource::Prebuilt { image } => {
-                progress.append_line(&format!(
-                    "[pockets] Preparing image for service `{svc_name}` ({image})..."
+                progress.set_step(&format!(
+                    "Preparing `{svc_name}` ({svc_index}/{total_services})"
                 ));
-                if !rt.image_exists(image).await.unwrap_or(false) {
+                progress.append_line(&format!(
+                    "[pockets] Preparing image for service `{svc_name}` ({image}) [{svc_index}/{total_services}]..."
+                ));
+                if rt.image_exists(image).await.unwrap_or(false) {
+                    progress.append_line(&format!(
+                        "[pockets] Image {image} is already cached locally."
+                    ));
+                } else {
+                    progress.set_step(&format!("Pulling `{svc_name}` ({image})"));
                     progress.append_line(&format!("[pockets] Pulling {image}..."));
-                    rt.pull_image(image, IMAGE_PULL_TIMEOUT)
-                        .await
-                        .map_err(|e| {
-                            format!("Could not pull image {image:?} for service {svc_name:?}: {e}")
-                        })?;
+                    rt.pull_image_with_progress(
+                        image,
+                        IMAGE_PULL_TIMEOUT,
+                        Some(svc_name.as_str()),
+                        progress,
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!("Could not pull image {image:?} for service {svc_name:?}: {e}")
+                    })?;
                 }
-                let image_id = rt.image_inspect_id(image).await.map_err(|e| {
-                    format!("Could not pin image digest for service {svc_name:?} ({image}): {e}")
-                })?;
-                progress.append_line(&format!("[pockets] Pinned `{svc_name}` -> {image_id}"));
+                let (image_id, image_size) =
+                    rt.image_inspect_id_and_size(image).await.map_err(|e| {
+                        format!(
+                            "Could not pin image digest for service {svc_name:?} ({image}): {e}"
+                        )
+                    })?;
+                if let Some(bytes) = image_size {
+                    progress.append_line(&format!(
+                        "[pockets] Pinned `{svc_name}` -> {image_id} ({})",
+                        format_image_bytes(bytes)
+                    ));
+                } else {
+                    progress.append_line(&format!("[pockets] Pinned `{svc_name}` -> {image_id}"));
+                }
                 service_images.insert(svc_name.clone(), image_id);
             }
             ServiceImageSource::LocalBuild {
@@ -136,8 +161,11 @@ pub async fn prepare_plan_images(
                 target,
                 build_args,
             } => {
+                progress.set_step(&format!(
+                    "Building `{svc_name}` ({svc_index}/{total_services})"
+                ));
                 progress.append_line(&format!(
-                    "[pockets] Building image for service `{svc_name}`..."
+                    "[pockets] Building image for service `{svc_name}` [{svc_index}/{total_services}]..."
                 ));
                 let ctx_clean = context.trim_start_matches("./").trim_end_matches('/');
                 let ctx_dir = if ctx_clean.is_empty() || ctx_clean == "." {
@@ -161,10 +189,15 @@ pub async fn prepare_plan_images(
                     target: target.clone(),
                     build_args: build_args.clone(),
                 };
+                let build_started = Instant::now();
                 let image_id = rt
                     .build_image(&spec, progress)
                     .await
                     .map_err(|e| format!("Build failed for service {svc_name:?}: {e}"))?;
+                progress.append_line(&format!(
+                    "[pockets] Built `{svc_name}` -> {image_id} in {}",
+                    crate::builder::format_elapsed(build_started.elapsed())
+                ));
                 service_images.insert(svc_name.clone(), image_id);
             }
         }
@@ -199,6 +232,22 @@ fn resolve_containerfile_path(ctx_dir: &Path, explicit: Option<&str>) -> Result<
         }
     }
     Err("No Containerfile or Dockerfile found in service build context.".to_owned())
+}
+
+fn format_image_bytes(bytes: u64) -> String {
+    const KB: f64 = 1000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Starts all services of a multi-service Pocket in topological DAG order,

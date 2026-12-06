@@ -10,6 +10,7 @@ use crate::manifest::{self, Architecture};
 use crate::projects::{Project, Store};
 
 include!(concat!(env!("OUT_DIR"), "/basic_pocket.rs"));
+include!(concat!(env!("OUT_DIR"), "/example_todo_pocket.rs"));
 
 pub(crate) fn template_file(path: &str) -> Option<&'static str> {
     TEMPLATE_FILES
@@ -42,10 +43,31 @@ pub(crate) fn inputs(name: &str, slug: &str) -> Result<(), String> {
 }
 
 pub(crate) fn render(name: &str, slug: &str) -> Result<BTreeMap<String, String>, String> {
+    render_from(TEMPLATE_FILES, name, slug)
+}
+
+pub(crate) fn render_example_todo(
+    name: &str,
+    slug: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut files = render_from(EXAMPLE_TODO_TEMPLATE_FILES, name, slug)?;
+    if let Some(pockets_md) = template_file("POCKETS.md") {
+        files
+            .entry("POCKETS.md".to_owned())
+            .or_insert_with(|| pockets_md.to_owned());
+    }
+    Ok(files)
+}
+
+fn render_from(
+    template_files: &[(&str, &str)],
+    name: &str,
+    slug: &str,
+) -> Result<BTreeMap<String, String>, String> {
     inputs(name, slug)?;
     let arch = Architecture::from_host()?;
     let mut files = BTreeMap::new();
-    for (path, source) in TEMPLATE_FILES {
+    for (path, source) in template_files {
         let display_name = if *path == "pocket.yaml" {
             serde_json::to_string(name.trim()).map_err(|e| e.to_string())?
         } else {
@@ -100,6 +122,57 @@ pub(crate) fn create_with_id(
         store,
         selected_parent,
         folder_name,
+        files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_bytes())),
+    )?;
+    crate::development::link(store, None, &destination).map_err(|error| {
+        format!(
+            "{error} Source was left at {}. Review it, then use Link project to register it.",
+            destination.display()
+        )
+    })
+}
+
+/// Create the guided example Todo List Pocket inside `examples_root` (outside
+/// Pockets' managed project store) without overwriting existing folders.
+pub(crate) fn create_example_todo(
+    store: &Store,
+    examples_root: &Path,
+    name: &str,
+    base_slug: &str,
+) -> Result<Project, String> {
+    inputs(name, base_slug)?;
+    std::fs::create_dir_all(examples_root)
+        .map_err(|e| format!("Cannot prepare the examples folder: {e}"))?;
+
+    let mut chosen_slug = None;
+    for suffix in 1u32..=99 {
+        let candidate = if suffix == 1 {
+            base_slug.to_owned()
+        } else {
+            let tag = format!("-{suffix}");
+            let max_prefix = 63usize.saturating_sub(tag.len());
+            let prefix = base_slug
+                .get(..max_prefix)
+                .unwrap_or(base_slug)
+                .trim_end_matches('-');
+            format!("{prefix}{tag}")
+        };
+        if !examples_root.join(&candidate).exists() {
+            chosen_slug = Some(candidate);
+            break;
+        }
+    }
+    let slug = chosen_slug.ok_or_else(|| {
+        "Too many example Pockets already exist. Delete an older one and try again.".to_owned()
+    })?;
+
+    let files = render_example_todo(name, &slug)?;
+    let destination = write_new_folder(
+        store,
+        examples_root,
+        &slug,
         files
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_bytes())),
@@ -282,5 +355,38 @@ mod tests {
         assert!(linked.ends_with("dabn/pocket"));
         assert!(linked.join("pocket.yaml").is_file());
         assert!(linked.join("server.js").is_file());
+    }
+
+    #[test]
+    fn creates_valid_example_todo_pocket_and_avoids_overwriting_repeats() {
+        let temp = tempfile::tempdir().unwrap();
+        let examples_root = temp.path().join("app-data/examples");
+        let store = Store::new(temp.path().join("app-data/projects"));
+
+        let first =
+            create_example_todo(&store, &examples_root, "My todo list", "my-todo-list").unwrap();
+        assert_eq!(first.manifest.metadata.name, "My todo list");
+        assert_eq!(first.manifest.metadata.id, "my-todo-list");
+        assert!(first.installed.is_none());
+        let first_dir = crate::development::folder(&store, &first.id).unwrap();
+        assert!(first_dir.join("server.js").is_file());
+        assert!(first_dir.join("POCKETS.md").is_file());
+        assert!(first_dir.join("AGENTS.md").is_file());
+        let containerfile = std::fs::read_to_string(first_dir.join("Containerfile")).unwrap();
+        assert!(
+            crate::hub::audit_containerfile(&containerfile).is_empty(),
+            "example todo Containerfile should pass Hub security audit"
+        );
+        let report = crate::validate::validate_path(&first_dir);
+        assert!(
+            report.ready_to_build,
+            "example todo should validate ready_to_build: {:?}",
+            report.errors
+        );
+
+        let second =
+            create_example_todo(&store, &examples_root, "My todo list", "my-todo-list").unwrap();
+        assert_eq!(second.manifest.metadata.id, "my-todo-list-2");
+        assert_ne!(first.id, second.id);
     }
 }

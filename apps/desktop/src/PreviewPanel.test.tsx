@@ -1366,4 +1366,113 @@ describe("preview layout contract", () => {
       screen.queryByRole("button", { name: "Open in browser" }),
     ).toBeNull();
   });
+
+  it("embeds the running installed Pocket when Live Preview is unavailable (e.g. Compose / v1alpha2)", () => {
+    const onOpen = vi.fn().mockResolvedValue(undefined);
+    render(
+      <PreviewPanel
+        projectId={null}
+        previewUnavailableReason="Compose Pockets run directly via Build & start — once running, the live app appears here."
+        installedView={{
+          built: true,
+          running: true,
+          url: "http://pocketwatch.localhost:18788/",
+          reloadKey: "digest-1",
+          onOpen,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("pocketwatch.localhost:18788")).toBeTruthy();
+    expect(screen.getByText("Installed · Running")).toBeTruthy();
+    const iframe = screen.getByTitle(
+      "Installed Pocket preview",
+    ) as HTMLIFrameElement;
+    expect(iframe.src).toBe("http://pocketwatch.localhost:18788/");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Refresh installed view" }),
+    ).toBeTruthy();
+  });
+
+  it("offers Start Pocket in the preview pane when an installed Compose Pocket is stopped", async () => {
+    const onStart = vi.fn().mockResolvedValue(undefined);
+    render(
+      <PreviewPanel
+        projectId={null}
+        previewUnavailableReason="Compose Pockets run directly via Build & start — once running, the live app appears here."
+        installedView={{
+          built: true,
+          running: false,
+          url: null,
+          onStart,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Installed Pocket is stopped")).toBeTruthy();
+    expect(screen.getByText("Installed · Stopped")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Start Pocket" }));
+    expect(onStart).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a linked and running Pocket toggle between isolated Live Preview and Installed view", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "project_preview_status") {
+        return statusFixture({
+          state: "preparing",
+          revision: 1,
+          eventsSince: [
+            {
+              revision: 1,
+              state: "preparing",
+              atSeconds: 10,
+              message: "Building preview container image…",
+            },
+          ],
+          nextCursor: 1,
+        });
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    render(
+      <PreviewPanel
+        projectId={SESSION}
+        installedView={{
+          built: true,
+          running: true,
+          url: "http://pocketwatch.localhost:18788/",
+          reloadKey: "digest-1",
+          onOpen: vi.fn().mockResolvedValue(undefined),
+        }}
+      />,
+    );
+    await settleFirstRead();
+
+    // Defaults to isolated Preview mode and surfaces Containerfile build progress + Stop preview button.
+    expect(screen.getByText("Building preview container image…")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop preview" })).toBeTruthy();
+    const previewBtn = screen.getByRole("button", { name: "Preview" });
+    const installedBtn = screen.getByRole("button", { name: "Installed" });
+    expect(previewBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(installedBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Switching to Installed embeds the live installed Pocket.
+    fireEvent.click(installedBtn);
+    expect(installedBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      (screen.getByTitle("Installed Pocket preview") as HTMLIFrameElement).src,
+    ).toBe("http://pocketwatch.localhost:18788/");
+
+    // Switching back returns to Preview mode.
+    fireEvent.click(previewBtn);
+    expect(previewBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByTitle("Installed Pocket preview")).toBeNull();
+  });
 });

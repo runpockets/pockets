@@ -22,6 +22,27 @@ pub async fn create_development_project(
     .await
 }
 
+pub async fn create_example_pocket(
+    ctx: &AppContext,
+    name: Option<String>,
+    folder_name: Option<String>,
+) -> Result<Project, String> {
+    let name = name
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "My todo list".to_owned());
+    let base_slug = folder_name
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "my-todo-list".to_owned());
+    crate::scaffold::inputs(&name, &base_slug)?;
+    let examples_root = ctx.data_dir().join("examples");
+    mutate(ctx, None, false, move |store| {
+        crate::scaffold::create_example_todo(&store, &examples_root, &name, &base_slug)
+    })
+    .await
+}
+
 /// Copies text to the host clipboard when a native clipboard utility is present.
 async fn copy_text(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]

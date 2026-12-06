@@ -45,6 +45,9 @@ const PREVIEW_IMAGE: &str = "docker.io/library/node:24-alpine";
 pub(crate) struct LaunchOptions {
     pub variables: crate::runtime_env::Values,
     pub allowed_hosts: Vec<String>,
+    /// Pre-built `Containerfile` image ID for non-starter `v1alpha1` previews.
+    /// When `None`, the fast `node:24-alpine` read-only bind-mount profile runs.
+    pub built_image: Option<String>,
 }
 
 #[cfg(test)]
@@ -369,6 +372,26 @@ impl Previews {
         }
     }
 
+    /// Marks an active preview as building its Containerfile image while
+    /// preserving any existing proxy URL and keeping `error` unset.
+    pub(crate) fn mark_building(&self, id: &str, message: &str) {
+        let _ = self.reuse_live(id);
+        let current = self.status(id, 0).map(|status| status.state);
+        let next = match current {
+            Some(PreviewState::Ready | PreviewState::Updating) => PreviewState::Updating,
+            _ => PreviewState::Preparing,
+        };
+        if current != Some(next) {
+            self.transition(id, next, None, None);
+        }
+        let at = now_seconds();
+        let mut entries = self.lock();
+        if let Some(entry) = entries.get_mut(id) {
+            entry.error = None;
+            entry.note(message, at);
+        }
+    }
+
     fn reuse_live(&self, id: &str) -> broadcast::Sender<LiveSignal> {
         if let Some(sender) = self.lock().get(id).and_then(|entry| entry.live.clone()) {
             return sender;
@@ -588,21 +611,25 @@ pub(crate) async fn start_source_with_runtime(
     {
         Ok(container_url) => {
             let ready = async {
-                if workspace.supervised() {
-                    let owned = lookup_owned(rt, session_id, true)
-                        .await?
-                        .ok_or("Preview container is missing.")?;
-                    wait_visible(
-                        rt.binary(),
-                        &owned.id,
-                        &gate_targets(workspace, &workspace.files())?,
-                        VISIBILITY_POLL,
-                        VISIBILITY_BUDGET,
-                    )
-                    .await?;
-                    rt.restart_container(&owned.id, 0).await?;
+                if options.built_image.is_some() {
+                    crate::health::wait_ready(&container_url, &manifest.web.healthcheck).await
+                } else {
+                    if workspace.supervised() {
+                        let owned = lookup_owned(rt, session_id, true)
+                            .await?
+                            .ok_or("Preview container is missing.")?;
+                        wait_visible(
+                            rt.binary(),
+                            &owned.id,
+                            &gate_targets(workspace, &workspace.files())?,
+                            VISIBILITY_POLL,
+                            VISIBILITY_BUDGET,
+                        )
+                        .await?;
+                        rt.restart_container(&owned.id, 0).await?;
+                    }
+                    ready_for_source(workspace, &container_url, &manifest.web.healthcheck).await
                 }
-                ready_for_source(workspace, &container_url, &manifest.web.healthcheck).await
             }
             .await;
             match ready {
@@ -1381,7 +1408,16 @@ async fn provision(
     options: &LaunchOptions,
     staging_dir: &Path,
 ) -> Result<String, String> {
-    if !rt.image_exists(PREVIEW_IMAGE).await.unwrap_or(false) {
+    let is_containerfile = options.built_image.is_some();
+    let needs_gateway_for_ingress = rt.kind() == EngineKind::Docker;
+    let gateway_hosts: &[String] = if workspace.supervised() {
+        &options.allowed_hosts
+    } else {
+        &[]
+    };
+    let needs_node_preview_image =
+        !is_containerfile || needs_gateway_for_ingress || !gateway_hosts.is_empty();
+    if needs_node_preview_image && !rt.image_exists(PREVIEW_IMAGE).await.unwrap_or(false) {
         rt.pull_image(PREVIEW_IMAGE, Duration::from_secs(300))
             .await
             .map_err(|err| {
@@ -1393,7 +1429,6 @@ async fn provision(
             })?;
     }
 
-    let needs_gateway_for_ingress = rt.kind() == EngineKind::Docker;
     if !needs_gateway_for_ingress && options.allowed_hosts.is_empty() {
         ensure_network(rt).await?;
     }
@@ -1413,11 +1448,6 @@ async fn provision(
         rt.remove_container(&container.id, false).await?;
     }
 
-    let gateway_hosts: &[String] = if workspace.supervised() {
-        &options.allowed_hosts
-    } else {
-        &[]
-    };
     let gateway = if needs_gateway_for_ingress || !gateway_hosts.is_empty() {
         preview_egress::stop_with_runtime(rt, session_id).await?;
         let ingress_target = needs_gateway_for_ingress
@@ -1441,13 +1471,16 @@ async fn provision(
     let network = gateway
         .as_ref()
         .map_or(PREVIEW_NETWORK, |gateway| gateway.network.as_str());
-    let mut args = preview_run_args(session_id, workspace.root(), manifest, network);
+    let mut args = match options.built_image.as_deref() {
+        Some(image) => preview_containerfile_run_args(session_id, manifest, network, image),
+        None => preview_run_args(session_id, workspace.root(), manifest, network),
+    };
     if !gateway_hosts.is_empty() {
         if let Some(gateway) = &gateway {
             args.insert(1, format!("--env=POCKETS_HTTPS_GATEWAY={}", gateway.url));
         }
     }
-    if workspace.supervised() {
+    if workspace.supervised() && !is_containerfile {
         args.pop();
         args.push("-e".into());
         args.push("const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['server.js'],{stdio:'inherit'}); child.on('error',e=>console.error(e.message)); setInterval(()=>{},1000);".into());
@@ -1746,6 +1779,42 @@ fn preview_run_args(
         PREVIEW_IMAGE.to_owned(),
         "node".to_owned(),
         "server.js".to_owned(),
+    ]
+}
+
+/// Fixed `run` invocation for a Containerfile-backed preview: same isolated
+/// network, loopback port publishing, memory cap, dropped capabilities,
+/// `no-new-privileges`, standard `HOST`/`PORT`/`DATA_DIR` env vars, and
+/// disposable preview volume — running the built preview image's own
+/// `ENTRYPOINT`/`CMD` and `WORKDIR` without bind-mounting `/work`.
+fn preview_containerfile_run_args(
+    session_id: &str,
+    manifest: &Manifest,
+    network: &str,
+    image: &str,
+) -> Vec<String> {
+    vec![
+        "run".to_owned(),
+        "--detach".to_owned(),
+        "--name".to_owned(),
+        container_name(session_id),
+        "--label".to_owned(),
+        ownership_label_arg(session_id),
+        "--pull=never".to_owned(),
+        "--network".to_owned(),
+        network.to_owned(),
+        "--memory".to_owned(),
+        PREVIEW_MEMORY.to_owned(),
+        "--cap-drop=ALL".to_owned(),
+        "--security-opt=no-new-privileges".to_owned(),
+        "--env=HOST=0.0.0.0".to_owned(),
+        format!("--env=PORT={}", manifest.web.port),
+        format!("--env=DATA_DIR={}", manifest.storage.path),
+        "--publish".to_owned(),
+        format!("{LOOPBACK_IP}::{}", manifest.web.port),
+        "--volume".to_owned(),
+        format!("{}:{}", data_volume_name(session_id), manifest.storage.path),
+        image.to_owned(),
     ]
 }
 
@@ -2208,6 +2277,30 @@ exit 0
             ],
             "exactly the fixed starter contract"
         );
+
+        let image_id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let cf_args = preview_containerfile_run_args(SESSION, &manifest, PREVIEW_NETWORK, image_id);
+        assert!(cf_args.iter().any(|arg| arg == "--cap-drop=ALL"));
+        assert!(cf_args
+            .iter()
+            .any(|arg| arg == "--security-opt=no-new-privileges"));
+        assert!(cf_args.iter().any(|arg| arg == "--pull=never"));
+        assert_eq!(cf_args.last().map(String::as_str), Some(image_id));
+        assert!(
+            !cf_args.iter().any(|arg| arg.contains("/work")),
+            "Containerfile preview does not bind-mount /work: {cf_args:?}"
+        );
+        assert!(
+            !cf_args.iter().any(|arg| arg == "server.js"),
+            "Containerfile preview uses the image's own entrypoint: {cf_args:?}"
+        );
+        let cf_volumes: Vec<&str> = cf_args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| arg.as_str() == "--volume")
+            .filter_map(|(index, _)| cf_args.get(index + 1).map(String::as_str))
+            .collect();
+        assert_eq!(cf_volumes, vec![data.as_str()]);
 
         // The safety surface: no privilege, no escape, no engine socket, and
         // the internal network is the only network.

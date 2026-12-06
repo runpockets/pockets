@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PreviewState, ProjectPreview } from "./useProjectPreview";
-import { IconCheck, IconCopy, IconExternalLink, IconPanelRight } from "./Icons";
+import {
+  IconCheck,
+  IconCopy,
+  IconExternalLink,
+  IconPanelRight,
+  IconReload,
+} from "./Icons";
 import { IconButton, type PipTone } from "./Status";
 import { TitleBar } from "./TitleBar";
+import ExampleGuidedPreview, {
+  type GuidedPreviewPhase,
+} from "./ExampleGuidedPreview";
 import "./PreviewPanel.css";
 
 /**
@@ -67,11 +76,28 @@ function boundsKey(bounds: PreviewBounds): string {
   ].join("|");
 }
 
+export interface InstalledPreviewInfo {
+  /** True once this Pocket has a built/installed revision. */
+  built: boolean;
+  /** True when the installed Pocket is currently running and answering health checks. */
+  running: boolean;
+  /** Reachable URL for the running installed Pocket (local site or Tailscale URL), or null when stopped. */
+  url: string | null;
+  /** Changes when an installed revision updates so the embedded iframe reloads automatically. */
+  reloadKey?: string | null;
+  /** Starts the installed Pocket from the stopped preview prompt. */
+  onStart?: () => Promise<void>;
+  /** Opens the installed Pocket in a browser tab via `open_project`. */
+  onOpen?: () => Promise<void>;
+}
+
 /** Project preview status and the measured viewport for the native pane. */
 export default function PreviewPanel({
   preview,
   newProject = false,
   previewUnavailableReason = null,
+  installedView = null,
+  guidedWalkthrough = null,
   onBounds,
   onTogglePreview,
   overlayOpen = false,
@@ -80,8 +106,17 @@ export default function PreviewPanel({
 }: {
   preview: ProjectPreview;
   newProject?: boolean;
-  /** When non-null, Live Preview is not supported for this Pocket (e.g. Compose / v1alpha2). */
+  /** When non-null, isolated Live Preview is not supported for this Pocket (e.g. Compose / v1alpha2). */
   previewUnavailableReason?: string | null;
+  /** Optional installed runtime metadata so built Pockets (including Compose / v1alpha2) can render live in the pane. */
+  installedView?: InstalledPreviewInfo | null;
+  /** Active guided example walkthrough shown inside the preview viewport while no live preview iframe is running. */
+  guidedWalkthrough?: {
+    phase: GuidedPreviewPhase;
+    projectName: string;
+    starterPrompt: string;
+    onFinish: () => void;
+  } | null;
   onBounds?: (bounds: PreviewBounds) => void;
   /** Collapse this column (v3 §6.1): the title row's `IconPanelRight`
    *  toggle. It reads `aria-pressed="true"` because the column is open
@@ -244,12 +279,38 @@ export default function PreviewPanel({
   }, [overlayOpen, reportBounds]);
 
   const bound = projectId !== null;
+  const canUsePreview = bound && !previewUnavailableReason;
+  const installedRunningUrl =
+    installedView?.running && installedView.url ? installedView.url : null;
+  const [viewMode, setViewMode] = useState<"preview" | "installed">("preview");
+  const [installedReloadNonce, setInstalledReloadNonce] = useState(0);
+  const [installedStarting, setInstalledStarting] = useState(false);
+  const [installedOpening, setInstalledOpening] = useState(false);
+  const [installedError, setInstalledError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setViewMode("preview");
+    setInstalledReloadNonce(0);
+    setInstalledStarting(false);
+    setInstalledOpening(false);
+    setInstalledError(null);
+  }, [projectId, pocketName]);
+
+  const canSwitchView = canUsePreview && installedRunningUrl !== null;
+  const showingInstalled =
+    installedView !== null &&
+    ((!canUsePreview && installedView.built) ||
+      (canSwitchView && viewMode === "installed"));
+
   const state = status?.state ?? null;
   const failedMessage = status?.error ?? lastEventMessage;
   const readyUrl =
     state === "ready" ? (status?.remoteUrl ?? status?.url) : undefined;
   const canOpen = readyUrl !== undefined && !openBusy;
   const stateView = state === null ? null : PREVIEW_STATE_VIEWS[state];
+  const copyTargetUrl = showingInstalled
+    ? installedRunningUrl
+    : (readyUrl ?? null);
 
   const [urlCopied, setUrlCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -261,12 +322,12 @@ export default function PreviewPanel({
         copyTimerRef.current = null;
       }
     };
-  }, [projectId, readyUrl]);
+  }, [projectId, copyTargetUrl]);
 
   const copyPreviewUrl = useCallback(() => {
-    if (!readyUrl) return;
+    if (!copyTargetUrl) return;
     void navigator.clipboard
-      ?.writeText(readyUrl)
+      ?.writeText(copyTargetUrl)
       .then(() => {
         setUrlCopied(true);
         if (copyTimerRef.current !== null) {
@@ -280,7 +341,33 @@ export default function PreviewPanel({
       .catch(() => {
         // Clipboard permission is optional; the URL stays selectable text.
       });
-  }, [readyUrl]);
+  }, [copyTargetUrl]);
+
+  const handleStartInstalled = useCallback(async () => {
+    if (!installedView?.onStart || installedStarting) return;
+    setInstalledStarting(true);
+    setInstalledError(null);
+    try {
+      await installedView.onStart();
+    } catch (err) {
+      setInstalledError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstalledStarting(false);
+    }
+  }, [installedView, installedStarting]);
+
+  const handleOpenInstalled = useCallback(async () => {
+    if (!installedView?.onOpen || installedOpening) return;
+    setInstalledOpening(true);
+    setInstalledError(null);
+    try {
+      await installedView.onOpen();
+    } catch (err) {
+      setInstalledError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstalledOpening(false);
+    }
+  }, [installedView, installedOpening]);
 
   const hasStatusLine =
     status === null ||
@@ -314,7 +401,54 @@ export default function PreviewPanel({
         }
         trailing={
           <>
-            {bound && !previewUnavailableReason && (
+            {canSwitchView && (
+              <div
+                className="preview-mode-switch"
+                role="group"
+                aria-label="Preview source"
+              >
+                <button
+                  type="button"
+                  className="preview-mode-btn"
+                  aria-pressed={!showingInstalled}
+                  onClick={() => setViewMode("preview")}
+                >
+                  Preview
+                </button>
+                <button
+                  type="button"
+                  className="preview-mode-btn"
+                  aria-pressed={showingInstalled}
+                  onClick={() => setViewMode("installed")}
+                >
+                  Installed
+                </button>
+              </div>
+            )}
+            {showingInstalled && (
+              <>
+                {installedRunningUrl !== null && (
+                  <IconButton
+                    label="Refresh installed view"
+                    onClick={() =>
+                      setInstalledReloadNonce((value) => value + 1)
+                    }
+                  >
+                    <IconReload />
+                  </IconButton>
+                )}
+                {installedView?.onOpen && (
+                  <IconButton
+                    label="Open in browser"
+                    onClick={() => void handleOpenInstalled()}
+                    disabled={installedRunningUrl === null || installedOpening}
+                  >
+                    <IconExternalLink />
+                  </IconButton>
+                )}
+              </>
+            )}
+            {!showingInstalled && bound && !previewUnavailableReason && (
               <>
                 <IconButton
                   label="Open in browser"
@@ -367,7 +501,44 @@ export default function PreviewPanel({
           pip + address on the left, the state word on the right. Before the
           first read there is no state to name, so the strip says so plainly
           instead of guessing. */}
-      {bound && !previewUnavailableReason && (
+      {showingInstalled && (
+        <div className="preview-url-bar">
+          <span
+            className="status-pip"
+            data-tone={installedRunningUrl !== null ? "ok" : "stopped"}
+            aria-hidden="true"
+          />
+          {installedRunningUrl !== null ? (
+            <>
+              <span className="preview-url">
+                {displayPreviewUrl(installedRunningUrl)}
+              </span>
+              <IconButton
+                label="Copy installed URL"
+                title={urlCopied ? "URL copied" : "Copy installed URL"}
+                className="preview-url-copy"
+                onClick={copyPreviewUrl}
+              >
+                {urlCopied ? (
+                  <IconCheck size={14} className="tone-live" />
+                ) : (
+                  <IconCopy size={14} />
+                )}
+              </IconButton>
+            </>
+          ) : (
+            <span className="preview-url-empty">
+              No address while the Pocket is stopped
+            </span>
+          )}
+          <span className="preview-state">
+            {installedRunningUrl !== null
+              ? "Installed · Running"
+              : "Installed · Stopped"}
+          </span>
+        </div>
+      )}
+      {!showingInstalled && bound && !previewUnavailableReason && (
         <div className="preview-url-bar">
           {stateView !== null && (
             <span
@@ -413,7 +584,12 @@ export default function PreviewPanel({
           progress, an error, a stale refresh warning, or an open notice —
           avoiding a permanent banner duplicating Ready/Stopped from the URL
           strip above so the live preview gets maximum vertical height. */}
-      {bound && !previewUnavailableReason && (
+      {showingInstalled && installedError !== null && (
+        <div className="preview-status" aria-live="polite">
+          <p className="error">{installedError}</p>
+        </div>
+      )}
+      {!showingInstalled && bound && !previewUnavailableReason && (
         <div className="preview-status" aria-live="polite">
           {status === null && (
             <p className="hint">{stale ?? "Checking the preview…"}</p>
@@ -421,9 +597,11 @@ export default function PreviewPanel({
           {hasStatusLine && status !== null && (
             <p className={status.state === "failed" ? "error" : undefined}>
               {status.state === "preparing" &&
-                "Getting the preview container ready — no page is live yet."}
+                (lastEventMessage ??
+                  "Getting the preview container ready — no page is live yet.")}
               {status.state === "updating" &&
-                "Hot-reloading your edits — the page updates on its own once the app answers again."}
+                (lastEventMessage ??
+                  "Hot-reloading your edits — the page updates on its own once the app answers again.")}
               {status.state === "failed" &&
                 `The preview failed. ${failedMessage ?? "No reason was reported."}`}
             </p>
@@ -449,12 +627,7 @@ export default function PreviewPanel({
           same element keeps measuring and reporting while the stored
           snapshot, or the pocket name, stands in for the live affordances. */}
       <div className="preview-viewport" ref={viewportRef}>
-        {previewUnavailableReason ? (
-          <div className="preview-empty-guide">
-            <p className="preview-empty-title">Live Preview not used</p>
-            <p className="muted preview-empty">{previewUnavailableReason}</p>
-          </div>
-        ) : overlayOpen ? (
+        {overlayOpen ? (
           snapshotUrl !== null ? (
             <img
               src={snapshotUrl}
@@ -464,6 +637,39 @@ export default function PreviewPanel({
           ) : pocketName !== null ? (
             <p className="preview-overlay-name">{pocketName}</p>
           ) : null
+        ) : showingInstalled ? (
+          installedRunningUrl !== null ? (
+            <iframe
+              key={`${installedRunningUrl}::${installedView?.reloadKey ?? ""}::${installedReloadNonce}`}
+              src={installedRunningUrl}
+              title="Installed Pocket preview"
+              className="preview-iframe"
+              sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+            />
+          ) : (
+            <div className="preview-viewport-prompt">
+              <p className="preview-empty-title">Installed Pocket is stopped</p>
+              <p className="hint">
+                {previewUnavailableReason ??
+                  "Start this Pocket to view the running app here."}
+              </p>
+              {installedView?.onStart && (
+                <button
+                  type="button"
+                  className="button-primary"
+                  onClick={() => void handleStartInstalled()}
+                  disabled={installedStarting}
+                >
+                  {installedStarting ? "Starting…" : "Start Pocket"}
+                </button>
+              )}
+            </div>
+          )
+        ) : previewUnavailableReason ? (
+          <div className="preview-empty-guide">
+            <p className="preview-empty-title">Live Preview not used</p>
+            <p className="muted preview-empty">{previewUnavailableReason}</p>
+          </div>
         ) : (
           <>
             {!bound &&
@@ -495,7 +701,15 @@ export default function PreviewPanel({
                 sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
               />
             )}
-            {bound && state !== "ready" && (
+            {bound && state !== "ready" && guidedWalkthrough !== null && (
+              <ExampleGuidedPreview
+                projectName={guidedWalkthrough.projectName}
+                phase={guidedWalkthrough.phase}
+                starterPrompt={guidedWalkthrough.starterPrompt}
+                onFinish={guidedWalkthrough.onFinish}
+              />
+            )}
+            {bound && state !== "ready" && guidedWalkthrough === null && (
               <div className="preview-viewport-prompt">
                 <p className="hint">
                   Saved edits refresh automatically while the preview runs.
@@ -512,6 +726,15 @@ export default function PreviewPanel({
                       : state === "failed"
                         ? "Retry preview"
                         : "Start preview"}
+                  </button>
+                )}
+                {(state === "preparing" || state === "updating") && (
+                  <button
+                    type="button"
+                    onClick={() => void preview.stop()}
+                    disabled={starting || stopping}
+                  >
+                    {stopping ? "Stopping…" : "Stop preview"}
                   </button>
                 )}
               </div>

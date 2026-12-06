@@ -1232,15 +1232,27 @@ pub(crate) async fn start_v2_with_runtime(
     staging_dir: &Path,
 ) -> Result<PocketView, String> {
     let project = store.load(id)?;
-    let _ = require_built(&project)?;
+    let snapshot_dir = store.source_path(id)?;
+    start_v2_project_with_runtime(store, rt, &project, &snapshot_dir, values, staging_dir).await
+}
+
+pub(crate) async fn start_v2_project_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+    snapshot_dir: &Path,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+) -> Result<PocketView, String> {
+    let id = project.id.as_str();
+    let _ = require_built(project)?;
     let installed = project
         .installed
         .as_ref()
-        .ok_or_else(|| build_first_message(&project))?;
-    let snapshot_dir = store.source_path(id)?;
-    let mut plan = compile_installed_plan(
-        store,
-        &project,
+        .ok_or_else(|| build_first_message(project))?;
+    let mut plan = crate::compose::compile_app_plan(
+        project.installed_manifest(),
+        snapshot_dir,
         values,
         crate::compose::CompileMode::RuntimeExecution,
     )?;
@@ -1269,7 +1281,7 @@ pub(crate) async fn start_v2_with_runtime(
         // checking port availability for a fresh coordinated start.
         crate::orchestrator::stop_plan(rt, id, &plan).await?;
     }
-    let address = Site::Managed(&project).address(store, None)?;
+    let address = Site::Managed(project).address(store, None)?;
     let mut service_images = installed.service_images.clone();
     if service_images.is_empty() {
         // Fallback if a single-service v2 record only recorded primary image_id.
@@ -1324,7 +1336,7 @@ pub(crate) async fn start_v2_with_runtime(
         address.port,
         values,
         &resolved_grants,
-        &snapshot_dir,
+        snapshot_dir,
         project.network_mode,
         staging_dir,
     )

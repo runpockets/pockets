@@ -204,6 +204,262 @@ pub(crate) async fn apply_candidate(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn restore_v2_after_failure(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    previous: &Project,
+    prev_source_dir: &Path,
+    next: &Project,
+    next_source_dir: &Path,
+    was_running: bool,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+    cause: String,
+) -> String {
+    // Best-effort teardown of any replacement containers before restoring the previous revision.
+    if next.installed_manifest().is_v2() {
+        if let Ok(next_plan) = crate::compose::compile_app_plan(
+            next.installed_manifest(),
+            next_source_dir,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        ) {
+            let _ = crate::orchestrator::stop_plan(rt, &next.id, &next_plan).await;
+        }
+    } else if let Some(replacement) = next.installed.as_ref() {
+        if let Ok(next_target) =
+            Target::managed(&replacement.manifest, &next.id, &replacement.image_id)
+        {
+            let next_target = next_target
+                .with_network_mode(next.network_mode)
+                .with_memory_limit_bytes(next.memory_limit_bytes);
+            let _ = pocket::stop_target_with_runtime(rt, &next_target).await;
+            let _ = pocket::remove_target_with_runtime(rt, &next_target).await;
+        }
+    }
+
+    let recovery: Result<(), String> = if !was_running {
+        Ok(())
+    } else if previous.installed_manifest().is_v2() {
+        crate::project_lifecycle::start_v2_project_with_runtime(
+            store,
+            rt,
+            previous,
+            prev_source_dir,
+            values,
+            staging_dir,
+        )
+        .await
+        .and_then(|view| {
+            if view.status.state == PocketState::Running {
+                Ok(())
+            } else {
+                Err("the previous services did not return to a running state".to_owned())
+            }
+        })
+    } else if let Some(installed) = previous.installed.as_ref() {
+        match Target::managed(&installed.manifest, &previous.id, &installed.image_id) {
+            Ok(target) => {
+                let target = target
+                    .with_network_mode(previous.network_mode)
+                    .with_memory_limit_bytes(previous.memory_limit_bytes);
+                match pocket::start_target_with_runtime(
+                    rt,
+                    &target,
+                    values,
+                    store,
+                    crate::local_sites::Site::Managed(previous),
+                    staging_dir,
+                )
+                .await
+                {
+                    Ok(status) => {
+                        match status.url.filter(|_| status.state == PocketState::Running) {
+                            Some(url) => {
+                                crate::health::wait_ready(&url, &installed.manifest.web.healthcheck)
+                                    .await
+                            }
+                            None => Err("the previous container did not return to a running state"
+                                .to_owned()),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        Ok(())
+    };
+
+    match recovery {
+        Ok(()) => format!(
+            "{cause} The previous installed version was restored. Saved data was not rolled back automatically (you can restore a pre-update snapshot under Data & Backups if needed)."
+        ),
+        Err(error) => format!(
+            "{cause} Restoring the previous version also failed: {error}. \
+             The installed record still names the previous image; the data volume was not removed."
+        ),
+    }
+}
+
+async fn apply_v2_candidate_with_runtime(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    previous: Project,
+    next: Project,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+) -> Result<Project, String> {
+    let installed = previous
+        .installed
+        .as_ref()
+        .ok_or("missing previous installed revision")?;
+    let replacement = next.installed.as_ref().ok_or("the update has no image")?;
+    let snapshot_dir = store.source_path(&previous.id)?;
+    let prev_source_dir = installed
+        .revision_id
+        .as_deref()
+        .and_then(|rev| crate::revisions::revision_source_dir(store, &previous.id, rev))
+        .unwrap_or_else(|| snapshot_dir.clone());
+
+    let was_running = if installed.manifest.is_v2() {
+        let prev_plan = crate::compose::compile_app_plan(
+            &installed.manifest,
+            &prev_source_dir,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let current = crate::orchestrator::inspect_plan(rt, &previous.id, &prev_plan).await?;
+        let running = current.status.state == PocketState::Running;
+        if running {
+            crate::local_sites::Site::Managed(&previous)
+                .running_address(store, current.status.url.as_deref())?;
+        }
+        if current.status.state != PocketState::Stopped {
+            crate::orchestrator::stop_plan(rt, &previous.id, &prev_plan).await?;
+        }
+        if let Err(err) = crate::data_snapshots::capture_pre_update_v2_with_runtime(
+            store,
+            rt,
+            &previous,
+            &prev_source_dir,
+        )
+        .await
+        {
+            eprintln!(
+                "pockets: skipped automatic pre-update data snapshot for {}: {err}",
+                previous.id
+            );
+        }
+        running
+    } else {
+        let previous_target =
+            Target::managed(&installed.manifest, &previous.id, &installed.image_id)?
+                .with_network_mode(previous.network_mode)
+                .with_memory_limit_bytes(previous.memory_limit_bytes);
+        let current = pocket::inspect_target_with_runtime(rt, &previous_target).await?;
+        let running = current.state == PocketState::Running;
+        if running {
+            crate::local_sites::Site::Managed(&previous)
+                .running_address(store, current.url.as_deref())?;
+        }
+        let _ = pocket::stop_target_with_runtime(rt, &previous_target).await?;
+        pocket::remove_target_with_runtime(rt, &previous_target).await?;
+        if let Err(err) = crate::data_snapshots::capture_pre_update_with_runtime(
+            store,
+            rt,
+            &previous,
+            &previous_target,
+        )
+        .await
+        {
+            eprintln!(
+                "pockets: skipped automatic pre-update data snapshot for {}: {err}",
+                previous.id
+            );
+        }
+        running
+    };
+
+    if was_running {
+        let start_result: Result<(), String> = if replacement.manifest.is_v2() {
+            crate::project_lifecycle::start_v2_project_with_runtime(
+                store,
+                rt,
+                &next,
+                &snapshot_dir,
+                values,
+                staging_dir,
+            )
+            .await
+            .and_then(|view| {
+                if view.status.state == PocketState::Running {
+                    Ok(())
+                } else {
+                    Err("the updated services did not reach a running state".to_owned())
+                }
+            })
+        } else {
+            let next_target =
+                Target::managed(&replacement.manifest, &next.id, &replacement.image_id)?
+                    .with_network_mode(next.network_mode)
+                    .with_memory_limit_bytes(next.memory_limit_bytes);
+            match pocket::start_target_with_runtime(
+                rt,
+                &next_target,
+                values,
+                store,
+                crate::local_sites::Site::Managed(&next),
+                staging_dir,
+            )
+            .await
+            {
+                Ok(status) => match &status.url {
+                    Some(url) if status.state == PocketState::Running => {
+                        crate::health::wait_ready(url, &replacement.manifest.web.healthcheck).await
+                    }
+                    _ => Err("the updated container did not reach a running state".to_owned()),
+                },
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(error) = start_result {
+            return Err(restore_v2_after_failure(
+                store,
+                rt,
+                &previous,
+                &prev_source_dir,
+                &next,
+                &snapshot_dir,
+                was_running,
+                values,
+                staging_dir,
+                format!("The update did not become healthy: {error}."),
+            )
+            .await);
+        }
+    }
+
+    match save_installation(store, &previous, next.clone()).await {
+        Ok(project) => Ok(project),
+        Err(error) => Err(restore_v2_after_failure(
+            store,
+            rt,
+            &previous,
+            &prev_source_dir,
+            &next,
+            &snapshot_dir,
+            was_running,
+            values,
+            staging_dir,
+            format!("The updated image could not be recorded: {error}."),
+        )
+        .await),
+    }
+}
+
 /// Apply a built image to the same pocket via `rt`. Installed metadata is
 /// committed only after a previously running app is healthy on its replacement
 /// image. A stopped app stays stopped. No path here removes or restores user data.
@@ -223,11 +479,24 @@ pub(crate) async fn apply_candidate_with_runtime(
     let Some(installed) = previous.installed.as_ref() else {
         return save_installation(store, &previous, next).await;
     };
-    let previous_target = Target::managed(&installed.manifest, &previous.id, &installed.image_id)?
-        .with_network_mode(previous.network_mode);
     let replacement = next.installed.as_ref().ok_or("the update has no image")?;
+    if installed.manifest.is_v2() || replacement.manifest.is_v2() {
+        return Box::pin(apply_v2_candidate_with_runtime(
+            store,
+            rt,
+            previous,
+            next,
+            values,
+            staging_dir,
+        ))
+        .await;
+    }
+    let previous_target = Target::managed(&installed.manifest, &previous.id, &installed.image_id)?
+        .with_network_mode(previous.network_mode)
+        .with_memory_limit_bytes(previous.memory_limit_bytes);
     let next_target = Target::managed(&replacement.manifest, &next.id, &replacement.image_id)?
-        .with_network_mode(next.network_mode);
+        .with_network_mode(next.network_mode)
+        .with_memory_limit_bytes(next.memory_limit_bytes);
     let current = pocket::inspect_target_with_runtime(rt, &previous_target).await?;
     if current.state == PocketState::Running {
         crate::local_sites::Site::Managed(&previous)
@@ -397,5 +666,266 @@ mod tests {
         assert_eq!(store.load(&installed.id).unwrap(), working);
         assert_eq!(working.installed, installed.installed);
         assert!(working.has_pending_changes());
+    }
+
+    fn v2_fixture() -> (tempfile::TempDir, Store, Project) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("pocket.yaml"),
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: demo-compose
+  name: Demo Compose
+  version: "0.1.0"
+  description: Multi-service test pocket.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("compose.yaml"),
+            r#"services:
+  web:
+    build: .
+    ports:
+      - "8080"
+"#,
+        )
+        .unwrap();
+        std::fs::write(source.join("Containerfile"), "FROM scratch\n").unwrap();
+        let store = Store::new(temp.path().join("store"));
+        let project = crate::source::import_project(&store, &source).unwrap();
+        (temp, store, project)
+    }
+
+    fn v2_candidate(project: Project, digit: char) -> BuiltCandidate {
+        let digest = format!("sha256:{}", digit.to_string().repeat(64));
+        let mut service_images = std::collections::BTreeMap::new();
+        service_images.insert("web".to_owned(), digest.clone());
+        BuiltCandidate {
+            project,
+            image_id: digest,
+            service_images,
+            runtime_binding: None,
+        }
+    }
+
+    fn write_fake_v2_podman(
+        dir: &Path,
+        project_id: &str,
+        host_port: u16,
+        initially_running: bool,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let record = dir.join("invocations.txt");
+        let state_file = dir.join("running.state");
+        let started_marker = dir.join("started.marker");
+        if initially_running {
+            std::fs::write(&state_file, "1").unwrap();
+        }
+        let cname = crate::orchestrator::service_container_name(project_id, "web");
+        let ownership = crate::orchestrator::project_ownership_value(project_id);
+        let net_name = crate::orchestrator::primary_network_name(project_id);
+        let cid = "6e1f2c3d4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4";
+        let ps_json = format!(r#"[{{"Id":"{cid}","Names":["{cname}"]}}]"#);
+        let inspect_json = format!(
+            r#"[{{"Id":"{cid}","Name":"{cname}","State":{{"Status":"running","Running":true,"Restarting":false,"ExitCode":0}},"Config":{{"Labels":{{"{label}":"{ownership}"}}}},"NetworkSettings":{{"Ports":{{"8080/tcp":[{{"HostIp":"127.0.0.1","HostPort":"{host_port}"}}]}}}}}}]"#,
+            label = pocket::OWNERSHIP_LABEL,
+        );
+        let net_inspect_json = format!(
+            r#"[{{"Id":"net1","Name":"{net_name}","Driver":"bridge","Internal":false,"Labels":{{"{label}":"{ownership}"}}}}]"#,
+            label = pocket::OWNERSHIP_LABEL,
+        );
+        let script = format!(
+            r#"#!/bin/sh
+{{ printf '%s ' "$@"; printf '\n'; }} >> '{record}'
+case "$1" in
+  ps)
+    if [ -f '{state}' ]; then
+      printf '%s\n' '{ps_json}'
+    else
+      printf '[]\n'
+    fi
+    ;;
+  inspect)
+    printf '%s\n' '{inspect_json}'
+    ;;
+  stop|rm)
+    rm -f '{state}'
+    ;;
+  run)
+    printf '1' > '{state}'
+    printf '1' > '{started}'
+    printf '{cid}\n'
+    ;;
+  network)
+    case "$2" in
+      inspect)
+        printf '%s\n' '{net_inspect_json}'
+        ;;
+      create|rm)
+        ;;
+    esac
+    ;;
+  volume)
+    case "$2" in
+      ls)
+        printf '[]\n'
+        ;;
+    esac
+    ;;
+  secret)
+    case "$2" in
+      ls)
+        printf '[]\n'
+        ;;
+    esac
+    ;;
+esac
+exit 0
+"#,
+            record = record.display(),
+            state = state_file.display(),
+            started = started_marker.display(),
+        );
+        let bin = dir.join("fake-podman");
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (bin, record, started_marker)
+    }
+
+    fn spawn_health_server_on_marker(
+        port: u16,
+        marker: std::path::PathBuf,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::spawn(async move {
+            while !marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn v2_running_pocket_update_stops_and_restarts_with_new_image_on_same_port() {
+        let (temp, store, project) = v2_fixture();
+        let installed = apply_candidate(
+            &store,
+            Path::new("/missing-podman"),
+            v2_candidate(project, 'a'),
+        )
+        .await
+        .unwrap();
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (bin, record, started_marker) =
+            write_fake_v2_podman(temp.path(), &installed.id, port, true);
+        let server = spawn_health_server_on_marker(port, started_marker);
+
+        let source = temp.path().join("source");
+        std::fs::write(source.join("index.html"), "<h1>v2 updated</h1>").unwrap();
+        let working =
+            crate::revisions::publish_working(&store, &installed.id, &source, "Local edit")
+                .unwrap();
+
+        let new_digest = format!("sha256:{}", "b".repeat(64));
+        let updated = apply_candidate(&store, &bin, v2_candidate(working, 'b'))
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(
+            updated
+                .installed
+                .as_ref()
+                .unwrap()
+                .service_images
+                .get("web"),
+            Some(&new_digest)
+        );
+        assert!(!updated.has_pending_changes());
+
+        let log = std::fs::read_to_string(&record).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            lines.iter().any(|l| l.starts_with("stop ")),
+            "expected running v2 container to be stopped during update; got:\n{log}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("run ") && l.contains(&new_digest) && l.contains(&format!("127.0.0.1:{port}:8080"))),
+            "expected v2 update to restart container with new image on preserved port {port}; got:\n{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_stopped_pocket_update_commits_without_starting_services() {
+        let (temp, store, project) = v2_fixture();
+        let installed = apply_candidate(
+            &store,
+            Path::new("/missing-podman"),
+            v2_candidate(project, 'a'),
+        )
+        .await
+        .unwrap();
+
+        let (bin, record, _marker) = write_fake_v2_podman(temp.path(), &installed.id, 18999, false);
+
+        let source = temp.path().join("source");
+        std::fs::write(source.join("index.html"), "<h1>v2 stopped update</h1>").unwrap();
+        let working =
+            crate::revisions::publish_working(&store, &installed.id, &source, "Local edit")
+                .unwrap();
+
+        let new_digest = format!("sha256:{}", "c".repeat(64));
+        let updated = apply_candidate(&store, &bin, v2_candidate(working, 'c'))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            updated
+                .installed
+                .as_ref()
+                .unwrap()
+                .service_images
+                .get("web"),
+            Some(&new_digest)
+        );
+        let log = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            !log.lines().any(|l| l.starts_with("run ")),
+            "stopped v2 pocket must stay stopped after update; got:\n{log}"
+        );
     }
 }

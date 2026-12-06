@@ -50,6 +50,20 @@ impl PodmanAdapter {
             .map(|_| ())
     }
 
+    pub async fn pull_image_with_progress(
+        &self,
+        image_ref: &str,
+        timeout: Duration,
+        service: Option<&str>,
+        progress: &BuildProgressHandle,
+    ) -> Result<(), String> {
+        let args = vec!["pull".to_owned(), image_ref.to_owned()];
+        builder::run_pull_command(
+            &self.bin, &args, timeout, "Podman", image_ref, service, progress,
+        )
+        .await
+    }
+
     pub async fn build_image(
         &self,
         spec: &BuildSpec,
@@ -89,7 +103,7 @@ impl PodmanAdapter {
             args.push(format!("{k}={v}"));
         }
         args.push(context.to_owned());
-        builder::run_build_command(&self.bin, &args, &spec.iidfile, "Podman", progress).await
+        builder::run_build_command(&self.bin, &args, &[], &spec.iidfile, "Podman", progress).await
     }
 
     pub async fn list_containers(
@@ -907,8 +921,8 @@ pub(crate) async fn read_bounded_logs(
         .ok_or_else(|| "Pocket log stderr was not piped.".to_owned())?;
     let collect = async {
         let mut log = crate::builder::BoundedLog::default();
-        let mut out = [0u8; 4096];
-        let mut err = [0u8; 4096];
+        let mut out = vec![0u8; 4096];
+        let mut err = vec![0u8; 4096];
         let mut reading_out = true;
         let mut reading_err = true;
         while reading_out || reading_err {

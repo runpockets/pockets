@@ -108,6 +108,9 @@ export interface Project {
   readyToBuild?: boolean;
   /** Validation errors blocking Build & start when `readyToBuild` is false. */
   buildBlockers?: string[];
+  /** Non-null when Live Preview is unsupported for this Pocket (e.g. Compose /
+   *  v1alpha2, non-root-server.js stack, or package.json dependencies). */
+  previewUnavailableReason?: string | null;
   manifest: ProjectManifest;
   phase: "draft" | "installed";
   /** Parent lineage, stamped natively only when this draft was imported as
@@ -225,6 +228,15 @@ function installedImageId(project: Project): string | null {
   return project.installed?.imageId ?? project.builtImageId;
 }
 
+interface PullProgress {
+  image: string;
+  service?: string | null;
+  totalLayers?: number | null;
+  downloadedLayers: number;
+  completedLayers: number;
+  lastStatus?: string | null;
+}
+
 /**
  * Build progress returned by the native `project_build_status` command. The
  * log is native-owned, already truncated when oversized, and rendered as
@@ -235,6 +247,30 @@ interface BuildStatus {
   log: string;
   truncated: boolean;
   error: string | null;
+  step?: string | null;
+  elapsedSecs?: number | null;
+  pull?: PullProgress | null;
+}
+
+function formatElapsedSecs(secs: number): string {
+  const whole = Math.max(0, Math.floor(secs));
+  if (whole < 60) return `${whole}s`;
+  const mins = Math.floor(whole / 60);
+  const rem = whole % 60;
+  return `${mins}m ${rem}s`;
+}
+
+function formatPullSummary(pull: PullProgress): string {
+  if (typeof pull.totalLayers === "number" && pull.totalLayers > 0) {
+    if (pull.downloadedLayers > pull.completedLayers) {
+      return `${pull.completedLayers}/${pull.totalLayers} layers complete (${pull.downloadedLayers} downloaded)`;
+    }
+    return `${pull.completedLayers}/${pull.totalLayers} layers complete`;
+  }
+  if (pull.completedLayers > 0) {
+    return `${pull.completedLayers} ${pull.completedLayers === 1 ? "layer" : "layers"} copied`;
+  }
+  return "Downloading image…";
 }
 
 /** Panel-local view state for the one build operation allowed at a time. */
@@ -815,30 +851,6 @@ export default function CreationPanel({
     void refresh();
   }, [refresh, refreshKey]);
 
-  // Re-check linked folders silently when the window regains focus or tab
-  // becomes visible (e.g. switching back from an external editor or SSH
-  // session) so unsynced local edits surface right away without disabling
-  // buttons or background polling.
-  useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const onFocus = () => {
-      void refresh(true);
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void refresh(true);
-      }
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [refresh]);
-
   // Publish the catalog whenever its content moves. The callback lives
   // outside the dependency set (kept in a ref) and the effect short-circuits
   // on an unchanged content signature, so neither an unstable callback nor
@@ -903,14 +915,16 @@ export default function CreationPanel({
   );
 
   /** Bulk status refresh for built projects; each record fails on its own. */
-  const refreshStatuses = useCallback(async (ids: string[]) => {
+  const refreshStatuses = useCallback(async (ids: string[], silent = false) => {
     if (ids.length === 0) return;
     const seq = ++statusSeqRef.current;
-    setStatuses((current) => {
-      const next = { ...current };
-      for (const id of ids) next[id] = { status: "loading" };
-      return next;
-    });
+    if (!silent) {
+      setStatuses((current) => {
+        const next = { ...current };
+        for (const id of ids) next[id] = { status: "loading" };
+        return next;
+      });
+    }
     const results = await Promise.allSettled(
       ids.map((id) => invoke<PocketStatus>("project_status", { id })),
     );
@@ -974,11 +988,60 @@ export default function CreationPanel({
     [applyStatus, loadStatus, refresh, refreshStatuses],
   );
 
-  /** The card's Open button: the shared sequence, for the record in hand. */
+  /**
+   * Opens a Pocket that is already running and ready without flashing
+   * `Starting…` or running a redundant `start_project` round trip. If native
+   * reports the Pocket stopped or became unreachable since the last poll,
+   * falls back to the full `startAndOpen` sequence so one click still opens it.
+   */
+  const openReadyProject = useCallback(
+    async (id: string, name: string) => {
+      setLifecycle({ id, name, operation: "opening", openAfterStart: true });
+      setLifecycleError(null);
+      try {
+        await invoke<void>("open_project", { id });
+        setLifecycle(null);
+        // Refetch the persisted record, then re-read the live status, so the
+        // card reflects the native state of record after the round trip.
+        await refresh();
+        await refreshStatuses([id]);
+      } catch (err) {
+        const message = errorMessage(err);
+        if (/not reachable yet/i.test(message)) {
+          await startAndOpen(id, name);
+          return;
+        }
+        setLifecycle(null);
+        setLifecycleError({
+          id,
+          name,
+          operation: "opening",
+          message,
+          afterBuild: false,
+        });
+        await loadStatus(id);
+      }
+    },
+    [loadStatus, refresh, refreshStatuses, startAndOpen],
+  );
+
+  /**
+   * The card's Visit / Open button: opens directly when the Pocket is already
+   * running and ready, otherwise runs the start-then-open sequence.
+   */
   const handleOpen = useCallback(
-    (project: Project) =>
-      startAndOpen(project.id, project.manifest.metadata.name),
-    [startAndOpen],
+    (project: Project) => {
+      const entry = statuses[project.id];
+      const alreadyReady =
+        entry?.status === "ready" &&
+        entry.value.state === "running" &&
+        entry.value.ready === true;
+      if (alreadyReady) {
+        return openReadyProject(project.id, project.manifest.metadata.name);
+      }
+      return startAndOpen(project.id, project.manifest.metadata.name);
+    },
+    [openReadyProject, startAndOpen, statuses],
   );
 
   /** Starts a stopped Pocket without opening it in a browser tab. */
@@ -1131,12 +1194,19 @@ export default function CreationPanel({
               project.manifest.metadata.name,
             true,
           );
+        } else if (runtimeReady && seq === buildSeqRef.current) {
+          // An Update does not change `builtKey`, so re-read the Pocket's
+          // live container status explicitly in case the runtime state moved.
+          await loadStatus(project.id);
         }
       } catch (err) {
         await finish(errorMessage(err));
+        if (isBuilt(project) && runtimeReady && seq === buildSeqRef.current) {
+          await loadStatus(project.id);
+        }
       }
     },
-    [refresh, startAndOpen, stopPolling],
+    [loadStatus, refresh, runtimeReady, startAndOpen, stopPolling],
   );
 
   const handleStop = useCallback(
@@ -1196,26 +1266,11 @@ export default function CreationPanel({
     }
   }, [lifecycleError, statuses]);
 
-  // Auto-dismiss transient operation errors and feedback banners so old alerts
-  // do not stay pinned indefinitely until a manual page refresh.
+  // Auto-dismiss non-error data feedback banners (e.g. "Backup saved…") after
+  // a short delay. Errors stay visible until resolved or manually dismissed so
+  // users always have time to read and copy them.
   useEffect(() => {
-    if (!lifecycleError) return;
-    const timer = window.setTimeout(() => {
-      setLifecycleError(null);
-    }, 12_000);
-    return () => window.clearTimeout(timer);
-  }, [lifecycleError]);
-
-  useEffect(() => {
-    if (!tailscaleError) return;
-    const timer = window.setTimeout(() => {
-      setTailscaleError(null);
-    }, 12_000);
-    return () => window.clearTimeout(timer);
-  }, [tailscaleError]);
-
-  useEffect(() => {
-    if (!dataFeedback) return;
+    if (!dataFeedback || dataFeedback.tone === "error") return;
     const timer = window.setTimeout(() => {
       setDataFeedback(null);
     }, 12_000);
@@ -1746,6 +1801,102 @@ export default function CreationPanel({
     void refreshStatuses(builtKey.split(","));
   }, [runtimeReady, builtKey, refreshStatuses]);
 
+  // Also silently re-read statuses when the shell bumps `refreshKey` (e.g.
+  // after starting/restarting an installed Pocket from PreviewPanel or
+  // RuntimeSettings) without flickering cards back to "Checking…".
+  const lastRefreshKeyRef = useRef(refreshKey);
+  useEffect(() => {
+    if (refreshKey === lastRefreshKeyRef.current) return;
+    lastRefreshKeyRef.current = refreshKey;
+    if (!runtimeReady || builtKey === "" || lifecycleRunning || buildRunning) {
+      return;
+    }
+    void refreshStatuses(builtKey.split(","), true);
+  }, [
+    refreshKey,
+    runtimeReady,
+    builtKey,
+    lifecycleRunning,
+    buildRunning,
+    refreshStatuses,
+  ]);
+
+  // Re-check linked folders and live container statuses silently when the
+  // window regains focus or tab becomes visible (e.g. switching back from an
+  // external editor, terminal, or SSH session) so unsynced local edits and
+  // external container stops/starts surface right away without flickering.
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const resync = () => {
+      void refresh(true);
+      if (
+        runtimeReady &&
+        builtKey !== "" &&
+        !lifecycleRunning &&
+        !buildRunning
+      ) {
+        void refreshStatuses(builtKey.split(","), true);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        resync();
+      }
+    };
+    window.addEventListener("focus", resync);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", resync);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    refresh,
+    refreshStatuses,
+    runtimeReady,
+    builtKey,
+    lifecycleRunning,
+    buildRunning,
+  ]);
+
+  // Reconcile stale card statuses if the periodic `resource_snapshot` poll
+  // observes a container stopping or starting outside this panel.
+  const lastUsageStateRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    if (!runtimeReady || lifecycleRunning || buildRunning || !usageByProject) {
+      return;
+    }
+    const drifted: string[] = [];
+    for (const project of installedProjects) {
+      const usage = usageByProject[project.id];
+      if (!usage) continue;
+      const prevUsageState = lastUsageStateRef.current[project.id];
+      lastUsageStateRef.current[project.id] = usage.state;
+      if (prevUsageState === usage.state) continue;
+      const entry = statuses[project.id];
+      if (entry?.status !== "ready") continue;
+      const statusState = entry.value.state;
+      const mismatch =
+        (usage.state === "stopped" && statusState === "running") ||
+        (usage.state === "running" && statusState === "stopped");
+      if (mismatch) {
+        drifted.push(project.id);
+      }
+    }
+    if (drifted.length > 0) {
+      void refreshStatuses(drifted, true);
+    }
+  }, [
+    runtimeReady,
+    lifecycleRunning,
+    buildRunning,
+    usageByProject,
+    installedProjects,
+    statuses,
+    refreshStatuses,
+  ]);
+
   const handleRefreshAll = useCallback(() => {
     void refresh();
     if (runtimeReady && builtKey !== "") {
@@ -1808,6 +1959,11 @@ export default function CreationPanel({
           ? lifecycleError
           : null
       }
+      onDismissOperationError={() =>
+        setLifecycleError((current) =>
+          current && current.id === project.id ? null : current,
+        )
+      }
       busy={busy}
       runtimeReady={runtimeReady}
       onBuild={handleBuild}
@@ -1822,11 +1978,21 @@ export default function CreationPanel({
       dataFeedback={
         dataFeedback && dataFeedback.id === project.id ? dataFeedback : null
       }
+      onDismissDataFeedback={() =>
+        setDataFeedback((current) =>
+          current && current.id === project.id ? null : current,
+        )
+      }
       tailscaleBusy={tailscaleBusyId === project.id}
       tailscaleError={
         tailscaleError && tailscaleError.id === project.id
           ? tailscaleError.message
           : null
+      }
+      onDismissTailscaleError={() =>
+        setTailscaleError((current) =>
+          current && current.id === project.id ? null : current,
+        )
       }
       tailscaleReport={tailscaleReport}
       onCheckTailscale={() => void handleCheckTailscale()}
@@ -1923,10 +2089,19 @@ export default function CreationPanel({
         )}
         {panelLifecycleError !== null && (
           <>
-            <p className="error">
-              {panelLifecycleError.name} is built and installed, but it did not
-              open. {panelLifecycleError.message}
-            </p>
+            <div className="error-row">
+              <p className="error">
+                {panelLifecycleError.name} is built and installed, but it did
+                not open. {panelLifecycleError.message}
+              </p>
+              <button
+                type="button"
+                className="error-dismiss"
+                onClick={() => setLifecycleError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
             <p className="hint">
               Nothing needs rebuilding — open it from the Live pockets page,
               where its card re-reads the status.
@@ -2266,6 +2441,7 @@ function ProjectCard({
   operation,
   startingOnly,
   operationError,
+  onDismissOperationError,
   busy,
   runtimeReady,
   onBuild,
@@ -2278,8 +2454,10 @@ function ProjectCard({
   onAskResetData,
   exportingData,
   dataFeedback,
+  onDismissDataFeedback,
   tailscaleBusy,
   tailscaleError,
+  onDismissTailscaleError,
   tailscaleReport,
   onCheckTailscale,
   onToggleTailscale,
@@ -2322,6 +2500,7 @@ function ProjectCard({
     operation: LifecycleOperation;
     message: string;
   } | null;
+  onDismissOperationError: () => void;
   busy: boolean;
   runtimeReady: boolean;
   /**
@@ -2341,8 +2520,10 @@ function ProjectCard({
   onAskResetData: (project: Project) => void;
   exportingData: boolean;
   dataFeedback: { tone: "ok" | "error"; message: string } | null;
+  onDismissDataFeedback: () => void;
   tailscaleBusy: boolean;
   tailscaleError: string | null;
+  onDismissTailscaleError: () => void;
   tailscaleReport: TailscaleReportState;
   onCheckTailscale: () => void;
   onToggleTailscale: (project: Project, enabled: boolean) => void;
@@ -2420,6 +2601,18 @@ function ProjectCard({
         /* nothing copied, nothing claimed */
       });
   };
+  const buildLogRef = useRef<HTMLPreElement | null>(null);
+  const stickBuildLogToBottomRef = useRef(true);
+  useEffect(() => {
+    if (build?.running) {
+      stickBuildLogToBottomRef.current = true;
+    }
+  }, [build?.running]);
+  useEffect(() => {
+    const el = buildLogRef.current;
+    if (!el || !stickBuildLogToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [build?.status?.log, expanded]);
   const id = inWorkspace ? `workspace-${project.id}` : project.id;
   const nameId = `creation-name-${id}`;
   const detailsId = `creation-details-${id}`;
@@ -2452,6 +2645,7 @@ function ProjectCard({
   const succeeded = build !== null && !build.running && !failed;
   const statusValue = status?.status === "ready" ? status.value : null;
   const running = statusValue?.state === "running";
+  const degraded = statusValue?.state === "degraded";
   const stopped = statusValue?.state === "stopped";
   // Open needs a trustworthy status like the Hello Pocket controls; native
   // Start/Open validate readiness themselves.
@@ -2462,7 +2656,9 @@ function ProjectCard({
   // even when status inspection failed (e.g. an unsafe or missing port
   // mapping) and the container is known to be Pockets-owned.
   const canStop =
-    !busy && runtimeReady && (running === true || status?.status === "error");
+    !busy &&
+    runtimeReady &&
+    (running === true || degraded === true || status?.status === "error");
   // The card's one status word (v2 §8), aligned with PocketSidebar's honest
   // status mapping: Building/Checking/Starting/Unavailable use `warn`,
   // running-and-ready uses `ok`, and Draft/Stopped use `stopped`.
@@ -2480,7 +2676,9 @@ function ProjectCard({
             ? statusValue.ready
               ? { word: "Running", tone: "ok" }
               : { word: "Starting", tone: "warn" }
-            : { word: "Stopped", tone: "stopped" };
+            : degraded
+              ? { word: "Degraded", tone: "warn" }
+              : { word: "Stopped", tone: "stopped" };
   // Meta row: only fields this record really carries. No port, no usage
   // counts, no storage figure — the catalog reports none of those.
   const meta: string[] = [];
@@ -2493,10 +2691,10 @@ function ProjectCard({
   } else if (built && pending) {
     meta.push("Waiting on update");
   }
-  // Both names drive the same native flow (`start_project` then
-  // `open_project`), which is idempotent: it starts a stopped Pocket and
-  // opens the browser for one that is already ready. So the word describes
-  // what the click does from here.
+  // `Visit` opens an already-ready Pocket directly (`open_project`, falling
+  // back to `start_project` only if it stopped in the meantime); `Open` starts
+  // a stopped or not-yet-ready Pocket first (`start_project` then
+  // `open_project`). So the word describes what the click actually does.
   const visitBusy =
     (operation === "starting" && !startingOnly) || operation === "opening";
   const visitWord = running && statusValue?.ready === true ? "Visit" : "Open";
@@ -2719,11 +2917,26 @@ function ProjectCard({
 
           {build?.running && (
             <p className="hint strong" role="status">
-              {build.status?.state === "running"
-                ? inWorkspace
-                  ? "Building your Pocket — the live output is under Technical details."
-                  : "Building your Pocket — the live output is under Manage."
-                : "Packaging your Pocket…"}
+              {(() => {
+                if (build.status?.state !== "running") {
+                  return "Packaging your Pocket…";
+                }
+                const outputLocation = inWorkspace
+                  ? "Technical details"
+                  : "Manage";
+                const elapsed =
+                  typeof build.status.elapsedSecs === "number"
+                    ? formatElapsedSecs(build.status.elapsedSecs)
+                    : null;
+                if (build.status.pull) {
+                  const summary = formatPullSummary(build.status.pull);
+                  return `Building your Pocket — pulling ${build.status.pull.image} (${summary}${elapsed ? `, ${elapsed}` : ""}). Live output is under ${outputLocation}.`;
+                }
+                if (build.status.step) {
+                  return `Building your Pocket — ${build.status.step}${elapsed ? ` (${elapsed})` : ""}. Live output is under ${outputLocation}.`;
+                }
+                return `Building your Pocket — the live output is under ${outputLocation}.`;
+              })()}
             </p>
           )}
 
@@ -2822,6 +3035,8 @@ function ProjectCard({
                   ) : (
                     "Still starting — try Open again shortly."
                   )
+                ) : degraded ? (
+                  "Some services stopped — stop or open to restart."
                 ) : (
                   "Ready to open."
                 )}
@@ -2843,9 +3058,18 @@ function ProjectCard({
 
             {operationError && (
               <>
-                <p className="error">
-                  The operation failed. {operationError.message}
-                </p>
+                <div className="error-row">
+                  <p className="error">
+                    The operation failed. {operationError.message}
+                  </p>
+                  <button
+                    type="button"
+                    className="error-dismiss"
+                    onClick={onDismissOperationError}
+                  >
+                    Dismiss
+                  </button>
+                </div>
                 <p className="hint">
                   Status re-checked: Stop is still available if the Pocket is
                   running, and unrelated containers are never changed.
@@ -3231,9 +3455,18 @@ function ProjectCard({
                   )}
 
                   {tailscaleError && (
-                    <p className="error" role="alert">
-                      {tailscaleError}
-                    </p>
+                    <div className="error-row">
+                      <p className="error" role="alert">
+                        {tailscaleError}
+                      </p>
+                      <button
+                        type="button"
+                        className="error-dismiss"
+                        onClick={onDismissTailscaleError}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   )}
                 </div>
               </details>
@@ -3328,14 +3561,25 @@ function ProjectCard({
                     </div>
                   </>
                 )}
-                {dataFeedback && (
-                  <p
-                    className={dataFeedback.tone === "error" ? "error" : "hint"}
-                    role={dataFeedback.tone === "error" ? "alert" : "status"}
-                  >
-                    {dataFeedback.message}
-                  </p>
-                )}
+                {dataFeedback &&
+                  (dataFeedback.tone === "error" ? (
+                    <div className="error-row">
+                      <p className="error" role="alert">
+                        {dataFeedback.message}
+                      </p>
+                      <button
+                        type="button"
+                        className="error-dismiss"
+                        onClick={onDismissDataFeedback}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="hint" role="status">
+                      {dataFeedback.message}
+                    </p>
+                  ))}
               </div>
             </details>
 
@@ -3464,24 +3708,114 @@ function ProjectCard({
                     </p>
                   )}
 
-                  {build?.status && (
-                    <div className="creation-build-log-block">
-                      <h5 className="creation-review-title">Build output</h5>
-                      {/* Native-owned log, escaped as a text child like the
-                        Containerfile. */}
-                      {build.status.log !== "" && (
-                        <pre className="creation-build-log">
-                          {build.status.log}
-                        </pre>
-                      )}
-                      {build.status.truncated && (
-                        <p className="hint creation-log-truncated">
-                          The log is longer than native keeps — earlier output
-                          was trimmed.
-                        </p>
-                      )}
-                    </div>
-                  )}
+                  {build?.status &&
+                    (() => {
+                      const status = build.status;
+                      const pull = status.pull ?? null;
+                      const elapsed =
+                        typeof status.elapsedSecs === "number"
+                          ? formatElapsedSecs(status.elapsedSecs)
+                          : null;
+                      const buildMeta =
+                        build.running && status.state === "running"
+                          ? pull
+                            ? [formatPullSummary(pull), elapsed]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : [status.step, elapsed].filter(Boolean).join(" · ")
+                          : !build.running && elapsed
+                            ? status.state === "succeeded"
+                              ? `Completed in ${elapsed}`
+                              : `Finished in ${elapsed}`
+                            : null;
+                      const pullPercent =
+                        pull &&
+                        typeof pull.totalLayers === "number" &&
+                        pull.totalLayers > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (pull.completedLayers / pull.totalLayers) * 100,
+                              ),
+                            )
+                          : null;
+                      const progressDetail =
+                        pull?.lastStatus ?? status.step ?? null;
+                      return (
+                        <div className="creation-build-log-block">
+                          <div className="creation-build-log-header">
+                            <h5 className="creation-review-title">
+                              Build output
+                            </h5>
+                            {buildMeta && (
+                              <span className="creation-build-meta">
+                                {buildMeta}
+                              </span>
+                            )}
+                          </div>
+                          {build.running &&
+                            status.state === "running" &&
+                            (pull || status.step) && (
+                              <div className="creation-build-progress">
+                                <div
+                                  className="creation-build-progress-track"
+                                  role="progressbar"
+                                  aria-label={
+                                    pull
+                                      ? `Pulling ${pull.image}`
+                                      : (status.step ?? "Build progress")
+                                  }
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={pullPercent ?? undefined}
+                                >
+                                  <div
+                                    className={
+                                      pullPercent !== null
+                                        ? "creation-build-progress-fill"
+                                        : "creation-build-progress-fill is-indeterminate"
+                                    }
+                                    style={
+                                      pullPercent !== null
+                                        ? { width: `${pullPercent}%` }
+                                        : undefined
+                                    }
+                                  />
+                                </div>
+                                {progressDetail && (
+                                  <p className="creation-build-progress-detail">
+                                    {progressDetail}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          {/* Native-owned log, escaped as a text child like the
+                            Containerfile. */}
+                          {status.log !== "" && (
+                            <pre
+                              ref={buildLogRef}
+                              className="creation-build-log"
+                              onScroll={(event) => {
+                                const el = event.currentTarget;
+                                stickBuildLogToBottomRef.current =
+                                  el.scrollHeight -
+                                    el.scrollTop -
+                                    el.clientHeight <
+                                  24;
+                              }}
+                            >
+                              {status.log}
+                            </pre>
+                          )}
+                          {status.truncated && (
+                            <p className="hint creation-log-truncated">
+                              The log is longer than native keeps — earlier
+                              output was trimmed.
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
                 </div>
               )}
             </div>

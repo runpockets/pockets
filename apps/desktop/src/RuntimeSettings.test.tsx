@@ -237,3 +237,207 @@ it("shows a Restart banner only after changes when the app is running and calls 
     expect(screen.queryByRole("button", { name: "Restart" })).toBeNull(),
   );
 });
+
+it("optionally saves to the other environment using its own replace state and prompts to restart the running app", async () => {
+  const onRestartInstalled = vi.fn().mockResolvedValue(undefined);
+  const store: Record<
+    "preview" | "installed",
+    Array<
+      | { name: string; kind: "plain"; value: string }
+      | { name: string; kind: "secret" }
+    >
+  > = {
+    preview: [],
+    installed: [{ name: "API_KEY", kind: "secret" }],
+  };
+
+  invokeMock.mockImplementation(async (command, rawArgs) => {
+    const args = rawArgs as {
+      environment: "preview" | "installed";
+      change?:
+        | {
+            action: "set";
+            name: string;
+            kind: "plain" | "secret";
+            value: string;
+            replace: boolean;
+          }
+        | { action: "remove"; name: string };
+    };
+    if (command === "project_runtime_settings") {
+      return { variables: store[args.environment] };
+    }
+    if (command === "change_project_runtime_settings" && args.change) {
+      const change = args.change;
+      if (change.action === "set") {
+        store[args.environment] = [
+          ...store[args.environment].filter((v) => v.name !== change.name),
+          change.kind === "plain"
+            ? { name: change.name, kind: "plain", value: change.value }
+            : { name: change.name, kind: "secret" },
+        ];
+      }
+      return { variables: store[args.environment] };
+    }
+    throw new Error(`Unexpected command ${command}`);
+  });
+
+  render(
+    <RuntimeSettings
+      projectId="coinkiwi"
+      disabled={false}
+      defaultEnvironment="preview"
+      showPreview
+      installedRunning
+      previewRunning={false}
+      onRestartInstalled={onRestartInstalled}
+    />,
+  );
+  openSection();
+  expect(await screen.findByText("None set")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "+ Add a variable" }));
+  fireEvent.change(screen.getByLabelText("Variable name"), {
+    target: { value: "API_KEY" },
+  });
+  fireEvent.change(screen.getByLabelText("Secret value"), {
+    target: { value: "live-key-123" },
+  });
+  fireEvent.click(screen.getByLabelText("Also save to Installed app"));
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+  const restartBtn = await screen.findByRole("button", { name: "Restart" });
+  expect(
+    screen.getByText(
+      /Saved to Preview and Installed app\. Restart the app to use the new values\. No rebuild needed\./,
+    ),
+  ).toBeTruthy();
+
+  // Preview got replace: false (new), Installed got replace: true (already existed).
+  expect(invokeMock).toHaveBeenCalledWith("change_project_runtime_settings", {
+    id: "coinkiwi",
+    environment: "preview",
+    change: {
+      action: "set",
+      name: "API_KEY",
+      kind: "secret",
+      value: "live-key-123",
+      replace: false,
+    },
+  });
+  expect(invokeMock).toHaveBeenCalledWith("change_project_runtime_settings", {
+    id: "coinkiwi",
+    environment: "installed",
+    change: {
+      action: "set",
+      name: "API_KEY",
+      kind: "secret",
+      value: "live-key-123",
+      replace: true,
+    },
+  });
+
+  fireEvent.click(restartBtn);
+  await waitFor(() => expect(onRestartInstalled).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull(),
+  );
+});
+
+it("offers Restart both when saving to both environments while both are running", async () => {
+  const onRestartInstalled = vi.fn().mockResolvedValue(undefined);
+  const onRestartPreview = vi.fn().mockResolvedValue(undefined);
+  invokeMock.mockImplementation(async (command) => {
+    if (command === "project_runtime_settings") return { variables: [] };
+    if (command === "change_project_runtime_settings") {
+      return { variables: [{ name: "MODE", kind: "plain", value: "live" }] };
+    }
+    throw new Error(`Unexpected command ${command}`);
+  });
+
+  render(
+    <RuntimeSettings
+      projectId="coinkiwi"
+      disabled={false}
+      defaultEnvironment="installed"
+      showPreview
+      installedRunning
+      previewRunning
+      onRestartInstalled={onRestartInstalled}
+      onRestartPreview={onRestartPreview}
+    />,
+  );
+  openSection();
+  expect(await screen.findByText("None set")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "+ Add a variable" }));
+  fireEvent.click(
+    screen.getByLabelText("Secret — hide the value after saving"),
+  );
+  fireEvent.change(screen.getByLabelText("Variable name"), {
+    target: { value: "MODE" },
+  });
+  fireEvent.change(screen.getByLabelText("Value"), {
+    target: { value: "live" },
+  });
+  fireEvent.click(screen.getByLabelText("Also save to Preview"));
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+  const restartBothBtn = await screen.findByRole("button", {
+    name: "Restart both",
+  });
+  expect(
+    screen.getByText(
+      /Saved to Preview and Installed app\. Restart both to use the new values\./,
+    ),
+  ).toBeTruthy();
+
+  fireEvent.click(restartBothBtn);
+  await waitFor(() => {
+    expect(onRestartInstalled).toHaveBeenCalledTimes(1);
+    expect(onRestartPreview).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("follows defaultEnvironment updates while closed and hides the cross-env checkbox when showPreview is false", async () => {
+  invokeMock.mockResolvedValue({ variables: [] });
+
+  const { rerender } = render(
+    <RuntimeSettings
+      projectId="coinkiwi"
+      disabled={false}
+      defaultEnvironment="preview"
+      showPreview
+    />,
+  );
+
+  // Before the user opens the section, defaultEnvironment flips to installed.
+  rerender(
+    <RuntimeSettings
+      projectId="coinkiwi"
+      disabled={false}
+      defaultEnvironment="installed"
+      showPreview
+    />,
+  );
+
+  openSection();
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith("project_runtime_settings", {
+      id: "coinkiwi",
+      environment: "installed",
+    }),
+  );
+
+  // When showPreview is false, the cross-environment checkbox is absent.
+  rerender(
+    <RuntimeSettings
+      projectId="coinkiwi"
+      disabled={false}
+      defaultEnvironment="installed"
+      showPreview={false}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "+ Add a variable" }));
+  expect(screen.queryByLabelText(/Also save to/)).toBeNull();
+});

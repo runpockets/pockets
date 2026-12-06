@@ -28,6 +28,7 @@ pub struct ProjectPreviews {
 
 struct PreviewSession {
     active: AtomicBool,
+    cancel: Arc<tokio::sync::Notify>,
     access: Mutex<PreviewAccess>,
 }
 
@@ -108,6 +109,21 @@ impl PreviewSession {
         self.active.load(Ordering::Acquire)
     }
 
+    async fn wait_cancelled(&self) {
+        let notified = self.cancel.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_active() {
+            return;
+        }
+        notified.await;
+    }
+
+    fn deactivate(&self) {
+        self.active.store(false, Ordering::Release);
+        self.cancel.notify_waiters();
+    }
+
     fn access(&self) -> std::sync::MutexGuard<'_, PreviewAccess> {
         self.access.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -128,6 +144,7 @@ impl ProjectPreviews {
     fn begin(&self, id: &str, access: PreviewAccess) -> Arc<PreviewSession> {
         let session = Arc::new(PreviewSession {
             active: AtomicBool::new(true),
+            cancel: Arc::new(tokio::sync::Notify::new()),
             access: Mutex::new(access),
         });
         if let Some(previous) = self
@@ -136,7 +153,7 @@ impl ProjectPreviews {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.into(), session.clone())
         {
-            previous.active.store(false, Ordering::Release);
+            previous.deactivate();
         }
         session
     }
@@ -147,7 +164,7 @@ impl ProjectPreviews {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
         {
-            session.active.store(false, Ordering::Release);
+            session.deactivate();
         }
     }
 }
@@ -177,11 +194,23 @@ impl ChangeGate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewProfile {
+    /// Dependency-free root `server.js`: instant read-only bind-mount reload.
+    NodeFast,
+    /// Any other `v1alpha1` Pocket with an adapted `Containerfile`: cached
+    /// image rebuild into the isolated preview sandbox.
+    Containerfile,
+}
+
 #[derive(Default)]
 struct Progress {
     attempted: Option<String>,
     successful: Option<String>,
     manifest: Option<Manifest>,
+    profile: Option<PreviewProfile>,
+    built_digest: Option<String>,
+    built_image: Option<String>,
     dirty: BTreeSet<String>,
     allowed_hosts: Vec<String>,
     /// A failed provision may already have changed the container's port or
@@ -189,33 +218,124 @@ struct Progress {
     reconfigure: bool,
 }
 
-fn validate_profile(files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    if !files.iter().any(|(path, _)| path == "server.js") {
-        return Err("This preview currently needs a root server.js. Development profiles for other entry points are a later milestone; Build remains available.".into());
+fn v2_unavailable_reason(manifest: &Manifest) -> &'static str {
+    if manifest.v2.as_ref().is_some_and(|v2| v2.compose.is_some()) {
+        "Compose Pockets run directly via Build & start — once running, the live app appears here."
+    } else {
+        "Multi-service Pockets run directly via Build & start — once running, the live app appears here."
     }
-    if let Some((_, bytes)) = files.iter().find(|(path, _)| path == "package.json") {
-        let package: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|e| format!("package.json is invalid: {e}"))?;
-        if !package.is_object() {
-            return Err("package.json must be an object.".into());
-        }
-        for field in ["dependencies", "optionalDependencies"] {
-            if let Some(dependencies) = package.get(field) {
-                if !dependencies.is_object()
-                    || dependencies.as_object().is_some_and(|map| !map.is_empty())
-                {
-                    return Err("This preview currently supports dependency-free Node apps. Dependency-aware development profiles are a later milestone; Build remains available.".into());
-                }
+}
+
+fn package_has_dependencies(bytes: &[u8]) -> Result<bool, String> {
+    let package: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("package.json is invalid: {e}"))?;
+    if !package.is_object() {
+        return Err("package.json must be an object.".into());
+    }
+    for field in ["dependencies", "optionalDependencies"] {
+        if let Some(dependencies) = package.get(field) {
+            if !dependencies.is_object()
+                || dependencies.as_object().is_some_and(|map| !map.is_empty())
+            {
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+fn detect_profile(files: &[(String, Vec<u8>)]) -> Result<PreviewProfile, String> {
+    let has_server_js = files.iter().any(|(path, _)| path == "server.js");
+    if has_server_js {
+        match files.iter().find(|(path, _)| path == "package.json") {
+            Some((_, bytes)) => {
+                if !package_has_dependencies(bytes)? {
+                    return Ok(PreviewProfile::NodeFast);
+                }
+            }
+            None => return Ok(PreviewProfile::NodeFast),
+        }
+    }
+    if let Some((_, bytes)) = files.iter().find(|(path, _)| path == "Containerfile") {
+        let text = String::from_utf8_lossy(bytes);
+        if crate::pocketize::is_placeholder_containerfile(&text) {
+            return Err(
+                "Finish adapting Containerfile in your coding tool first to use Live Preview or Build & start."
+                    .into(),
+            );
+        }
+        return Ok(PreviewProfile::Containerfile);
+    }
+    Err(
+        "This Pocket needs an adapted Containerfile (or a dependency-free root server.js) to run Live Preview."
+            .into(),
+    )
+}
+
+/// Returns an explanation when isolated Live Preview is not supported for
+/// `project`, inspecting the live linked folder when available so unsynced
+/// edits (such as switching to `v1alpha2` or adapting a placeholder
+/// `Containerfile`) update preview availability immediately.
+pub(crate) fn unavailable_reason(
+    project: &Project,
+    linked_folder: Option<&Path>,
+    stored_source: Option<&Path>,
+) -> Option<String> {
+    let live_dir = linked_folder.filter(|dir| dir.is_dir());
+    let live_manifest =
+        live_dir.and_then(|dir| read_linked_manifest(dir, &project.manifest.metadata.id));
+    let manifest = live_manifest.as_ref().unwrap_or(&project.manifest);
+    if manifest.is_v2() {
+        return Some(v2_unavailable_reason(manifest).to_owned());
+    }
+    let target_dir = live_dir.or_else(|| stored_source.filter(|dir| dir.is_dir()));
+    if let Some(dir) = target_dir {
+        let has_server_js = std::fs::symlink_metadata(dir.join("server.js"))
+            .is_ok_and(|meta| meta.file_type().is_file());
+        if has_server_js {
+            let has_deps = read_bounded_regular_file(&dir.join("package.json"), MAX_MANIFEST_BYTES)
+                .and_then(|bytes| package_has_dependencies(&bytes).ok())
+                .unwrap_or(false);
+            if !has_deps {
+                return None;
+            }
+        }
+        if let Some(bytes) =
+            read_bounded_regular_file(&dir.join("Containerfile"), MAX_MANIFEST_BYTES)
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            if crate::pocketize::is_placeholder_containerfile(&text) {
+                return Some(
+                    "Finish adapting Containerfile in your coding tool first to use Live Preview or Build & start."
+                        .to_owned(),
+                );
+            }
+            return None;
+        }
+        return Some(
+            "Add a Containerfile (or a dependency-free root server.js) to run Live Preview."
+                .to_owned(),
+        );
+    }
+    if project.files.iter().any(|path| path == "server.js") {
+        return None;
+    }
+    if !project.containerfile.is_empty()
+        && !crate::pocketize::is_placeholder_containerfile(&project.containerfile)
+    {
+        return None;
+    }
+    Some(
+        "Finish adapting Containerfile in your coding tool first to use Live Preview or Build & start."
+            .to_owned(),
+    )
 }
 
 struct CapturedSource {
     files: Vec<(String, Vec<u8>)>,
     manifest: Manifest,
     summary: SourceSummary,
+    profile: PreviewProfile,
 }
 
 fn capture_linked(store: &Store, project: &Project) -> Result<CapturedSource, String> {
@@ -231,11 +351,15 @@ fn capture_linked(store: &Store, project: &Project) -> Result<CapturedSource, St
             "The linked manifest's metadata.id changed. Restore it to preview this Pocket.".into(),
         );
     }
-    validate_profile(&files)?;
+    if manifest.is_v2() {
+        return Err(v2_unavailable_reason(&manifest).into());
+    }
+    let profile = detect_profile(&files)?;
     Ok(CapturedSource {
         files,
         manifest,
         summary,
+        profile,
     })
 }
 
@@ -258,19 +382,50 @@ async fn resolve_preview_runtime(
     }
 }
 
+fn create_preview_build_dir(staging_dir: &Path) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if !staging_dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(staging_dir)
+                .map_err(|e| format!("Could not prepare preview staging directory: {e}"))?;
+        }
+        let dir = staging_dir.join(format!("preview-build-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("Could not create preview build output directory: {e}"))?;
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(staging_dir)
+            .map_err(|e| format!("Could not prepare preview staging directory: {e}"))?;
+        let dir = staging_dir.join(format!("preview-build-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir)
+            .map_err(|e| format!("Could not create preview build output directory: {e}"))?;
+        Ok(dir)
+    }
+}
+
 /// Refreshes the preview without changing the project's working snapshot,
 /// installed image, revisions, external files, or application data volume.
-/// Callers hold Controller through capture, mirror publication and refresh.
+/// Containerfile image builds run outside `controller.lifecycle_guard()` and
+/// cancel immediately if the user clicks Stop.
 #[allow(clippy::too_many_arguments)]
 async fn update(
     store: &Store,
     rt: &crate::engine::ContainerRuntime,
     staging_dir: &Path,
+    controller: &crate::Controller,
     id: &str,
     progress: &mut Progress,
     previews: &Previews,
     session: &PreviewSession,
-    options: &LaunchOptions,
+    options: &mut LaunchOptions,
 ) -> Result<bool, String> {
     let root = store.root().to_owned();
     let project_id = id.to_owned();
@@ -281,15 +436,16 @@ async fn update(
             files,
             manifest,
             summary,
+            profile,
         } = capture_linked(&store, &project)?;
-        Ok::<_, String>((files, manifest, summary.source_digest))
+        Ok::<_, String>((files, manifest, summary.source_digest, profile))
     })
     .await
     .map_err(|_| "Capturing development source was interrupted.".to_owned())??;
     if !session.is_active() {
         return Ok(false);
     }
-    let (files, manifest, digest) = captured;
+    let (files, manifest, digest, profile) = captured;
     {
         let mut access = session.access();
         access.pending = access.review(&manifest.preview_apis);
@@ -317,11 +473,57 @@ async fn update(
     if !session.is_active() {
         return Ok(false);
     }
-    let reconfigure = progress.manifest.as_ref().is_some_and(|previous| {
+
+    if profile == PreviewProfile::Containerfile {
+        let needs_build = progress.built_digest.as_deref() != Some(digest.as_str())
+            || progress.built_image.is_none();
+        if needs_build {
+            previews.mark_building(id, "Building preview container image…");
+            let build_dir = create_preview_build_dir(staging_dir)?;
+            let build_progress = crate::builder::BuildProgressHandle::new();
+            let build_result = tokio::select! {
+                res = crate::builder::build_preview_image_with_runtime(
+                    rt,
+                    crate::preview_source::PreviewSource::root(&source),
+                    &build_dir,
+                    id,
+                    &build_progress,
+                ) => Some(res),
+                () = session.wait_cancelled() => None,
+            };
+            let _ = std::fs::remove_dir_all(&build_dir);
+            let Some(result) = build_result else {
+                return Ok(false);
+            };
+            let image_id = result?;
+            progress.built_image = Some(image_id);
+            progress.built_digest = Some(digest.clone());
+        }
+    } else {
+        progress.built_image = None;
+        progress.built_digest = None;
+    }
+
+    let _lifecycle = controller.lifecycle_guard().await;
+    if !session.is_active() {
+        return Ok(false);
+    }
+    options.built_image = if profile == PreviewProfile::Containerfile {
+        progress.built_image.clone()
+    } else {
+        None
+    };
+
+    let manifest_changed = progress.manifest.as_ref().is_some_and(|previous| {
         previous.web.port != manifest.web.port || previous.storage.path != manifest.storage.path
     });
-    let configuring =
-        progress.reconfigure || reconfigure || network_changed || progress.manifest.is_none();
+    let profile_changed = progress.profile != Some(profile);
+    let configuring = profile == PreviewProfile::Containerfile
+        || profile_changed
+        || progress.reconfigure
+        || manifest_changed
+        || network_changed
+        || progress.manifest.is_none();
     progress.allowed_hosts.clone_from(&options.allowed_hosts);
     let outcome = if configuring || previews.status(id, 0).is_none() {
         // A freshly started watcher must not adopt a container with settings
@@ -347,6 +549,7 @@ async fn update(
     progress.reconfigure = false;
     progress.successful = Some(digest);
     progress.manifest = Some(manifest);
+    progress.profile = Some(profile);
     progress.dirty.clear();
     Ok(true)
 }
@@ -391,7 +594,6 @@ async fn watch_project(
                 let network_changed = session.access().allowed != options.allowed_hosts;
                 if changed || network_changed || reconciled.elapsed() >= RECONCILE {
                     reconciled = Instant::now();
-                    let _lifecycle = controller.lifecycle_guard().await;
                     if !session.is_active() {
                         break;
                     }
@@ -400,15 +602,21 @@ async fn watch_project(
                         &store,
                         &rt,
                         &staging_dir,
+                        &controller,
                         &id,
                         &mut progress,
                         &previews,
                         &session,
-                        &options,
+                        &mut options,
                     )
                     .await
                     {
-                        Err(error) => report(&previews, &id, &error),
+                        Err(error) => {
+                            let _lifecycle = controller.lifecycle_guard().await;
+                            if session.is_active() {
+                                report(&previews, &id, &error);
+                            }
+                        }
                         Ok(true) => on_ready(),
                         Ok(false) => {}
                     }
@@ -497,25 +705,51 @@ mod tests {
             crate::source::source_signature(temp.path()).unwrap(),
             original
         );
-        let files = vec![
+        let files_with_deps_and_cf = vec![
             ("server.js".into(), b"one".to_vec()),
+            ("Containerfile".into(), b"FROM node:24-alpine\n".to_vec()),
             (
                 "package.json".into(),
                 br#"{"dependencies":{"a":"1"}}"#.to_vec(),
             ),
         ];
-        assert!(validate_profile(&files)
-            .unwrap_err()
-            .contains("dependency-free"));
-        assert!(validate_profile(&[
-            ("server.js".into(), b"one".to_vec()),
-            (
-                "package.json".into(),
-                br#"{"devDependencies":{"formatter":"1"}}"#.to_vec()
+        assert_eq!(
+            detect_profile(&files_with_deps_and_cf).unwrap(),
+            PreviewProfile::Containerfile
+        );
+        assert_eq!(
+            detect_profile(&[
+                ("server.js".into(), b"one".to_vec()),
+                (
+                    "package.json".into(),
+                    br#"{"devDependencies":{"formatter":"1"}}"#.to_vec()
+                )
+            ])
+            .unwrap(),
+            PreviewProfile::NodeFast
+        );
+        assert_eq!(
+            detect_profile(&[
+                ("app.py".into(), b"print('hi')\n".to_vec()),
+                (
+                    "Containerfile".into(),
+                    b"FROM python:3.12-alpine\n".to_vec()
+                ),
+            ])
+            .unwrap(),
+            PreviewProfile::Containerfile
+        );
+        assert!(detect_profile(&[(
+            "Containerfile".into(),
+            format!(
+                "{}\nFROM node:24-alpine\n",
+                crate::pocketize::PLACEHOLDER_CONTAINERFILE_MARKER
             )
-        ])
-        .is_ok());
-        assert!(validate_profile(&[]).unwrap_err().contains("server.js"));
+            .into_bytes(),
+        ),])
+        .unwrap_err()
+        .contains("adapting Containerfile"));
+        assert!(detect_profile(&[]).unwrap_err().contains("Containerfile"));
     }
 
     #[test]
@@ -591,6 +825,135 @@ storage:
                 name: "Initial Feed".into(),
                 purpose: "Seed price data.".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn unavailable_reason_detects_missing_server_js_dependencies_and_live_v2_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pocketwatch");
+        std::fs::create_dir(&root).unwrap();
+        let v1_manifest = "\
+apiVersion: pockets.dev/v1alpha1
+kind: Pocket
+metadata:
+  id: pocketwatch
+  name: Pocketwatch
+  version: 0.1.0
+  description: Watchlist app.
+runtime:
+  image: pockets-local/pocketwatch:dev
+  architectures:
+    - arm64
+    - amd64
+web:
+  port: 8080
+  healthcheck: /health
+storage:
+  name: data
+  path: /data
+";
+        std::fs::write(root.join("pocket.yaml"), v1_manifest).unwrap();
+        std::fs::write(root.join("Containerfile"), "FROM node:22-alpine\n").unwrap();
+        std::fs::write(root.join("server.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"pocketwatch","devDependencies":{"prettier":"3.0.0"}}"#,
+        )
+        .unwrap();
+
+        let store = Store::new(temp.path().join("app-data/projects"));
+        let project = crate::development::link(&store, None, &root).unwrap();
+        let stored_source = store.source_path(&project.id).unwrap();
+
+        // Starter dependency-free root server.js app uses NodeFast Live Preview.
+        assert_eq!(
+            unavailable_reason(&project, Some(&root), Some(&stored_source)),
+            None
+        );
+        assert_eq!(
+            capture_linked(&store, &project).unwrap().profile,
+            PreviewProfile::NodeFast
+        );
+
+        // Removing root server.js while keeping an adapted Containerfile stays
+        // previewable via Containerfile-backed Live Preview!
+        std::fs::remove_file(root.join("server.js")).unwrap();
+        assert_eq!(
+            unavailable_reason(&project, Some(&root), Some(&stored_source)),
+            None
+        );
+        assert_eq!(
+            capture_linked(&store, &project).unwrap().profile,
+            PreviewProfile::Containerfile
+        );
+
+        // Restoring server.js with npm dependencies also switches cleanly to Containerfile preview.
+        std::fs::write(root.join("server.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"pocketwatch","dependencies":{"express":"4.19.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unavailable_reason(&project, Some(&root), Some(&stored_source)),
+            None
+        );
+        assert_eq!(
+            capture_linked(&store, &project).unwrap().profile,
+            PreviewProfile::Containerfile
+        );
+
+        // An unadapted placeholder Containerfile (without NodeFast) disables Live Preview until adapted.
+        std::fs::remove_file(root.join("server.js")).unwrap();
+        std::fs::write(
+            root.join("Containerfile"),
+            format!(
+                "{}\nFROM node:24-alpine\n",
+                crate::pocketize::PLACEHOLDER_CONTAINERFILE_MARKER
+            ),
+        )
+        .unwrap();
+        let placeholder_reason =
+            unavailable_reason(&project, Some(&root), Some(&stored_source)).unwrap();
+        assert!(
+            placeholder_reason.contains("adapting Containerfile"),
+            "got: {placeholder_reason}"
+        );
+
+        // Upgrading live pocket.yaml to v1alpha2 Compose disables isolated Live Preview before syncing
+        // and capture_linked rejects with the Compose message rather than missing server.js.
+        std::fs::write(root.join("Containerfile"), "FROM node:22-alpine\n").unwrap();
+        std::fs::write(
+            root.join("compose.yaml"),
+            "services:\n  web:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+        let v2_manifest = "\
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: pocketwatch
+  name: Pocketwatch
+  version: 0.1.0
+  description: Watchlist app.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: web
+    port: 80
+    healthcheck: /
+";
+        std::fs::write(root.join("pocket.yaml"), v2_manifest).unwrap();
+        let live_v2 = unavailable_reason(&project, Some(&root), Some(&stored_source)).unwrap();
+        assert!(live_v2.contains("Compose Pockets"), "got: {live_v2}");
+        let capture_err = capture_linked(&store, &project).err().unwrap();
+        assert!(
+            capture_err.contains("Compose Pockets"),
+            "got: {capture_err}"
         );
     }
 }
@@ -715,6 +1078,7 @@ impl PreviewService {
                 LaunchOptions {
                     variables: values,
                     allowed_hosts,
+                    built_image: None,
                 },
                 move || capture(capture_id.clone()),
             )
@@ -809,31 +1173,40 @@ pub struct PreviewNetwork {
 
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 
-/// Reads `previewApis` from the verified linked folder's live `pocket.yaml`
-/// when it is a safe, bounded regular file belonging to this project, falling
-/// back to the stored snapshot manifest if the file is mid-edit or unreadable.
-fn read_linked_manifest_apis(folder: &Path, expected_id: &str) -> Option<Vec<PreviewApi>> {
+fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
 
-    let path = folder.join("pocket.yaml");
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > limit {
         return None;
     }
-    let file = std::fs::File::open(&path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    file.take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
         return None;
     }
+    Some(bytes)
+}
+
+/// Reads the verified linked folder's live `pocket.yaml` when it is a safe,
+/// bounded regular file belonging to this project, returning `None` if the
+/// file is mid-edit, unreadable, or carries a different project id.
+fn read_linked_manifest(folder: &Path, expected_id: &str) -> Option<Manifest> {
+    let bytes = read_bounded_regular_file(&folder.join("pocket.yaml"), MAX_MANIFEST_BYTES)?;
     let yaml = String::from_utf8(bytes).ok()?;
     let manifest = crate::manifest::parse_manifest(&yaml).ok()?;
     if manifest.metadata.id != expected_id {
         return None;
     }
-    Some(manifest.preview_apis)
+    Some(manifest)
+}
+
+/// Reads `previewApis` from the verified linked folder's live `pocket.yaml`
+/// when it is a safe, bounded regular file belonging to this project, falling
+/// back to the stored snapshot manifest if the file is mid-edit or unreadable.
+fn read_linked_manifest_apis(folder: &Path, expected_id: &str) -> Option<Vec<PreviewApi>> {
+    read_linked_manifest(folder, expected_id).map(|manifest| manifest.preview_apis)
 }
 
 fn read_preview_network(store: &Store, project_id: &str) -> Result<PreviewNetwork, String> {

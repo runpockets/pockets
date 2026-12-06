@@ -139,6 +139,10 @@ function safeExternalUrl(url?: string | null): string | null {
   return /^https?:\/\//i.test(url) ? url : null;
 }
 
+function formatError(failure: unknown): string {
+  return failure instanceof Error ? failure.message : String(failure);
+}
+
 function isMacHost(): boolean {
   if (typeof navigator !== "undefined") {
     const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
@@ -348,6 +352,7 @@ export default function NewProject({
   const [folder, setFolder] = useState("");
   const [customFolder, setCustomFolder] = useState(false);
   const [editingFolder, setEditingFolder] = useState(false);
+  const [exampleMode, setExampleMode] = useState(false);
   const [existingTab, setExistingTab] = useState<ExistingTab>("hub");
 
   const [hubPockets, setHubPockets] = useState<HubPocket[]>([]);
@@ -449,6 +454,34 @@ export default function NewProject({
                 folderPath: "",
                 folderName: folder || project.manifest.metadata.id,
               },
+        );
+      }
+    } catch (failure) {
+      if (mounted.current) setError(String(failure));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function submitCreateExample() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const project = await invoke<Project | null>("create_example_pocket", {
+        name: "My todo list",
+        folderName: "my-todo-list",
+      });
+      if (project !== null) {
+        onCreated(
+          { ...project, developmentLinked: true },
+          {
+            kind: "example",
+            folderPath: "",
+            folderName: project.manifest.metadata.id,
+          },
         );
       }
     } catch (failure) {
@@ -583,30 +616,46 @@ export default function NewProject({
       );
       if (mounted.current) {
         setRepoPreview(preview);
-        setGithubImportChoice("compose_wrapper");
+        setGithubImportChoice(
+          preview.composeFile ? "source_snapshot" : "compose_wrapper",
+        );
         setWatchGithubUpstream(true);
       }
     } catch (failure) {
-      if (mounted.current) setInspectError(String(failure));
+      if (mounted.current) setInspectError(formatError(failure));
     } finally {
       if (mounted.current) setInspecting(false);
     }
   }
 
-  async function pullGitHubRepo(source: string) {
+  async function pullGitHubRepo(
+    source: string,
+    origin: "hub" | "github" = "hub",
+  ) {
     const trimmed = source.trim();
     if (inFlight.current || trimmed === "") return;
     inFlight.current = true;
     setBusy(true);
     setPullingRepo(trimmed);
     setError(null);
+    if (origin === "github") {
+      setInspectError(null);
+    } else {
+      setHubError(null);
+    }
     try {
       const project = await invoke<Project>("add_github_pocket", {
         source: trimmed,
       });
       onCreated({ ...project, developmentLinked: true });
     } catch (failure) {
-      if (mounted.current) setError(String(failure));
+      if (mounted.current) {
+        if (origin === "github") {
+          setInspectError(formatError(failure));
+        } else {
+          setHubError(formatError(failure));
+        }
+      }
     } finally {
       inFlight.current = false;
       if (mounted.current) {
@@ -625,6 +674,7 @@ export default function NewProject({
     setBusy(true);
     setPullingRepo(inspection.slug);
     setError(null);
+    setInspectError(null);
     const isWrapper = strategy === "compose_wrapper";
     try {
       const payload: Record<string, unknown> = {
@@ -664,7 +714,7 @@ export default function NewProject({
         );
       }
     } catch (failure) {
-      if (mounted.current) setError(String(failure));
+      if (mounted.current) setInspectError(formatError(failure));
     } finally {
       inFlight.current = false;
       if (mounted.current) {
@@ -804,127 +854,233 @@ export default function NewProject({
 
           <section
             className="new-project-section new-project-create-section"
-            aria-label="Create a project"
+            aria-label={
+              exampleMode ? "Create Example Pocket" : "Create a project"
+            }
           >
-            <div className="new-project-intro">
-              <h2 className="new-project-heading">Create a project</h2>
-              <p className="hint">
-                Start from a runnable Node template, build it in your coding
-                tool, and watch saved edits refresh here.
-              </p>
-            </div>
-            <form
-              className="new-project-create-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (createValid) void submitCreateOrLink();
-              }}
-              aria-busy={busy}
-            >
-              <div className="new-project-field-group">
-                <label className="new-project-field">
-                  <span className="new-project-field-label">Project name</span>
-                  <input
-                    className="new-project-name-input"
-                    value={name}
-                    maxLength={80}
-                    required
-                    disabled={busy}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setName(value);
-                      if (!customFolder) setFolder(slugFromName(value));
-                    }}
-                    placeholder="Habit tracker"
-                  />
-                </label>
+            {exampleMode ? (
+              <>
+                <div className="new-project-intro">
+                  <div className="new-project-heading-row">
+                    <h2 className="new-project-heading">
+                      Create Example Pocket
+                    </h2>
+                    <button
+                      type="button"
+                      className="new-project-link-button new-project-mode-link"
+                      disabled={busy}
+                      onClick={() => {
+                        setError(null);
+                        setExampleMode(false);
+                      }}
+                    >
+                      Back to custom project
+                    </button>
+                  </div>
+                  <p className="hint">
+                    Take a quick guided tour: create a prefilled Todo List
+                    draft, copy the AI starter prompt, and watch a mock coding
+                    tool build and update it live in preview.
+                  </p>
+                </div>
+                <form
+                  className="new-project-create-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void submitCreateExample();
+                  }}
+                  aria-busy={busy}
+                >
+                  <div className="new-project-field-group">
+                    <label className="new-project-field">
+                      <span className="new-project-field-label">
+                        Project name
+                      </span>
+                      <input
+                        className="new-project-name-input new-project-example-input"
+                        value="My todo list"
+                        readOnly
+                        disabled={busy}
+                        aria-readonly="true"
+                      />
+                    </label>
+                    <div className="new-project-folder-inline">
+                      <span className="new-project-folder-prefix">Folder</span>
+                      <span className="new-project-folder-value">
+                        my-todo-list
+                      </span>
+                      <span
+                        className="new-project-folder-sep"
+                        aria-hidden="true"
+                      >
+                        ·
+                      </span>
+                      <span className="new-project-folder-prefix">
+                        Saved to your Drafts automatically
+                      </span>
+                    </div>
+                  </div>
 
-                {showFolderInput ? (
-                  <div className="new-project-folder-editor">
-                    <div className="new-project-folder-editor-row">
-                      <label className="new-project-folder-label">
+                  <div className="new-project-submit-row">
+                    <button
+                      type="submit"
+                      className="button-primary new-project-submit-button"
+                      disabled={busy}
+                    >
+                      {busy && pullingRepo === null
+                        ? "Creating…"
+                        : "Create Example Project"}
+                    </button>
+                    <p className="hint new-project-submit-hint">
+                      Creates a real <strong>My todo list</strong> draft you can
+                      preview and build once the guided walkthrough finishes.
+                    </p>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <>
+                <div className="new-project-intro">
+                  <div className="new-project-heading-row">
+                    <h2 className="new-project-heading">Create a project</h2>
+                    <button
+                      type="button"
+                      className="new-project-link-button new-project-mode-link"
+                      disabled={busy}
+                      onClick={() => {
+                        setError(null);
+                        setExampleMode(true);
+                      }}
+                    >
+                      Try a guided example
+                    </button>
+                  </div>
+                  <p className="hint">
+                    Start from a runnable Node template, build it in your coding
+                    tool, and watch saved edits refresh here.
+                  </p>
+                </div>
+                <form
+                  className="new-project-create-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (createValid) void submitCreateOrLink();
+                  }}
+                  aria-busy={busy}
+                >
+                  <div className="new-project-field-group">
+                    <label className="new-project-field">
+                      <span className="new-project-field-label">
+                        Project name
+                      </span>
+                      <input
+                        className="new-project-name-input"
+                        value={name}
+                        maxLength={80}
+                        required
+                        disabled={busy}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setName(value);
+                          if (!customFolder) setFolder(slugFromName(value));
+                        }}
+                        placeholder="Habit tracker"
+                      />
+                    </label>
+
+                    {showFolderInput ? (
+                      <div className="new-project-folder-editor">
+                        <div className="new-project-folder-editor-row">
+                          <label className="new-project-folder-label">
+                            <span className="new-project-folder-prefix">
+                              Folder name
+                            </span>
+                            <input
+                              ref={folderInputRef}
+                              value={folder}
+                              maxLength={63}
+                              pattern="[a-z0-9]+(-[a-z0-9]+)*"
+                              required
+                              disabled={busy}
+                              aria-invalid={showFolderError || undefined}
+                              aria-describedby={
+                                showFolderError ? folderErrorId : undefined
+                              }
+                              onChange={(event) => {
+                                setCustomFolder(true);
+                                setFolder(event.target.value);
+                              }}
+                              placeholder="habit-tracker"
+                            />
+                          </label>
+                          {folderValid && (
+                            <button
+                              type="button"
+                              className="new-project-link-button"
+                              disabled={busy}
+                              onClick={() => setEditingFolder(false)}
+                            >
+                              Done
+                            </button>
+                          )}
+                        </div>
+                        {showFolderError && (
+                          <p id={folderErrorId} className="error">
+                            Use lowercase letters, numbers, and single hyphens
+                            (for example, habit-tracker).
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="new-project-folder-inline">
                         <span className="new-project-folder-prefix">
-                          Folder name
+                          Folder
                         </span>
-                        <input
-                          ref={folderInputRef}
-                          value={folder}
-                          maxLength={63}
-                          pattern="[a-z0-9]+(-[a-z0-9]+)*"
-                          required
-                          disabled={busy}
-                          aria-invalid={showFolderError || undefined}
-                          aria-describedby={
-                            showFolderError ? folderErrorId : undefined
+                        <span
+                          className={
+                            folder
+                              ? "new-project-folder-value"
+                              : "new-project-folder-placeholder"
                           }
-                          onChange={(event) => {
-                            setCustomFolder(true);
-                            setFolder(event.target.value);
-                          }}
-                          placeholder="habit-tracker"
-                        />
-                      </label>
-                      {folderValid && (
+                        >
+                          {folder || "habit-tracker"}
+                        </span>
+                        <span
+                          className="new-project-folder-sep"
+                          aria-hidden="true"
+                        >
+                          ·
+                        </span>
                         <button
                           type="button"
                           className="new-project-link-button"
                           disabled={busy}
-                          onClick={() => setEditingFolder(false)}
+                          onClick={() => setEditingFolder(true)}
                         >
-                          Done
+                          Change
                         </button>
-                      )}
-                    </div>
-                    {showFolderError && (
-                      <p id={folderErrorId} className="error">
-                        Use lowercase letters, numbers, and single hyphens (for
-                        example, habit-tracker).
-                      </p>
+                      </div>
                     )}
                   </div>
-                ) : (
-                  <div className="new-project-folder-inline">
-                    <span className="new-project-folder-prefix">Folder</span>
-                    <span
-                      className={
-                        folder
-                          ? "new-project-folder-value"
-                          : "new-project-folder-placeholder"
-                      }
-                    >
-                      {folder || "habit-tracker"}
-                    </span>
-                    <span className="new-project-folder-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <button
-                      type="button"
-                      className="new-project-link-button"
-                      disabled={busy}
-                      onClick={() => setEditingFolder(true)}
-                    >
-                      Change
-                    </button>
-                  </div>
-                )}
-              </div>
 
-              <div className="new-project-submit-row">
-                <button
-                  type="submit"
-                  className="button-primary new-project-submit-button"
-                  disabled={busy || !createValid}
-                >
-                  {busy && pullingRepo === null
-                    ? "Working…"
-                    : "Create project…"}
-                </button>
-                <p className="hint new-project-submit-hint">
-                  Pockets scaffolds a new folder with the starter app, manifest,
-                  tests, and agent instructions.
-                </p>
-              </div>
-            </form>
+                  <div className="new-project-submit-row">
+                    <button
+                      type="submit"
+                      className="button-primary new-project-submit-button"
+                      disabled={busy || !createValid}
+                    >
+                      {busy && pullingRepo === null
+                        ? "Working…"
+                        : "Create project…"}
+                    </button>
+                    <p className="hint new-project-submit-hint">
+                      Pockets scaffolds a new folder with the starter app,
+                      manifest, tests, and agent instructions.
+                    </p>
+                  </div>
+                </form>
+              </>
+            )}
           </section>
 
           <section
@@ -1068,7 +1224,7 @@ export default function NewProject({
                   </div>
                 </form>
 
-                {inspectError && (
+                {inspectError && !repoPreview && (
                   <p role="alert" className="error">
                     {inspectError}
                   </p>
@@ -1187,9 +1343,9 @@ export default function NewProject({
                             </>
                           ) : repoPreview.composeFile ? (
                             <>
-                              Downloads a shallow snapshot of the latest files
-                              (no git history) into a new folder and scaffolds
-                              Pocket files for your coding tool to adapt.
+                              Found <code>{repoPreview.composeFile}</code>,
+                              which references local repo files. Choose how to
+                              set this up for your coding tool:
                             </>
                           ) : (
                             <>
@@ -1199,7 +1355,6 @@ export default function NewProject({
                           )}
                         </p>
                         {repoPreview.mode === "source_snapshot" &&
-                          !repoPreview.composeFile &&
                           !(
                             repoPreview.existingProjectId && onSelectProject
                           ) && (
@@ -1222,9 +1377,10 @@ export default function NewProject({
                                     githubImportChoice === "compose_wrapper"
                                   }
                                   disabled={busy}
-                                  onChange={() =>
-                                    setGithubImportChoice("compose_wrapper")
-                                  }
+                                  onChange={() => {
+                                    setGithubImportChoice("compose_wrapper");
+                                    setInspectError(null);
+                                  }}
                                 />
                                 <span
                                   className="new-project-choice-indicator"
@@ -1255,9 +1411,10 @@ export default function NewProject({
                                     githubImportChoice === "source_snapshot"
                                   }
                                   disabled={busy}
-                                  onChange={() =>
-                                    setGithubImportChoice("source_snapshot")
-                                  }
+                                  onChange={() => {
+                                    setGithubImportChoice("source_snapshot");
+                                    setInspectError(null);
+                                  }}
                                 />
                                 <span
                                   className="new-project-choice-indicator"
@@ -1319,6 +1476,12 @@ export default function NewProject({
                       </>
                     )}
 
+                    {inspectError && (
+                      <p role="alert" className="error">
+                        {inspectError}
+                      </p>
+                    )}
+
                     <div className="new-project-repo-actions">
                       {repoPreview.existingProjectId && onSelectProject ? (
                         <>
@@ -1341,14 +1504,15 @@ export default function NewProject({
                           type="button"
                           className="button-primary new-project-action-right"
                           disabled={busy || !repoPreview.hostSupported}
-                          onClick={() => void pullGitHubRepo(repoPreview.slug)}
+                          onClick={() =>
+                            void pullGitHubRepo(repoPreview.slug, "github")
+                          }
                         >
                           {pullingRepo === repoPreview.slug
                             ? "Pulling…"
                             : "Pull Pocket"}
                         </button>
-                      ) : repoPreview.mode === "source_snapshot" &&
-                        !repoPreview.composeFile ? (
+                      ) : repoPreview.mode === "source_snapshot" ? (
                         <button
                           type="button"
                           className="button-primary new-project-action-right"

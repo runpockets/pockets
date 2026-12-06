@@ -14,8 +14,10 @@ import PocketSidebar, {
   type ResourceSnapshot,
 } from "./PocketSidebar";
 import ExternalWorkspace, {
+  buildStarterPrompt,
   type PocketizeSourceInfo,
 } from "./ExternalWorkspace";
+import type { GuidedPreviewPhase } from "./ExampleGuidedPreview";
 
 const POCKETIZE_HANDOFF_STORAGE_KEY = "pockets:pocketize-handoff";
 
@@ -315,6 +317,17 @@ export default function App() {
       return next;
     });
   }, []);
+  const expandPreview = useCallback(() => {
+    setLayout((current) => {
+      if (!current.previewCollapsed) return current;
+      const next: LayoutState = {
+        ...current,
+        previewCollapsed: false,
+      };
+      saveLayout(next);
+      return next;
+    });
+  }, []);
   const setPreviewWidth = useCallback((width: number | null) => {
     setLayout((current) => {
       if (current.previewWidth === width) return current;
@@ -557,16 +570,20 @@ export default function App() {
     routeProjectId !== null && catalogTrustworthy && selectedProject === null;
   const selectedIsV2 =
     selectedProject?.manifest.apiVersion === "pockets.dev/v1alpha2";
-  const previewUnavailableReason = selectedIsV2
-    ? selectedProject?.manifest.v2?.compose
-      ? "Live Preview is for building single-file web apps. Compose Pockets run directly via Build & start."
-      : "Live Preview is for building single-file web apps. Multi-service Pockets run directly via Build & start."
-    : null;
+  const previewUnavailableReason =
+    selectedProject?.previewUnavailableReason ??
+    (selectedIsV2
+      ? selectedProject?.manifest.v2?.compose
+        ? "Compose Pockets run directly via Build & start — once running, the live app appears here."
+        : "Multi-service Pockets run directly via Build & start — once running, the live app appears here."
+      : null);
   const previewProjectId =
-    selectedProject?.developmentLinked && !selectedIsV2
+    selectedProject?.developmentLinked && !previewUnavailableReason
       ? selectedProject.id
       : null;
-  const preview = useProjectPreview(previewProjectId);
+  const preview = useProjectPreview(previewProjectId, {
+    onStartError: () => setRefreshKey((value) => value + 1),
+  });
   const previewRevisionRef = useRef<{
     projectId: string | null;
     revision: number | null;
@@ -595,6 +612,41 @@ export default function App() {
   const selectedRunning =
     selectedStatus?.status === "ready" &&
     selectedStatus.value.state === "running";
+  const isRemoteHost =
+    typeof window !== "undefined" &&
+    window.location.hostname !== "localhost" &&
+    window.location.hostname !== "127.0.0.1" &&
+    window.location.hostname !== "[::1]" &&
+    !window.location.hostname.endsWith(".localhost");
+  const selectedInstalledBuilt =
+    selectedProject !== null &&
+    (selectedProject.installed != null ||
+      selectedProject.builtImageId !== null);
+  const selectedInstalledUrl =
+    selectedRunning && selectedStatus?.status === "ready"
+      ? ((isRemoteHost
+          ? (selectedStatus.value.tailscale?.url ?? selectedStatus.value.url)
+          : selectedStatus.value.url) ?? null)
+      : null;
+  const installedPreviewView =
+    selectedProject !== null && selectedInstalledBuilt
+      ? {
+          built: true,
+          running: selectedRunning,
+          url: selectedInstalledUrl,
+          reloadKey:
+            selectedProject.installed?.sourceDigest ??
+            selectedProject.builtImageId ??
+            selectedProject.sourceDigest,
+          onStart: async () => {
+            await invoke("start_project", { id: selectedProject.id });
+            setRefreshKey((value) => value + 1);
+          },
+          onOpen: async () => {
+            await invoke("open_project", { id: selectedProject.id });
+          },
+        }
+      : null;
   const selectedFaviconCacheKey =
     selectedProject !== null
       ? `${selectedProject.sourceDigest.slice(0, 12)}-${selectedRunning ? "1" : "0"}`
@@ -782,6 +834,10 @@ export default function App() {
 
   const [pocketizeSources, setPocketizeSources] =
     useState<Record<string, PocketizeSourceInfo>>(loadPocketizeSources);
+  const [guidedWalkthrough, setGuidedWalkthrough] = useState<{
+    projectId: string;
+    phase: GuidedPreviewPhase;
+  } | null>(null);
 
   const handleDevelopmentCreated = useCallback(
     (project: Project, pocketizeSource?: PocketizeSourceInfo) => {
@@ -793,12 +849,21 @@ export default function App() {
           return next;
         });
       }
+      if (pocketizeSource?.kind === "example") {
+        setGuidedWalkthrough({
+          projectId: project.id,
+          phase: "waiting_for_copy",
+        });
+        expandPreview();
+      } else {
+        setGuidedWalkthrough(null);
+      }
       setRefreshKey((key) => key + 1);
       const current = routeRef.current;
       if (current.page === "workspace" && current.projectId === null)
         selectProject(project.id);
     },
-    [selectProject],
+    [expandPreview, selectProject],
   );
 
   // The nav rail's Workspace entry returns to the pocket the user last had
@@ -1198,6 +1263,11 @@ export default function App() {
                           faviconCacheKey={selectedFaviconCacheKey}
                           linked={selectedProject.developmentLinked === true}
                           isV2={selectedIsV2}
+                          previewUnavailable={previewUnavailableReason !== null}
+                          installedBuilt={
+                            selectedProject.installed != null ||
+                            selectedProject.builtImageId !== null
+                          }
                           installedRunning={selectedRunning}
                           previewRunning={
                             preview.status?.state === "ready" ||
@@ -1224,14 +1294,26 @@ export default function App() {
                           containerfile={selectedProject.containerfile}
                           projectFiles={selectedProject.files}
                           pocketizeSource={pocketizeSources[selectedProject.id]}
-                          onDismissPocketizeSource={() =>
+                          onDismissPocketizeSource={() => {
                             setPocketizeSources((prev) => {
                               const next = { ...prev };
                               delete next[selectedProject.id];
                               savePocketizeSources(next);
                               return next;
-                            })
-                          }
+                            });
+                            setGuidedWalkthrough((current) =>
+                              current?.projectId === selectedProject.id
+                                ? null
+                                : current,
+                            );
+                          }}
+                          onStarterPromptCopied={() => {
+                            setGuidedWalkthrough({
+                              projectId: selectedProject.id,
+                              phase: "active",
+                            });
+                            expandPreview();
+                          }}
                           previewApiAccess={preview.apiAccess}
                           previewApis={selectedProject.manifest.previewApis}
                           building={catalog.buildingProjectId !== null}
@@ -1298,6 +1380,23 @@ export default function App() {
                               newProject={routeProjectId === null}
                               previewUnavailableReason={
                                 previewUnavailableReason
+                              }
+                              installedView={installedPreviewView}
+                              guidedWalkthrough={
+                                selectedProject !== null &&
+                                guidedWalkthrough?.projectId ===
+                                  selectedProject.id
+                                  ? {
+                                      phase: guidedWalkthrough.phase,
+                                      projectName:
+                                        selectedProject.manifest.metadata.name,
+                                      starterPrompt: buildStarterPrompt(
+                                        selectedProject.manifest.metadata.name,
+                                      ),
+                                      onFinish: () =>
+                                        setGuidedWalkthrough(null),
+                                    }
+                                  : null
                               }
                               onBounds={handlePreviewBounds}
                               onTogglePreview={togglePreview}

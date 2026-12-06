@@ -85,6 +85,20 @@ impl DockerAdapter {
             .map(|_| ())
     }
 
+    pub async fn pull_image_with_progress(
+        &self,
+        image_ref: &str,
+        timeout: Duration,
+        service: Option<&str>,
+        progress: &BuildProgressHandle,
+    ) -> Result<(), String> {
+        let args = vec!["pull".to_owned(), image_ref.to_owned()];
+        builder::run_pull_command(
+            &self.bin, &args, timeout, "Docker", image_ref, service, progress,
+        )
+        .await
+    }
+
     pub async fn build_image(
         &self,
         spec: &BuildSpec,
@@ -121,7 +135,15 @@ impl DockerAdapter {
             args.push(format!("{k}={v}"));
         }
         args.push(context.to_owned());
-        builder::run_build_command(&self.bin, &args, &spec.iidfile, "Docker", progress).await
+        builder::run_build_command(
+            &self.bin,
+            &args,
+            &[("BUILDKIT_PROGRESS", "plain")],
+            &spec.iidfile,
+            "Docker",
+            progress,
+        )
+        .await
     }
 
     pub async fn list_containers(

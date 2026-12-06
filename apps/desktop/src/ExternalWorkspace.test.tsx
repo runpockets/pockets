@@ -27,8 +27,13 @@ vi.mock("./DevelopmentPanel", () => ({
     return <div data-testid="dev-panel" />;
   },
 }));
+let capturedRuntimeSettingsProps: Record<string, unknown> | null = null;
+
 vi.mock("./RuntimeSettings", () => ({
-  default: () => <div data-testid="runtime-settings" />,
+  default: (props: Record<string, unknown>) => {
+    capturedRuntimeSettingsProps = props;
+    return <div data-testid="runtime-settings" />;
+  },
 }));
 vi.mock("./PreviewNetworkSettings", () => ({
   default: () => <div data-testid="preview-network" />,
@@ -277,6 +282,49 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the starter Copy AI prompt flow for a guided example Pocket and triggers onStarterPromptCopied", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const onStarterPromptCopied = vi.fn();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    render(
+      <ExternalWorkspace
+        projectId="proj-todo-1"
+        projectName="My todo list"
+        linked
+        pocketizeSource={{
+          kind: "example",
+          folderPath: "",
+          folderName: "my-todo-list",
+        }}
+        onStarterPromptCopied={onStarterPromptCopied}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByRole("region", { name: "Next steps" });
+    expect(card.textContent).toContain("Example Pocket created");
+    expect(card.textContent).toContain("claudex");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy AI prompt" }));
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("My todo list"),
+    );
+    expect(onStarterPromptCopied).toHaveBeenCalledTimes(1);
+  });
+
   it("tailors the recreation prompt when the pocket folder lives inside the selected project", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
@@ -341,6 +389,13 @@ describe("ExternalWorkspace pocketize handoff card", () => {
   });
 
   it("renders Compose v1alpha2 AI prompt handoff and hides preview-only settings for v1alpha2 Pockets", () => {
+    mockedDevStatus = {
+      linked: true,
+      folder: "~/Code/pockets/audiobookshelf",
+      fullPath: "/home/user/Code/pockets/audiobookshelf",
+      available: true,
+      error: null,
+    };
     render(
       <ExternalWorkspace
         projectId="abs-1"
@@ -369,6 +424,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     );
 
     const card = screen.getByRole("region", { name: "Finish setup" });
+    expect(card.textContent).toContain(
+      "Open ~/Code/pockets/audiobookshelf in your coding tool",
+    );
     expect(card.textContent).toContain("adapt compose.yaml and pocket.yaml");
     expect(card.textContent).toContain("pockets.dev/v1alpha2");
     expect(card.textContent).toContain(
@@ -468,5 +526,123 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     expect(card.textContent).toContain("ryan@minipc");
     expect(card.textContent).toContain("SSH or Remote-SSH");
     expect(card.textContent).not.toContain("Open folder");
+  });
+});
+
+describe("ExternalWorkspace RuntimeSettings default environment", () => {
+  afterEach(() => {
+    capturedRuntimeSettingsProps = null;
+    cleanup();
+  });
+
+  function renderForEnv(overrides: {
+    linked?: boolean;
+    isV2?: boolean;
+    installedBuilt?: boolean;
+    installedRunning?: boolean;
+    previewRunning?: boolean;
+  }) {
+    render(
+      <ExternalWorkspace
+        projectId="coinkiwi"
+        projectName="CoinKiwi"
+        linked={overrides.linked ?? true}
+        isV2={overrides.isV2 ?? false}
+        installedBuilt={overrides.installedBuilt ?? false}
+        installedRunning={overrides.installedRunning ?? false}
+        previewRunning={overrides.previewRunning ?? false}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+    return capturedRuntimeSettingsProps;
+  }
+
+  it("defaults to installed for a linked built Pocket when preview is not running", () => {
+    expect(renderForEnv({ linked: true, installedBuilt: true })).toMatchObject({
+      defaultEnvironment: "installed",
+      showPreview: true,
+    });
+  });
+
+  it("defaults to installed for a linked running Pocket when preview is not running", () => {
+    expect(
+      renderForEnv({ linked: true, installedRunning: true }),
+    ).toMatchObject({
+      defaultEnvironment: "installed",
+      showPreview: true,
+    });
+  });
+
+  it("defaults to preview when live preview is actively running", () => {
+    expect(
+      renderForEnv({
+        linked: true,
+        installedBuilt: true,
+        installedRunning: true,
+        previewRunning: true,
+      }),
+    ).toMatchObject({
+      defaultEnvironment: "preview",
+      showPreview: true,
+    });
+  });
+
+  it("defaults to preview for an unbuilt linked draft", () => {
+    expect(
+      renderForEnv({
+        linked: true,
+        installedBuilt: false,
+        installedRunning: false,
+        previewRunning: false,
+      }),
+    ).toMatchObject({
+      defaultEnvironment: "preview",
+      showPreview: true,
+    });
+  });
+
+  it("defaults to installed and hides preview tab for v2 Pockets", () => {
+    expect(
+      renderForEnv({ linked: true, isV2: true, previewRunning: true }),
+    ).toMatchObject({
+      defaultEnvironment: "installed",
+      showPreview: false,
+    });
+  });
+
+  it("hides preview controls and defaults to installed when previewUnavailable is set on a v1alpha1 Pocket", () => {
+    render(
+      <ExternalWorkspace
+        projectId="0123456789abcdef0123456789abcdef"
+        projectName="Pocketwatch"
+        linked
+        isV2={false}
+        previewUnavailable
+        installedBuilt={false}
+        installedRunning={false}
+        previewRunning={false}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Runtime configuration")).toBeTruthy();
+    expect(screen.queryByText("Preview logs")).toBeNull();
+    expect(capturedRuntimeSettingsProps).toMatchObject({
+      defaultEnvironment: "installed",
+      showPreview: false,
+    });
   });
 });

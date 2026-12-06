@@ -159,6 +159,7 @@ async fn external_edits_refresh_recover_and_stop_without_ai_or_reimporting() {
             ]
             .into(),
             allowed_hosts: allowed,
+            built_image: None,
         },
         move || {
             notify.fetch_add(1, Ordering::AcqRel);

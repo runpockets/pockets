@@ -667,6 +667,25 @@ impl ContainerRuntime {
         }
     }
 
+    pub async fn pull_image_with_progress(
+        &self,
+        image_ref: &str,
+        timeout: Duration,
+        service: Option<&str>,
+        progress: &BuildProgressHandle,
+    ) -> Result<(), String> {
+        match self {
+            Self::Podman(a) => {
+                a.pull_image_with_progress(image_ref, timeout, service, progress)
+                    .await
+            }
+            Self::Docker(a) => {
+                a.pull_image_with_progress(image_ref, timeout, service, progress)
+                    .await
+            }
+        }
+    }
+
     /// Normalizes a Podman or Docker image ID into canonical `sha256:<64 lowercase hex>`.
     pub(crate) fn normalize_image_id(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
@@ -680,18 +699,41 @@ impl ContainerRuntime {
 
     /// Inspects a local image reference and returns its canonical `sha256:<64 hex>` ID.
     pub async fn image_inspect_id(&self, image_ref: &str) -> Result<String, String> {
+        let (id, _) = self.image_inspect_id_and_size(image_ref).await?;
+        Ok(id)
+    }
+
+    /// Inspects a local image reference and returns its canonical `sha256:<64 hex>` ID
+    /// along with its reported byte size when available.
+    pub async fn image_inspect_id_and_size(
+        &self,
+        image_ref: &str,
+    ) -> Result<(String, Option<u64>), String> {
         let out = runtime::run(
             self.binary(),
-            &["image", "inspect", "--format", "{{.Id}}", image_ref],
+            &[
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}} {{.Size}}",
+                image_ref,
+            ],
         )
         .await?;
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        Self::normalize_image_id(&raw).ok_or_else(|| {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut parts = raw.split_whitespace();
+        let id_raw = parts.next().unwrap_or("");
+        let size = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&bytes| bytes > 0);
+        let id = Self::normalize_image_id(id_raw).ok_or_else(|| {
             format!(
                 "{} returned unexpected image id {raw:?} for {image_ref:?}",
                 self.kind().display_name()
             )
-        })
+        })?;
+        Ok((id, size))
     }
 
     pub async fn start_container(&self, id_or_name: &str) -> Result<(), String> {

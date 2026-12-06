@@ -328,8 +328,9 @@ pub fn build_ai_prompt(
              `mem_limit` per service in the Compose file for its workload (e.g. 512m-1g for light \
              web apps, 2g-4g for media servers/databases, 4g-8g for ML/indexing; range 16m-16g); \
              (5) declare required settings and secrets under runtimeVariables (never committing \
-             .env values) and remove any disallowed directives (privileged, network_mode: host, \
-             engine sockets); (6) run `pockets validate`, keep metadata.id unchanged, and record \
+             .env values), remove any unused build: blocks when running published images, and \
+             remove any disallowed directives (privileged, network_mode: host, engine sockets); \
+             (6) run `pockets validate`, keep metadata.id unchanged, and record \
              a one-line summary in POCKETS_CHANGES.md when done."
         );
     }

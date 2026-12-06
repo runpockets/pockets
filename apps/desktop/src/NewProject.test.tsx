@@ -157,6 +157,74 @@ describe("New project", () => {
     });
   });
 
+  it("switches to Create Example Pocket prefilled with My todo list and creates an example draft on one click", async () => {
+    const todoProject = {
+      ...project,
+      id: "proj-todo-1",
+      manifest: {
+        ...project.manifest,
+        metadata: {
+          ...project.manifest.metadata,
+          id: "my-todo-list",
+          name: "My todo list",
+        },
+      },
+    };
+    stubInvoke({ create_example_pocket: () => todoProject });
+    const { onCreated } = renderForm();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Try a guided example" }),
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Create Example Pocket" }),
+    ).toBeTruthy();
+    expect(
+      (screen.getByLabelText("Project name") as HTMLInputElement).value,
+    ).toBe("My todo list");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Create Example Project" }),
+    );
+
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith(
+        {
+          ...todoProject,
+          developmentLinked: true,
+        },
+        {
+          kind: "example",
+          folderPath: "",
+          folderName: "my-todo-list",
+        },
+      ),
+    );
+    expect(native).toHaveBeenCalledWith("create_example_pocket", {
+      name: "My todo list",
+      folderName: "my-todo-list",
+    });
+  });
+
+  it("lets the user switch back from Create Example Pocket to Create a project", () => {
+    renderForm();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Try a guided example" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "Create Example Pocket" }),
+    ).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Back to custom project" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "Create a project" }),
+    ).toBeTruthy();
+  });
+
   it("preserves form input on picker cancellation and respects an edited folder name", async () => {
     stubInvoke({ create_development_project: () => null });
     const { onCreated } = renderForm();
@@ -765,6 +833,71 @@ describe("New project", () => {
 
     fireEvent.change(input, { target: { value: "runpockets/coinkiwi" } });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows GitHub import errors inline inside the repository preview and lets source-snapshot Compose repos switch to Create wrapper", async () => {
+    stubInvoke({
+      inspect_github_repo: () => ({
+        mode: "source_snapshot",
+        owner: "example",
+        repo: "large-compose-app",
+        slug: "example/large-compose-app",
+        repoUrl: "https://github.com/example/large-compose-app",
+        suggestedName: "Large Compose App",
+        suggestedId: "large-compose-app",
+        hostSupported: true,
+        composeFile: "docker-compose.yaml",
+        detectedStack: "Compose",
+        services: ["app"],
+        adaptationNotes: [
+          "Compose file builds from local source (build:) — requires repo files.",
+        ],
+      }),
+      import_github_repo: () =>
+        Promise.reject(
+          new Error(
+            "Imported example/large-compose-app but could not pocketize it: This folder holds more than 2000 files.",
+          ),
+        ),
+    });
+    renderForm();
+
+    fireEvent.click(screen.getByRole("tab", { name: "GitHub" }));
+    fireEvent.change(screen.getByLabelText("GitHub repository"), {
+      target: { value: "example/large-compose-app" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
+    });
+
+    const preview = await screen.findByRole("region", {
+      name: "Validated repository preview",
+    });
+    const sourceRadio = within(preview).getByRole("radio", {
+      name: /Download source/i,
+    }) as HTMLInputElement;
+    const wrapperRadio = within(preview).getByRole("radio", {
+      name: /Create wrapper/i,
+    }) as HTMLInputElement;
+    expect(sourceRadio.checked).toBe(true);
+    expect(wrapperRadio.checked).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(
+        within(preview).getByRole("button", { name: "Download source" }),
+      );
+    });
+
+    const alert = await within(preview).findByRole("alert");
+    expect(alert.textContent).toContain("holds more than 2000 files");
+    expect(alert.textContent?.startsWith("Error:")).toBe(false);
+
+    // Switching to Create wrapper clears the stale error and updates the CTA.
+    fireEvent.click(wrapperRadio);
+    expect(within(preview).queryByRole("alert")).toBeNull();
+    expect(
+      within(preview).getByRole("button", { name: "Create wrapper" }),
+    ).toBeTruthy();
   });
 
   it("inspects a pasted Compose snippet on the Paste Compose tab and creates a v1alpha2 Pocket", async () => {

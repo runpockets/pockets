@@ -1302,4 +1302,70 @@ describe("App shell in the native workspace", () => {
       within(screen.getByTestId("pocket-sidebar")).getByText("Tracker"),
     ).toBeTruthy();
   });
+
+  it("disables Live Preview when a linked v1alpha1 project reports previewUnavailableReason", async () => {
+    const customReason =
+      "Live Preview is for dependency-free root server.js web apps. This Pocket does not use a root server.js — run it directly via Build & start.";
+    window.location.hash = `#/p/${SESSION}`;
+    await renderNativeApp();
+    publishCatalog(
+      catalogFixture([
+        {
+          ...project(SESSION, "Pocketwatch"),
+          developmentLinked: true,
+          previewUnavailableReason: customReason,
+        },
+      ]),
+    );
+    expect(
+      screen.getByTestId("preview-panel").getAttribute("data-session"),
+    ).toBe("none");
+    expect(
+      (fixtures.previewProps as { previewUnavailableReason?: string | null })
+        ?.previewUnavailableReason,
+    ).toBe(customReason);
+  });
+
+  it("wires installedView into PreviewPanel for a running installed v1alpha2 Pocket", async () => {
+    window.location.hash = `#/p/${SESSION}`;
+    await renderNativeApp();
+    publishCatalog({
+      ...catalogFixture([
+        {
+          ...project(SESSION, "Pocketwatch"),
+          phase: "installed",
+          builtImageId: "sha256:abcd",
+          manifest: {
+            ...project(SESSION, "Pocketwatch").manifest,
+            apiVersion: "pockets.dev/v1alpha2",
+            v2: { compose: { file: "compose.yaml" } },
+          },
+          developmentLinked: true,
+        },
+      ]),
+      statuses: {
+        [SESSION]: {
+          status: "ready",
+          value: {
+            state: "running",
+            url: "http://pocketwatch.localhost:18788/",
+            message: "Running",
+            ready: true,
+          },
+        },
+      },
+    });
+    const previewProps = fixtures.previewProps as {
+      installedView?: {
+        built: boolean;
+        running: boolean;
+        url: string | null;
+      } | null;
+    };
+    expect(previewProps.installedView).toMatchObject({
+      built: true,
+      running: true,
+      url: "http://pocketwatch.localhost:18788/",
+    });
+  });
 });

@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -1353,5 +1354,93 @@ describe("InstalledRuntimeControls", () => {
     await waitFor(() => {
       expect(screen.queryByText("Temporary mount failure")).toBeNull();
     });
+  });
+
+  it("keeps inline storage errors visible until dismissed instead of timing out", async () => {
+    const project = sampleProject({
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "jellyfin-err-persist",
+          name: "Jellyfin",
+          version: "1.0.0",
+          description: "Media server.",
+        },
+        runtime: {
+          image: "jellyfin/jellyfin:latest",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 8096, healthcheck: "/health" },
+        storage: { name: "config", path: "/config" },
+      },
+      runtimeBinding: {
+        engine: "podman",
+        provider: "podman-native",
+      },
+    });
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_storage_slots") return Promise.resolve([]);
+      if (cmd === "list_storage_grants") return Promise.resolve([]);
+      if (cmd === "check_storage_health") return Promise.resolve([]);
+      if (cmd === "project_backup_coverage") {
+        return Promise.resolve({
+          autoVolumes: ["config"],
+          manualVolumes: [],
+          excludedVolumes: [],
+          externalFolders: [],
+          hasDatabaseWorkload: false,
+          notes: [],
+        });
+      }
+      if (cmd === "pick_storage_folder") {
+        return Promise.resolve("/mnt/plex/Movies");
+      }
+      if (cmd === "add_storage_grant") {
+        return Promise.reject(new Error("Mount path is not readable"));
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        services={[{ name: "jellyfin", state: "running", isEntrypoint: true }]}
+        onUpdated={() => {}}
+      />,
+    );
+
+    const storageDetails = container.querySelector(
+      "details.creation-storage",
+    ) as HTMLDetailsElement;
+    storageDetails.open = true;
+    fireEvent(storageDetails, new Event("toggle"));
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "+ Add a folder" }),
+    );
+    const grantButton = await screen.findByRole("button", { name: "Grant" });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(grantButton);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Mount path is not readable")).toBeTruthy();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(screen.getByText("Mount path is not readable")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByText("Mount path is not readable")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

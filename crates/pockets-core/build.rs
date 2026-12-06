@@ -58,6 +58,20 @@ fn main() {
     generated.push_str("];\n");
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(output.join("basic_pocket.rs"), generated).unwrap();
+
+    // Bundle the guided example Todo List Pocket template as well.
+    let example_todo = repo_root.join("templates/example-todo-pocket");
+    println!("cargo:rerun-if-changed={}", example_todo.display());
+    let mut todo_files = Vec::new();
+    collect(&example_todo, &example_todo, &mut todo_files);
+    todo_files.sort();
+    let mut todo_generated =
+        String::from("const EXAMPLE_TODO_TEMPLATE_FILES: &[(&str, &str)] = &[\n");
+    for (path, contents) in todo_files {
+        todo_generated.push_str(&format!("({path:?}, {contents:?}),\n"));
+    }
+    todo_generated.push_str("];\n");
+    std::fs::write(output.join("example_todo_pocket.rs"), todo_generated).unwrap();
 }
 
 fn collect(root: &std::path::Path, dir: &std::path::Path, files: &mut Vec<(String, String)>) {

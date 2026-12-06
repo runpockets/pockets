@@ -16,20 +16,22 @@ Pick the simplest shape that fits what the user wants to build:
   available, with no package installation or build step needed.
 - **Custom single-container app (`pockets.dev/v1alpha1`):**
   Use any language, package manager, or frontend build step by updating
-  `Containerfile` into a clean non-root multi-stage build. Live Preview does not
-  run custom stacks or build servers; the user tests and deploys via
-  **Build & start** / **Update**.
+  `Containerfile` into a clean non-root multi-stage build. Live Preview builds
+  and caches the `Containerfile` in an isolated preview container on save, and
+  the user deploys via **Build & start** / **Update**.
 - **Multi-service or Compose app (`pockets.dev/v1alpha2`):**
   Use `pockets.dev/v1alpha2` (native `services` or `compose:`) when the app
-  needs companion services such as a database, cache, or worker. See the
-  `v1alpha2` section below.
+  needs companion services such as a database, cache, or worker. Compose and
+  multi-service Pockets run via **Build & start** / **Update** and render live
+  in the Preview pane once running. See the `v1alpha2` section below.
 
 ## Current runtime contract
 
-- Keep a dependency-free root `server.js` if you want to stay compatible with
-  Pockets' Live Preview pane. If the project needs external packages, a
-  frontend build step, or another runtime, adapt `Containerfile` (and tell the
-  user to use **Build & start** / **Update** instead of Live Preview).
+- Keep a dependency-free root `server.js` for the fastest sub-second Live
+  Preview reload path. If the project needs external packages, a frontend build
+  step, or another runtime, adapt `Containerfile` — Live Preview automatically
+  falls back to cached `Containerfile` builds in the same isolated preview
+  sandbox.
 - Bind the server to `HOST` and `PORT` provided by Pockets, with container
   defaults `0.0.0.0` and `8080`. Keep the manifest health endpoint working.
 - Persist app data and temporary files under `DATA_DIR` (default `/data`),

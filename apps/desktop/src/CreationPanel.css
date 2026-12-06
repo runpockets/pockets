@@ -588,10 +588,69 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
   gap: 0.4rem;
 }
 
+.creation-build-log-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.creation-build-meta {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.creation-build-progress {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.creation-build-progress-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.creation-build-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 220ms ease;
+}
+
+.creation-build-progress-fill.is-indeterminate {
+  width: 38%;
+  animation: creation-build-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes creation-build-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(270%);
+  }
+}
+
+.creation-build-progress-detail {
+  margin: 0;
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Live native log: verbatim text, wrapped for readability and scroll-capped
    so long builds cannot stretch the card. */
 .creation-build-log {
-  max-height: 14rem;
+  max-height: 18rem;
   margin: 0;
   padding: 0.75rem 0.9rem;
   border: 1px solid var(--border);

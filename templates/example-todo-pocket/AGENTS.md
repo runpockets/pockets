@@ -1,0 +1,11 @@
+# Working on this Pocket
+
+Read `POCKETS.md` for the Pockets runtime requirements and verification steps.
+Work in this folder and preserve `metadata.id` in `pocket.yaml`.
+
+Before finishing, run `pockets validate` (if the `pockets` CLI is installed) and `npm test` when authorized. If a live preview or installed container fails to start, inspect `pockets logs --preview` or `pockets logs` for diagnostics.
+
+When you finish a change, add one line to the end of `POCKETS_CHANGES.md`
+saying what changed, written like a commit message (for example
+`- Add due dates to tasks`). Pockets uses these lines to name the
+next version the user makes live, so keep each to one short line.

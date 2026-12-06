@@ -881,6 +881,31 @@ fn image_is_unpinned(image: &str) -> bool {
     }
 }
 
+/// Returns `true` when an image reference looks like a published registry/org
+/// image (e.g. `ghcr.io/open-webui/open-webui:main` or `ollama/ollama:latest`)
+/// rather than a bare local build tag (e.g. `myapp:dev` or `localhost/app`).
+fn looks_like_published_image(image: &str) -> bool {
+    let trimmed = image.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let without_digest = trimmed.split('@').next().unwrap_or(trimmed);
+    let repo_part = match without_digest.rfind('/') {
+        Some(slash_idx) => match without_digest[slash_idx..].find(':') {
+            Some(colon_rel) => &without_digest[..slash_idx + colon_rel],
+            None => without_digest,
+        },
+        None => return false,
+    };
+    if repo_part.starts_with('/') || repo_part.ends_with('/') || !repo_part.contains('/') {
+        return false;
+    }
+    let first_segment = repo_part.split('/').next().unwrap_or("");
+    !first_segment.is_empty()
+        && !first_segment.eq_ignore_ascii_case("localhost")
+        && !first_segment.to_ascii_lowercase().starts_with("localhost:")
+}
+
 fn map_lookup<'a>(map: &'a serde_yaml_ng::Mapping, key: &str) -> Option<&'a serde_yaml_ng::Value> {
     map.get(serde_yaml_ng::Value::String(key.to_owned()))
 }
@@ -932,15 +957,29 @@ fn analyze_remote_compose(compose_path: &str, raw_yaml: &str) -> RemoteComposeAn
                 continue;
             };
 
+            let image_str = map_lookup(smap, "image")
+                .and_then(|i| i.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let has_published_image = image_str.is_some_and(looks_like_published_image);
+
             let has_build = map_lookup(smap, "build").is_some();
             if has_build {
                 has_local_build = true;
-                needs_repo_files = true;
-                push_unique_note(
-                    &mut notes,
-                    "Compose file builds from local source (build:) — requires repo files."
-                        .to_owned(),
-                );
+                if has_published_image {
+                    push_unique_note(
+                        &mut notes,
+                        "Compose file defines both build: and a published image — remove build: to run the prebuilt image without local source files."
+                            .to_owned(),
+                    );
+                } else {
+                    needs_repo_files = true;
+                    push_unique_note(
+                        &mut notes,
+                        "Compose file builds from local source (build:) — requires repo files."
+                            .to_owned(),
+                    );
+                }
             }
 
             for local_key in ["extends", "configs", "secrets"] {
@@ -954,13 +993,16 @@ fn analyze_remote_compose(compose_path: &str, raw_yaml: &str) -> RemoteComposeAn
                 has_env_refs = true;
             }
 
-            match map_lookup(smap, "image").and_then(|i| i.as_str()) {
-                Some(img) if !img.trim().is_empty() => {
-                    if !has_build && image_is_unpinned(img) && unpinned_images.len() < 3 {
-                        unpinned_images.push(img.trim().to_owned());
+            match image_str {
+                Some(img) => {
+                    if (!has_build || has_published_image)
+                        && image_is_unpinned(img)
+                        && unpinned_images.len() < 3
+                    {
+                        unpinned_images.push(img.to_owned());
                     }
                 }
-                _ => {
+                None => {
                     needs_repo_files = true;
                 }
             }
@@ -1878,8 +1920,18 @@ async fn import_github_repo_from_bases(
         }
         Err(err) => {
             let _ = std::fs::remove_dir_all(&dest);
+            let wrapper_hint = if effective_mode == GitHubImportMode::SourceSnapshot
+                && (err.contains("holds more than")
+                    || err.contains("exceeds 50 MiB")
+                    || err.contains("is larger than 5 MiB")
+                    || err.contains("directory limits"))
+            {
+                " Try Create wrapper instead to run its published container image without downloading the full repository."
+            } else {
+                ""
+            };
             Err(format!(
-                "Imported {} but could not pocketize it: {err}",
+                "Imported {} but could not pocketize it: {err}{wrapper_hint}",
                 inspection.slug
             ))
         }
@@ -2570,5 +2622,108 @@ services:
         )
         .expect_err("unadapted wrapper placeholder compose.yaml must be rejected");
         assert!(err.contains("POCKETS-WRAPPER-PLACEHOLDER"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn treats_compose_service_with_build_and_published_image_as_compose_config() {
+        const OPEN_WEBUI_COMPOSE: &str = "\
+services:
+  ollama:
+    image: ollama/ollama:${OLLAMA_DOCKER_TAG-latest}
+    volumes:
+      - ollama:/root/.ollama
+  open-webui:
+    build:
+      context: .
+      args:
+        OLLAMA_BASE_URL: '/ollama'
+      dockerfile: Dockerfile
+    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG-main}
+    ports:
+      - ${OPEN_WEBUI_PORT-3000}:8080
+    volumes:
+      - open-webui:/app/backend/data
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+volumes:
+  ollama: {}
+  open-webui: {}
+";
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/open-webui/open-webui",
+                200,
+                r#"{"default_branch":"main"}"#,
+            ),
+            (
+                "/open-webui/open-webui/main/docker-compose.yaml",
+                200,
+                OPEN_WEBUI_COMPOSE,
+            ),
+            (
+                "/open-webui/open-webui/main/README.md",
+                200,
+                "# Open WebUI\n",
+            ),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let dest_parent = temp.path().join("workspace");
+
+        let (inspection, _) =
+            inspect_github_repo_from_bases(&ctx, &base, &base, "open-webui/open-webui")
+                .await
+                .expect("open-webui compose repo must inspect cleanly");
+        assert_eq!(inspection.mode, GitHubImportMode::ComposeConfig);
+        assert_eq!(
+            inspection.compose_file.as_deref(),
+            Some("docker-compose.yaml")
+        );
+        assert_eq!(inspection.services, vec!["ollama", "open-webui"]);
+        assert!(inspection
+            .adaptation_notes
+            .iter()
+            .any(|n| n.contains("remove build:")));
+
+        let result = import_github_repo_from_bases(
+            &ctx,
+            &base,
+            &base,
+            "open-webui/open-webui",
+            "file:///must-not-clone-open-webui",
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+            GitHubImportStrategy::Auto,
+            false,
+        )
+        .await
+        .expect("compose-config import must succeed without git clone");
+
+        let imported_dir = dest_parent.join("open-webui");
+        assert!(imported_dir.join("docker-compose.yaml").is_file());
+        assert!(imported_dir.join("pocket.yaml").is_file());
+        assert!(!imported_dir.join(".git").exists());
+        assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
+        assert_eq!(result.project.manifest.web.port, 8080);
+    }
+
+    #[test]
+    fn looks_like_published_image_distinguishes_registry_and_local_tags() {
+        assert!(looks_like_published_image(
+            "ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG-main}"
+        ));
+        assert!(looks_like_published_image("ollama/ollama:latest"));
+        assert!(looks_like_published_image(
+            "docker.io/library/postgres:16-alpine"
+        ));
+        assert!(!looks_like_published_image("my-local-app"));
+        assert!(!looks_like_published_image("my-local-app:dev"));
+        assert!(!looks_like_published_image("localhost/my-app:1.0"));
+        assert!(!looks_like_published_image("localhost:5000/my-app:1.0"));
+        assert!(!looks_like_published_image(""));
     }
 }

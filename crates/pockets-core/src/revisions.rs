@@ -351,6 +351,24 @@ pub(crate) fn revision_files(
     Ok(revision_snapshot(store, project_id, revision_id)?.files)
 }
 
+/// Returns the archived source directory for `revision_id` when it exists as a
+/// real directory inside the project's revision namespace.
+pub(crate) fn revision_source_dir(
+    store: &Store,
+    project_id: &str,
+    revision_id: &str,
+) -> Option<PathBuf> {
+    validate_revision_id(revision_id).ok()?;
+    let revisions = checked_namespace(store, project_id).ok()??;
+    let candidate = revisions.join(revision_id).join(REVISION_SOURCE);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// The project-local revision namespace path, derived from
 /// [`Store::source_path`] so the project id is validated before any
 /// join and the path can never escape the store root.

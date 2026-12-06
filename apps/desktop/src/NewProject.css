@@ -36,8 +36,26 @@
 
 .new-project-intro {
   display: grid;
-  gap: var(--space-8);
+  gap: var(--space-14);
   max-width: 42rem;
+}
+
+.new-project-heading-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-12);
+}
+
+.new-project-mode-link {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.new-project-example-input {
+  color: var(--text);
+  background: var(--card);
 }
 
 .new-project-heading {

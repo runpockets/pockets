@@ -291,26 +291,6 @@ export function InstalledRuntimeControls({
     setStorageError(null);
   }, [running]);
 
-  // Auto-dismiss transient inline errors so warnings do not stay stuck until a
-  // manual page refresh.
-  useEffect(() => {
-    if (!storageError) return;
-    const timer = window.setTimeout(() => setStorageError(null), 10_000);
-    return () => window.clearTimeout(timer);
-  }, [storageError]);
-
-  useEffect(() => {
-    if (!networkError) return;
-    const timer = window.setTimeout(() => setNetworkError(null), 10_000);
-    return () => window.clearTimeout(timer);
-  }, [networkError]);
-
-  useEffect(() => {
-    if (!memoryError) return;
-    const timer = window.setTimeout(() => setMemoryError(null), 10_000);
-    return () => window.clearTimeout(timer);
-  }, [memoryError]);
-
   const effectiveMode = pendingMode ?? serverMode;
   const isOffline = effectiveMode === "offline";
   const effectiveMemoryBytes =
@@ -838,9 +818,18 @@ export function InstalledRuntimeControls({
               </summary>
               <div className="storage-body">
                 {storageError && (
-                  <p className="error" role="alert">
-                    {storageError}
-                  </p>
+                  <div className="error-row">
+                    <p className="error" role="alert">
+                      {storageError}
+                    </p>
+                    <button
+                      type="button"
+                      className="error-dismiss"
+                      onClick={() => setStorageError(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 )}
                 {storageLoading && <p className="hint">Checking storage…</p>}
 
@@ -1407,9 +1396,18 @@ export function InstalledRuntimeControls({
             </p>
           )}
           {memoryError && (
-            <p className="error" role="alert">
-              {memoryError}
-            </p>
+            <div className="error-row">
+              <p className="error" role="alert">
+                {memoryError}
+              </p>
+              <button
+                type="button"
+                className="error-dismiss"
+                onClick={() => setMemoryError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
           )}
         </div>
       </details>
@@ -1456,9 +1454,18 @@ export function InstalledRuntimeControls({
             </p>
           )}
           {networkError && (
-            <p className="error" role="alert">
-              {networkError}
-            </p>
+            <div className="error-row">
+              <p className="error" role="alert">
+                {networkError}
+              </p>
+              <button
+                type="button"
+                className="error-dismiss"
+                onClick={() => setNetworkError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
           )}
         </div>
       </details>

@@ -605,6 +605,104 @@ describe("CreationPanel build retry", () => {
       within(built).queryByRole("button", { name: "Build and start" }),
     ).toBeNull();
   });
+
+  it("shows live image pull progress, layer counts, and elapsed time in build output", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+
+    let nativeStatus: unknown = {
+      state: "running",
+      log: "[pockets] Pulling ghcr.io/open-webui/open-webui:main...\n7cf63256a31a: Pulling fs layer\n7cf63256a31a: Pull complete\n",
+      truncated: false,
+      error: null,
+      step: "Pulling `open-webui` (ghcr.io/open-webui/open-webui:main)",
+      elapsedSecs: 24,
+      pull: {
+        image: "ghcr.io/open-webui/open-webui:main",
+        service: "open-webui",
+        totalLayers: 4,
+        downloadedLayers: 3,
+        completedLayers: 2,
+        lastStatus: "7cf63256a31a: Pull complete",
+      },
+    };
+    const pendingBuild = deferred();
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [DRAFT];
+      if (cmd === "project_build_status") return nativeStatus;
+      if (cmd === "build_project") return pendingBuild.promise;
+      if (cmd === "project_status")
+        return {
+          state: "stopped",
+          url: null,
+          message: "Stopped",
+          ready: false,
+        };
+      if (cmd === "start_project")
+        return {
+          state: "running",
+          url: "http://127.0.0.1:3000",
+          message: "Ready",
+          ready: true,
+        };
+      if (cmd === "open_project") return undefined;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const host = manageHost();
+    const { container } = render(
+      <CreationPanel
+        runtimeReady={true}
+        page="drafts"
+        onNewPocket={vi.fn()}
+        workspace={{ project: DRAFT as Project, host }}
+      />,
+    );
+    const grid = within(container);
+    const manage = within(host);
+    const card = await grid.findByRole("article", { name: "Notes Pocket" });
+    fireEvent.click(manage.getByRole("button", { name: "Technical details" }));
+    fireEvent.click(
+      within(card).getByRole("button", { name: "Build and start" }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      within(card).getByText(/pulling ghcr\.io\/open-webui\/open-webui:main/i),
+    ).toBeTruthy();
+    expect(within(card).getByText(/2\/4 layers complete/i)).toBeTruthy();
+
+    const bar = manage.getByRole("progressbar", {
+      name: "Pulling ghcr.io/open-webui/open-webui:main",
+    });
+    expect(bar.getAttribute("aria-valuenow")).toBe("50");
+    expect(
+      manage.getByText(/2\/4 layers complete \(3 downloaded\) · 24s/),
+    ).toBeTruthy();
+    expect(manage.getByText("7cf63256a31a: Pull complete")).toBeTruthy();
+    expect(host.querySelector(".creation-build-log")?.textContent).toContain(
+      "7cf63256a31a: Pulling fs layer",
+    );
+
+    await act(async () => {
+      nativeStatus = {
+        state: "succeeded",
+        log: "[pockets] All images ready in 31.2s.\n",
+        truncated: false,
+        error: null,
+        elapsedSecs: 31,
+      };
+      pendingBuild.resolve({
+        ...DRAFT,
+        phase: "installed",
+        builtImageId: `sha256:${"c".repeat(64)}`,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  });
 });
 
 describe("CreationPanel build autosave and open", () => {
@@ -2944,5 +3042,514 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     const figure = await within(card).findByText(/^· CPU /);
     expect(figure.textContent).toBe("· CPU 60%");
     expect(figure.getAttribute("data-tone")).toBe("warn");
+  });
+
+  it("keeps lifecycle errors visible until dismissed instead of auto-clearing on a timer", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [
+            {
+              id: "p-err",
+              manifest: {
+                metadata: {
+                  id: "jellyfin",
+                  name: "Jellyfin",
+                  version: "0.1.0",
+                  description: "Media server.",
+                },
+                runtime: { image: "jellyfin/jellyfin:latest" },
+                web: { port: 8096, healthcheck: "/health" },
+              },
+              sourceDigest: "d".repeat(64),
+              phase: "installed",
+              installed: {
+                imageId: "sha256:1234",
+                sourceDigest: "d".repeat(64),
+                manifest: {
+                  metadata: {
+                    id: "jellyfin",
+                    name: "Jellyfin",
+                    version: "0.1.0",
+                    description: "Media server.",
+                  },
+                  runtime: { image: "jellyfin/jellyfin:latest" },
+                  web: { port: 8096, healthcheck: "/health" },
+                },
+              },
+            },
+          ];
+        case "project_status":
+          return {
+            state: "stopped",
+            url: null,
+            message: "Not running.",
+            ready: false,
+          };
+        case "start_project":
+          throw new Error("Port 8096 failed to bind");
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        case "project_revisions":
+        case "project_versions":
+          return [];
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Jellyfin" });
+    await within(card).findByText("Stopped");
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(within(card).getByText(/Port 8096 failed to bind/)).toBeTruthy();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(within(card).getByText(/Port 8096 failed to bind/)).toBeTruthy();
+
+      fireEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
+      expect(within(card).queryByText(/Port 8096 failed to bind/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-reads live status after Update so a stopped Pocket switches from Visit/Stop to Open/Start", async () => {
+    const editedLinked: Project = {
+      ...INSTALLED,
+      phase: "installed",
+      developmentLinked: true,
+      unsyncedChanges: true,
+      installed: {
+        imageId: INSTALLED.builtImageId!,
+        manifest: INSTALLED.manifest,
+        sourceDigest: INSTALLED.sourceDigest,
+      },
+    };
+    const updatedProject: Project = {
+      ...editedLinked,
+      unsyncedChanges: false,
+      sourceDigest: "f".repeat(64),
+      installed: {
+        imageId: `sha256:${"e".repeat(64)}`,
+        manifest: INSTALLED.manifest,
+        sourceDigest: "f".repeat(64),
+      },
+    };
+    let currentProject = editedLinked;
+    let running = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [currentProject];
+        case "project_status":
+          return running
+            ? {
+                state: "running",
+                url: "http://timer.localhost:18788/",
+                message: "Running.",
+                ready: true,
+              }
+            : {
+                state: "stopped",
+                url: null,
+                message: "Stopped.",
+                ready: false,
+              };
+        case "build_project":
+          currentProject = updatedProject;
+          running = false;
+          return updatedProject;
+        case "project_build_status":
+          return { state: "succeeded", log: "", truncated: false, error: null };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        case "project_revisions":
+        case "project_versions":
+          return [];
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    await within(card).findByText("Running");
+    expect(within(card).getByRole("button", { name: "Visit" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Stop" })).toBeTruthy();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Update" }));
+
+    await within(card).findByText("Stopped");
+    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Open" })).toBeTruthy();
+    expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("silently refreshes live status on window focus so an externally stopped Pocket shows Start", async () => {
+    let running = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return running
+            ? {
+                state: "running",
+                url: "http://timer.localhost:18788/",
+                message: "Running.",
+                ready: true,
+              }
+            : {
+                state: "stopped",
+                url: null,
+                message: "Stopped.",
+                ready: false,
+              };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    await within(card).findByText("Running");
+    expect(within(card).getByRole("button", { name: "Stop" })).toBeTruthy();
+
+    running = false;
+    fireEvent(window, new Event("focus"));
+
+    await within(card).findByText("Stopped");
+    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("reconciles stale Running status when resource usage reports the Pocket stopped", async () => {
+    let running = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return running
+            ? {
+                state: "running",
+                url: "http://timer.localhost:18788/",
+                message: "Running.",
+                ready: true,
+              }
+            : {
+                state: "stopped",
+                url: null,
+                message: "Stopped.",
+                ready: false,
+              };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    const { rerender } = render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        usageByProject={{
+          [INSTALLED.id]: {
+            id: INSTALLED.id,
+            name: INSTALLED.manifest.metadata.name,
+            state: "running",
+            cpuPercent: 1,
+            memoryBytes: 1024,
+            memoryLimitBytes: 512 * 1024 * 1024,
+          },
+        }}
+      />,
+    );
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    await within(card).findByText("Running");
+
+    running = false;
+    rerender(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        usageByProject={{
+          [INSTALLED.id]: {
+            id: INSTALLED.id,
+            name: INSTALLED.manifest.metadata.name,
+            state: "stopped",
+            cpuPercent: null,
+            memoryBytes: null,
+            memoryLimitBytes: null,
+          },
+        }}
+      />,
+    );
+
+    await within(card).findByText("Stopped");
+    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
+  });
+
+  it("shows Degraded header and keeps Stop enabled when a Pocket is degraded", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return {
+            state: "degraded",
+            url: null,
+            message: "Degraded: worker exited.",
+            ready: false,
+          };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    await within(card).findByText("Degraded");
+    const stopButton = within(card).getByRole<HTMLButtonElement>("button", {
+      name: "Stop",
+    });
+    expect(stopButton.disabled).toBe(false);
+    expect(within(card).getByRole("button", { name: "Open" })).toBeTruthy();
+  });
+
+  it("opens an already-ready Pocket directly on Visit without calling start_project or showing Starting", async () => {
+    let resolveOpening!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      resolveOpening = resolve;
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return {
+            state: "running",
+            url: "http://timer.localhost:18788/",
+            message: "Answering HTTP health checks.",
+            ready: true,
+          };
+        case "open_project":
+          return opening;
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    const visitButton = await within(card).findByRole("button", {
+      name: "Visit",
+    });
+
+    fireEvent.click(visitButton);
+
+    await waitFor(() =>
+      expect(
+        within(card).getByRole("button", { name: "Opening…" }),
+      ).toBeTruthy(),
+    );
+    expect(within(card).queryByText(/Starting/)).toBeNull();
+    expect(within(card).queryByText(/30 seconds/)).toBeNull();
+    expect(invokeMock).toHaveBeenCalledWith("open_project", {
+      id: INSTALLED.id,
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("start_project", {
+      id: INSTALLED.id,
+    });
+
+    await act(async () => {
+      resolveOpening();
+    });
+    await within(card).findByRole("button", { name: "Visit" });
+    expect(invokeMock).not.toHaveBeenCalledWith("start_project", {
+      id: INSTALLED.id,
+    });
+  });
+
+  it("falls back to start_project if Visit finds the Pocket stopped since the last status check", async () => {
+    let openCalls = 0;
+    let running = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return running
+            ? {
+                state: "running",
+                url: "http://timer.localhost:18788/",
+                message: "Answering HTTP health checks.",
+                ready: true,
+              }
+            : {
+                state: "stopped",
+                url: null,
+                message: "Stopped.",
+                ready: false,
+              };
+        case "open_project":
+          openCalls += 1;
+          if (openCalls === 1) {
+            running = false;
+            throw new Error(
+              "The Pocket is not reachable yet. Start it and wait until it reports ready.",
+            );
+          }
+          return undefined;
+        case "start_project":
+          running = true;
+          return {
+            state: "running",
+            url: "http://timer.localhost:18788/",
+            message: "Answering HTTP health checks.",
+            ready: true,
+          };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    fireEvent.click(await within(card).findByRole("button", { name: "Visit" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("start_project", {
+        id: INSTALLED.id,
+      });
+      expect(openCalls).toBe(2);
+    });
+    const lifecycleCalls = invokeMock.mock.calls
+      .map((call) => call[0])
+      .filter((cmd) => cmd === "open_project" || cmd === "start_project");
+    expect(lifecycleCalls).toEqual([
+      "open_project",
+      "start_project",
+      "open_project",
+    ]);
+  });
+
+  it("surfaces non-reachability open_project errors on Visit without calling start_project", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return {
+            state: "running",
+            url: "http://timer.localhost:18788/",
+            message: "Answering HTTP health checks.",
+            ready: true,
+          };
+        case "open_project":
+          throw new Error(
+            "Could not open this Pocket remotely over Tailscale.",
+          );
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    fireEvent.click(await within(card).findByRole("button", { name: "Visit" }));
+
+    expect(
+      await within(card).findByText(
+        /Could not open this Pocket remotely over Tailscale\./,
+      ),
+    ).toBeTruthy();
+    expect(invokeMock).not.toHaveBeenCalledWith("start_project", {
+      id: INSTALLED.id,
+    });
+  });
+
+  it("still calls start_project before open_project when pressing Open on a stopped Pocket", async () => {
+    let running = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return running
+            ? {
+                state: "running",
+                url: "http://timer.localhost:18788/",
+                message: "Answering HTTP health checks.",
+                ready: true,
+              }
+            : {
+                state: "stopped",
+                url: null,
+                message: "Stopped.",
+                ready: false,
+              };
+        case "start_project":
+          running = true;
+          return {
+            state: "running",
+            url: "http://timer.localhost:18788/",
+            message: "Answering HTTP health checks.",
+            ready: true,
+          };
+        case "open_project":
+          return undefined;
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    fireEvent.click(await within(card).findByRole("button", { name: "Open" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("start_project", {
+        id: INSTALLED.id,
+      });
+      expect(invokeMock).toHaveBeenCalledWith("open_project", {
+        id: INSTALLED.id,
+      });
+    });
+    const lifecycleCalls = invokeMock.mock.calls
+      .map((call) => call[0])
+      .filter((cmd) => cmd === "open_project" || cmd === "start_project");
+    expect(lifecycleCalls).toEqual(["start_project", "open_project"]);
   });
 });

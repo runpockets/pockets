@@ -130,16 +130,22 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                 } else {
                     false
                 };
+                let linked_folder = if development_linked {
+                    crate::development::linked_folder(&store, &project.id)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let stored_source = store.source_path(&project.id).ok();
+                let preview_unavailable_reason = crate::project_preview::unavailable_reason(
+                    &project,
+                    linked_folder.as_deref(),
+                    stored_source.as_deref(),
+                );
                 let (ready_to_build, build_blockers) =
                     if project.phase == projects::Phase::Draft || unsynced_changes {
-                        let target = if development_linked {
-                            crate::development::linked_folder(&store, &project.id)
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        }
-                        .or_else(|| store.source_path(&project.id).ok());
+                        let target = linked_folder.or(stored_source);
                         match target {
                             Some(dir) if dir.is_dir() => {
                                 let report = crate::validate::validate_path(&dir);
@@ -185,6 +191,7 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     unsynced_changes,
                     ready_to_build,
                     build_blockers,
+                    preview_unavailable_reason,
                     default_memory_limit_bytes,
                     default_memory_limit_max_bytes,
                 }
@@ -206,6 +213,8 @@ pub struct ProjectView {
     pub ready_to_build: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_unavailable_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_memory_limit_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,14 +317,14 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
     }
     let progress = ctx.build_jobs.begin(&project.id);
     let result = if updating {
-        async {
-            let candidate = build_candidate_image_with_runtime(
+        Box::pin(async {
+            let candidate = Box::pin(build_candidate_image_with_runtime(
                 &store,
                 &rt,
                 Some(binding),
                 &project.id,
                 &progress,
-            )
+            ))
             .await?;
             let values = crate::runtime_settings::launch_values(
                 &store,
@@ -325,20 +334,26 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
             .await?;
             let staging_dir = ctx.staging_dir()?;
             let _lifecycle = ctx.controller.lifecycle_guard().await;
-            let committed = crate::project_updates::apply_candidate_with_runtime(
+            let committed = Box::pin(crate::project_updates::apply_candidate_with_runtime(
                 &store,
                 &rt,
                 candidate,
                 &values,
                 &staging_dir,
-            )
+            ))
             .await?;
             Ok(committed)
-        }
+        })
         .await
     } else {
-        build_approved_project_with_runtime(&store, &rt, Some(binding), &project.id, &progress)
-            .await
+        Box::pin(build_approved_project_with_runtime(
+            &store,
+            &rt,
+            Some(binding),
+            &project.id,
+            &progress,
+        ))
+        .await
     };
     match result {
         Ok(committed) => Ok(committed),
@@ -520,6 +535,14 @@ pub(crate) async fn build_candidate_image_with_runtime(
     };
     record.manifest.validate_host()?;
 
+    progress.mark_running();
+    progress.set_step("Staging build context");
+    progress.append_line(&format!(
+        "[pockets] Using {} runtime.",
+        rt.kind().display_name()
+    ));
+    progress.append_line("[pockets] Staging build context...");
+
     let staged = record.clone();
     let project_id = record.id.clone();
     let (build_dir, context) = {
@@ -534,6 +557,7 @@ pub(crate) async fn build_candidate_image_with_runtime(
         .map_err(|_| blocking_failed("staging the build context"))??
     };
 
+    let build_started = std::time::Instant::now();
     let (image_id, service_images) = if record.manifest.is_v2() {
         let plan = crate::compose::compile_app_plan(
             &record.manifest,
@@ -541,7 +565,6 @@ pub(crate) async fn build_candidate_image_with_runtime(
             &std::collections::BTreeMap::new(),
             crate::compose::CompileMode::StaticValidation,
         )?;
-        progress.mark_running();
         let prepared = crate::orchestrator::prepare_plan_images(
             rt,
             &project_id,
@@ -551,6 +574,10 @@ pub(crate) async fn build_candidate_image_with_runtime(
             progress,
         )
         .await?;
+        progress.append_line(&format!(
+            "[pockets] All images ready in {}.",
+            builder::format_elapsed(build_started.elapsed())
+        ));
         progress.mark_succeeded();
         prepared
     } else {

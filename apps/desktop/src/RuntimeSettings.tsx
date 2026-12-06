@@ -36,6 +36,9 @@ type SummaryCounts = {
   missingRequired: number;
 };
 
+type DirtyAction = "saved" | "removed";
+type DirtyState = Partial<Record<Environment, DirtyAction>>;
+
 function formatSummaryCount(summary: SummaryCounts): string {
   if (summary.savedCount === 0) return "None set";
   if (summary.declaredCount > 0) {
@@ -67,22 +70,73 @@ export default function RuntimeSettings({
   const [environment, setEnvironment] = useState<Environment>(
     showPreview ? defaultEnvironment : "installed",
   );
+  const [userSelectedEnvironment, setUserSelectedEnvironment] = useState(false);
   const [busy, setBusy] = useState(false);
   const [summary, setSummary] = useState<SummaryCounts | null>(null);
+  const [dirtyEnvs, setDirtyEnvs] = useState<DirtyState>({});
+  const prevInstalledRunning = useRef(installedRunning);
+  const prevPreviewRunning = useRef(previewRunning);
 
   const effectiveEnvironment: Environment = showPreview
     ? environment
     : "installed";
-  const targetRunning =
-    effectiveEnvironment === "installed" ? installedRunning : previewRunning;
-  const onRestart =
-    effectiveEnvironment === "installed"
-      ? onRestartInstalled
-      : onRestartPreview;
+
+  useEffect(() => {
+    setUserSelectedEnvironment(false);
+    setEnvironment(showPreview ? defaultEnvironment : "installed");
+    setDirtyEnvs({});
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!showPreview) {
+      setEnvironment("installed");
+      return;
+    }
+    if (!open && !userSelectedEnvironment) {
+      setEnvironment(defaultEnvironment);
+    }
+  }, [showPreview, defaultEnvironment, open, userSelectedEnvironment]);
+
+  useEffect(() => {
+    if (prevInstalledRunning.current && !installedRunning) {
+      setDirtyEnvs((current) => {
+        if (!current.installed) return current;
+        const next = { ...current };
+        delete next.installed;
+        return next;
+      });
+    }
+    prevInstalledRunning.current = installedRunning;
+  }, [installedRunning]);
+
+  useEffect(() => {
+    if (prevPreviewRunning.current && !previewRunning) {
+      setDirtyEnvs((current) => {
+        if (!current.preview) return current;
+        const next = { ...current };
+        delete next.preview;
+        return next;
+      });
+    }
+    prevPreviewRunning.current = previewRunning;
+  }, [previewRunning]);
 
   useEffect(() => {
     setSummary(null);
   }, [projectId, effectiveEnvironment]);
+
+  function markDirty(target: Environment, action: DirtyAction) {
+    setDirtyEnvs((current) => ({ ...current, [target]: action }));
+  }
+
+  function clearDirty(target: Environment) {
+    setDirtyEnvs((current) => {
+      if (!current[target]) return current;
+      const next = { ...current };
+      delete next[target];
+      return next;
+    });
+  }
 
   return (
     <details
@@ -113,6 +167,7 @@ export default function RuntimeSettings({
                 value={effectiveEnvironment}
                 onChange={(id) => {
                   if (!busy && (id === "preview" || id === "installed")) {
+                    setUserSelectedEnvironment(true);
                     setEnvironment(id);
                   }
                 }}
@@ -128,8 +183,13 @@ export default function RuntimeSettings({
             projectId={projectId}
             environment={effectiveEnvironment}
             showPreview={showPreview}
-            running={targetRunning}
-            onRestart={onRestart}
+            installedRunning={installedRunning}
+            previewRunning={previewRunning}
+            onRestartInstalled={onRestartInstalled}
+            onRestartPreview={onRestartPreview}
+            dirtyEnvs={dirtyEnvs}
+            onMarkDirty={markDirty}
+            onClearDirty={clearDirty}
             disabled={disabled || busy}
             setBusy={setBusy}
             onSummary={setSummary}
@@ -144,8 +204,13 @@ function Variables({
   projectId,
   environment,
   showPreview,
-  running,
-  onRestart,
+  installedRunning,
+  previewRunning,
+  onRestartInstalled,
+  onRestartPreview,
+  dirtyEnvs,
+  onMarkDirty,
+  onClearDirty,
   disabled,
   setBusy,
   onSummary,
@@ -153,8 +218,13 @@ function Variables({
   projectId: string;
   environment: Environment;
   showPreview: boolean;
-  running: boolean;
-  onRestart?: () => Promise<void>;
+  installedRunning: boolean;
+  previewRunning: boolean;
+  onRestartInstalled?: () => Promise<void>;
+  onRestartPreview?: () => Promise<void>;
+  dirtyEnvs: DirtyState;
+  onMarkDirty: (target: Environment, action: DirtyAction) => void;
+  onClearDirty: (target: Environment) => void;
   disabled: boolean;
   setBusy: (busy: boolean) => void;
   onSummary: (summary: SummaryCounts) => void;
@@ -164,15 +234,25 @@ function Variables({
   );
   const [attempt, retry] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [dirtyAction, setDirtyAction] = useState<"saved" | "removed" | null>(
-    null,
-  );
+  const [lastSavedBoth, setLastSavedBoth] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [kind, setKind] = useState<Kind>("secret");
+  const [alsoSaveOther, setAlsoSaveOther] = useState(false);
   const [formVersion, resetForm] = useState(0);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const valueInputRef = useRef<HTMLInputElement>(null);
+
+  const otherEnvironment: Environment =
+    environment === "installed" ? "preview" : "installed";
+  const running =
+    environment === "installed" ? installedRunning : previewRunning;
+  const otherRunning =
+    otherEnvironment === "installed" ? installedRunning : previewRunning;
+  const currentEnvLabel =
+    environment === "installed" ? "Installed app" : "Preview";
+  const otherEnvLabel =
+    otherEnvironment === "installed" ? "Installed app" : "Preview";
 
   function applySnapshot(result: RuntimeSettingsSnapshot) {
     setSnapshot(result);
@@ -227,6 +307,7 @@ function Variables({
   function startDraft(next: Draft | null) {
     setDraft(next);
     setError(null);
+    setAlsoSaveOther(false);
     if (next?.mode === "replace") {
       setKind(next.variable.kind);
     } else if (next?.mode === "setDeclared") {
@@ -237,7 +318,7 @@ function Variables({
     resetForm((version) => version + 1);
   }
 
-  async function changeVariable(change: Change) {
+  async function changeVariable(change: Change, saveToOther = false) {
     setBusy(true);
     setError(null);
     try {
@@ -261,7 +342,39 @@ function Variables({
       if (change.action === "set" || change.name === draftName) {
         startDraft(null);
       }
-      setDirtyAction(change.action === "set" ? "saved" : "removed");
+      const action: DirtyAction = change.action === "set" ? "saved" : "removed";
+      onMarkDirty(environment, action);
+      if (saveToOther && showPreview && change.action === "set") {
+        try {
+          const otherSnapshot = await invoke<RuntimeSettingsSnapshot>(
+            "project_runtime_settings",
+            {
+              id: projectId,
+              environment: otherEnvironment,
+            },
+          );
+          const existsInOther = otherSnapshot.variables.some(
+            (variable) => variable.name === change.name,
+          );
+          await invoke<RuntimeSettingsSnapshot>(
+            "change_project_runtime_settings",
+            {
+              id: projectId,
+              environment: otherEnvironment,
+              change: { ...change, replace: existsInOther },
+            },
+          );
+          onMarkDirty(otherEnvironment, "saved");
+          setLastSavedBoth(true);
+        } catch (otherFailure) {
+          setLastSavedBoth(false);
+          setError(
+            `Saved to ${currentEnvLabel}, but could not save to ${otherEnvLabel}: ${String(otherFailure)}`,
+          );
+        }
+      } else {
+        setLastSavedBoth(false);
+      }
     } catch (failure) {
       setError(String(failure));
     } finally {
@@ -269,22 +382,27 @@ function Variables({
     }
   }
 
-  async function handleRestart() {
-    if (disabled || restarting) return;
+  async function handleRestart(targets: Environment[]) {
+    if (disabled || restarting || targets.length === 0) return;
     setRestarting(true);
     setBusy(true);
     setError(null);
     try {
-      if (onRestart) {
-        await onRestart();
-      } else if (environment === "installed") {
-        await invoke("stop_project", { id: projectId });
-        await invoke("start_project", { id: projectId });
-      } else {
-        await invoke("project_preview_stop", { projectId });
-        await invoke("project_preview_start", { projectId });
+      for (const target of targets) {
+        const handler =
+          target === "installed" ? onRestartInstalled : onRestartPreview;
+        if (handler) {
+          await handler();
+        } else if (target === "installed") {
+          await invoke("stop_project", { id: projectId });
+          await invoke("start_project", { id: projectId });
+        } else {
+          await invoke("project_preview_stop", { projectId });
+          await invoke("project_preview_start", { projectId });
+        }
+        onClearDirty(target);
       }
-      setDirtyAction(null);
+      setLastSavedBoth(false);
     } catch (failure) {
       setError(String(failure));
     } finally {
@@ -304,13 +422,16 @@ function Variables({
       ) as HTMLInputElement;
       input.value = "";
     }
-    void changeVariable({
-      action: "set",
-      name: String(fields.get("name") ?? "").trim(),
-      kind,
-      value,
-      replace: draft?.mode === "replace",
-    });
+    void changeVariable(
+      {
+        action: "set",
+        name: String(fields.get("name") ?? "").trim(),
+        kind,
+        value,
+        replace: draft?.mode === "replace",
+      },
+      alsoSaveOther,
+    );
   }
 
   const savedByName = new Map<string, Variable>();
@@ -576,17 +697,32 @@ function Variables({
                 />
               </div>
               <div className="runtime-variable-form-footer">
-                <label className="runtime-secret-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={kind === "secret"}
-                    disabled={disabled}
-                    onChange={(event) =>
-                      setKind(event.target.checked ? "secret" : "plain")
-                    }
-                  />
-                  <span>Secret — hide the value after saving</span>
-                </label>
+                <div className="runtime-variable-form-options">
+                  <label className="runtime-secret-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={kind === "secret"}
+                      disabled={disabled}
+                      onChange={(event) =>
+                        setKind(event.target.checked ? "secret" : "plain")
+                      }
+                    />
+                    <span>Secret — hide the value after saving</span>
+                  </label>
+                  {showPreview && (
+                    <label className="runtime-secret-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={alsoSaveOther}
+                        disabled={disabled}
+                        onChange={(event) =>
+                          setAlsoSaveOther(event.target.checked)
+                        }
+                      />
+                      <span>Also save to {otherEnvLabel}</span>
+                    </label>
+                  )}
+                </div>
                 <div className="runtime-variable-form-actions">
                   <button
                     type="button"
@@ -618,34 +754,68 @@ function Variables({
             </div>
           )}
 
-          {dirtyAction !== null && running ? (
-            <div className="runtime-restart-banner" role="status">
-              <span className="runtime-restart-text">
-                <span className="runtime-restart-pip" aria-hidden="true" />
-                <span>
-                  {dirtyAction === "saved" ? "Saved." : "Removed."} Restart the{" "}
-                  {envNoun} to use the new values.
-                  {environment === "installed" ? " No rebuild needed." : ""}
-                </span>
-              </span>
-              <button
-                type="button"
-                className="runtime-restart-btn"
-                disabled={disabled || restarting}
-                onClick={() => void handleRestart()}
-              >
-                {restarting ? "Restarting…" : "Restart"}
-              </button>
-            </div>
-          ) : (
-            <p className="runtime-settings-foot" role="status">
-              {dirtyAction !== null
-                ? `${dirtyAction === "saved" ? "Saved." : "Removed."} Values apply the next time the ${envNoun} starts.${environment === "installed" ? " No rebuild needed." : ""}`
-                : showPreview && environment === "preview"
-                  ? "Preview and Installed app have separate values. Preview code reads these during live reload."
-                  : `Values apply the next time the ${envNoun} starts.${environment === "installed" ? " No rebuild needed." : ""}`}
-            </p>
-          )}
+          {(() => {
+            const currentDirty = dirtyEnvs[environment] ?? null;
+            const otherDirty = showPreview
+              ? (dirtyEnvs[otherEnvironment] ?? null)
+              : null;
+            const restartTargets: Environment[] = [];
+            if (currentDirty !== null && running) {
+              restartTargets.push(environment);
+            }
+            if (lastSavedBoth && otherDirty !== null && otherRunning) {
+              restartTargets.push(otherEnvironment);
+            }
+            if (restartTargets.length > 0) {
+              const singleTarget =
+                restartTargets.length === 1 ? restartTargets[0] : null;
+              const singleNoun =
+                singleTarget === "installed" ? "app" : "preview";
+              const bannerText =
+                restartTargets.length === 2
+                  ? "Saved to Preview and Installed app. Restart both to use the new values."
+                  : `${
+                      lastSavedBoth
+                        ? "Saved to Preview and Installed app."
+                        : dirtyEnvs[singleTarget!] === "saved"
+                          ? "Saved."
+                          : "Removed."
+                    } Restart the ${singleNoun} to use the new values.${
+                      singleTarget === "installed" ? " No rebuild needed." : ""
+                    }`;
+              return (
+                <div className="runtime-restart-banner" role="status">
+                  <span className="runtime-restart-text">
+                    <span className="runtime-restart-pip" aria-hidden="true" />
+                    <span>{bannerText}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="runtime-restart-btn"
+                    disabled={disabled || restarting}
+                    onClick={() => void handleRestart(restartTargets)}
+                  >
+                    {restarting
+                      ? "Restarting…"
+                      : restartTargets.length === 2
+                        ? "Restart both"
+                        : "Restart"}
+                  </button>
+                </div>
+              );
+            }
+            return (
+              <p className="runtime-settings-foot" role="status">
+                {lastSavedBoth && currentDirty !== null
+                  ? "Saved to Preview and Installed app. Values apply the next time they start."
+                  : currentDirty !== null
+                    ? `${currentDirty === "saved" ? "Saved." : "Removed."} Values apply the next time the ${envNoun} starts.${environment === "installed" ? " No rebuild needed." : ""}`
+                    : showPreview && environment === "preview"
+                      ? "Preview and Installed app have separate values. Preview code reads these during live reload."
+                      : `Values apply the next time the ${envNoun} starts.${environment === "installed" ? " No rebuild needed." : ""}`}
+              </p>
+            );
+          })()}
         </>
       )}
     </>

@@ -43,6 +43,31 @@
   color: var(--text-2);
 }
 
+/* Segmented toggle between isolated Live Preview and the running Installed
+   Pocket when both are available (flat v3 contract: no radius or wrapping). */
+.preview-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.preview-mode-btn {
+  flex: none;
+  height: 26px;
+  padding: 0 var(--space-8);
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.85em;
+}
+
+.preview-mode-btn[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--text);
+}
+
 /* URL strip (v3 §6.2): a full-width row directly under the header — no
    margins — pip + address left, state word right, 32px tall, closed by its
    own bottom border. The address truncates with an ellipsis so a long

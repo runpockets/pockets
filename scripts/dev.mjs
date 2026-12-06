@@ -91,20 +91,43 @@ const daemon = spawn("cargo", daemonArgs, {
   detached: true,
 });
 
-const web = spawn("npm", ["run", "dev:web"], {
-  stdio: ["ignore", "pipe", "pipe"],
-  detached: true,
-  env: {
-    ...process.env,
-    POCKETS_DAEMON_URL: `http://127.0.0.1:${port}`,
-  },
-});
-
-const children = [daemon, web];
+const children = [daemon];
+let web = null;
 let shuttingDown = false;
 let daemonReady = false;
 let viteReady = false;
 let opened = false;
+
+const daemonTag = tag("daemon", 36);
+const webTag = tag("web", 35);
+
+function startWeb() {
+  if (web || shuttingDown) return;
+  web = spawn("npm", ["run", "dev:web"], {
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+    env: {
+      ...process.env,
+      POCKETS_DAEMON_URL: `http://127.0.0.1:${port}`,
+    },
+  });
+  children.push(web);
+  pipePrefixed(web.stdout, webTag, process.stdout, (line) => {
+    if (line.includes("http://localhost:1420")) {
+      viteReady = true;
+      maybeOpen();
+    }
+  });
+  pipePrefixed(web.stderr, webTag, process.stderr);
+  web.on("exit", (code) => {
+    if (!shuttingDown) {
+      console.error(
+        `${tag("dev", 31)} Vite dev server exited (${code ?? "signal"}).`,
+      );
+      shutdown(code || 1);
+    }
+  });
+}
 
 function fetchDevBootstrapUrl() {
   return new Promise((resolve, reject) => {
@@ -198,38 +221,19 @@ function shutdown(exitCode) {
   }
 }
 
-const daemonTag = tag("daemon", 36);
-const webTag = tag("web", 35);
-
 pipePrefixed(daemon.stdout, daemonTag, process.stdout, (line) => {
   if (/^Pockets daemon listening on http:\/\/127\.0\.0\.1:\d+/.test(line)) {
     daemonReady = true;
+    startWeb();
     maybeOpen();
   }
 });
 pipePrefixed(daemon.stderr, daemonTag, process.stderr);
 
-pipePrefixed(web.stdout, webTag, process.stdout, (line) => {
-  if (line.includes("http://localhost:1420")) {
-    viteReady = true;
-    maybeOpen();
-  }
-});
-pipePrefixed(web.stderr, webTag, process.stderr);
-
 daemon.on("exit", (code) => {
   if (!shuttingDown) {
     console.error(
       `${tag("dev", 31)} Daemon exited (${code ?? "signal"}). If Homebrew Pockets is running on port ${port}, run \`brew services stop pockets\` or pass \`-- --port 19786\`.`,
-    );
-    shutdown(code || 1);
-  }
-});
-
-web.on("exit", (code) => {
-  if (!shuttingDown) {
-    console.error(
-      `${tag("dev", 31)} Vite dev server exited (${code ?? "signal"}).`,
     );
     shutdown(code || 1);
   }

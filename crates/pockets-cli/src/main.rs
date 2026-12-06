@@ -599,8 +599,21 @@ fn parse_server_flags(args: &[String]) -> Result<ServerFlags, String> {
     Ok(flags)
 }
 
-#[tokio::main]
-async fn main() {
+const TOKIO_WORKER_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(TOKIO_WORKER_STACK_SIZE_BYTES)
+        .build()
+        .unwrap_or_else(|err| {
+            eprintln!("error: Could not initialize async runtime: {err}");
+            std::process::exit(1);
+        });
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli(&raw_args) {
         Ok(cli) => cli,

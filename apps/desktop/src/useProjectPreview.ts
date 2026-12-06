@@ -65,7 +65,14 @@ function latestEventMessage(events: PreviewEvent[]): string | null {
   return null;
 }
 
-export function useProjectPreview(projectId: string | null) {
+export function useProjectPreview(
+  projectId: string | null,
+  options?: { onStartError?: () => void },
+) {
+  const onStartErrorRef = useRef(options?.onStartError);
+  useEffect(() => {
+    onStartErrorRef.current = options?.onStartError;
+  });
   const id =
     projectId !== null && PROJECT_ID_RE.test(projectId) ? projectId : null;
   const request = useCallback(
@@ -220,6 +227,7 @@ export function useProjectPreview(projectId: string | null) {
     } catch (err) {
       if (sessionRef.current === session) {
         setStartError(`Starting the preview failed. ${errorMessage(err)}`);
+        onStartErrorRef.current?.();
       }
     } finally {
       if (sessionRef.current === session) setStarting(false);

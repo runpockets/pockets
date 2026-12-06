@@ -59,6 +59,15 @@ struct CreateDevArgs {
     id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CreateExamplePocketArgs {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    folder_name: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportDevArgs {
@@ -375,6 +384,120 @@ pub async fn dispatch(
     request_host: Option<&str>,
 ) -> Result<Value, String> {
     match command {
+        "check_app_update"
+        | "apply_app_update"
+        | "detect_runtime"
+        | "detect_runtime_overview"
+        | "set_default_runtime"
+        | "bootstrap_runtime"
+        | "bootstrap_runtime_engine"
+        | "inspect_podman_external_drives_plan"
+        | "enable_podman_external_drives"
+        | "disable_podman_external_drives"
+        | "set_podman_machine_memory"
+        | "detect_tailscale"
+        | "resource_snapshot" => Box::pin(dispatch_runtime(ctx, command, body)).await,
+
+        "list_projects"
+        | "import_project"
+        | "build_project"
+        | "project_build_status"
+        | "development_status"
+        | "create_development_project"
+        | "create_example_pocket"
+        | "export_development_project"
+        | "link_development_folder"
+        | "inspect_pocketize_folder"
+        | "pocketize_development_folder"
+        | "unlink_development_folder"
+        | "sync_development_project"
+        | "open_development_folder"
+        | "copy_development_location"
+        | "restore_project_version" => {
+            Box::pin(dispatch_development(
+                ctx,
+                command,
+                body,
+                remote_client,
+                request_host,
+            ))
+            .await
+        }
+
+        "project_preview_start"
+        | "project_preview_status"
+        | "project_preview_stop"
+        | "project_preview_open"
+        | "project_preview_logs"
+        | "project_preview_network"
+        | "set_project_preview_network"
+        | "project_preview_review_api_access"
+        | "list_project_revisions"
+        | "restore_project_revision"
+        | "list_project_versions" => {
+            Box::pin(dispatch_preview_and_revisions(
+                ctx,
+                command,
+                body,
+                remote_client,
+            ))
+            .await
+        }
+
+        "project_status"
+        | "start_project"
+        | "stop_project"
+        | "delete_project"
+        | "reset_project_data"
+        | "open_project"
+        | "set_project_tailscale"
+        | "project_logs"
+        | "set_project_network_mode"
+        | "set_project_memory_limit"
+        | "list_project_data_snapshots"
+        | "project_backup_coverage"
+        | "restore_project_data_snapshot"
+        | "project_runtime_settings"
+        | "change_project_runtime_settings" => {
+            Box::pin(dispatch_lifecycle(ctx, command, body, remote_client)).await
+        }
+
+        "list_storage_slots"
+        | "list_storage_grants"
+        | "set_storage_grant"
+        | "add_storage_grant"
+        | "add_nas_storage_grant"
+        | "reconnect_nas_storage_grant"
+        | "revoke_storage_grant"
+        | "check_storage_health" => Box::pin(dispatch_storage(ctx, command, body)).await,
+
+        "list_hub_pockets"
+        | "check_hub_submission"
+        | "inspect_github_pocket"
+        | "inspect_github_repo"
+        | "add_github_pocket"
+        | "import_github_repo"
+        | "inspect_pasted_compose"
+        | "import_pasted_compose"
+        | "check_project_upstream"
+        | "pull_project_upstream"
+        | "watch_project_upstream"
+        | "unwatch_project_upstream"
+        | "acknowledge_project_upstream"
+        | "browse_directory" => Box::pin(dispatch_hub_and_upstream(ctx, command, body)).await,
+
+        // Web daemon uses deterministic icon/accent cards rather than macOS WKWebView captures.
+        "pocket_thumb" => Ok(Value::Null),
+        "pocket_thumb_capture" | "project_preview_set_bounds" | "project_preview_hide" => {
+            Ok(json!(null))
+        }
+
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
+
+async fn dispatch_runtime(ctx: &AppContext, command: &str, body: Value) -> Result<Value, String> {
+    match command {
         "check_app_update" => {
             let args: CheckAppUpdateArgs = if body.is_null() {
                 CheckAppUpdateArgs::default()
@@ -407,21 +530,39 @@ pub async fn dispatch(
         "inspect_podman_external_drives_plan" => {
             to_json(pockets_core::podman_volumes::inspect_podman_external_drives_plan(ctx).await?)
         }
-        "enable_podman_external_drives" => {
-            to_json(pockets_core::podman_volumes::enable_podman_external_drives(ctx).await?)
-        }
-        "disable_podman_external_drives" => {
-            to_json(pockets_core::podman_volumes::disable_podman_external_drives(ctx).await?)
-        }
+        "enable_podman_external_drives" => to_json(
+            Box::pin(pockets_core::podman_volumes::enable_podman_external_drives(
+                ctx,
+            ))
+            .await?,
+        ),
+        "disable_podman_external_drives" => to_json(
+            Box::pin(pockets_core::podman_volumes::disable_podman_external_drives(ctx)).await?,
+        ),
         "set_podman_machine_memory" => {
             let args: SetPodmanMemoryArgs = parse_args(body)?;
             to_json(
-                pockets_core::podman_volumes::set_podman_machine_memory(ctx, args.memory_mib)
-                    .await?,
+                Box::pin(pockets_core::podman_volumes::set_podman_machine_memory(
+                    ctx,
+                    args.memory_mib,
+                ))
+                .await?,
             )
         }
         "detect_tailscale" => to_json(pockets_core::detect_tailscale(ctx).await?),
+        "resource_snapshot" => to_json(resource_monitor::resource_snapshot(ctx).await?),
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
 
+async fn dispatch_development(
+    ctx: &AppContext,
+    command: &str,
+    body: Value,
+    remote_client: bool,
+    request_host: Option<&str>,
+) -> Result<Value, String> {
+    match command {
         "list_projects" => to_json(creation::list_projects(ctx).await?),
         "import_project" => {
             let args: ImportArgs = parse_args(body)?;
@@ -431,13 +572,12 @@ pub async fn dispatch(
         }
         "build_project" => {
             let args: IdArg = parse_args(body)?;
-            to_json(creation::build_project(ctx, args.id).await?)
+            to_json(Box::pin(creation::build_project(ctx, args.id)).await?)
         }
         "project_build_status" => {
             let args: IdArg = parse_args(body)?;
             to_json(creation::project_build_status(ctx, args.id).await?)
         }
-
         "development_status" => {
             let args: IdArg = parse_args(body)?;
             let mut status = development_commands::development_status(ctx, args.id).await?;
@@ -462,6 +602,17 @@ pub async fn dispatch(
                     args.id,
                 )
                 .await?,
+            )
+        }
+        "create_example_pocket" => {
+            let args: CreateExamplePocketArgs = if body.is_null() {
+                CreateExamplePocketArgs::default()
+            } else {
+                parse_args(body)?
+            };
+            to_json(
+                development_commands::create_example_pocket(ctx, args.name, args.folder_name)
+                    .await?,
             )
         }
         "export_development_project" => {
@@ -538,7 +689,17 @@ pub async fn dispatch(
                 .await?,
             )
         }
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
 
+async fn dispatch_preview_and_revisions(
+    ctx: &AppContext,
+    command: &str,
+    body: Value,
+    remote_client: bool,
+) -> Result<Value, String> {
+    match command {
         "project_preview_start" => {
             let args: ProjectIdArg = parse_args(body)?;
             to_json(
@@ -595,7 +756,6 @@ pub async fn dispatch(
                 .await?,
             )
         }
-
         "list_project_revisions" => {
             let args: IdArg = parse_args(body)?;
             to_json(revision_commands::list_project_revisions(ctx, args.id).await?)
@@ -610,14 +770,24 @@ pub async fn dispatch(
             let args: IdArg = parse_args(body)?;
             to_json(revision_commands::list_project_versions(ctx, args.id).await?)
         }
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
 
+async fn dispatch_lifecycle(
+    ctx: &AppContext,
+    command: &str,
+    body: Value,
+    remote_client: bool,
+) -> Result<Value, String> {
+    match command {
         "project_status" => {
             let args: IdArg = parse_args(body)?;
             to_json(project_lifecycle::project_status(ctx, args.id).await?)
         }
         "start_project" => {
             let args: IdArg = parse_args(body)?;
-            to_json(project_lifecycle::start_project(ctx, args.id).await?)
+            to_json(Box::pin(project_lifecycle::start_project(ctx, args.id)).await?)
         }
         "stop_project" => {
             let args: IdArg = parse_args(body)?;
@@ -673,7 +843,6 @@ pub async fn dispatch(
                     .await?,
             )
         }
-
         "project_runtime_settings" => {
             let args: RuntimeSettingsArgs = parse_args(body)?;
             to_json(
@@ -692,9 +861,12 @@ pub async fn dispatch(
                 .await?,
             )
         }
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
 
-        "resource_snapshot" => to_json(resource_monitor::resource_snapshot(ctx).await?),
-
+async fn dispatch_storage(ctx: &AppContext, command: &str, body: Value) -> Result<Value, String> {
+    match command {
         "list_storage_slots" => {
             let args: IdArg = parse_args(body)?;
             to_json(project_lifecycle::list_project_storage_slots(ctx, args.id).await?)
@@ -790,7 +962,16 @@ pub async fn dispatch(
                     .await?,
             )
         }
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
 
+async fn dispatch_hub_and_upstream(
+    ctx: &AppContext,
+    command: &str,
+    body: Value,
+) -> Result<Value, String> {
+    match command {
         "list_hub_pockets" => {
             let args: ListHubArgs = if body.is_null() {
                 ListHubArgs::default()
@@ -909,12 +1090,6 @@ pub async fn dispatch(
             .pipe(to_json)
         }
 
-        // Web daemon uses deterministic icon/accent cards rather than macOS WKWebView captures.
-        "pocket_thumb" => Ok(Value::Null),
-        "pocket_thumb_capture" | "project_preview_set_bounds" | "project_preview_hide" => {
-            Ok(json!(null))
-        }
-
         other => Err(format!("Unknown Pockets command '{other}'.")),
     }
 }
@@ -1022,5 +1197,32 @@ mod tests {
         let unsafe_host = ssh_target_hint(Some("bad host;rm -rf /"));
         assert!(!unsafe_host.contains("rm"));
         assert!(!unsafe_host.contains(' '));
+    }
+
+    #[test]
+    fn dispatch_build_project_fits_on_default_tokio_worker_stack() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(2 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = AppContext::new(dir.path().to_path_buf());
+        let outcome = rt.block_on(async move {
+            tokio::spawn(async move {
+                dispatch(
+                    &ctx,
+                    "build_project",
+                    json!({ "id": "00000000000000000000000000000000" }),
+                    false,
+                    Some("localhost:1420"),
+                )
+                .await
+            })
+            .await
+            .expect("worker task did not panic or overflow")
+        });
+        assert!(outcome.is_err(), "non-existent project should return Err");
     }
 }

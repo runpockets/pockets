@@ -23,8 +23,8 @@ export const PLACEHOLDER_CONTAINERFILE_MARKER =
 export interface PocketizeSourceInfo {
   folderPath: string;
   folderName: string;
-  /** `"starter"` for a brand-new scaffolded Pocket; omitted for Pocketize / import flows. */
-  kind?: "starter" | "pocketize";
+  /** `"starter"` for a brand-new scaffolded Pocket, `"example"` for the guided example walkthrough; omitted for Pocketize / import flows. */
+  kind?: "starter" | "pocketize" | "example";
   detectedStack?: string | null;
   /** Non-null when the new Pocket folder was created inside the source repo (e.g. `"pocket"`). */
   targetSubfolder?: string | null;
@@ -136,6 +136,8 @@ export default function ExternalWorkspace({
   faviconCacheKey,
   linked,
   isV2 = false,
+  previewUnavailable,
+  installedBuilt = false,
   installedRunning = false,
   previewRunning = false,
   onRestartInstalled,
@@ -145,6 +147,7 @@ export default function ExternalWorkspace({
   projectFiles,
   pocketizeSource,
   onDismissPocketizeSource,
+  onStarterPromptCopied,
   previewApiAccess,
   previewApis,
   building,
@@ -160,6 +163,8 @@ export default function ExternalWorkspace({
   faviconCacheKey?: string;
   linked: boolean;
   isV2?: boolean;
+  previewUnavailable?: boolean;
+  installedBuilt?: boolean;
   installedRunning?: boolean;
   previewRunning?: boolean;
   onRestartInstalled?: () => Promise<void>;
@@ -169,6 +174,7 @@ export default function ExternalWorkspace({
   projectFiles?: string[];
   pocketizeSource?: PocketizeSourceInfo;
   onDismissPocketizeSource?: () => void;
+  onStarterPromptCopied?: () => void;
   previewApiAccess: PreviewApiAccess;
   previewApis?: PreviewApi[];
   building: boolean;
@@ -186,6 +192,7 @@ export default function ExternalWorkspace({
   const [promptCopyError, setPromptCopyError] = useState<string | null>(null);
   const [devStatus, setDevStatus] = useState<DevelopmentStatus | null>(null);
   const promptCopyTimer = useRef<number | null>(null);
+  const linkedFolderPath = devStatus?.folder ?? devStatus?.fullPath ?? null;
 
   useEffect(() => {
     setPromptCopied(false);
@@ -198,7 +205,10 @@ export default function ExternalWorkspace({
     };
   }, [projectId]);
 
-  const isStarterHandoff = pocketizeSource?.kind === "starter";
+  const isExampleHandoff = pocketizeSource?.kind === "example";
+  const previewDisabled = previewUnavailable ?? isV2;
+  const isStarterHandoff =
+    pocketizeSource?.kind === "starter" || isExampleHandoff;
   const isCleanRoomPocketize = Boolean(pocketizeSource) && !isStarterHandoff;
   const isComposePocketize =
     !isStarterHandoff &&
@@ -224,8 +234,20 @@ export default function ExternalWorkspace({
   async function copyPocketizePrompt() {
     if (!pocketizePrompt) return;
     setPromptCopyError(null);
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(pocketizePrompt);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(pocketizePrompt);
+        copied = true;
+      }
+    } catch {
+      if (!isExampleHandoff) {
+        setPromptCopyError(
+          "Could not access clipboard automatically — select and copy the prompt above.",
+        );
+      }
+    }
+    if (copied || isExampleHandoff) {
       setPromptCopied(true);
       if (promptCopyTimer.current !== null) {
         window.clearTimeout(promptCopyTimer.current);
@@ -234,10 +256,9 @@ export default function ExternalWorkspace({
         promptCopyTimer.current = null;
         setPromptCopied(false);
       }, 2000);
-    } catch {
-      setPromptCopyError(
-        "Could not access clipboard automatically — select and copy the prompt above.",
-      );
+    }
+    if (isExampleHandoff) {
+      onStarterPromptCopied?.();
     }
   }
   async function readLogs() {
@@ -294,11 +315,15 @@ export default function ExternalWorkspace({
           >
             <div className="external-workspace-pocketize-header">
               <h2 className="external-workspace-pocketize-title">
-                {isStarterHandoff
-                  ? "Starter Pocket created"
-                  : "Finish setup in your coding tool"}
+                {isExampleHandoff
+                  ? "Example Pocket created"
+                  : isStarterHandoff
+                    ? "Starter Pocket created"
+                    : "Finish setup in your coding tool"}
               </h2>
-              {isStarterHandoff ? (
+              {isExampleHandoff ? (
+                <StatusPip tone="ok" word="Guided walkthrough" />
+              ) : isStarterHandoff ? (
                 <StatusPip tone="ok" word="Starter ready" />
               ) : (
                 typeof readyToBuild === "boolean" && (
@@ -331,37 +356,73 @@ export default function ExternalWorkspace({
                   <code>POCKETS.md</code>) in the linked folder below.
                 </p>
                 <ol className="external-workspace-starter-steps">
-                  <li>
-                    {devStatus?.remoteHost ? (
-                      <>
-                        Connect your coding tool to the folder on{" "}
-                        {devStatus.sshTarget ? (
-                          <code>{devStatus.sshTarget}</code>
+                  {isExampleHandoff ? (
+                    <>
+                      <li>
+                        Click <strong>Copy AI prompt</strong> below to launch
+                        the guided <strong>claudex</strong> preview walkthrough
+                        on the right.
+                      </li>
+                      <li>
+                        Watch how a coding tool turns the starter prompt into{" "}
+                        <strong>My todo list</strong> and applies a live
+                        follow-up edit.
+                      </li>
+                      <li>
+                        When finished, use <strong>Start</strong> in{" "}
+                        <strong>Live Preview</strong> or click{" "}
+                        <strong>Build &amp; start</strong> to install your real
+                        draft Pocket.
+                      </li>
+                    </>
+                  ) : (
+                    <>
+                      <li>
+                        {devStatus?.remoteHost ? (
+                          <>
+                            Connect your coding tool to{" "}
+                            {linkedFolderPath ? (
+                              <code>{linkedFolderPath}</code>
+                            ) : (
+                              "the folder"
+                            )}{" "}
+                            on{" "}
+                            {devStatus.sshTarget ? (
+                              <code>{devStatus.sshTarget}</code>
+                            ) : (
+                              "your Pockets host"
+                            )}{" "}
+                            via SSH or Remote-SSH (see the path and SSH command
+                            under <strong>External development</strong> below).
+                          </>
                         ) : (
-                          "your Pockets host"
-                        )}{" "}
-                        via SSH or Remote-SSH (see the path and SSH command
-                        under <strong>External development</strong> below).
-                      </>
-                    ) : (
-                      <>
-                        Open the linked folder in your coding tool using{" "}
-                        <strong>Open folder</strong> or{" "}
-                        <strong>Copy folder path</strong> under{" "}
-                        <strong>External development</strong> below.
-                      </>
-                    )}
-                  </li>
-                  <li>
-                    Paste this starter prompt into your AI coding tool and
-                    describe what you want to build.
-                  </li>
-                  <li>
-                    Use <strong>Start</strong> in the <strong>Preview</strong>{" "}
-                    pane for live edits (dependency-free Node starter), or click{" "}
-                    <strong>Build &amp; start</strong> when you&rsquo;re ready
-                    to build and install.
-                  </li>
+                          <>
+                            Open{" "}
+                            {linkedFolderPath ? (
+                              <code>{linkedFolderPath}</code>
+                            ) : (
+                              "the linked folder"
+                            )}{" "}
+                            in your coding tool using{" "}
+                            <strong>Open folder</strong> or{" "}
+                            <strong>Copy folder path</strong> under{" "}
+                            <strong>External development</strong> below.
+                          </>
+                        )}
+                      </li>
+                      <li>
+                        Paste this starter prompt into your AI coding tool and
+                        describe what you want to build.
+                      </li>
+                      <li>
+                        Use <strong>Start</strong> in the{" "}
+                        <strong>Preview</strong> pane for live edits
+                        (dependency-free Node starter), or click{" "}
+                        <strong>Build &amp; start</strong> when you&rsquo;re
+                        ready to build and install.
+                      </li>
+                    </>
+                  )}
                 </ol>
               </>
             ) : pocketizeSource ? (
@@ -369,15 +430,27 @@ export default function ExternalWorkspace({
                 <p className="hint">
                   {isComposePocketize ? (
                     <>
-                      Open this folder in your coding tool and paste this prompt
-                      to adapt <code>compose.yaml</code> and{" "}
-                      <code>pocket.yaml</code> (entrypoint, volumes, external
-                      folders, and runtime secrets) for Pockets.
+                      Open{" "}
+                      {linkedFolderPath ? (
+                        <code>{linkedFolderPath}</code>
+                      ) : (
+                        "this folder"
+                      )}{" "}
+                      in your coding tool and paste this prompt to adapt{" "}
+                      <code>compose.yaml</code> and <code>pocket.yaml</code>{" "}
+                      (entrypoint, volumes, external folders, and runtime
+                      secrets) for Pockets.
                     </>
                   ) : (
                     <>
-                      Open this folder in your coding tool and paste this prompt
-                      to adapt the imported files from{" "}
+                      Open{" "}
+                      {linkedFolderPath ? (
+                        <code>{linkedFolderPath}</code>
+                      ) : (
+                        "this folder"
+                      )}{" "}
+                      in your coding tool and paste this prompt to adapt the
+                      imported files from{" "}
                       <code>
                         {pocketizeSource.githubRepo ??
                           pocketizeSource.folderName}
@@ -395,15 +468,27 @@ export default function ExternalWorkspace({
                 </p>
               ) : (
                 <p className="hint">
-                  Open this new Pocket folder in your coding tool and paste this
-                  prompt so it recreates{" "}
+                  Open{" "}
+                  {linkedFolderPath ? (
+                    <code>{linkedFolderPath}</code>
+                  ) : (
+                    "this new Pocket folder"
+                  )}{" "}
+                  in your coding tool and paste this prompt so it recreates{" "}
                   <code>{pocketizeSource.folderName}</code> here without
                   touching the original project.
                 </p>
               )
             ) : (
               <p className="hint">
-                Paste this prompt into your coding tool so it wires up{" "}
+                {linkedFolderPath ? (
+                  <>
+                    Open <code>{linkedFolderPath}</code> in your coding tool and
+                    paste this prompt so it wires up{" "}
+                  </>
+                ) : (
+                  <>Paste this prompt into your coding tool so it wires up </>
+                )}
                 <code>/health</code>, <code>/data</code>, and{" "}
                 <code>Containerfile</code> for your stack.
               </p>
@@ -450,9 +535,9 @@ export default function ExternalWorkspace({
                 </p>
               ) : (
                 <p className="hint">
-                  Once finished, click <strong>Build &amp; start</strong> below.
-                  Live Preview is for dependency-free root{" "}
-                  <code>server.js</code> apps.
+                  Once <code>Containerfile</code> is adapted, click{" "}
+                  <strong>Start preview</strong> or{" "}
+                  <strong>Build &amp; start</strong> below.
                 </p>
               ))}
           </section>
@@ -466,6 +551,7 @@ export default function ExternalWorkspace({
             onStatusChange={setDevStatus}
             initiallyExpanded
             isV2={isV2}
+            previewUnavailable={previewDisabled}
           />
         </div>
         <div
@@ -476,13 +562,17 @@ export default function ExternalWorkspace({
         />
         <div className="external-workspace-section">
           <h3 className="external-workspace-subheading">
-            {isV2 ? "Runtime configuration" : "Preview & runtime configuration"}
+            {previewDisabled
+              ? "Runtime configuration"
+              : "Preview & runtime configuration"}
           </h3>
-          {linked && !isV2 && (
+          {linked && !previewDisabled && (
             <>
               <p className="hint">
-                Preview runs dependency-free Node apps with isolated test data.
-                Stop discards preview data.
+                Preview runs with isolated test data (instant bind-mount for
+                dependency-free <code>server.js</code>, or cached{" "}
+                <code>Containerfile</code> rebuilds for custom stacks). Stop
+                discards preview data.
               </p>
               <PreviewNetworkSettings
                 projectId={projectId}
@@ -521,8 +611,16 @@ export default function ExternalWorkspace({
           <RuntimeSettings
             projectId={projectId}
             disabled={building}
-            defaultEnvironment={linked && !isV2 ? "preview" : "installed"}
-            showPreview={!isV2}
+            defaultEnvironment={
+              !linked || previewDisabled
+                ? "installed"
+                : previewRunning
+                  ? "preview"
+                  : installedBuilt || installedRunning
+                    ? "installed"
+                    : "preview"
+            }
+            showPreview={!previewDisabled}
             installedRunning={installedRunning}
             previewRunning={previewRunning}
             onRestartInstalled={onRestartInstalled}

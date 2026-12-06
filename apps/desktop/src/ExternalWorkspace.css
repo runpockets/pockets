@@ -65,6 +65,10 @@
   border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
 }
 
+.external-workspace-pocketize code {
+  overflow-wrap: anywhere;
+}
+
 .external-workspace-starter-steps {
   margin: 0;
   padding-left: var(--space-20);
@@ -644,9 +648,16 @@
 .runtime-variable-form-footer {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
   gap: var(--space-10);
+}
+
+.runtime-variable-form-options {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-6);
 }
 
 .runtime-settings label.runtime-secret-checkbox {

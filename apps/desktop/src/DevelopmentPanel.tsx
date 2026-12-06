@@ -38,6 +38,7 @@ export default function DevelopmentPanel({
   onStatusChange,
   initiallyExpanded = false,
   isV2 = false,
+  previewUnavailable,
 }: {
   projectId: string;
   disabled: boolean;
@@ -45,7 +46,9 @@ export default function DevelopmentPanel({
   onStatusChange?: (status: DevelopmentStatus | null) => void;
   initiallyExpanded?: boolean;
   isV2?: boolean;
+  previewUnavailable?: boolean;
 }) {
+  const previewDisabled = previewUnavailable ?? isV2;
   const [expanded, setExpanded] = useState(initiallyExpanded);
   const [status, setStatus] = useState<DevelopmentStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -281,7 +284,7 @@ export default function DevelopmentPanel({
               )}
               {status.error && <p className="error">{status.error}</p>}
               <p className="hint">
-                {isV2
+                {previewDisabled
                   ? "Build & start or Update packages this folder automatically."
                   : "Start preview to watch live edits. Build and start or Update packages this folder automatically."}
               </p>

@@ -1,0 +1,12 @@
+# Keep the container build context minimal.
+.git
+.env
+.env.*
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+data
+node_modules
+test
