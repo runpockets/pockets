@@ -101,6 +101,12 @@ export function formatUpstreamDelta(status: UpstreamStatus): string {
   return n === 1 ? "1 new commit" : `${n} new commits`;
 }
 
+function safeExternalUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
 export function buildAgentMergePrompt(status: UpstreamStatus): string {
   const target = status.upstreamRef ?? "origin/main";
   return `Merge ${target} into the current branch while preserving my local customizations, resolve any conflicts carefully, and run the tests.`;
@@ -210,7 +216,7 @@ export default function UpstreamUpdates({
           setOutcome({ tone: "error", message: errorMessage(err) });
         }
       } finally {
-        if (seq === seqRef.current && force) {
+        if (seq === seqRef.current) {
           setChecking(false);
         }
       }
@@ -421,9 +427,9 @@ export default function UpstreamUpdates({
         >
           {!isNoRemote && (
             <div className="upstream-source">
-              {status.repoUrl ? (
+              {safeExternalUrl(status.repoUrl) ? (
                 <a
-                  href={status.repoUrl}
+                  href={safeExternalUrl(status.repoUrl)!}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="upstream-repo-link"
@@ -436,9 +442,9 @@ export default function UpstreamUpdates({
               {isWatch && status.latestRef && (
                 <>
                   {" · "}
-                  {status.releaseUrl ? (
+                  {safeExternalUrl(status.releaseUrl) ? (
                     <a
-                      href={status.releaseUrl}
+                      href={safeExternalUrl(status.releaseUrl)!}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="upstream-repo-link"

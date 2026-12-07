@@ -843,9 +843,16 @@ pub(crate) fn validate_resource_name(field: &str, value: &str) -> Result<(), Str
 }
 
 /// Validates a relative path staying strictly inside the Pocket source snapshot
-/// (no leading `/`, no `..`, no NUL, no backslashes).
+/// (no leading `/`, no `..`, no NUL, no backslashes, no CSV/URL/control chars).
 pub(crate) fn validate_relative_snapshot_path(field: &str, value: &str) -> Result<(), String> {
-    if value.is_empty() || value.starts_with('/') || value.contains('\\') || value.contains('\0') {
+    if value.is_empty()
+        || value.starts_with('/')
+        || value.contains('\\')
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '%' | ',' | '"' | '\'' | '='))
+    {
         return Err(format!(
             "{field} must be a clean relative path inside the Pocket folder, found {value:?}"
         ));
@@ -853,10 +860,16 @@ pub(crate) fn validate_relative_snapshot_path(field: &str, value: &str) -> Resul
     if value == "." {
         return Ok(());
     }
-    for seg in value.split('/') {
-        if seg.is_empty() || seg == ".." {
+    let normalized = value.strip_prefix("./").unwrap_or(value);
+    if normalized.is_empty() {
+        return Err(format!(
+            "{field} must be a clean relative path inside the Pocket folder, found {value:?}"
+        ));
+    }
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
             return Err(format!(
-                "{field} must not escape the Pocket folder or contain empty segments, found {value:?}"
+                "{field} must not escape the Pocket folder or contain empty or '.' segments, found {value:?}"
             ));
         }
     }

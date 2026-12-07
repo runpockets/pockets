@@ -85,6 +85,7 @@ export default function RuntimeSettings({
     setUserSelectedEnvironment(false);
     setEnvironment(showPreview ? defaultEnvironment : "installed");
     setDirtyEnvs({});
+    setBusy(false);
   }, [projectId]);
 
   useEffect(() => {
@@ -318,18 +319,32 @@ function Variables({
     resetForm((version) => version + 1);
   }
 
+  const mountedRef = useRef(true);
+  const activeProjectRef = useRef(projectId);
+  activeProjectRef.current = projectId;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   async function changeVariable(change: Change, saveToOther = false) {
+    const targetProjectId = projectId;
+    const isStillCurrent = () =>
+      mountedRef.current && activeProjectRef.current === targetProjectId;
     setBusy(true);
     setError(null);
     try {
       const result = await invoke<RuntimeSettingsSnapshot>(
         "change_project_runtime_settings",
         {
-          id: projectId,
+          id: targetProjectId,
           environment,
           change,
         },
       );
+      if (!isStillCurrent()) return;
       applySnapshot(result);
       const draftName =
         draft?.mode === "replace"
@@ -349,24 +364,27 @@ function Variables({
           const otherSnapshot = await invoke<RuntimeSettingsSnapshot>(
             "project_runtime_settings",
             {
-              id: projectId,
+              id: targetProjectId,
               environment: otherEnvironment,
             },
           );
+          if (!isStillCurrent()) return;
           const existsInOther = otherSnapshot.variables.some(
             (variable) => variable.name === change.name,
           );
           await invoke<RuntimeSettingsSnapshot>(
             "change_project_runtime_settings",
             {
-              id: projectId,
+              id: targetProjectId,
               environment: otherEnvironment,
               change: { ...change, replace: existsInOther },
             },
           );
+          if (!isStillCurrent()) return;
           onMarkDirty(otherEnvironment, "saved");
           setLastSavedBoth(true);
         } catch (otherFailure) {
+          if (!isStillCurrent()) return;
           setLastSavedBoth(false);
           setError(
             `Saved to ${currentEnvLabel}, but could not save to ${otherEnvLabel}: ${String(otherFailure)}`,
@@ -376,14 +394,21 @@ function Variables({
         setLastSavedBoth(false);
       }
     } catch (failure) {
-      setError(String(failure));
+      if (isStillCurrent()) {
+        setError(String(failure));
+      }
     } finally {
-      setBusy(false);
+      if (isStillCurrent()) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleRestart(targets: Environment[]) {
     if (disabled || restarting || targets.length === 0) return;
+    const targetProjectId = projectId;
+    const isStillCurrent = () =>
+      mountedRef.current && activeProjectRef.current === targetProjectId;
     setRestarting(true);
     setBusy(true);
     setError(null);
@@ -394,20 +419,25 @@ function Variables({
         if (handler) {
           await handler();
         } else if (target === "installed") {
-          await invoke("stop_project", { id: projectId });
-          await invoke("start_project", { id: projectId });
+          await invoke("stop_project", { id: targetProjectId });
+          await invoke("start_project", { id: targetProjectId });
         } else {
-          await invoke("project_preview_stop", { projectId });
-          await invoke("project_preview_start", { projectId });
+          await invoke("project_preview_stop", { projectId: targetProjectId });
+          await invoke("project_preview_start", { projectId: targetProjectId });
         }
+        if (!isStillCurrent()) return;
         onClearDirty(target);
       }
       setLastSavedBoth(false);
     } catch (failure) {
-      setError(String(failure));
+      if (isStillCurrent()) {
+        setError(String(failure));
+      }
     } finally {
-      setRestarting(false);
-      setBusy(false);
+      if (isStillCurrent()) {
+        setRestarting(false);
+        setBusy(false);
+      }
     }
   }
 

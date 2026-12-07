@@ -137,7 +137,8 @@ export default function HubSubmissionPanel({
   }
 
   function openExternal(url: string) {
-    window.open(url, "_blank", "noopener,noreferrer");
+    if (!/^https:\/\//i.test(url.trim())) return;
+    window.open(url.trim(), "_blank", "noopener,noreferrer");
   }
 
   const reportMatchesInput = checkedInput === repoInput.trim();

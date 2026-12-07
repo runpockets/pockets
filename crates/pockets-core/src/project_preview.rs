@@ -211,6 +211,9 @@ struct Progress {
     profile: Option<PreviewProfile>,
     built_digest: Option<String>,
     built_image: Option<String>,
+    /// SHA-256 of the `Containerfile` approved when the user started this preview session.
+    /// Edits to `Containerfile` require an explicit restart before running new `RUN` steps.
+    approved_containerfile_digest: Option<String>,
     dirty: BTreeSet<String>,
     allowed_hosts: Vec<String>,
     /// A failed provision may already have changed the container's port or
@@ -463,6 +466,14 @@ async fn update(
     {
         return Ok(false);
     }
+    let cf_digest = if profile == PreviewProfile::Containerfile {
+        files
+            .iter()
+            .find(|(path, _)| path == "Containerfile")
+            .map(|(_, bytes)| format!("{:x}", Sha256::digest(bytes)))
+    } else {
+        None
+    };
     let workspace_path = store.source_path(id)?.with_file_name("development-source");
     let (source, changed) =
         tokio::task::spawn_blocking(move || MirroredSource::sync(&workspace_path, &files))
@@ -475,6 +486,18 @@ async fn update(
     }
 
     if profile == PreviewProfile::Containerfile {
+        match (&progress.approved_containerfile_digest, &cf_digest) {
+            (None, Some(d)) => {
+                progress.approved_containerfile_digest = Some(d.clone());
+            }
+            (Some(approved), Some(current)) if approved != current => {
+                return Err(
+                    "Containerfile was modified during Live Preview. Review the Containerfile changes and click Restart preview to rebuild the preview image."
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
         let needs_build = progress.built_digest.as_deref() != Some(digest.as_str())
             || progress.built_image.is_none();
         if needs_build {

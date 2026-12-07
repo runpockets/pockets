@@ -57,9 +57,10 @@ Pockets can build and run it cleanly:\n\
    adapted, verify with `pockets validate` (and tests if applicable), and\n\
    record a one-line summary in `POCKETS_CHANGES.md`.\n\
 \n\
-> Note: Live Preview currently runs dependency-free root `server.js` apps.\n\
+> Note: Dependency-free root `server.js` apps get instant Live Preview reload.\n\
 > For frameworks, npm dependencies, or other languages (Python, Go, Rust,\n\
-> etc.), use **Sync source → Build & start** in Pockets.\n";
+> etc.), Live Preview builds and runs your adapted `Containerfile` in the\n\
+> isolated preview sandbox (and **Build & start** installs it permanently).\n";
 
 const DEFAULT_CHANGES_MD: &str = "# Changes\n\
 \n\
@@ -626,7 +627,7 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
 
         if !has_server_js && compose_file.is_none() {
             warnings.push(
-                "Live Preview requires a dependency-free root server.js. For other stacks, use Build & start after adapting."
+                "No root server.js found — Live Preview will build and run your adapted Containerfile (dependency-free root server.js gets instant reload)."
                     .into(),
             );
         }

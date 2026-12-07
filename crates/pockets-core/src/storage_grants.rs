@@ -196,13 +196,20 @@ impl StorageGrantStore {
         let json = serde_json::to_vec_pretty(&payload)
             .map_err(|e| format!("Could not serialize storage grants: {e}"))?;
 
-        let tmp_path = path.with_extension("json.tmp");
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("grants.json"),
+            uuid::Uuid::new_v4().simple()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
         {
             use std::io::Write;
             #[cfg(unix)]
             use std::os::unix::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             opts.mode(0o600);
             let mut file = opts
@@ -213,8 +220,10 @@ impl StorageGrantStore {
             file.sync_all()
                 .map_err(|e| format!("Could not flush storage grants: {e}"))?;
         }
-        std::fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("Could not commit storage grants: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Could not commit storage grants: {e}"));
+        }
         Ok(())
     }
 
@@ -238,9 +247,12 @@ impl StorageGrantStore {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let canonical = validate_host_storage_path(raw_host_path, &self.data_dir, home.as_deref())?;
 
-        // Prevent preview environments from ever sharing writable production storage!
+        // Prevent preview environments from ever sharing writable production storage
+        // regardless of grant creation order!
         if env == Environment::Preview && access == FolderAccess::ReadWrite {
             self.enforce_preview_production_isolation(&canonical)?;
+        } else if env == Environment::Installed {
+            self.enforce_installed_not_overlapping_preview_rw(&canonical)?;
         }
 
         let mount_dev = unix_device_id(&canonical);
@@ -295,6 +307,11 @@ impl StorageGrantStore {
         access: FolderAccess,
     ) -> Result<StorageGrant, String> {
         validate_container_mount_target(mount_target)?;
+        if env == Environment::Preview && access == FolderAccess::ReadWrite {
+            self.enforce_preview_production_share_isolation(&share_url)?;
+        } else if env == Environment::Installed {
+            self.enforce_installed_not_overlapping_preview_rw_share(&share_url)?;
+        }
         let grant = StorageGrant {
             kind: GrantKind::NetworkShare,
             name: name.to_owned(),
@@ -328,6 +345,31 @@ impl StorageGrantStore {
         Ok(grant)
     }
 
+    /// Revokes a single grant by `(kind, name, service, mount_target)`, returning
+    /// the removed grant if one existed. Never deletes or touches the host directory.
+    pub fn revoke_grant_returning(
+        &self,
+        project_id: &str,
+        env: Environment,
+        kind: GrantKind,
+        name: &str,
+        service: &str,
+        mount_target: &str,
+    ) -> Result<Option<StorageGrant>, String> {
+        let mut current = self.load(project_id, env)?;
+        let Some(idx) = current.iter().position(|g| {
+            g.kind == kind
+                && g.name == name
+                && g.service == service
+                && g.mount_target == mount_target
+        }) else {
+            return Ok(None);
+        };
+        let removed = current.remove(idx);
+        self.save(project_id, env, &current)?;
+        Ok(Some(removed))
+    }
+
     /// Revokes a single grant by `(kind, name, service, mount_target)`. Never
     /// deletes or touches the host directory itself.
     pub fn revoke_grant(
@@ -339,19 +381,9 @@ impl StorageGrantStore {
         service: &str,
         mount_target: &str,
     ) -> Result<bool, String> {
-        let mut current = self.load(project_id, env)?;
-        let before = current.len();
-        current.retain(|g| {
-            !(g.kind == kind
-                && g.name == name
-                && g.service == service
-                && g.mount_target == mount_target)
-        });
-        if current.len() == before {
-            return Ok(false);
-        }
-        self.save(project_id, env, &current)?;
-        Ok(true)
+        Ok(self
+            .revoke_grant_returning(project_id, env, kind, name, service, mount_target)?
+            .is_some())
     }
 
     /// Removes grant metadata files for a deleted project. NEVER deletes user host folders!
@@ -375,6 +407,9 @@ impl StorageGrantStore {
                 continue;
             }
             for g in grants {
+                if g.kind == GrantKind::NetworkShare {
+                    continue;
+                }
                 if paths_overlap(preview_path, &g.host_path) {
                     return Err(format!(
                         "Preview environments cannot be granted writable access to {} because it \
@@ -383,6 +418,79 @@ impl StorageGrantStore {
                         preview_path.display(),
                         g.host_path.display()
                     ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Symmetrically prevents adding an Installed production grant that overlaps an
+    /// already-granted writable Preview folder.
+    fn enforce_installed_not_overlapping_preview_rw(
+        &self,
+        installed_path: &Path,
+    ) -> Result<(), String> {
+        for (other_id, other_env, grants) in self.load_all()? {
+            if other_env != Environment::Preview {
+                continue;
+            }
+            for g in grants {
+                if g.kind == GrantKind::NetworkShare || g.access != FolderAccess::ReadWrite {
+                    continue;
+                }
+                if paths_overlap(installed_path, &g.host_path) {
+                    return Err(format!(
+                        "Cannot grant production access to {} because Preview on Pocket {other_id} \
+                         already has writable access to {}. Revoke or change the Preview grant to read-only first.",
+                        installed_path.display(),
+                        g.host_path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_preview_production_share_isolation(&self, share_url: &str) -> Result<(), String> {
+        let share_path = Path::new(share_url);
+        for (other_id, other_env, grants) in self.load_all()? {
+            if other_env != Environment::Installed {
+                continue;
+            }
+            for g in grants {
+                if let Some(other_url) = g.share_url.as_deref() {
+                    if paths_overlap(share_path, Path::new(other_url)) {
+                        return Err(format!(
+                            "Preview environments cannot be granted writable access to NAS share {share_url} \
+                             because it overlaps with production NAS share {other_url} on Pocket {other_id}."
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_installed_not_overlapping_preview_rw_share(
+        &self,
+        share_url: &str,
+    ) -> Result<(), String> {
+        let share_path = Path::new(share_url);
+        for (other_id, other_env, grants) in self.load_all()? {
+            if other_env != Environment::Preview {
+                continue;
+            }
+            for g in grants {
+                if g.access != FolderAccess::ReadWrite {
+                    continue;
+                }
+                if let Some(other_url) = g.share_url.as_deref() {
+                    if paths_overlap(share_path, Path::new(other_url)) {
+                        return Err(format!(
+                            "Cannot grant production access to NAS share {share_url} because Preview on \
+                             Pocket {other_id} already has writable access to {other_url}."
+                        ));
+                    }
                 }
             }
         }
@@ -405,8 +513,15 @@ pub fn validate_host_storage_path(
     let raw_str = raw_path
         .to_str()
         .ok_or("Selected host path is not valid UTF-8.")?;
-    if raw_str.is_empty() || raw_str.contains('\0') {
-        return Err("Selected host path must not be empty or contain NUL bytes.".to_owned());
+    if raw_str.is_empty()
+        || raw_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || raw_str.contains(',')
+        || raw_str.contains('"')
+    {
+        return Err(
+            "Selected host path must not be empty or contain commas, quotes, or control characters."
+                .to_owned(),
+        );
     }
     if !raw_path.is_absolute() {
         return Err(format!(
@@ -448,8 +563,21 @@ pub fn validate_host_storage_path(
         ));
     }
 
+    let canon_str = canonical
+        .to_str()
+        .ok_or("Selected canonical host path is not valid UTF-8.")?;
+    if canon_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || canon_str.contains(',')
+        || canon_str.contains('"')
+    {
+        return Err(
+            "Selected host path resolves to a path containing commas, quotes, or control characters."
+                .to_owned(),
+        );
+    }
+
     // Also check canonicalized path for socket names.
-    let canon_lower = canonical.to_string_lossy().to_ascii_lowercase();
+    let canon_lower = canon_str.to_ascii_lowercase();
     if canon_lower.contains("docker.sock") || canon_lower.contains("podman.sock") {
         return Err(
             "Mounting container engine sockets into Pockets is strictly forbidden.".to_owned(),
@@ -471,6 +599,8 @@ pub fn validate_host_storage_path(
         PathBuf::from("/private/etc"),
         PathBuf::from("/var"),
         PathBuf::from("/private/var"),
+        PathBuf::from("/run"),
+        PathBuf::from("/boot"),
         PathBuf::from("/usr"),
         PathBuf::from("/bin"),
         PathBuf::from("/sbin"),
@@ -499,6 +629,9 @@ pub fn validate_host_storage_path(
             ".aws",
             ".kube",
             ".docker",
+            ".colima",
+            ".lima",
+            ".rd",
             ".config/gh",
             ".config/containers",
             ".local/share/containers",
@@ -732,6 +865,10 @@ pub struct ExtraBindMount {
 pub struct ResolvedPlanGrants {
     pub user_volumes: BTreeMap<String, PathBuf>,
     pub external_folders: BTreeMap<String, PathBuf>,
+    /// Scoped declared external folder grants keyed by `(service, mount_target, folder_name)`
+    /// carrying the user-approved [`FolderAccess`] so manifests cannot escalate RO -> RW or
+    /// bind a grant into an unapproved service/target.
+    pub external_folder_slots: BTreeMap<(String, String, String), (PathBuf, FolderAccess)>,
     /// Per-service extra host folder mounts keyed by service name.
     pub extra_service_mounts: BTreeMap<String, Vec<ExtraBindMount>>,
 }
@@ -991,10 +1128,36 @@ pub fn resolve_plan_grants(
                     .insert(g.name.clone(), g.host_path.clone());
             }
             GrantKind::ExternalFolder => {
-                if matches_declared_slot(plan, g) || plan.external_folders.contains_key(&g.name) {
+                if matches_declared_slot(plan, g) {
                     resolved
                         .external_folders
                         .insert(g.name.clone(), g.host_path.clone());
+                    resolved.external_folder_slots.insert(
+                        (g.service.clone(), g.mount_target.clone(), g.name.clone()),
+                        (g.host_path.clone(), g.access),
+                    );
+                } else if plan.external_folders.contains_key(&g.name) && g.service.is_empty() {
+                    // Legacy folder-name-only grant without service scoping.
+                    resolved
+                        .external_folders
+                        .insert(g.name.clone(), g.host_path.clone());
+                    for (svc_name, svc) in &plan.services {
+                        for mount in &svc.mounts {
+                            if let ServiceMount::ExternalFolder {
+                                folder_name,
+                                target,
+                                ..
+                            } = mount
+                            {
+                                if folder_name == &g.name {
+                                    resolved.external_folder_slots.insert(
+                                        (svc_name.clone(), target.clone(), g.name.clone()),
+                                        (g.host_path.clone(), g.access),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 } else if plan.services.contains_key(&g.service) {
                     resolved
                         .extra_service_mounts
@@ -1027,11 +1190,45 @@ pub fn resolve_plan_grants(
         }
     }
 
-    // Verify all required external folders have grants.
+    // Verify all declared external folder mounts respect user-approved access
+    // and that every required slot has an approved grant for its service/target.
     let mut missing = Vec::new();
+    for (svc_name, svc) in &plan.services {
+        for mount in &svc.mounts {
+            if let ServiceMount::ExternalFolder {
+                folder_name,
+                target,
+                access,
+            } = mount
+            {
+                let key = (svc_name.clone(), target.clone(), folder_name.clone());
+                if let Some((_, approved_access)) = resolved.external_folder_slots.get(&key) {
+                    if *access == FolderAccess::ReadWrite
+                        && *approved_access == FolderAccess::ReadOnly
+                    {
+                        return Err(format!(
+                            "External folder {folder_name:?} on service {svc_name:?} ({target}) \
+                             requests read-write access, but the approved grant is read-only. \
+                             Re-approve read-write access before starting."
+                        ));
+                    }
+                } else if let Some(folder) = plan.external_folders.get(folder_name) {
+                    if folder.required {
+                        missing.push(format!(
+                            "external folder {folder_name:?} for service {svc_name:?} ({})",
+                            folder.description
+                        ));
+                    }
+                }
+            }
+        }
+    }
     for (name, folder) in &plan.external_folders {
         if folder.required && !resolved.external_folders.contains_key(name) {
-            missing.push(format!("external folder {name:?} ({})", folder.description));
+            let entry = format!("external folder {name:?} ({})", folder.description);
+            if !missing.iter().any(|m| m.contains(&format!("{name:?}"))) {
+                missing.push(entry);
+            }
         }
     }
     // Verify all user-selected volumes have chosen host paths.

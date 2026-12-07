@@ -124,6 +124,45 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                         for warn in plan.warnings {
                             warnings.push(warn);
                         }
+                        for (svc_name, svc) in &plan.services {
+                            if let crate::app_plan::ServiceImageSource::LocalBuild {
+                                context,
+                                containerfile,
+                                ..
+                            } = &svc.source
+                            {
+                                let ctx_rel = context
+                                    .strip_prefix("./")
+                                    .unwrap_or(context)
+                                    .trim_end_matches('/');
+                                let cf_name = containerfile.as_deref().unwrap_or("Containerfile");
+                                let rel_cf = if ctx_rel.is_empty() || ctx_rel == "." {
+                                    cf_name.to_owned()
+                                } else {
+                                    format!("{ctx_rel}/{cf_name}")
+                                };
+                                match crate::compose::read_contained_snapshot_utf8(
+                                    target_dir,
+                                    &rel_cf,
+                                    &format!("Service '{svc_name}' Containerfile"),
+                                    256 * 1024,
+                                ) {
+                                    Ok(cf_text) => {
+                                        if let Err(placeholder_err) =
+                                            crate::pocketize::ensure_containerfile_adapted(&cf_text)
+                                        {
+                                            errors.push(format!(
+                                                "Service '{svc_name}': {placeholder_err}"
+                                            ));
+                                        }
+                                        for issue in hub::audit_containerfile(&cf_text) {
+                                            errors.push(format!("Service '{svc_name}': {issue}"));
+                                        }
+                                    }
+                                    Err(err) => errors.push(err),
+                                }
+                            }
+                        }
                     }
                     Err(plan_err) => {
                         errors.push(plan_err);
@@ -133,7 +172,7 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                 let has_root_server_js = files.iter().any(|(rel, _)| rel == "server.js");
                 if !has_root_server_js {
                     warnings.push(
-                        "No root server.js found. Live preview requires a dependency-free root server.js; custom Containerfiles still work for Build & start."
+                        "No root server.js found. Live preview will build and run your Containerfile; dependency-free root server.js apps get instant reload."
                             .to_owned(),
                     );
                 }
@@ -153,6 +192,7 @@ pub fn validate_path(path: &Path) -> ValidationReport {
             if let Some(yaml) = read_regular_text_capped(&manifest_path, 128 * 1024) {
                 match manifest::parse_manifest(&yaml) {
                     Ok(parsed) => {
+                        audit_containerfile = parsed.requires_root_containerfile();
                         if let Err(host_err) = parsed.validate_host() {
                             if !errors.iter().any(|e| e == &host_err) {
                                 errors.push(host_err);

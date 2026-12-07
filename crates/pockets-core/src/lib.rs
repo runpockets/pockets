@@ -253,6 +253,19 @@ pub struct PocketView {
     pub services: Vec<orchestrator::ServiceStatusView>,
 }
 
+/// Derives a domain-separated 64-hex token from `master` using SHA-256 so
+/// browser cookies, remote bearer tokens, and favicon cookies cannot be
+/// cross-replayed as the raw CLI `session.key`.
+pub fn derive_scoped_token(domain: &str, master: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(master.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 /// Locates Podman or returns an OS-specific install instruction.
 pub fn require_podman() -> Result<PathBuf, String> {
     runtime::find_podman().ok_or_else(runtime::missing_podman_message)

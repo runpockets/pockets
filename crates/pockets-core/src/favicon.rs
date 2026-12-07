@@ -449,6 +449,24 @@ fn collect_candidates(
     }
 }
 
+fn resolve_contained_no_symlinks(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let rel = candidate.strip_prefix(root).ok()?;
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let canon_leaf = std::fs::canonicalize(&cur).ok()?;
+    canon_leaf.starts_with(&canon_root).then_some(cur)
+}
+
 fn resolve_href_in_root(root: &Path, href: &str) -> Option<FaviconAsset> {
     if href.starts_with("data:") {
         return decode_data_uri(href);
@@ -466,8 +484,11 @@ fn resolve_href_in_root(root: &Path, href: &str) -> Option<FaviconAsset> {
         root.join("client"),
         root.join("src"),
     ] {
-        if let Some(asset) = read_bounded_image(&base.join(&rel)) {
-            return Some(asset);
+        let candidate = base.join(&rel);
+        if let Some(safe) = resolve_contained_no_symlinks(root, &candidate) {
+            if let Some(asset) = read_bounded_image(&safe) {
+                return Some(asset);
+            }
         }
     }
     None
@@ -481,16 +502,19 @@ fn resolve_from_directory(root: &Path) -> Option<FaviconAsset> {
     // 1. Scan high-priority entrypoints first (`index.html`, `server.js`, etc.).
     for candidate in PRIORITY_TEXT_FILES {
         let path = root.join(candidate);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let Some(safe_path) = resolve_contained_no_symlinks(root, &path) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&safe_path) else {
             continue;
         };
         if !meta.is_file() || meta.len() as usize > MAX_HTML_SCAN_BYTES {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = std::fs::read_to_string(&safe_path) else {
             continue;
         };
-        for href in extract_icon_hrefs(&text) {
+        for href in extract_icon_hrefs(&text).into_iter().take(8) {
             if let Some(asset) = resolve_href_in_root(root, &href) {
                 return Some(asset);
             }
@@ -543,7 +567,14 @@ async fn fetch_loopback_image(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(normalize_image_mime);
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = crate::github_install::read_response_bounded(
+        resp,
+        MAX_FAVICON_BYTES,
+        "Favicon exceeds size limit.",
+        "Could not read loopback favicon",
+    )
+    .await
+    .ok()?;
     let content_type = header_mime
         .or_else(|| sniff_image_mime(&bytes))
         .or_else(|| content_type_for_extension(Path::new(fallback_path)))?;
@@ -551,15 +582,13 @@ async fn fetch_loopback_image(
         return None;
     }
     Some(FaviconAsset {
-        bytes: bytes.to_vec(),
+        bytes,
         content_type,
     })
 }
 
 fn is_same_loopback_port(url: &reqwest::Url, port: u16) -> bool {
-    url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
-        && url.port() == Some(port)
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
 }
 
 pub(crate) async fn probe_running_pocket_favicon(port: u16) -> Option<FaviconAsset> {
@@ -592,27 +621,32 @@ pub(crate) async fn probe_running_pocket_favicon(port: u16) -> Option<FaviconAss
                     .map(|ct| ct.to_ascii_lowercase().contains("html"))
                     .unwrap_or(true);
                 if is_html {
-                    if let Ok(bytes) = resp.bytes().await {
-                        if bytes.len() <= MAX_HTML_SCAN_BYTES {
-                            if let Ok(text) = std::str::from_utf8(&bytes) {
-                                for href in extract_icon_hrefs(text) {
-                                    if href.starts_with("data:") {
-                                        if let Some(asset) = decode_data_uri(&href) {
-                                            return Some(asset);
-                                        }
-                                    } else if !href.contains("://") && !href.starts_with("//") {
-                                        if let Ok(resolved) = final_url.join(&href) {
-                                            if is_same_loopback_port(&resolved, port) {
-                                                let hint = resolved.path().to_owned();
-                                                if let Some(asset) = fetch_loopback_image(
-                                                    &client,
-                                                    resolved.as_str(),
-                                                    &hint,
-                                                )
-                                                .await
-                                                {
-                                                    return Some(asset);
-                                                }
+                    if let Ok(bytes) = crate::github_install::read_response_bounded(
+                        resp,
+                        MAX_HTML_SCAN_BYTES,
+                        "HTML exceeds scan limit.",
+                        "Could not read Pocket index",
+                    )
+                    .await
+                    {
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            for href in extract_icon_hrefs(text).into_iter().take(8) {
+                                if href.starts_with("data:") {
+                                    if let Some(asset) = decode_data_uri(&href) {
+                                        return Some(asset);
+                                    }
+                                } else if !href.contains("://") && !href.starts_with("//") {
+                                    if let Ok(resolved) = final_url.join(&href) {
+                                        if is_same_loopback_port(&resolved, port) {
+                                            let hint = resolved.path().to_owned();
+                                            if let Some(asset) = fetch_loopback_image(
+                                                &client,
+                                                resolved.as_str(),
+                                                &hint,
+                                            )
+                                            .await
+                                            {
+                                                return Some(asset);
                                             }
                                         }
                                     }
@@ -872,8 +906,15 @@ async fn fetch_remote_image(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(normalize_image_mime);
-    let bytes = response.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+    let bytes = crate::github_install::read_response_bounded(
+        response,
+        MAX_FAVICON_BYTES,
+        "Remote favicon exceeds size limit.",
+        "Could not read remote favicon",
+    )
+    .await
+    .ok()?;
+    if bytes.is_empty() {
         return None;
     }
     let content_type = sniff_image_mime(&bytes)
@@ -883,7 +924,7 @@ async fn fetch_remote_image(
         return None;
     }
     Some(FaviconAsset {
-        bytes: bytes.to_vec(),
+        bytes,
         content_type,
     })
 }
@@ -898,8 +939,15 @@ async fn fetch_remote_text(client: &reqwest::Client, url: &str) -> Option<String
             return None;
         }
     }
-    let bytes = response.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_HTML_SCAN_BYTES {
+    let bytes = crate::github_install::read_response_bounded(
+        response,
+        MAX_HTML_SCAN_BYTES,
+        "Remote text exceeds scan limit.",
+        "Could not read remote text",
+    )
+    .await
+    .ok()?;
+    if bytes.is_empty() {
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -953,7 +1001,7 @@ async fn resolve_github_repo_favicon_from_base(
     texts.sort_by_key(|(idx, _)| *idx);
 
     for (_, text) in texts {
-        for href in extract_icon_hrefs(&text) {
+        for href in extract_icon_hrefs(&text).into_iter().take(8) {
             if href.starts_with("data:") {
                 if let Some(asset) = decode_data_uri(&href) {
                     return Some(asset);

@@ -40,6 +40,9 @@ pub struct AppPlan {
     pub startup_order: Vec<String>,
     pub volumes: BTreeMap<String, VolumePlan>,
     pub external_folders: BTreeMap<String, ExternalFolderPlan>,
+    /// All non-default named networks declared by the Pocket (both internal and bridge).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub custom_networks: BTreeSet<String>,
     /// Named internal-only networks declared by the Pocket (e.g. `backend`).
     pub internal_networks: BTreeSet<String>,
     /// Non-fatal compilation advisories (e.g. stripped host ports from Compose).
@@ -308,6 +311,7 @@ impl AppPlan {
             startup_order: vec!["app".to_owned()],
             volumes,
             external_folders: BTreeMap::new(),
+            custom_networks: BTreeSet::new(),
             internal_networks: BTreeSet::new(),
             warnings: Vec::new(),
         }
@@ -343,6 +347,12 @@ impl AppPlan {
                 },
             );
         }
+        let custom_networks: BTreeSet<String> = v2
+            .networks
+            .keys()
+            .filter(|name| name.as_str() != "default")
+            .cloned()
+            .collect();
         let internal_networks: BTreeSet<String> = v2
             .networks
             .iter()
@@ -505,6 +515,7 @@ impl AppPlan {
             startup_order,
             volumes,
             external_folders,
+            custom_networks,
             internal_networks,
             warnings: Vec::new(),
         })

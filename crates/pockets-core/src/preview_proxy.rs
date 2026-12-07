@@ -369,7 +369,13 @@ pub(crate) async fn spawn(
             tokio::select! {
                 _ = loop_shutdown.notified() => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { break };
+                    let (stream, _peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            continue;
+                        }
+                    };
                     // Subscribe at accept time: connection tasks hold only a
                     // Receiver, so dropping the last Sender (listener stopped
                     // and the registry detached) ends every open stream.
@@ -580,8 +586,15 @@ async fn read_request_head<R: AsyncRead + Unpin>(
         });
     }
 
+    const MAX_HEADERS: usize = 128;
     let mut headers = Vec::new();
     loop {
+        if headers.len() >= MAX_HEADERS {
+            return Err(Refusal {
+                status: 431,
+                message: "too many request headers",
+            });
+        }
         let line = read_head_line(reader).await.map_err(|_| Refusal {
             status: 431,
             message: "header section too large",
@@ -609,23 +622,36 @@ async fn read_request_head<R: AsyncRead + Unpin>(
 }
 
 /// One CRLF-terminated head line, or `None` at a clean EOF before the line
-/// began, or `Err(())` past [`MAX_HEAD_LINE`] (the partial line is dropped;
-/// the caller refuses the connection).
+/// began, or `Err(())` past [`MAX_HEAD_LINE`] (bounded incrementally via
+/// `fill_buf`/`consume` so a hostile stream without `\n` cannot OOM the daemon).
 async fn read_head_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<String>, ()> {
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        let read = reader.read_line(&mut line).await.map_err(|_| ())?;
-        if read == 0 {
-            return Ok(if line.is_empty() { None } else { Some(line) });
+        let available = reader.fill_buf().await.map_err(|_| ())?;
+        if available.is_empty() {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                String::from_utf8(buf).map(Some).map_err(|_| ())
+            };
         }
-        if line.ends_with('\n') {
-            return Ok(Some(line));
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > MAX_HEAD_LINE {
+                return Err(());
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return String::from_utf8(buf).map(Some).map_err(|_| ());
         }
-        if line.len() > MAX_HEAD_LINE {
+        let take = available.len();
+        if buf.len() + take > MAX_HEAD_LINE {
             return Err(());
         }
+        buf.extend_from_slice(available);
+        reader.consume(take);
     }
 }
 
@@ -729,11 +755,14 @@ where
         let response = read_response_head(&mut upstream_read).await?;
         if response.status == 101 {
             relay_head(client_write, &response).await?;
-            // Raw two-way pipe until either side closes; no framing, no
-            // injection inside a tunnel.
+            // Raw two-way pipe until either side closes; `select!` tears down
+            // half-closed upgrade tunnels promptly instead of leaking tasks.
             let client_to_upstream = tokio::io::copy(client_read, &mut upstream_write);
             let upstream_to_client = tokio::io::copy(&mut upstream_read, client_write);
-            let _ = tokio::join!(client_to_upstream, upstream_to_client);
+            tokio::select! {
+                _ = client_to_upstream => {}
+                _ = upstream_to_client => {}
+            }
             return Ok(());
         }
         // Server refused the upgrade: fall through to ordinary relay.
@@ -760,9 +789,10 @@ where
     let forwarded: Vec<(String, String)> = request
         .headers
         .iter()
-        .filter(|(name, _)| {
-            !matches!(
-                name.to_ascii_lowercase().as_str(),
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
                 "connection"
                     | "keep-alive"
                     | "te"
@@ -770,9 +800,31 @@ where
                     | "proxy-authorization"
                     | "proxy-authenticate"
                     | "host"
-            )
+            ) {
+                return None;
+            }
+            if lower == "cookie" {
+                let kept: Vec<&str> = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|pair| {
+                        !pair.is_empty()
+                            && !pair
+                                .split_once('=')
+                                .map(|(k, _)| k.trim())
+                                .is_some_and(|k| {
+                                    k.eq_ignore_ascii_case("pockets_session")
+                                        || k.eq_ignore_ascii_case("pockets_favicon")
+                                })
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                return Some((name.clone(), kept.join("; ")));
+            }
+            Some((name.clone(), value.clone()))
         })
-        .cloned()
         .collect();
     write_head(
         &mut upstream_write,
@@ -1020,8 +1072,12 @@ async fn read_response_head<R: AsyncRead + Unpin>(
         .parse()
         .map_err(|_| io::Error::other(format!("upstream status code is not numeric: {code:?}")))?;
 
+    const MAX_RESPONSE_HEADERS: usize = 128;
     let mut headers = Vec::new();
     loop {
+        if headers.len() >= MAX_RESPONSE_HEADERS {
+            return Err(io::Error::other("upstream sent too many response headers"));
+        }
         let line = read_head_line(reader)
             .await
             .map_err(|_| io::Error::other("upstream header section too large"))?;

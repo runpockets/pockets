@@ -491,6 +491,9 @@ pub async fn remove_pockets_data(
 
     if let (Some(bin), Some(inv)) = (podman_bin, inventory) {
         if inv.engine_reachable {
+            if !removing_podman_machines {
+                crate::nas_mount::unmount_all_network_shares(bin).await;
+            }
             for container in &inv.pockets_containers {
                 match runtime::run_with_timeout(bin, &["rm", "-f", container], CLEANUP_CMD_TIMEOUT)
                     .await
@@ -562,13 +565,52 @@ pub async fn remove_pockets_data(
     }
 
     if data_dir.exists() {
+        let is_symlink = std::fs::symlink_metadata(data_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
         let canonical_data =
             std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let is_root = canonical_data.parent().is_none();
-        let is_home = crate::fs_browser::user_home_dir()
+        let is_protected_system = [
+            "/",
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/private/var",
+            "/etc",
+            "/usr",
+            "/Users",
+            "/home",
+            "/Library",
+            "/Applications",
+            "/System",
+            "/opt",
+        ]
+        .iter()
+        .any(|p| {
+            let cp = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            canonical_data == cp
+        });
+        let is_home_or_common = crate::fs_browser::user_home_dir()
             .and_then(|h| std::fs::canonicalize(h).ok())
-            .is_some_and(|home| home == canonical_data);
-        if is_root || is_home {
+            .is_some_and(|home| {
+                if home == canonical_data || home.starts_with(&canonical_data) {
+                    return true;
+                }
+                [
+                    "Desktop",
+                    "Documents",
+                    "Downloads",
+                    "Library",
+                    "Library/Application Support",
+                    ".local",
+                    ".local/share",
+                    ".config",
+                ]
+                .iter()
+                .any(|sub| home.join(sub) == canonical_data)
+            });
+        if is_symlink || is_root || is_protected_system || is_home_or_common {
             report.warnings.push(format!(
                 "Refusing to remove unsafe data directory path: {}",
                 canonical_data.display()
@@ -594,6 +636,9 @@ pub async fn stop_and_remove_podman_machines(
     machines: &[PodmanMachineInfo],
 ) -> Result<usize, String> {
     let mut removed = 0usize;
+    if machines.iter().any(|m| m.running) {
+        crate::nas_mount::unmount_all_network_shares(podman_bin).await;
+    }
     for machine in machines {
         if machine.running {
             let _ = runtime::run_with_timeout(
@@ -791,6 +836,7 @@ pub(crate) fn is_pockets_volume(name: &str, labels: &BTreeMap<String, String>) -
 pub(crate) fn is_pockets_network(name: &str, labels: &BTreeMap<String, String>) -> bool {
     has_pockets_label(labels)
         || name == "pockets-preview"
+        || name.starts_with("pockets-net-")
         || name.starts_with("pockets-egress-net-")
         || name.starts_with("pockets-offline-")
 }
@@ -1227,14 +1273,35 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(
-            lines,
-            vec![
-                "machine stop podman-machine-default",
-                "machine rm -f podman-machine-default",
-                "machine rm -f stopped-vm",
-            ]
-        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                lines.len(),
+                4,
+                "expected NAS unmount before machine stop: {lines:?}"
+            );
+            assert!(
+                lines[0].starts_with("machine ssh -- "),
+                "expected NAS unmount-all before stopping running VM: {}",
+                lines[0]
+            );
+            assert_eq!(
+                &lines[1..],
+                &[
+                    "machine stop podman-machine-default",
+                    "machine rm -f podman-machine-default",
+                    "machine rm -f stopped-vm",
+                ]
+            );
+        } else {
+            assert_eq!(
+                lines,
+                vec![
+                    "machine stop podman-machine-default",
+                    "machine rm -f podman-machine-default",
+                    "machine rm -f stopped-vm",
+                ]
+            );
+        }
     }
 
     #[cfg(unix)]

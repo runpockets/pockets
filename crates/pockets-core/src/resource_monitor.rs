@@ -342,7 +342,7 @@ async fn reconcile_with_runtime(
     if running.is_empty() {
         return usage;
     }
-    let ids: Vec<String> = running.iter().map(|(_, id)| id.clone()).collect();
+    let ids: Vec<String> = running.iter().map(|(_, _, id)| id.clone()).collect();
     match rt.container_stats(&ids).await {
         Ok(stats_map) => {
             let samples: HashMap<String, StatsSample> = stats_map
@@ -400,11 +400,13 @@ fn parse_ps_rows(stdout: &[u8]) -> Result<Vec<PsRow>, String> {
 /// Owned missing containers and exited/stopped containers are `stopped`
 /// with real zero metrics. Returns the pocket list plus `(index, full
 /// id)` pairs for the running ones that are safe to hand to `stats`.
+type RunningTarget = (usize, Option<usize>, String);
+
 fn classify(
     rows: &[PsRow],
     targets: &[PocketTarget],
     warnings: &mut Vec<String>,
-) -> (Vec<PocketUsage>, Vec<(usize, String)>) {
+) -> (Vec<PocketUsage>, Vec<RunningTarget>) {
     let mut usage = Vec::with_capacity(targets.len());
     let mut running = Vec::new();
     for (index, target) in targets.iter().enumerate() {
@@ -427,14 +429,16 @@ fn classify(
                 continue;
             }
             let mut any_running = false;
+            let mut any_unavailable = false;
             let mut svc_usages = Vec::with_capacity(owned_rows.len());
             for row in owned_rows {
                 let svc_name = row.service_name().unwrap_or("app").to_owned();
+                let svc_idx = svc_usages.len();
                 match row.state.as_str() {
                     "running" => {
                         any_running = true;
                         if pocket::is_safe_container_id(&row.id) {
-                            running.push((index, row.id.clone()));
+                            running.push((index, Some(svc_idx), row.id.clone()));
                         }
                         svc_usages.push(ServiceUsage {
                             name: svc_name,
@@ -454,6 +458,7 @@ fn classify(
                         });
                     }
                     _ => {
+                        any_unavailable = true;
                         svc_usages.push(ServiceUsage {
                             name: svc_name,
                             state: MonitorState::Unavailable,
@@ -464,16 +469,19 @@ fn classify(
                     }
                 }
             }
+            let (pocket_state, cpu_val, mem_val) = if any_running {
+                (MonitorState::Running, None, None)
+            } else if any_unavailable {
+                (MonitorState::Unavailable, None, None)
+            } else {
+                (MonitorState::Stopped, Some(0.0), Some(0))
+            };
             usage.push(PocketUsage {
                 id: target.id.clone(),
                 name: target.name.clone(),
-                state: if any_running {
-                    MonitorState::Running
-                } else {
-                    MonitorState::Stopped
-                },
-                cpu_percent: if any_running { None } else { Some(0.0) },
-                memory_bytes: if any_running { None } else { Some(0) },
+                state: pocket_state,
+                cpu_percent: cpu_val,
+                memory_bytes: mem_val,
                 memory_limit_bytes: None,
                 engine: Some(target.engine),
                 services: svc_usages,
@@ -515,7 +523,7 @@ fn classify(
                 // argument; anything malformed forfeits the metrics, not
                 // the state.
                 if pocket::is_safe_container_id(&row.id) {
-                    running.push((index, row.id.clone()));
+                    running.push((index, None, row.id.clone()));
                 } else {
                     warnings.push(format!(
                         "Podman reported an unusable container id for Pocket \
@@ -576,7 +584,7 @@ struct StatsSample {
 async fn apply_stats(
     bin: &Path,
     usage: &mut [PocketUsage],
-    running: &[(usize, String)],
+    running: &[RunningTarget],
     warnings: &mut Vec<String>,
 ) {
     if running.is_empty() {
@@ -589,7 +597,7 @@ async fn apply_stats(
         "--format",
         STATS_FORMAT,
     ];
-    args.extend(running.iter().map(|(_, id)| id.as_str()));
+    args.extend(running.iter().map(|(_, _, id)| id.as_str()));
     let stdout = match runtime::run(bin, &args).await {
         Ok(output) => output.stdout,
         Err(err) => {
@@ -616,26 +624,28 @@ async fn apply_stats(
 /// gets a warning — an incomplete sample is never silently zeroed.
 fn apply_stats_samples(
     usage: &mut [PocketUsage],
-    running: &[(usize, String)],
+    running: &[RunningTarget],
     samples: &HashMap<String, StatsSample>,
     warnings: &mut Vec<String>,
 ) {
-    let mut grouped: HashMap<usize, Vec<&str>> = HashMap::new();
-    for (index, id) in running {
-        grouped.entry(*index).or_default().push(id.as_str());
+    let mut grouped: HashMap<usize, Vec<(Option<usize>, &str)>> = HashMap::new();
+    for (index, svc_idx, id) in running {
+        grouped
+            .entry(*index)
+            .or_default()
+            .push((*svc_idx, id.as_str()));
     }
     let mut indices: Vec<usize> = grouped.keys().copied().collect();
     indices.sort_unstable();
 
     for index in indices {
-        let ids = &grouped[&index];
+        let entries = &grouped[&index];
         let pocket = &mut usage[index];
         let mut cpu_sum = Some(0.0_f64);
         let mut mem_sum = Some(0_u64);
         let mut mem_limit_sum = Some(0_u64);
-        let mut running_svc_pos = 0usize;
 
-        for id in ids {
+        for (svc_idx, id) in entries {
             let Some(sample) = samples.get(*id) else {
                 warnings.push(format!(
                     "Podman returned no resource usage for the running Pocket {}; \
@@ -647,16 +657,10 @@ fn apply_stats_samples(
                 mem_limit_sum = None;
                 continue;
             };
-            while running_svc_pos < pocket.services.len()
-                && pocket.services[running_svc_pos].state != MonitorState::Running
-            {
-                running_svc_pos += 1;
-            }
-            if let Some(svc_row) = pocket.services.get_mut(running_svc_pos) {
+            if let Some(svc_row) = svc_idx.and_then(|idx| pocket.services.get_mut(idx)) {
                 svc_row.cpu_percent = sample.cpu_percent;
                 svc_row.memory_bytes = sample.memory_bytes;
                 svc_row.memory_limit_bytes = sample.memory_limit_bytes;
-                running_svc_pos += 1;
             }
 
             match (cpu_sum, sample.cpu_percent) {
@@ -942,7 +946,7 @@ mod tests {
         let (usage, running) = classify(&rows, &targets, &mut warnings);
         assert_eq!(usage[0].state, MonitorState::Running);
         assert_eq!(usage[0].cpu_percent, None);
-        assert_eq!(running, vec![(0, ID.to_owned())]);
+        assert_eq!(running, vec![(0, None, ID.to_owned())]);
 
         // Exited and stopped: stopped with zeros, no stats request.
         for state in ["exited", "stopped"] {
@@ -983,7 +987,7 @@ mod tests {
         )];
         let (usage, running) = classify(&rows, &targets, &mut warnings);
         assert_eq!(usage[0].state, MonitorState::Running);
-        assert_eq!(running, vec![(0, ID.to_owned())]);
+        assert_eq!(running, vec![(0, None, ID.to_owned())]);
     }
 
     #[test]
@@ -1117,7 +1121,7 @@ mod tests {
                 services: Vec::new(),
             },
         ];
-        let running = vec![(0, ID.to_owned()), (1, "bbbb".to_owned())];
+        let running = vec![(0, None, ID.to_owned()), (1, None, "bbbb".to_owned())];
         let mut samples = HashMap::new();
         // A: only memory is usable. B has no row at all.
         samples.insert(

@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { invoke } from "./api";
 
 export interface PodmanExternalDrivesPlan {
@@ -51,9 +51,12 @@ export function ExternalDrivesControl({
   const [error, setError] = useState<string | null>(null);
   const [resultMessage, setResultMessage] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const inFlightRef = useRef(false);
 
   const handleInspect = useCallback(
     async (wantEnabled: boolean) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
       setError(null);
       setResultMessage(null);
       setWarnings([]);
@@ -78,12 +81,16 @@ export function ExternalDrivesControl({
       } catch (err) {
         setError(errorMessage(err));
         setPhase("idle");
+      } finally {
+        inFlightRef.current = false;
       }
     },
     [onEnabled],
   );
 
   const handleConfirmApply = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setError(null);
     setWarnings([]);
     setPhase("applying");
@@ -105,6 +112,8 @@ export function ExternalDrivesControl({
     } catch (err) {
       setError(errorMessage(err));
       setPhase("confirm");
+    } finally {
+      inFlightRef.current = false;
     }
   }, [onEnabled, targetEnabled]);
 

@@ -1,7 +1,7 @@
 // Pocket manifest validation: load YAML as plain data, validate against the
 // canonical JSON Schema. No schema execution, no network access, no shell.
 
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -157,7 +157,7 @@ export async function validateManifestFile(filePath) {
 
   let info;
   try {
-    info = await stat(resolved);
+    info = await lstat(resolved);
   } catch (err) {
     result.errors.push(
       err.code === "ENOENT"
@@ -166,8 +166,10 @@ export async function validateManifestFile(filePath) {
     );
     return result;
   }
-  if (!info.isFile()) {
-    result.errors.push(`not a regular file: ${resolved}`);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    result.errors.push(
+      `not a regular file (symlinks are not allowed): ${resolved}`,
+    );
     return result;
   }
   if (info.size > MAX_MANIFEST_BYTES) {

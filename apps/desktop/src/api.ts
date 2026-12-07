@@ -49,6 +49,60 @@ export function registerAuthRequired(handler: (() => void) | null): void {
   authRequiredHandler = handler;
 }
 
+const SESSION_TOKEN_KEY = "pockets_session_token";
+
+function readSessionToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionToken(token: string | null): void {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // sessionStorage unavailable (e.g. restricted iframe/test env).
+  }
+}
+
+function consumeHashSessionToken(): void {
+  try {
+    const hash = window.location.hash;
+    if (!hash || !hash.includes("pockets_session=")) return;
+    const params = new URLSearchParams(hash.replace(/^#/, ""));
+    const token = params.get("pockets_session")?.trim();
+    if (token) {
+      writeSessionToken(token);
+      params.delete("pockets_session");
+      const nextHash = params.toString();
+      const nextUrl =
+        window.location.pathname +
+        window.location.search +
+        (nextHash ? `#${nextHash}` : "");
+      window.history.replaceState(null, "", nextUrl);
+    }
+  } catch {
+    // ignore in non-browser test environments
+  }
+}
+
+consumeHashSessionToken();
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const token = readSessionToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 /** Authenticates this browser using a session token or full bootstrap URL. */
 export async function authenticateSession(tokenOrUrl: string): Promise<void> {
   const response = await fetch("/auth/session", {
@@ -57,9 +111,14 @@ export async function authenticateSession(tokenOrUrl: string): Promise<void> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token: tokenOrUrl }),
   });
-  let payload: { ok?: boolean; error?: string } | null = null;
+  let payload: { ok?: boolean; error?: string; sessionToken?: string } | null =
+    null;
   try {
-    payload = (await response.json()) as { ok?: boolean; error?: string };
+    payload = (await response.json()) as {
+      ok?: boolean;
+      error?: string;
+      sessionToken?: string;
+    };
   } catch {
     // fall through
   }
@@ -67,6 +126,9 @@ export async function authenticateSession(tokenOrUrl: string): Promise<void> {
     throw new Error(
       payload?.error ?? `Could not connect browser (HTTP ${response.status}).`,
     );
+  }
+  if (typeof payload?.sessionToken === "string" && payload.sessionToken) {
+    writeSessionToken(payload.sessionToken);
   }
 }
 
@@ -89,7 +151,7 @@ async function rpcCall<T>(
   const response = await fetch(`/api/rpc/${encodeURIComponent(command)}`, {
     method: "POST",
     credentials: "include",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(args ?? {}),
   });
 
@@ -105,6 +167,7 @@ async function rpcCall<T>(
   }
 
   if (response.status === 401) {
+    writeSessionToken(null);
     authRequiredHandler?.();
   }
 
@@ -131,9 +194,11 @@ async function downloadBackup(id: string): Promise<string | null> {
     {
       method: "GET",
       credentials: "include",
+      headers: authHeaders(),
     },
   );
   if (response.status === 401) {
+    writeSessionToken(null);
     authRequiredHandler?.();
   }
   if (!response.ok) {
@@ -200,10 +265,10 @@ async function uploadBackup<T>(id: string): Promise<T | null> {
     {
       method: "POST",
       credentials: "include",
-      headers: {
+      headers: authHeaders({
         "Content-Type": "application/x-tar",
         "X-Backup-Filename": file.name,
-      },
+      }),
       body: file,
     },
   );
@@ -218,6 +283,7 @@ async function uploadBackup<T>(id: string): Promise<T | null> {
     // fall through
   }
   if (response.status === 401) {
+    writeSessionToken(null);
     authRequiredHandler?.();
   }
 

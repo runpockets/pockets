@@ -78,8 +78,8 @@ Pick the simplest shape that fits what the user wants to build:
   `id_rsa`, `id_ed25519`, `id_ecdsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), Git
   metadata, local `data/`, `dist/`, `target/`, `node_modules`, `venv`,
   `__pycache__`, hidden entries (except root `.gitignore`, `.containerignore`,
-  `.dockerignore`), symlinks, and hard links. Do not depend on excluded paths
-  in preview or installation.
+  `.dockerignore`, `.env.defaults`, `.env.example`), symlinks, and hard links.
+  Do not depend on excluded paths in preview or installation.
 
 ## Instant startup for API-backed Pockets (optional)
 
@@ -114,13 +114,15 @@ Pick the simplest shape that fits what the user wants to build:
    suite (for the Node starter: `node --check server.js` and `npm test`) when
    authorized by the user's session. `pockets validate` checks `pocket.yaml`,
    snapshot hygiene, and `Containerfile` security without executing app code.
-3. For dependency-free root `server.js` apps, the user can click **Start** in
-   **Workspace preview** to watch saved edits refresh automatically (CSS swaps
-   live and other changes reload after the health check). Broken code reports an
-   error and retries after a fix. Use `pockets logs --preview` (or
-   `pockets status --json`) from this folder to inspect diagnostics. For custom
-   stacks or `v1alpha2` apps, verify with tests and `pockets validate`, then let
-   the user run **Build & start** / **Update**.
+3. For single-container `v1alpha1` Pockets, the user can click **Start** in
+   **Live Preview Workspace** to watch saved edits refresh automatically
+   (dependency-free root `server.js` reloads instantly with live CSS swaps;
+   custom `Containerfile` stacks rebuild cleanly into the preview sandbox,
+   requiring a manual restart if `Containerfile` itself changes). Broken code
+   reports an error and retries after a fix. Use `pockets logs --preview` (or
+   `pockets status --json`) from this folder to inspect diagnostics. For
+   multi-service `v1alpha2` / Compose apps, verify with tests and
+   `pockets validate`, then let the user run **Build & start** / **Update**.
 4. Pockets validates the manifest/source on Start and **Sync source**. After
    reviewing the result, the user chooses **Build & start** / **Update** to
    capture and install the current version. Further external edits do not deploy it.

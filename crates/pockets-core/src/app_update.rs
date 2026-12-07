@@ -277,10 +277,26 @@ async fn clear_cache() {
     *guard = None;
 }
 
+const MAX_RELEASE_JSON_BYTES: usize = 512 * 1024;
+
+fn is_safe_update_redirect(url: &reqwest::Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+}
+
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(format!("pockets/{APP_VERSION}"))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !is_safe_update_redirect(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|err| format!("Could not initialize HTTPS client: {err}"))
 }
@@ -301,12 +317,37 @@ async fn fetch_latest_release() -> Result<GitHubRelease, String> {
         ));
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| format!("Could not read GitHub Releases response: {err}"))?;
+    let bytes = crate::github_install::read_response_bounded(
+        response,
+        MAX_RELEASE_JSON_BYTES,
+        "GitHub Releases metadata response exceeds maximum size.",
+        "Could not read GitHub Releases response",
+    )
+    .await?;
     serde_json::from_slice::<GitHubRelease>(&bytes)
         .map_err(|err| format!("Could not parse GitHub Release metadata: {err}"))
+}
+
+fn sanitize_pockets_release_url(raw: Option<String>, tag_name: &str) -> Option<String> {
+    if let Some(url) = raw {
+        let trimmed = url.trim();
+        if trimmed.starts_with("https://github.com/runpockets/pockets/")
+            && !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let clean_tag = tag_name.trim();
+    if !clean_tag.is_empty()
+        && clean_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Some(format!(
+            "https://github.com/runpockets/pockets/releases/tag/{clean_tag}"
+        ));
+    }
+    Some("https://github.com/runpockets/pockets/releases".to_owned())
 }
 
 fn status_from_release(
@@ -317,12 +358,7 @@ fn status_from_release(
     let latest_clean = release.tag_name.trim().trim_start_matches('v').to_owned();
     let update_available =
         !release.draft && !release.prerelease && is_newer_version(current, &latest_clean);
-    let release_url = release.html_url.or_else(|| {
-        Some(format!(
-            "https://github.com/runpockets/pockets/releases/tag/{}",
-            release.tag_name.trim()
-        ))
-    });
+    let release_url = sanitize_pockets_release_url(release.html_url, &release.tag_name);
     let notes = extract_release_notes(release.body.as_deref().unwrap_or(""));
 
     AppUpdateStatus {

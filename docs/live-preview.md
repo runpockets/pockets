@@ -4,11 +4,11 @@
 
 Linked projects now have a project-owned development workspace and preview.
 Choose **Link project** (or run `pockets link .`), open **Manage** on the Pocket
-card, and choose **Start** in **Workspace preview**. Edit the linked folder in
+card, and choose **Start** in **Live Preview Workspace**. Edit the linked folder in
 any coding tool. The daemon watches saved files even while that tool has focus.
 **Open in browser** uses the same loopback proxy as the embedded pane.
 
-Preview is explicit code execution. It does not build or install an image.
+Preview is explicit code execution isolated from your installed app and its data.
 **Sync source** captures a separate authoritative snapshot for a later explicit
 **Build/Update**. Automatic preview refresh never publishes an installed update
 or rewrites external source. Installed data and disposable preview data stay
@@ -16,13 +16,21 @@ separate. Preview data survives edits/reconfiguration; Stop discards that test
 data and prevents further saved edits from restarting the preview. Stop before
 relinking or unlinking the development folder.
 
-The initial profile needs a root `server.js`, a valid Pocket manifest and
-dependency-free Node runtime code. `devDependencies` may be declared but are
-not installed. Podman must be operational (with its VM running on macOS, or
-rootless Podman on Linux) and `docker.io/library/node:24-alpine` cached. Preview
-never pulls an image or installs packages. Preview runs on an internal network. Start from Pockets to
-load saved Preview variables and any approved API access. Variables stay
-available across live reload until Stop, which removes the engine secrets.
+Live Preview supports two `v1alpha1` profiles (Docker or Podman):
+
+- **Fast Node profile (`NodeFast`):** Dependency-free root `server.js` apps bind-mount
+  source read-only into cached `docker.io/library/node:24-alpine` for instant live
+  reload and live CSS swaps without building an image.
+- **Containerfile profile (`Containerfile`):** Frameworks, npm dependencies, or other
+  languages (Python, Go, Rust, etc.) with an adapted `Containerfile` build a cached
+  preview image (`localhost/pockets-preview-<id>:dev`) and run it inside the same
+  isolated internal preview network with disposable preview storage. Editing
+  `Containerfile` itself pauses auto-rebuild until you explicitly restart preview.
+
+Preview runs on an internal network with `--cap-drop=ALL`, `no-new-privileges`, and
+`--pids-limit=256`. Start from Pockets to load saved Preview variables and any
+approved API access. Variables stay available across live reload until Stop, which
+removes the preview engine secrets and prunes the preview image.
 See [runtime variables](creation.md#runtime-variables).
 
 ## Preview API access

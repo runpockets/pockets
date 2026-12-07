@@ -86,6 +86,8 @@ impl PodmanAdapter {
             "--pull=missing".to_owned(),
             "--http-proxy=false".to_owned(),
             "--network=private".to_owned(),
+            "--add-host=host.docker.internal:127.0.0.1".to_owned(),
+            "--add-host=host.containers.internal:127.0.0.1".to_owned(),
             "--jobs=1".to_owned(),
             "--file".to_owned(),
             containerfile.to_owned(),
@@ -147,14 +149,16 @@ impl PodmanAdapter {
 
     pub async fn stop_container(&self, id: &str, timeout_secs: u32) -> Result<(), String> {
         let secs = timeout_secs.to_string();
-        runtime::run(&self.bin, &["stop", "--time", &secs, id])
+        let cmd_timeout = Duration::from_secs(u64::from(timeout_secs).saturating_add(15));
+        runtime::run_with_timeout(&self.bin, &["stop", "--time", &secs, id], cmd_timeout)
             .await
             .map(|_| ())
     }
 
     pub async fn restart_container(&self, id: &str, timeout_secs: u32) -> Result<(), String> {
         let secs = timeout_secs.to_string();
-        runtime::run(&self.bin, &["restart", "--time", &secs, id])
+        let cmd_timeout = Duration::from_secs(u64::from(timeout_secs).saturating_add(15));
+        runtime::run_with_timeout(&self.bin, &["restart", "--time", &secs, id], cmd_timeout)
             .await
             .map(|_| ())
     }

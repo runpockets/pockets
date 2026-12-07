@@ -301,6 +301,28 @@ pub async fn start_plan(
         remove_stopped_plan_containers(rt, project_id, plan).await?;
     }
 
+    // Pre-validate every service image digest before starting any container so
+    // a missing digest never orphans upstream services.
+    for svc_name in &plan.startup_order {
+        if !plan.services.contains_key(svc_name) {
+            return Err(format!("service {svc_name:?} missing from AppPlan"));
+        }
+        if !service_images.contains_key(svc_name) {
+            return Err(format!(
+                "Missing pinned image digest for service {svc_name:?}; rebuild the Pocket."
+            ));
+        }
+    }
+
+    // Clear stale Podman scope secrets before launching fresh containers.
+    if rt.kind() == EngineKind::Podman {
+        let scope = crate::runtime_env::Scope::new(
+            project_id,
+            crate::runtime_settings::Environment::Installed,
+        )?;
+        let _ = crate::runtime_env::clear(rt.binary(), &scope).await;
+    }
+
     let ownership = project_ownership_value(project_id);
     let mut started_containers: Vec<(String, u32)> = Vec::new();
 
@@ -318,7 +340,7 @@ pub async fn start_plan(
             if let Err(err) =
                 wait_for_dependency(rt, project_id, dep_name, *cond, DEPENDENCY_WAIT_TIMEOUT).await
             {
-                rollback_started(rt, &started_containers).await;
+                rollback_started(rt, project_id, plan, &started_containers).await;
                 return Err(err);
             }
         }
@@ -346,8 +368,8 @@ pub async fn start_plan(
                 .await
                 .ok()
                 .filter(|s| !s.trim().is_empty());
-            rollback_started(rt, &started_containers).await;
             let _ = rt.remove_container(&cname, true).await;
+            rollback_started(rt, project_id, plan, &started_containers).await;
             return Err(match log_tail {
                 Some(tail) => {
                     format!("Service {svc_name:?} failed to start: {err}\nRecent logs:\n{tail}")
@@ -359,9 +381,15 @@ pub async fn start_plan(
     }
 
     // 3. Inspect and verify entrypoint loopback URL + HTTP healthcheck.
-    let status = inspect_plan(rt, project_id, plan).await?;
+    let status = match inspect_plan(rt, project_id, plan).await {
+        Ok(s) => s,
+        Err(err) => {
+            rollback_started(rt, project_id, plan, &started_containers).await;
+            return Err(err);
+        }
+    };
     let Some(url) = status.status.url.clone() else {
-        rollback_started(rt, &started_containers).await;
+        rollback_started(rt, project_id, plan, &started_containers).await;
         return Err(format!(
             "Entrypoint service {:?} started without a verified 127.0.0.1 loopback mapping.",
             plan.entrypoint.service
@@ -375,7 +403,7 @@ pub async fn start_plan(
             .await
             .ok()
             .filter(|s| !s.trim().is_empty());
-        rollback_started(rt, &started_containers).await;
+        rollback_started(rt, project_id, plan, &started_containers).await;
         return Err(match log_tail {
             Some(tail) => format!(
                 "Pocket entrypoint {:?} did not become ready at {}: {err}\nRecent logs:\n{tail}",
@@ -408,10 +436,11 @@ pub async fn stop_plan(
             .get(&svc_name)
             .map_or(5, |s| s.stop_grace_period_secs);
         if let Some(inspected) = inspect_owned_service(rt, &cname, &ownership).await? {
-            if inspected.running {
+            if inspected.running || inspected.restarting {
                 rt.stop_container(&inspected.id, grace).await?;
             }
-            rt.remove_container(&inspected.id, false).await?;
+            rt.remove_container(&inspected.id, inspected.restarting)
+                .await?;
         }
     }
 
@@ -476,6 +505,7 @@ pub async fn inspect_plan(
     let ownership = project_ownership_value(project_id);
     let mut service_views = Vec::with_capacity(plan.startup_order.len());
     let mut running_count = 0usize;
+    let mut restarting_count = 0usize;
     let mut degraded_reasons = Vec::new();
     let mut entrypoint_url: Option<String> = None;
 
@@ -494,6 +524,7 @@ pub async fn inspect_plan(
             }
             Some(info) => {
                 if info.restarting {
+                    restarting_count += 1;
                     degraded_reasons.push(format!("{svc_name} is restarting"));
                     (ServiceRunState::Restarting, info.health_status)
                 } else if info.running {
@@ -530,7 +561,7 @@ pub async fn inspect_plan(
         });
     }
 
-    let overall_state = if running_count == 0 {
+    let overall_state = if running_count == 0 && restarting_count == 0 {
         PocketState::Stopped
     } else if degraded_reasons.is_empty() && entrypoint_url.is_some() {
         PocketState::Running
@@ -636,9 +667,25 @@ async fn ensure_plan_networks(
     )
     .await?;
 
-    for internal_net in &plan.internal_networks {
-        let full_name = named_network_name(project_id, internal_net);
-        ensure_single_network(rt, &full_name, true, &ownership, &labels).await?;
+    let mut named_nets: std::collections::BTreeSet<&str> = plan
+        .custom_networks
+        .iter()
+        .chain(plan.internal_networks.iter())
+        .map(String::as_str)
+        .filter(|n| *n != "default")
+        .collect();
+    for svc in plan.services.values() {
+        for net in &svc.networks {
+            if net != "default" {
+                named_nets.insert(net.as_str());
+            }
+        }
+    }
+    for net_name in named_nets {
+        let full_name = named_network_name(project_id, net_name);
+        let is_internal =
+            network_mode == NetworkMode::Offline || plan.internal_networks.contains(net_name);
+        ensure_single_network(rt, &full_name, is_internal, &ownership, &labels).await?;
     }
     Ok(())
 }
@@ -674,8 +721,22 @@ async fn ensure_single_network(
 async fn remove_owned_plan_networks(rt: &ContainerRuntime, project_id: &str, plan: &AppPlan) {
     let ownership = project_ownership_value(project_id);
     let mut nets = vec![primary_network_name(project_id)];
-    for internal_net in &plan.internal_networks {
-        nets.push(named_network_name(project_id, internal_net));
+    let mut named: std::collections::BTreeSet<&str> = plan
+        .custom_networks
+        .iter()
+        .chain(plan.internal_networks.iter())
+        .map(String::as_str)
+        .filter(|n| *n != "default")
+        .collect();
+    for svc in plan.services.values() {
+        for net in &svc.networks {
+            if net != "default" {
+                named.insert(net.as_str());
+            }
+        }
+    }
+    for net_name in named {
+        nets.push(named_network_name(project_id, net_name));
     }
     for net in nets {
         let filter = format!("^{net}$");
@@ -732,7 +793,10 @@ async fn remove_stopped_plan_containers(
     for svc_name in plan.shutdown_order() {
         let cname = service_container_name(project_id, &svc_name);
         if let Some(info) = inspect_owned_service(rt, &cname, &ownership).await? {
-            if !info.running {
+            if info.restarting {
+                let _ = rt.stop_container(&info.id, 2).await;
+                rt.remove_container(&info.id, true).await?;
+            } else if !info.running {
                 rt.remove_container(&info.id, false).await?;
             }
         }
@@ -740,11 +804,25 @@ async fn remove_stopped_plan_containers(
     Ok(())
 }
 
-async fn rollback_started(rt: &ContainerRuntime, started: &[(String, u32)]) {
+async fn rollback_started(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    started: &[(String, u32)],
+) {
     for (cname, grace) in started.iter().rev() {
         let _ = rt.stop_container(cname, (*grace).min(5)).await;
         let _ = rt.remove_container(cname, true).await;
     }
+    if rt.kind() == EngineKind::Podman {
+        if let Ok(scope) = crate::runtime_env::Scope::new(
+            project_id,
+            crate::runtime_settings::Environment::Installed,
+        ) {
+            let _ = crate::runtime_env::clear(rt.binary(), &scope).await;
+        }
+    }
+    remove_owned_plan_networks(rt, project_id, plan).await;
 }
 
 async fn wait_for_dependency(
@@ -1008,6 +1086,31 @@ async fn launch_service_container(
     Ok(())
 }
 
+fn format_bind_mount(source: &str, target: &str, read_only: bool) -> Result<String, String> {
+    if source.is_empty()
+        || source.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || source.contains(',')
+        || source.contains('"')
+    {
+        return Err(format!(
+            "Bind mount source path {source:?} contains unsafe characters for container mount serialization."
+        ));
+    }
+    if target.is_empty()
+        || target.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || target.contains(',')
+        || target.contains('"')
+    {
+        return Err(format!(
+            "Bind mount target path {target:?} contains unsafe characters for container mount serialization."
+        ));
+    }
+    let ro_flag = if read_only { ",readonly" } else { "" };
+    Ok(format!(
+        "type=bind,source={source},target={target}{ro_flag}"
+    ))
+}
+
 fn append_service_mount_args(
     args: &mut Vec<String>,
     engine_kind: EngineKind,
@@ -1029,9 +1132,7 @@ fn append_service_mount_args(
                     let host_str = host_path
                         .to_str()
                         .ok_or("User-selected volume host path is not valid UTF-8.")?;
-                    args.push(format!(
-                        "type=bind,source={host_str},target={target}{ro_flag}"
-                    ));
+                    args.push(format_bind_mount(host_str, target, *read_only)?);
                 } else {
                     let engine_vol = service_volume_name(project_id, volume_name);
                     args.push(format!(
@@ -1048,28 +1149,41 @@ fn append_service_mount_args(
                     .to_str()
                     .ok_or("Config file path is not valid UTF-8.")?;
                 args.push("--mount".to_owned());
-                args.push(format!(
-                    "type=bind,source={host_str},target={target},readonly"
-                ));
+                args.push(format_bind_mount(host_str, target, true)?);
             }
             ServiceMount::ExternalFolder {
                 folder_name,
                 target,
                 access,
             } => {
-                if let Some(host_path) = resolved_grants.external_folders.get(folder_name) {
+                let slot_key = (svc.name.clone(), target.clone(), folder_name.clone());
+                let resolved_slot = if !resolved_grants.external_folder_slots.is_empty() {
+                    resolved_grants
+                        .external_folder_slots
+                        .get(&slot_key)
+                        .map(|(p, a)| (p, *a))
+                } else {
+                    resolved_grants
+                        .external_folders
+                        .get(folder_name)
+                        .map(|p| (p, *access))
+                };
+                if let Some((host_path, approved_access)) = resolved_slot {
+                    if *access == FolderAccess::ReadWrite
+                        && approved_access == FolderAccess::ReadOnly
+                    {
+                        return Err(format!(
+                            "External folder {folder_name:?} on service {:?} ({target}) requests read-write access, but the approved grant is read-only.",
+                            svc.name
+                        ));
+                    }
+                    let effective_ro = *access == FolderAccess::ReadOnly
+                        || approved_access == FolderAccess::ReadOnly;
                     let host_str = host_path
                         .to_str()
                         .ok_or("External folder path is not valid UTF-8.")?;
-                    let ro_flag = if *access == FolderAccess::ReadOnly {
-                        ",readonly"
-                    } else {
-                        ""
-                    };
                     args.push("--mount".to_owned());
-                    args.push(format!(
-                        "type=bind,source={host_str},target={target}{ro_flag}"
-                    ));
+                    args.push(format_bind_mount(host_str, target, effective_ro)?);
                 }
             }
         }
@@ -1103,10 +1217,11 @@ fn append_service_mount_args(
                     .host_path
                     .to_str()
                     .ok_or("Extra folder path is not valid UTF-8.")?;
-                args.push(format!(
-                    "type=bind,source={host_str},target={}{ro_flag}",
-                    extra.target
-                ));
+                args.push(format_bind_mount(
+                    host_str,
+                    &extra.target,
+                    extra.access == FolderAccess::ReadOnly,
+                )?);
             }
         }
     }
@@ -1219,6 +1334,12 @@ async fn inspect_owned_service(
     let Some(found) = rows.iter().find(|r| r.has_name(container_name)) else {
         return Ok(None);
     };
+    if !crate::pocket::is_safe_container_id(&found.id) {
+        return Err(format!(
+            "Container engine returned unexpected container id {:?} for {container_name}.",
+            found.id
+        ));
+    }
     let raw = rt.inspect_container_raw(&found.id).await?;
     let entries: Vec<RawServiceInspect> = serde_json::from_slice(&raw)
         .map_err(|e| format!("Could not parse container inspect JSON for {container_name}: {e}"))?;
@@ -1256,7 +1377,8 @@ async fn inspect_owned_service(
         exit_code: state.and_then(|s| s.exit_code),
         health_status: state
             .and_then(|s| s.health.as_ref())
-            .and_then(|h| h.status.clone()),
+            .and_then(|h| h.status.clone())
+            .filter(|s| !s.is_empty()),
         loopback_port,
     }))
 }

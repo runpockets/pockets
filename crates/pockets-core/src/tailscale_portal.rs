@@ -29,8 +29,9 @@ use crate::favicon::{probe_running_pocket_favicon, FaviconAsset};
 /// Fixed loopback port for the Tailscale launcher & named-slug redirector.
 pub(crate) const PORTAL_LOCAL_PORT: u16 = 18787;
 
-/// Hard cap on incoming HTTP request head size (4 KiB).
-const MAX_REQUEST_BYTES: usize = 4096;
+/// Hard cap on incoming HTTP request head size (16 KiB) so large cookies from
+/// shared Pockets on the same tailnet hostname do not silently truncate headers.
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Hard read/write timeout per connection so a slow client cannot hold a task.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,7 +48,7 @@ Referrer-Policy: no-referrer\r\n\
 Connection: close\r\n";
 
 const DEFAULT_CSP: &str = "default-src 'none'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
-const FAVICON_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
+const FAVICON_CSP: &str = "default-src 'none'; sandbox; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const FAVICON_SVG: &[u8] = include_bytes!("../../../apps/desktop/public/favicon.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("../../../apps/desktop/public/favicon.ico");
@@ -170,16 +171,23 @@ pub struct TailscalePortal {
     snapshot: Arc<RwLock<PortalSnapshot>>,
     favicon_cache: FaviconCache,
     lifecycle_handler: SharedLifecycleHandler,
+    control_token: Arc<String>,
     running: Arc<AtomicBool>,
     handle: Mutex<Option<RunningPortal>>,
 }
 
 impl Default for TailscalePortal {
     fn default() -> Self {
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
         Self {
             snapshot: Arc::new(RwLock::new(PortalSnapshot::default())),
             favicon_cache: Arc::new(RwLock::new(HashMap::new())),
             lifecycle_handler: Arc::new(RwLock::new(None)),
+            control_token: Arc::new(token),
             running: Arc::new(AtomicBool::new(false)),
             handle: Mutex::new(None),
         }
@@ -240,6 +248,7 @@ impl TailscalePortal {
         let snapshot = Arc::clone(&self.snapshot);
         let favicon_cache = Arc::clone(&self.favicon_cache);
         let lifecycle_handler = Arc::clone(&self.lifecycle_handler);
+        let control_token = Arc::clone(&self.control_token);
         let running = Arc::clone(&self.running);
         running.store(true, Ordering::Release);
         let task = tokio::spawn(async move {
@@ -256,17 +265,22 @@ impl TailscalePortal {
                                 let snapshot = Arc::clone(&snapshot);
                                 let favicon_cache = Arc::clone(&favicon_cache);
                                 let lifecycle_handler = Arc::clone(&lifecycle_handler);
+                                let control_token = Arc::clone(&control_token);
                                 tokio::spawn(async move {
                                     let _ = handle_connection(
                                         stream,
                                         snapshot,
                                         favicon_cache,
                                         lifecycle_handler,
+                                        &control_token,
                                     )
                                     .await;
                                 });
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -354,9 +368,11 @@ async fn populate_missing_favicons(
 
 #[derive(Debug, Default)]
 struct RequestHeaders {
+    host: Option<String>,
     origin: Option<String>,
     sec_fetch_site: Option<String>,
     portal_header: Option<String>,
+    portal_token: Option<String>,
 }
 
 fn parse_request_headers(head: &str) -> RequestHeaders {
@@ -367,22 +383,49 @@ fn parse_request_headers(head: &str) -> RequestHeaders {
         }
         if let Some((name, val)) = line.split_once(':') {
             let trimmed_val = val.trim();
-            if name.eq_ignore_ascii_case("origin") {
+            if name.eq_ignore_ascii_case("host") {
+                headers.host = Some(trimmed_val.to_owned());
+            } else if name.eq_ignore_ascii_case("origin") {
                 headers.origin = Some(trimmed_val.to_owned());
             } else if name.eq_ignore_ascii_case("sec-fetch-site") {
                 headers.sec_fetch_site = Some(trimmed_val.to_owned());
             } else if name.eq_ignore_ascii_case("x-pockets-portal") {
                 headers.portal_header = Some(trimmed_val.to_owned());
+            } else if name.eq_ignore_ascii_case("x-pockets-portal-token") {
+                headers.portal_token = Some(trimmed_val.to_owned());
             }
         }
     }
     headers
 }
 
+fn host_matches_portal(host: Option<&str>, dns_name: &str) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if dns_name.is_empty() {
+        return false;
+    }
+    let expected_port = format!("{dns_name}:443");
+    raw.eq_ignore_ascii_case(dns_name) || raw.eq_ignore_ascii_case(&expected_port)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn validate_control_request(
     target: &str,
     headers: &RequestHeaders,
     snapshot: &PortalSnapshot,
+    expected_control_token: &str,
 ) -> Result<(String, PortalAction), HttpResponse> {
     if target.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(HttpResponse::json(
@@ -403,6 +446,23 @@ fn validate_control_request(
         ));
     };
 
+    if !host_matches_portal(headers.host.as_deref(), &snapshot.dns_name) {
+        return Err(HttpResponse::json(
+            "403 Forbidden",
+            serde_json::json!({ "ok": false, "error": "Refused request with unexpected Host header." }),
+        ));
+    }
+    if !expected_control_token.is_empty() {
+        let token_ok = headers.portal_token.as_deref().is_some_and(|provided| {
+            constant_time_eq_bytes(provided.as_bytes(), expected_control_token.as_bytes())
+        });
+        if !token_ok {
+            return Err(HttpResponse::json(
+                "403 Forbidden",
+                serde_json::json!({ "ok": false, "error": "Invalid or missing portal control token. Reload the launcher and try again." }),
+            ));
+        }
+    }
     if headers.portal_header.as_deref() != Some("1") {
         return Err(HttpResponse::json(
             "403 Forbidden",
@@ -466,9 +526,11 @@ async fn handle_connection(
     snapshot: Arc<RwLock<PortalSnapshot>>,
     favicon_cache: FaviconCache,
     lifecycle_handler: SharedLifecycleHandler,
+    control_token: &str,
 ) -> Result<(), ()> {
     let mut buf = vec![0u8; MAX_REQUEST_BYTES];
     let mut filled = 0usize;
+    let mut found_end = false;
     let read_result = tokio::time::timeout(CONNECTION_TIMEOUT, async {
         while filled < buf.len() {
             let n = stream.read(&mut buf[filled..]).await.map_err(|_| ())?;
@@ -477,6 +539,7 @@ async fn handle_connection(
             }
             filled += n;
             if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                found_end = true;
                 break;
             }
         }
@@ -486,16 +549,40 @@ async fn handle_connection(
     if read_result.is_err() || filled == 0 {
         return Err(());
     }
+    if !found_end && filled >= buf.len() {
+        let resp = HttpResponse::html(
+            "431 Request Header Fields Too Large",
+            render_simple_page(
+                "Request headers too large",
+                "Clear large site cookies for this hostname and try again.",
+                false,
+            ),
+        );
+        let bytes = resp.to_http_bytes(false);
+        let _ = tokio::time::timeout(CONNECTION_TIMEOUT, stream.write_all(&bytes)).await;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
     let head = String::from_utf8_lossy(&buf[..filled]);
     let request_line = head.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
+    let headers = parse_request_headers(&head);
 
-    let response = if method == "POST" {
-        let headers = parse_request_headers(&head);
-        let snap = snapshot.read().map(|g| g.clone()).unwrap_or_default();
-        match validate_control_request(target, &headers, &snap) {
+    let snap_check = snapshot.read().map(|g| g.clone()).unwrap_or_default();
+    let response = if !host_matches_portal(headers.host.as_deref(), &snap_check.dns_name) {
+        HttpResponse::html(
+            "403 Forbidden",
+            render_simple_page(
+                "Forbidden",
+                "Open Pockets through its Tailscale hostname.",
+                false,
+            ),
+        )
+    } else if method == "POST" {
+        let snap = snap_check;
+        match validate_control_request(target, &headers, &snap, control_token) {
             Err(err_resp) => err_resp,
             Ok((project_id, action)) => {
                 let handler = lifecycle_handler
@@ -546,7 +633,7 @@ async fn handle_connection(
             .await;
         }
         let snap = snapshot.read().map(|g| g.clone()).unwrap_or_default();
-        render_response(method, target, &snap)
+        render_response_with_token(method, target, &snap, control_token)
     };
 
     let bytes = response.to_http_bytes(method == "HEAD");
@@ -742,10 +829,20 @@ fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Pure request router for the portal, unit-tested without binding a socket.
+#[cfg(test)]
 pub(crate) fn render_response(
     method: &str,
     target: &str,
     snapshot: &PortalSnapshot,
+) -> HttpResponse {
+    render_response_with_token(method, target, snapshot, "")
+}
+
+pub(crate) fn render_response_with_token(
+    method: &str,
+    target: &str,
+    snapshot: &PortalSnapshot,
+    control_token: &str,
 ) -> HttpResponse {
     if method != "GET" && method != "HEAD" {
         return HttpResponse::html(
@@ -775,7 +872,7 @@ pub(crate) fn render_response(
         let initial_slug = query.and_then(|q| extract_query_param(q, "pocket"));
         return HttpResponse::html_with_csp(
             "200 OK",
-            render_launcher_page(snapshot, initial_slug),
+            render_launcher_page(snapshot, initial_slug, control_token),
             Cow::Owned(launcher_csp(snapshot)),
         );
     }
@@ -868,7 +965,11 @@ fn render_switcher_icon(entry: &PortalEntry, slug_esc: &str) -> String {
     }
 }
 
-fn render_launcher_page(snapshot: &PortalSnapshot, initial_slug: Option<&str>) -> String {
+fn render_launcher_page(
+    snapshot: &PortalSnapshot,
+    initial_slug: Option<&str>,
+    control_token: &str,
+) -> String {
     let active_entry = initial_slug.and_then(|slug| {
         snapshot
             .entries
@@ -921,7 +1022,7 @@ fn render_launcher_page(snapshot: &PortalSnapshot, initial_slug: Option<&str>) -
             let name_esc = escape_html(&entry.name);
             let url_esc = escape_html(&url);
             let iframe = format!(
-                r#"<iframe class="shell-frame" title="{name_esc}" src="{url_esc}" referrerpolicy="no-referrer" allow="clipboard-read; clipboard-write; fullscreen; autoplay; camera; microphone; geolocation"></iframe>"#
+                r#"<iframe class="shell-frame" title="{name_esc}" src="{url_esc}" referrerpolicy="no-referrer" allow="fullscreen; clipboard-write"></iframe>"#
             );
             (
                 format!("{name_esc} — Pockets"),
@@ -942,12 +1043,22 @@ fn render_launcher_page(snapshot: &PortalSnapshot, initial_slug: Option<&str>) -
             )
         };
 
+    let token_meta = if control_token.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<meta name="pockets-portal-token" content="{}" />"#,
+            escape_html(control_token)
+        )
+    };
+
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+{token_meta}
 {HEAD_META_LINKS}
 <title>{page_title}</title>
 <style>{BASE_CSS}</style>
@@ -1013,6 +1124,7 @@ fn render_simple_page(title: &str, message: &str, show_home_link: bool) -> Strin
     } else {
         ""
     };
+
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -1886,32 +1998,74 @@ mod tests {
     #[test]
     fn control_route_enforces_same_origin_csrf_guards_and_validates_slug_and_action() {
         let snap = sample_snapshot();
+        let expected_token = "test-control-token-1234";
         let valid_headers = RequestHeaders {
+            host: Some("macbook-pro.tail00000.ts.net".to_owned()),
             origin: Some("https://macbook-pro.tail00000.ts.net".to_owned()),
             sec_fetch_site: Some("same-origin".to_owned()),
             portal_header: Some("1".to_owned()),
+            portal_token: Some(expected_token.to_owned()),
         };
 
         assert_eq!(
-            validate_control_request("/_control/notes/stop", &valid_headers, &snap),
+            validate_control_request(
+                "/_control/notes/stop",
+                &valid_headers,
+                &snap,
+                expected_token
+            ),
             Ok(("a".repeat(32), PortalAction::Stop))
         );
         assert_eq!(
-            validate_control_request("/_control/timer/start", &valid_headers, &snap),
+            validate_control_request(
+                "/_control/timer/start",
+                &valid_headers,
+                &snap,
+                expected_token
+            ),
             Ok(("b".repeat(32), PortalAction::Start))
+        );
+
+        // Rejects missing or mismatched Host header (DNS rebinding / loopback probe).
+        let bad_host = RequestHeaders {
+            host: Some("127.0.0.1:18787".to_owned()),
+            origin: valid_headers.origin.clone(),
+            sec_fetch_site: valid_headers.sec_fetch_site.clone(),
+            portal_header: valid_headers.portal_header.clone(),
+            portal_token: valid_headers.portal_token.clone(),
+        };
+        assert_eq!(
+            validate_control_request("/_control/notes/stop", &bad_host, &snap, expected_token)
+                .unwrap_err()
+                .status,
+            "403 Forbidden"
+        );
+
+        // Rejects missing or wrong portal control token.
+        let bad_token = RequestHeaders {
+            host: valid_headers.host.clone(),
+            origin: valid_headers.origin.clone(),
+            sec_fetch_site: valid_headers.sec_fetch_site.clone(),
+            portal_header: valid_headers.portal_header.clone(),
+            portal_token: Some("wrong-token".to_owned()),
+        };
+        assert_eq!(
+            validate_control_request("/_control/notes/stop", &bad_token, &snap, expected_token)
+                .unwrap_err()
+                .status,
+            "403 Forbidden"
         );
 
         // Rejects missing custom header.
         let no_hdr = RequestHeaders {
+            host: valid_headers.host.clone(),
+            origin: valid_headers.origin.clone(),
+            sec_fetch_site: valid_headers.sec_fetch_site.clone(),
             portal_header: None,
-            ..RequestHeaders {
-                origin: valid_headers.origin.clone(),
-                sec_fetch_site: valid_headers.sec_fetch_site.clone(),
-                portal_header: None,
-            }
+            portal_token: valid_headers.portal_token.clone(),
         };
         assert_eq!(
-            validate_control_request("/_control/notes/stop", &no_hdr, &snap)
+            validate_control_request("/_control/notes/stop", &no_hdr, &snap, expected_token)
                 .unwrap_err()
                 .status,
             "403 Forbidden"
@@ -1924,12 +2078,14 @@ mod tests {
             Some("https://evil.example".to_owned()),
         ] {
             let hdrs = RequestHeaders {
+                host: valid_headers.host.clone(),
                 origin: bad_origin,
                 sec_fetch_site: Some("same-origin".to_owned()),
                 portal_header: Some("1".to_owned()),
+                portal_token: valid_headers.portal_token.clone(),
             };
             assert_eq!(
-                validate_control_request("/_control/notes/stop", &hdrs, &snap)
+                validate_control_request("/_control/notes/stop", &hdrs, &snap, expected_token)
                     .unwrap_err()
                     .status,
                 "403 Forbidden"
@@ -1938,12 +2094,14 @@ mod tests {
 
         // Rejects cross-site Sec-Fetch-Site.
         let cross_site = RequestHeaders {
+            host: valid_headers.host.clone(),
             origin: valid_headers.origin.clone(),
             sec_fetch_site: Some("cross-site".to_owned()),
             portal_header: Some("1".to_owned()),
+            portal_token: valid_headers.portal_token.clone(),
         };
         assert_eq!(
-            validate_control_request("/_control/notes/stop", &cross_site, &snap)
+            validate_control_request("/_control/notes/stop", &cross_site, &snap, expected_token)
                 .unwrap_err()
                 .status,
             "403 Forbidden"
@@ -1951,19 +2109,29 @@ mod tests {
 
         // Unknown slug or action -> 404; non-control POST -> 405.
         assert_eq!(
-            validate_control_request("/_control/unknown/start", &valid_headers, &snap)
-                .unwrap_err()
-                .status,
+            validate_control_request(
+                "/_control/unknown/start",
+                &valid_headers,
+                &snap,
+                expected_token
+            )
+            .unwrap_err()
+            .status,
             "404 Not Found"
         );
         assert_eq!(
-            validate_control_request("/_control/notes/delete", &valid_headers, &snap)
-                .unwrap_err()
-                .status,
+            validate_control_request(
+                "/_control/notes/delete",
+                &valid_headers,
+                &snap,
+                expected_token
+            )
+            .unwrap_err()
+            .status,
             "404 Not Found"
         );
         assert_eq!(
-            validate_control_request("/notes", &valid_headers, &snap)
+            validate_control_request("/notes", &valid_headers, &snap, expected_token)
                 .unwrap_err()
                 .status,
             "405 Method Not Allowed"

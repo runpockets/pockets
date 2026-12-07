@@ -472,6 +472,20 @@ impl StorageDisconnectMonitor {
     /// every project that has been continuously disconnected past the debounce
     /// window.
     pub fn poll_disconnected(&mut self, grant_store: &StorageGrantStore) -> Vec<(String, String)> {
+        let Ok(all) = grant_store.load_all() else {
+            self.first_seen_missing.clear();
+            return Vec::new();
+        };
+        let has_local_installed = all.iter().any(|(_, env, grants)| {
+            *env == crate::runtime_settings::Environment::Installed
+                && grants
+                    .iter()
+                    .any(|g| g.kind != crate::storage_grants::GrantKind::NetworkShare)
+        });
+        if !has_local_installed {
+            self.first_seen_missing.clear();
+            return Vec::new();
+        }
         let mounts = read_active_mounts();
         self.poll_disconnected_with_mounts(grant_store, &mounts, Instant::now())
     }
@@ -526,6 +540,11 @@ impl StorageDisconnectMonitor {
 ///   that could hang on dead SMB or wake a sleeping USB drive!
 /// - For local internal-disk folders: checks `host_path.is_dir()`.
 fn is_grant_disconnected_nonblocking(grant: &StorageGrant, mounts: &[ActiveMount]) -> bool {
+    // NetworkShare grants live inside the container VM (`/run/pockets-nas/...`) or
+    // as Docker CIFS volumes, never in the host kernel's `/sbin/mount` table.
+    if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
+        return false;
+    }
     if grant.is_removable_mount || is_removable_mount_root(&grant.host_path) {
         let active = longest_mount_for(&grant.host_path, mounts);
         let mounted_distinct = active.is_some_and(|m| {
@@ -548,8 +567,12 @@ pub async fn handle_disconnected_storage(
 ) -> Vec<(String, String)> {
     let grant_store = StorageGrantStore::new(ctx.data_dir().to_path_buf());
     let disconnected = monitor.poll_disconnected(&grant_store);
+    let mut seen_projects = std::collections::HashSet::new();
     let mut stopped = Vec::new();
     for (project_id, reason) in disconnected {
+        if !seen_projects.insert(project_id.clone()) {
+            continue;
+        }
         if let Ok(status) = crate::project_lifecycle::project_status(ctx, project_id.clone()).await
         {
             if status.status.state != crate::pocket::PocketState::Stopped {

@@ -89,7 +89,9 @@ ARCHIVE_NAME="pockets-$VERSION-$TARGET.tar.gz"
 URL="https://github.com/$REPO/releases/download/$VERSION/$ARCHIVE_NAME"
 SUMS_URL="https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS.txt"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Downloading Pockets $VERSION ($TARGET)..."
 curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE_NAME"
@@ -195,16 +197,29 @@ case ":$PATH:" in
     else
       if [ "$INSTALL_DIR" = "$HOME/.local/bin" ]; then
         POSIX_DIR='$HOME/.local/bin'
-        MATCH_TOKEN='.local/bin'
+        MATCH_TOKEN='# Added by Pockets installer'
+        POSIX_LINE="case \":\$PATH:\" in *\":$POSIX_DIR:\"*) ;; *) export PATH=\"$POSIX_DIR:\$PATH\" ;; esac # Added by Pockets installer"
+        FISH_LINE="fish_add_path \"\$HOME/.local/bin\" # Added by Pockets installer"
       else
-        POSIX_DIR="$INSTALL_DIR"
-        MATCH_TOKEN="$INSTALL_DIR"
+        case "$INSTALL_DIR" in
+          *[\'\"\$\`\\]*|*"
+"*)
+            echo "Skipping automatic PATH update because POCKETS_INSTALL_DIR contains shell metacharacters. Add $INSTALL_DIR to your PATH manually." >&2
+            POSIX_LINE=""
+            FISH_LINE=""
+            ;;
+          *)
+            MATCH_TOKEN='# Added by Pockets installer'
+            POSIX_LINE="case \":\$PATH:\" in *':$INSTALL_DIR:'*) ;; *) export PATH='$INSTALL_DIR':\"\$PATH\" ;; esac # Added by Pockets installer"
+            FISH_LINE="fish_add_path '$INSTALL_DIR' # Added by Pockets installer"
+            ;;
+        esac
       fi
-      POSIX_LINE="case \":\$PATH:\" in *\":$POSIX_DIR:\"*) ;; *) export PATH=\"$POSIX_DIR:\$PATH\" ;; esac # Added by Pockets installer"
       USER_SHELL="$(basename "${SHELL:-sh}")"
       UPDATED_RC=""
       RELOAD_HINT=""
 
+      if [ -n "$POSIX_LINE" ]; then
       case "$USER_SHELL" in
         bash)
           if add_path_to_rc "$HOME/.bashrc" "$POSIX_LINE" "$MATCH_TOKEN"; then
@@ -220,7 +235,6 @@ case ":$PATH:" in
           ;;
         fish)
           FISH_RC="$HOME/.config/fish/config.fish"
-          FISH_LINE="fish_add_path \"$INSTALL_DIR\" # Added by Pockets installer"
           if add_path_to_rc "$FISH_RC" "$FISH_LINE" "$MATCH_TOKEN"; then
             UPDATED_RC="$FISH_RC"
           fi
@@ -233,6 +247,7 @@ case ":$PATH:" in
           RELOAD_HINT=". $HOME/.profile"
           ;;
       esac
+      fi
 
       if [ -n "$UPDATED_RC" ]; then
         echo "Added $INSTALL_DIR to PATH in $UPDATED_RC."

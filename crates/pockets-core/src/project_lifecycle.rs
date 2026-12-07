@@ -489,8 +489,29 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
     let store = ctx.store();
     crate::project_preview::stop_owned(ctx, &id).await?;
     let loaded = store.load(&id)?;
+    let has_nas_grants = {
+        let grant_store =
+            crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
+        [
+            crate::runtime_settings::Environment::Installed,
+            crate::runtime_settings::Environment::Preview,
+        ]
+        .into_iter()
+        .any(|env| {
+            grant_store.load(&id, env).ok().is_some_and(|grants| {
+                grants
+                    .iter()
+                    .any(|g| g.kind == crate::storage_grants::GrantKind::NetworkShare)
+            })
+        })
+    };
     let rt = if loaded.built_image_id.is_some() {
         Some(resolve_project_runtime(&loaded).await?.0)
+    } else if has_nas_grants {
+        resolve_project_runtime(&loaded)
+            .await
+            .ok()
+            .map(|(rt, _)| rt)
     } else {
         None
     };
@@ -560,8 +581,12 @@ pub async fn export_project_data_to_path(
             &Default::default(),
             crate::compose::CompileMode::StaticValidation,
         )?;
+        let was_running = crate::orchestrator::inspect_plan(&rt, &id, &plan)
+            .await
+            .map(|s| s.status.state != PocketState::Stopped)
+            .unwrap_or(false);
         let staging_dir = ctx.staging_dir()?;
-        crate::backup_v2::export_plan_backup(
+        let export_res = crate::backup_v2::export_plan_backup(
             &rt,
             &id,
             &plan,
@@ -570,7 +595,24 @@ pub async fn export_project_data_to_path(
             crate::backup_v2::BackupScope::ManualFull,
             None,
         )
-        .await?;
+        .await;
+        if was_running {
+            let values = crate::runtime_settings::launch_values(
+                &store,
+                &id,
+                crate::runtime_settings::Environment::Installed,
+            )
+            .await
+            .unwrap_or_default();
+            if let Err(restart_err) =
+                start_v2_with_runtime(&store, &rt, &id, &values, &staging_dir).await
+            {
+                eprintln!(
+                    "pockets: could not restart v2 Pocket {id} after backup export: {restart_err}"
+                );
+            }
+        }
+        export_res?;
         let v2_name = default_name
             .strip_suffix("-data-backup.tar")
             .map(|base| format!("{base}.pockets-backup.tar"))
@@ -973,7 +1015,7 @@ pub async fn add_project_nas_grant(
         &target_service,
         Path::new(&parsed.leaf_name),
     )?;
-    let vm_mount = crate::nas_mount::vm_mount_path(&id, &name);
+    let vm_mount = crate::nas_mount::vm_mount_path_for_env(&id, environment, &name);
     let creds = crate::nas_mount::NasCredentials {
         username: clean_user.clone(),
         password: clean_pass,
@@ -999,19 +1041,36 @@ pub async fn add_project_nas_grant(
     // Test mounting the SMB share live inside the VM BEFORE saving anything!
     crate::nas_mount::ensure_network_share_mounted(&rt, &probe_grant, &creds).await?;
 
-    let grant = grant_store.upsert_network_share_grant(
+    let grant = match grant_store.upsert_network_share_grant(
         &id,
         environment,
         &name,
         &target_service,
         &mount_target,
-        vm_mount,
+        vm_mount.clone(),
         parsed.unc,
         clean_user,
         access,
-    )?;
+    ) {
+        Ok(grant) => grant,
+        Err(err) => {
+            crate::nas_mount::unmount_network_share(&rt, &vm_mount).await;
+            return Err(err);
+        }
+    };
     let cred_store = crate::nas_mount::NasCredentialStore::new(ctx.data_dir().to_path_buf());
-    cred_store.set(&id, environment, &name, creds)?;
+    if let Err(err) = cred_store.set(&id, environment, &name, creds) {
+        let _ = grant_store.revoke_grant(
+            &id,
+            environment,
+            crate::storage_grants::GrantKind::NetworkShare,
+            &name,
+            &target_service,
+            &mount_target,
+        );
+        crate::nas_mount::unmount_network_share(&rt, &vm_mount).await;
+        return Err(err);
+    }
 
     let mounts = crate::storage_monitor::read_active_mounts();
     let health = crate::storage_monitor::verify_grant_full(&rt, &grant, &mounts).await;
@@ -1064,17 +1123,25 @@ pub async fn revoke_project_storage_grant(
     let store = ctx.store();
     let project = store.load(&id)?;
     let grant_store = crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
-    let revoked =
-        grant_store.revoke_grant(&id, environment, kind, &name, &service, &mount_target)?;
+    let removed = grant_store.revoke_grant_returning(
+        &id,
+        environment,
+        kind,
+        &name,
+        &service,
+        &mount_target,
+    )?;
+    let Some(removed_grant) = removed else {
+        return Ok(false);
+    };
     if kind == crate::storage_grants::GrantKind::NetworkShare {
         let cred_store = crate::nas_mount::NasCredentialStore::new(ctx.data_dir().to_path_buf());
-        let _ = cred_store.remove(&id, environment, &name);
+        let _ = cred_store.remove(&id, environment, &removed_grant.name);
         if let Ok((rt, _)) = resolve_project_runtime(&project).await {
-            let vm_mount = crate::nas_mount::vm_mount_path(&id, &name);
-            crate::nas_mount::unmount_network_share(&rt, &vm_mount).await;
+            crate::nas_mount::unmount_network_share(&rt, &removed_grant.host_path).await;
         }
     }
-    Ok(revoked)
+    Ok(true)
 }
 
 /// Checks host mountpoint and container VM visibility health for all grants of a Pocket.
@@ -1163,13 +1230,31 @@ pub(crate) async fn status(store: &Store, bin: &Path, id: &str) -> Result<Pocket
     status_for_project_with_runtime(store, &ContainerRuntime::podman(bin), &project).await
 }
 
+pub(crate) fn installed_snapshot_dir(
+    store: &Store,
+    project: &Project,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(rev_id) = project
+        .installed
+        .as_ref()
+        .and_then(|r| r.revision_id.as_deref())
+    {
+        if let Some(dir) = crate::revisions::revision_source_dir(store, &project.id, rev_id) {
+            if dir.is_dir() {
+                return Ok(dir);
+            }
+        }
+    }
+    store.source_path(&project.id)
+}
+
 fn compile_installed_plan(
     store: &Store,
     project: &Project,
     runtime_values: &crate::runtime_env::Values,
     mode: crate::compose::CompileMode,
 ) -> Result<crate::app_plan::AppPlan, String> {
-    let snapshot_dir = store.source_path(&project.id)?;
+    let snapshot_dir = installed_snapshot_dir(store, project)?;
     crate::compose::compile_app_plan(
         project.installed_manifest(),
         &snapshot_dir,
@@ -1232,7 +1317,7 @@ pub(crate) async fn start_v2_with_runtime(
     staging_dir: &Path,
 ) -> Result<PocketView, String> {
     let project = store.load(id)?;
-    let snapshot_dir = store.source_path(id)?;
+    let snapshot_dir = installed_snapshot_dir(store, &project)?;
     start_v2_project_with_runtime(store, rt, &project, &snapshot_dir, values, staging_dir).await
 }
 
@@ -1296,10 +1381,11 @@ pub(crate) async fn start_v2_project_with_runtime(
         .unwrap_or_else(|| store.root())
         .to_path_buf();
     let grant_store = crate::storage_grants::StorageGrantStore::new(data_dir.clone());
-    let cred_store = crate::nas_mount::NasCredentialStore::new(data_dir);
+    let cred_store = crate::nas_mount::NasCredentialStore::new(data_dir.clone());
     let grants = grant_store.load(id, crate::runtime_settings::Environment::Installed)?;
     let resolved_grants = crate::storage_grants::resolve_plan_grants(&plan, &grants)?;
     if !grants.is_empty() {
+        let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
         for grant in &grants {
             if grant.kind == crate::storage_grants::GrantKind::NetworkShare {
                 let creds = cred_store
@@ -1310,6 +1396,23 @@ pub(crate) async fn start_v2_project_with_runtime(
                     )
                     .unwrap_or_default();
                 crate::nas_mount::ensure_network_share_mounted(rt, grant, &creds).await?;
+            } else {
+                // Re-validate every local host grant right before container launch to
+                // defend against post-approval symlink swaps into blocked paths.
+                let verified = crate::storage_grants::validate_host_storage_path(
+                    &grant.host_path,
+                    &data_dir,
+                    home_dir.as_deref(),
+                )?;
+                if verified != grant.host_path {
+                    return Err(format!(
+                        "Storage {:?} ({}) now resolves to a different location ({}). \
+                         Revoke and re-approve this folder before starting.",
+                        grant.name,
+                        grant.host_path.display(),
+                        verified.display()
+                    ));
+                }
             }
         }
         let active_mounts = crate::storage_monitor::read_active_mounts();

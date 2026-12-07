@@ -1131,6 +1131,11 @@ export function validateComposeFile(text, label = "compose.yaml") {
   if (Buffer.byteLength(text, "utf8") > MAX_ROOT_CONFIG_BYTES) {
     errors.push(`${label} exceeds the 128 KiB size limit.`);
   }
+  if (text.includes("# POCKETS-WRAPPER-PLACEHOLDER")) {
+    errors.push(
+      `${label}: still contains the unadapted # POCKETS-WRAPPER-PLACEHOLDER header.`,
+    );
+  }
 
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -1143,14 +1148,22 @@ export function validateComposeFile(text, label = "compose.yaml") {
         `${label}:${lineNo}: 'privileged: true' is forbidden in Hub Pockets.`,
       );
     }
-    if (/^(?:network_mode|pid|ipc|uts)\s*:\s*["']?host["']?\b/i.test(cleaned)) {
+    if (
+      /^(?:pid|ipc|uts|userns_mode|cgroup|cgroup_parent|network_mode)\s*:/i.test(
+        cleaned,
+      )
+    ) {
       errors.push(
-        `${label}:${lineNo}: host namespace sharing (${cleaned}) is forbidden.`,
+        `${label}:${lineNo}: host/namespace directive (${cleaned}) is forbidden.`,
       );
     }
-    if (/^devices\s*:/i.test(cleaned)) {
+    if (
+      /^(?:devices|extra_hosts|volumes_from|secrets|security_opt)\s*:/i.test(
+        cleaned,
+      )
+    ) {
       errors.push(
-        `${label}:${lineNo}: raw host 'devices' passthrough is forbidden in Hub Pockets.`,
+        `${label}:${lineNo}: disallowed Compose directive (${cleaned}) is forbidden in Hub Pockets.`,
       );
     }
     if (/(?:docker|podman)\.sock\b/i.test(cleaned)) {
@@ -1163,7 +1176,10 @@ export function validateComposeFile(text, label = "compose.yaml") {
         `${label}:${lineNo}: disabling seccomp/apparmor is forbidden.`,
       );
     }
-    if (/^-\s*["']?(?:\/|~\/|\.\.\/)[^:]*:/.test(cleaned)) {
+    if (
+      /^-\s*["']?(?:\/|~\/|\.\.?\/|\$)[^:]*:/.test(cleaned) ||
+      /^type\s*:\s*["']?bind["']?\b/i.test(cleaned)
+    ) {
       errors.push(
         `${label}:${lineNo}: raw host bind mounts (${cleaned}) are forbidden in Hub submissions; use named volumes or externalFolderBindings.`,
       );
@@ -1174,7 +1190,8 @@ export function validateComposeFile(text, label = "compose.yaml") {
         const cap = rawCap
           .trim()
           .replace(/^["']|["']$/g, "")
-          .toUpperCase();
+          .toUpperCase()
+          .replace(/^CAP_/, "");
         if (cap && !ALLOWED_CAPABILITIES.has(cap)) {
           errors.push(
             `${label}:${lineNo}: disallowed capability '${cap}' in cap_add.`,
@@ -1198,7 +1215,7 @@ export function validateComposeFile(text, label = "compose.yaml") {
         if (nextIndent <= baseIndent) break;
         const m = /^-\s*["']?([A-Za-z0-9_]+)["']?$/.exec(nextTrim);
         if (m) {
-          const cap = m[1].toUpperCase();
+          const cap = m[1].toUpperCase().replace(/^CAP_/, "");
           if (!ALLOWED_CAPABILITIES.has(cap)) {
             errors.push(
               `${label}:${j + 1}: disallowed capability '${cap}' in cap_add.`,
@@ -1472,13 +1489,17 @@ export async function validateRemoteRepo(entry) {
     errors.push(`${slug}: disabled repositories cannot be listed.`);
 
   const ref = meta.default_branch || "HEAD";
-  const rawBase = `https://raw.githubusercontent.com/${slug}/${encodeURIComponent(ref)}`;
+  const encodedRef = ref
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  const rawBase = `https://raw.githubusercontent.com/${slug}/${encodedRef}`;
 
   const [manifestRes, cfRes, treeRes] = await Promise.all([
     githubFetch(`${rawBase}/pocket.yaml`),
     githubFetch(`${rawBase}/Containerfile`),
     githubFetch(
-      `https://api.github.com/repos/${slug}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      `https://api.github.com/repos/${slug}/git/trees/${encodedRef}?recursive=1`,
       {
         Accept: "application/vnd.github+json",
       },
@@ -1492,13 +1513,21 @@ export async function validateRemoteRepo(entry) {
       `${slug}: missing root pocket.yaml (HTTP ${manifestRes.status}).`,
     );
   } else {
-    const yamlText = await manifestRes.text();
-    const res = validatePocketManifest(yamlText);
-    if (!res.ok) {
-      errors.push(...res.errors.map((e) => `${slug}: ${e}`));
+    const read = await readResponseTextBounded(
+      manifestRes,
+      MAX_ROOT_CONFIG_BYTES,
+      `${slug}: pocket.yaml`,
+    );
+    if (read.error) {
+      errors.push(read.error);
     } else {
-      parsedManifest = res.manifest;
-      manifestId = res.manifest.metadata.id;
+      const res = validatePocketManifest(read.text);
+      if (!res.ok) {
+        errors.push(...res.errors.map((e) => `${slug}: ${e}`));
+      } else {
+        parsedManifest = res.manifest;
+        manifestId = res.manifest.metadata.id;
+      }
     }
   }
 
@@ -1510,10 +1539,18 @@ export async function validateRemoteRepo(entry) {
       );
     }
   } else {
-    const cfText = await cfRes.text();
-    const cf = validateContainerfile(cfText);
-    if (!cf.ok) {
-      errors.push(...cf.errors.map((e) => `${slug}: ${e}`));
+    const read = await readResponseTextBounded(
+      cfRes,
+      MAX_ROOT_CONFIG_BYTES,
+      `${slug}: Containerfile`,
+    );
+    if (read.error) {
+      errors.push(read.error);
+    } else {
+      const cf = validateContainerfile(read.text);
+      if (!cf.ok) {
+        errors.push(...cf.errors.map((e) => `${slug}: ${e}`));
+      }
     }
   }
 
@@ -1532,10 +1569,18 @@ export async function validateRemoteRepo(entry) {
           `${slug}: missing Compose file '${relPath}' (HTTP ${composeRes.status}).`,
         );
       } else {
-        const composeText = await composeRes.text();
-        const audit = validateComposeFile(composeText, relPath);
-        if (!audit.ok) {
-          errors.push(...audit.errors.map((e) => `${slug}: ${e}`));
+        const read = await readResponseTextBounded(
+          composeRes,
+          MAX_ROOT_CONFIG_BYTES,
+          `${slug}: ${relPath}`,
+        );
+        if (read.error) {
+          errors.push(read.error);
+        } else {
+          const audit = validateComposeFile(read.text, relPath);
+          if (!audit.ok) {
+            errors.push(...audit.errors.map((e) => `${slug}: ${e}`));
+          }
         }
       }
     }
@@ -1577,7 +1622,76 @@ export async function validateRemoteRepo(entry) {
 
 const MAX_WALK_DEPTH = 16;
 
-function readBoundedRegularFile(filePath, label) {
+async function readResponseTextBounded(res, maxBytes, label) {
+  const lenHeader = res.headers?.get?.("content-length");
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    return {
+      error: `${label} exceeds the ${Math.round(maxBytes / 1024)} KiB size limit.`,
+    };
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      return {
+        error: `${label} exceeds the ${Math.round(maxBytes / 1024)} KiB size limit.`,
+      };
+    }
+    return { text };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          error: `${label} exceeds the ${Math.round(maxBytes / 1024)} KiB size limit.`,
+        };
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: Buffer.concat(chunks, total).toString("utf8") };
+}
+
+function readBoundedRegularFile(filePath, label, rootDir = null) {
+  if (rootDir) {
+    const cleanRel = path.relative(rootDir, filePath).replace(/\\/g, "/");
+    if (!cleanRel || cleanRel.startsWith("..") || path.isAbsolute(cleanRel)) {
+      return { error: `${label} escapes the Pocket folder.` };
+    }
+    let cur = rootDir;
+    const parts = cleanRel.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (
+        i + 1 < parts.length &&
+        (seg.startsWith(".") || EXCLUDED_DIRS.has(seg))
+      ) {
+        return {
+          error: `${label} cannot traverse hidden or excluded directory '${seg}'.`,
+        };
+      }
+      cur = path.join(cur, seg);
+      let st;
+      try {
+        st = fs.lstatSync(cur);
+      } catch {
+        return { missing: true };
+      }
+      if (st.isSymbolicLink()) {
+        return {
+          error: `${label} must not traverse or point to a symbolic link.`,
+        };
+      }
+    }
+  }
   let stat;
   try {
     stat = fs.lstatSync(filePath);
@@ -1591,6 +1705,13 @@ function readBoundedRegularFile(filePath, label) {
   }
   if (stat.size > MAX_ROOT_CONFIG_BYTES) {
     return { error: `${label} exceeds the 128 KiB size limit.` };
+  }
+  if (rootDir) {
+    const realRoot = fs.realpathSync(rootDir);
+    const realLeaf = fs.realpathSync(filePath);
+    if (realLeaf !== realRoot && !realLeaf.startsWith(realRoot + path.sep)) {
+      return { error: `${label} escapes the Pocket folder.` };
+    }
   }
   return { content: fs.readFileSync(filePath, "utf8") };
 }
@@ -1657,7 +1778,7 @@ export function validateLocalPocketDir(dir) {
     ];
     for (const relPath of composePaths) {
       const fullComposePath = path.join(dir, relPath);
-      const composeFile = readBoundedRegularFile(fullComposePath, relPath);
+      const composeFile = readBoundedRegularFile(fullComposePath, relPath, dir);
       if (composeFile.missing) {
         errors.push(`Missing referenced Compose file '${relPath}'.`);
       } else if (composeFile.error) {

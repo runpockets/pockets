@@ -249,6 +249,30 @@ pub async fn export_plan_backup(
     scope: BackupScope,
     exact_volumes: Option<&[String]>,
 ) -> Result<BackupManifestV2, String> {
+    export_plan_backup_with_limit(
+        rt,
+        project_id,
+        plan,
+        destination,
+        staging_dir,
+        scope,
+        exact_volumes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_plan_backup_with_limit(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    destination: &Path,
+    staging_dir: &Path,
+    scope: BackupScope,
+    exact_volumes: Option<&[String]>,
+    max_total_bytes: Option<u64>,
+) -> Result<BackupManifestV2, String> {
     validate_project_id(project_id)?;
 
     // Ensure Pocket services are stopped so databases are quiesced cleanly!
@@ -341,17 +365,44 @@ pub async fn export_plan_backup(
             ));
         }
 
+        let vol_limit = match max_total_bytes {
+            Some(total_cap) => {
+                let used: u64 = entries.iter().map(|e: &BackedUpVolumeEntry| e.bytes).sum();
+                let remaining = total_cap.saturating_sub(used);
+                if remaining == 0 {
+                    return Err(format!(
+                        "Backup exceeded the {} MiB total size limit.",
+                        total_cap / (1024 * 1024)
+                    ));
+                }
+                remaining.min(MAX_VOLUME_TAR_BYTES)
+            }
+            None => MAX_VOLUME_TAR_BYTES,
+        };
         let vol_tar = work_dir.join(format!("{vol_name}.tar"));
         rt.volume_export(
             &engine_vol,
             &vol_tar,
             VOLUME_TRANSFER_TIMEOUT,
-            Some(MAX_VOLUME_TAR_BYTES),
+            Some(vol_limit),
         )
         .await
         .map_err(|e| format!("Failed exporting volume {vol_name:?}: {e}"))?;
 
         let (bytes, sha256) = file_size_and_sha256(&vol_tar)?;
+        if let Some(total_cap) = max_total_bytes {
+            let new_total = entries
+                .iter()
+                .map(|e| e.bytes)
+                .sum::<u64>()
+                .saturating_add(bytes);
+            if new_total > total_cap {
+                return Err(format!(
+                    "Backup exceeded the {} MiB total size limit.",
+                    total_cap / (1024 * 1024)
+                ));
+            }
+        }
         entries.push(BackedUpVolumeEntry {
             name: vol_name.clone(),
             volume_type: vol_plan.volume_type,
@@ -383,8 +434,16 @@ pub async fn export_plan_backup(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("Serialize backup-manifest.json failed: {e}"))?;
 
-    // Write outer `.pockets-backup.tar` atomically via temp file + rename.
-    let tmp_dest = destination.with_extension("tar.tmp");
+    // Write outer `.pockets-backup.tar` atomically via unique temp file + rename.
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        destination
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("backup.tar"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_dest = destination.with_file_name(tmp_name);
     pack_v2_bundle(&tmp_dest, &manifest_bytes, &staged_tars)?;
     std::fs::rename(&tmp_dest, destination).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_dest);
@@ -426,6 +485,11 @@ pub fn inspect_v2_bundle(archive_path: &Path) -> Result<Option<BackupManifestV2>
         } else if let Some(rest) = name.strip_prefix("volumes/") {
             if let Some(vol_name) = rest.strip_suffix(".tar") {
                 crate::manifest::validate_resource_name("backup volume name", vol_name)?;
+                if size > MAX_VOLUME_TAR_BYTES {
+                    return Err(format!(
+                        "Backup volume {vol_name:?} exceeds the maximum allowed volume archive size."
+                    ));
+                }
                 let mut hasher = Sha256::new();
                 let mut total = 0u64;
                 let mut chunk = [0u8; 64 * 1024];
@@ -436,7 +500,12 @@ pub fn inspect_v2_bundle(archive_path: &Path) -> Result<Option<BackupManifestV2>
                     if n == 0 {
                         break;
                     }
-                    total += n as u64;
+                    total = total.saturating_add(n as u64);
+                    if total > MAX_VOLUME_TAR_BYTES {
+                        return Err(format!(
+                            "Backup volume {vol_name:?} exceeds the maximum allowed volume archive size."
+                        ));
+                    }
                     hasher.update(&chunk[..n]);
                 }
                 found_volumes.insert(vol_name.to_owned(), (total, hex_lower(&hasher.finalize())));
@@ -492,6 +561,13 @@ pub async fn restore_plan_backup(
     let manifest = inspect_v2_bundle(source_bundle)?
         .ok_or("Expected a v2 multi-volume backup bundle containing backup-manifest.json.")?;
 
+    if manifest.pocket_id != plan.pocket_id {
+        return Err(format!(
+            "Backup belongs to Pocket {:?}, not {:?}; refusing cross-Pocket restore.",
+            manifest.pocket_id, plan.pocket_id
+        ));
+    }
+
     let managed_plan_vols: BTreeSet<&str> = plan
         .volumes
         .iter()
@@ -507,7 +583,8 @@ pub async fn restore_plan_backup(
         }
     }
 
-    // Unpack verified volume `.tar` files into staging dir.
+    // Unpack verified volume `.tar` files into staging dir and validate every inner
+    // volume archive before mutating any live container or volume.
     let work_dir = staging_dir.join(format!(
         "pockets-v2-restore-{}",
         uuid::Uuid::new_v4().simple()
@@ -516,6 +593,10 @@ pub async fn restore_plan_backup(
         .map_err(|e| format!("Could not create restore staging dir: {e}"))?;
     let _guard = RemoveDirGuard(work_dir.clone());
     let unpacked = unpack_v2_volume_tars(source_bundle, &work_dir)?;
+    for (vol_name, tar_path) in &unpacked {
+        validate_inner_volume_tar(tar_path, MAX_VOLUME_TAR_BYTES)
+            .map_err(|e| format!("Unsafe backup archive for volume {vol_name:?}: {e}"))?;
+    }
 
     let target_volumes: Vec<String> = manifest.volumes.iter().map(|v| v.name.clone()).collect();
     let tx_id = uuid::Uuid::new_v4().simple().to_string();
@@ -687,7 +768,9 @@ async fn recover_one_transaction(
                 return notes;
             };
             // Ensure services are stopped before rolling back volumes.
-            if let Ok(snapshot_dir) = store.source_path(&project.id) {
+            if let Ok(snapshot_dir) =
+                crate::project_lifecycle::installed_snapshot_dir(store, project)
+            {
                 if let Ok(plan) = crate::compose::compile_app_plan(
                     project.installed_manifest(),
                     &snapshot_dir,
@@ -934,22 +1017,127 @@ fn unpack_v2_volume_tars(
     let mut file =
         std::fs::File::open(source_bundle).map_err(|e| format!("Open bundle failed: {e}"))?;
     let mut extracted = BTreeMap::new();
-    read_tar_entries(&mut file, |name, _size, reader| {
+    let mut cumulative_bytes = 0u64;
+    read_tar_entries(&mut file, |name, size, reader| {
         validate_bundle_entry_name(name)?;
         if let Some(rest) = name.strip_prefix("volumes/") {
             if let Some(vol_name) = rest.strip_suffix(".tar") {
                 crate::manifest::validate_resource_name("backup volume name", vol_name)?;
+                if size > MAX_VOLUME_TAR_BYTES {
+                    return Err(format!(
+                        "Volume {vol_name:?} archive exceeds maximum size limit."
+                    ));
+                }
+                cumulative_bytes = cumulative_bytes.saturating_add(size);
+                if cumulative_bytes > MAX_VOLUME_TAR_BYTES.saturating_mul(4) {
+                    return Err("Total unpacked backup volume size exceeds limit.".to_owned());
+                }
                 let out_path = dest_dir.join(format!("{vol_name}.tar"));
                 let mut out = std::fs::File::create(&out_path)
                     .map_err(|e| format!("Create unpacked volume tar failed: {e}"))?;
-                std::io::copy(reader, &mut out)
+                let mut limited = reader.take(MAX_VOLUME_TAR_BYTES + 1);
+                let copied = std::io::copy(&mut limited, &mut out)
                     .map_err(|e| format!("Extract volume {vol_name:?} failed: {e}"))?;
+                if copied > MAX_VOLUME_TAR_BYTES {
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(format!(
+                        "Volume {vol_name:?} archive exceeded maximum size limit."
+                    ));
+                }
                 extracted.insert(vol_name.to_owned(), out_path);
             }
         }
         Ok(())
     })?;
     Ok(extracted)
+}
+
+/// Validates an inner `volumes/<name>.tar` archive before passing it to
+/// `podman volume import` / Docker `tar -xf`: rejects compressed streams (which
+/// could bypass size caps via auto-decompression bombs), verifies tar headers
+/// and total unpacked bytes, blocks device/FIFO/sparse entries, and rejects
+/// absolute or `..`-escaping paths and link targets.
+fn validate_inner_volume_tar(tar_path: &Path, max_bytes: u64) -> Result<(), String> {
+    let mut file =
+        std::fs::File::open(tar_path).map_err(|e| format!("could not open volume tar: {e}"))?;
+    let mut header = [0u8; 512];
+    let mut total_bytes = 0u64;
+    let mut first_block = true;
+    loop {
+        if !read_exact_or_eof(&mut file, &mut header)? {
+            break;
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        if first_block {
+            first_block = false;
+            // Reject gzip, bzip2, xz, and zstd magic headers so compressed tar bombs
+            // cannot bypass archive byte limits via auto-decompression.
+            if header.starts_with(&[0x1f, 0x8b])
+                || header.starts_with(b"BZh")
+                || header.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
+                || header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            {
+                return Err("compressed inner volume tar archives are not permitted".to_owned());
+            }
+        }
+        let expected_chk =
+            parse_octal(&header[148..156]).ok_or("invalid tar header checksum field")?;
+        let computed_chk: u64 = header
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    32u64
+                } else {
+                    b as u64
+                }
+            })
+            .sum();
+        if computed_chk != expected_chk {
+            return Err("invalid tar header checksum".to_owned());
+        }
+        let typeflag = header[156];
+        if matches!(typeflag, b'3' | b'4' | b'6' | b'S') {
+            return Err(format!(
+                "disallowed tar entry type {:?} (device, FIFO, or sparse file)",
+                typeflag as char
+            ));
+        }
+        let name = extract_ustar_name(&header);
+        if name.starts_with('/') || name.split('/').any(|s| s == "..") {
+            return Err(format!("unsafe entry path {name:?}"));
+        }
+        if matches!(typeflag, b'1' | b'2') {
+            let link_end = header[157..257].iter().position(|&b| b == 0).unwrap_or(100);
+            let link_target = String::from_utf8_lossy(&header[157..157 + link_end]);
+            if link_target.starts_with('/') || link_target.split('/').any(|s| s == "..") {
+                return Err(format!("unsafe link target {link_target:?}"));
+            }
+        }
+        let size = parse_octal(&header[124..136]).ok_or("invalid tar entry size field")?;
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > max_bytes {
+            return Err("volume archive contents exceed maximum allowed byte limit".to_owned());
+        }
+        let padded = size.div_ceil(512) * 512;
+        if padded > 0 {
+            let mut skipped = 0u64;
+            let mut discard = [0u8; 8192];
+            while skipped < padded {
+                let want = ((padded - skipped) as usize).min(discard.len());
+                let n = file
+                    .read(&mut discard[..want])
+                    .map_err(|e| format!("truncated volume tar data: {e}"))?;
+                if n == 0 {
+                    return Err("truncated volume tar data".to_owned());
+                }
+                skipped += n as u64;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_bundle_entry_name(name: &str) -> Result<(), String> {

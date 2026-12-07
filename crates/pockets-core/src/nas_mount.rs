@@ -143,6 +143,18 @@ pub fn vm_mount_path(project_id: &str, grant_name: &str) -> PathBuf {
     PathBuf::from(format!("{VM_NAS_MOUNT_ROOT}/{project_id}/{grant_name}"))
 }
 
+/// Environment-scoped VM-side mountpoint path for one NAS share grant so
+/// Preview and Installed shares never collide.
+pub fn vm_mount_path_for_env(project_id: &str, env: Environment, grant_name: &str) -> PathBuf {
+    let env_seg = match env {
+        Environment::Preview => "preview",
+        Environment::Installed => "installed",
+    };
+    PathBuf::from(format!(
+        "{VM_NAS_MOUNT_ROOT}/{project_id}/{env_seg}/{grant_name}"
+    ))
+}
+
 /// Deterministic Docker CIFS named volume for one NAS share grant.
 pub fn docker_nas_volume_name(project_id: &str, grant_name: &str) -> String {
     let sanitized: String = grant_name
@@ -160,14 +172,51 @@ pub fn docker_nas_volume_name(project_id: &str, grant_name: &str) -> String {
     format!("pockets-nas-{project_id}-{slug}")
 }
 
+fn is_safe_nas_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn split_vm_mount_path(mount_path: &Path) -> Option<(String, String)> {
     let raw = mount_path.to_str()?;
     let rest = raw.strip_prefix(VM_NAS_MOUNT_ROOT)?.strip_prefix('/')?;
-    let (project_id, grant_name) = rest.split_once('/')?;
-    if project_id.is_empty() || grant_name.is_empty() || grant_name.contains('/') {
-        return None;
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [project_id, grant_name] => {
+            if crate::projects::validate_project_id(project_id).is_err()
+                || !is_safe_nas_segment(grant_name)
+            {
+                return None;
+            }
+            Some(((*project_id).to_owned(), (*grant_name).to_owned()))
+        }
+        [project_id, env_seg, grant_name] if matches!(*env_seg, "preview" | "installed") => {
+            if crate::projects::validate_project_id(project_id).is_err()
+                || !is_safe_nas_segment(grant_name)
+            {
+                return None;
+            }
+            Some(((*project_id).to_owned(), format!("{env_seg}-{grant_name}")))
+        }
+        _ => None,
     }
-    Some((project_id.to_owned(), grant_name.to_owned()))
+}
+
+/// Validates that `mount_path` is strictly an owned `/run/pockets-nas/<id>[/<env>]/<grant>`
+/// path with no `..` traversal or unexpected path components.
+fn validate_vm_mount_path(mount_path: &Path) -> Result<&str, String> {
+    let raw = mount_path
+        .to_str()
+        .ok_or("NAS mount path is not valid UTF-8.")?;
+    if split_vm_mount_path(mount_path).is_none() {
+        return Err(format!("Unexpected NAS mount path {raw:?}."));
+    }
+    Ok(raw)
 }
 
 /// Derives the Docker CIFS volume name from a persisted NAS `vm_mount_path`.
@@ -460,6 +509,7 @@ fn build_docker_cifs_mount_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        validate_smb_credential_field("Username", user)?;
         if user.contains(',') {
             return Err(
                 "NAS username must not contain commas (`,`) when mounting on Docker.".to_owned(),
@@ -467,6 +517,9 @@ fn build_docker_cifs_mount_options(
         }
         opts.push(format!("username={user}"));
         let pass = creds.password.as_deref().unwrap_or("");
+        if !pass.is_empty() {
+            validate_smb_credential_field("Password", pass)?;
+        }
         if pass.contains(',') {
             return Err(
                 "NAS password must not contain commas (`,`) when mounting on Docker.".to_owned(),
@@ -482,15 +535,25 @@ fn build_docker_cifs_mount_options(
     Ok(opts.join(","))
 }
 
+#[cfg(test)]
 fn redact_cifs_password(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    redact_cifs_password_with_secret(text, None)
+}
+
+fn redact_cifs_password_with_secret(text: &str, secret: Option<&str>) -> String {
+    let replaced_secret;
+    let source = if let Some(s) = secret.filter(|s| !s.is_empty()) {
+        replaced_secret = text.replace(s, "***");
+        replaced_secret.as_str()
+    } else {
+        text
+    };
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
     while let Some(idx) = rest.find("password=") {
         out.push_str(&rest[..idx + "password=".len()]);
         let after = &rest[idx + "password=".len()..];
-        let end = after
-            .find(|c: char| c == ',' || c.is_whitespace() || c == ':' || c == '\'' || c == '"')
-            .unwrap_or(after.len());
+        let end = after.find([',', '\n', '\r']).unwrap_or(after.len());
         out.push_str("***");
         rest = &after[end..];
     }
@@ -555,6 +618,7 @@ async fn probe_docker_cifs_volume(
     vol_name: &str,
     unc: &str,
     timeout: Duration,
+    secret: Option<&str>,
 ) -> Result<bool, String> {
     let local_image = tokio::time::timeout(
         Duration::from_secs(5),
@@ -611,7 +675,7 @@ async fn probe_docker_cifs_volume(
 
     let stderr = String::from_utf8_lossy(&probe_out.stderr);
     if !docker_cifs_probe_succeeded(probe_out.status.success(), &stderr) {
-        let sanitized = redact_cifs_password(stderr.trim());
+        let sanitized = redact_cifs_password_with_secret(stderr.trim(), secret);
         let first_line = sanitized
             .lines()
             .find(|l| !l.trim().is_empty())
@@ -743,7 +807,10 @@ async fn ensure_docker_cifs_volume(
         .map_err(|e| format!("Could not invoke Docker to create NAS volume: {e}"))?;
 
         if !create_out.status.success() {
-            let detail = redact_cifs_password(&String::from_utf8_lossy(&create_out.stderr));
+            let detail = redact_cifs_password_with_secret(
+                &String::from_utf8_lossy(&create_out.stderr),
+                creds.password.as_deref(),
+            );
             return Err(format!(
                 "Could not configure Docker NAS share {}: {}",
                 parsed.unc,
@@ -754,7 +821,15 @@ async fn ensure_docker_cifs_volume(
 
     // Live-verify the kernel CIFS mount inside Docker itself (bypassing macOS
     // launchd Local Network Privacy restrictions on the pockets daemon).
-    match probe_docker_cifs_volume(rt, &vol_name, &parsed.unc, NAS_MOUNT_TIMEOUT).await {
+    match probe_docker_cifs_volume(
+        rt,
+        &vol_name,
+        &parsed.unc,
+        NAS_MOUNT_TIMEOUT,
+        creds.password.as_deref(),
+    )
+    .await
+    {
         Ok(true) => Ok(()),
         Ok(false) => {
             // No local Docker image exists yet to probe with (e.g. before first
@@ -822,13 +897,7 @@ pub async fn ensure_network_share_mounted(
         .as_deref()
         .ok_or_else(|| format!("NAS grant {:?} is missing its SMB share URL.", grant.name))?;
     let parsed = parse_smb_share_url(raw_share)?;
-    let mount_dir = grant
-        .host_path
-        .to_str()
-        .ok_or("NAS mount path is not valid UTF-8.")?;
-    if !mount_dir.starts_with(VM_NAS_MOUNT_ROOT) {
-        return Err(format!("Unexpected NAS mount path {mount_dir:?}."));
-    }
+    let mount_dir = validate_vm_mount_path(&grant.host_path)?;
 
     let host_for_dns = parsed.host.clone();
     let resolved_ip = tokio::task::spawn_blocking(move || resolve_nas_host_ip(&host_for_dns))
@@ -838,6 +907,10 @@ pub async fn ensure_network_share_mounted(
     let cred_payload = build_cifs_credentials_payload(creds);
     let base_opts =
         build_cifs_mount_options(grant.access, resolved_ip.as_deref(), cred_payload.is_some());
+    let expected_mode = match grant.access {
+        FolderAccess::ReadOnly => "ro",
+        FolderAccess::ReadWrite => "rw",
+    };
 
     // Run a short, self-cleaning script inside the Podman VM. Credentials travel
     // strictly via stdin into a 0600 mktemp file removed by `trap` on exit.
@@ -847,10 +920,13 @@ MNT="$1"
 UNC="$2"
 OPTS="$3"
 HAS_CREDS="$4"
+EXPECTED_MODE="$5"
 
 sudo -n mkdir -p "$MNT"
 if findmnt -M "$MNT" >/dev/null 2>&1; then
-  if ls "$MNT" >/dev/null 2>&1; then
+  CUR_SRC="$(findmnt -n -o SOURCE -M "$MNT" 2>/dev/null || true)"
+  CUR_OPTS="$(findmnt -n -o OPTIONS -M "$MNT" 2>/dev/null || true)"
+  if [ "$CUR_SRC" = "$UNC" ] && printf ',%s,' "$CUR_OPTS" | grep -q ",${EXPECTED_MODE}," && ls "$MNT" >/dev/null 2>&1; then
     exit 0
   fi
   sudo -n umount -l "$MNT" >/dev/null 2>&1 || true
@@ -873,7 +949,7 @@ ls "$MNT" >/dev/null
     let remote_cmd = build_podman_ssh_script_command(
         script,
         "pockets-nas-mount",
-        &[mount_dir, &parsed.unc, &base_opts, has_creds],
+        &[mount_dir, &parsed.unc, &base_opts, has_creds, expected_mode],
     );
 
     let mut child = Command::new(rt.binary())
@@ -967,7 +1043,7 @@ pub async fn check_network_share_mounted(rt: &ContainerRuntime, grant: &StorageG
             SmbTcpStatus::BlockedByHostPrivacy => {
                 // On macOS 15+, brew services LaunchAgents cannot open LAN
                 // sockets directly; verify the CIFS volume through Docker itself.
-                probe_docker_cifs_volume(rt, &vol_name, &parsed.unc, Duration::from_secs(8))
+                probe_docker_cifs_volume(rt, &vol_name, &parsed.unc, Duration::from_secs(8), None)
                     .await
                     .is_ok()
             }
@@ -977,12 +1053,9 @@ pub async fn check_network_share_mounted(rt: &ContainerRuntime, grant: &StorageG
     if rt.kind() != EngineKind::Podman || !cfg!(target_os = "macos") {
         return false;
     }
-    let Some(mount_dir) = grant.host_path.to_str() else {
+    let Ok(mount_dir) = validate_vm_mount_path(&grant.host_path) else {
         return false;
     };
-    if !mount_dir.starts_with(VM_NAS_MOUNT_ROOT) {
-        return false;
-    }
     let script = r#"findmnt -M "$1" >/dev/null 2>&1 && ls "$1" >/dev/null 2>&1"#;
     let remote_cmd = build_podman_ssh_script_command(script, "pockets-nas-check", &[mount_dir]);
     let Ok(mut child) = Command::new(rt.binary())
@@ -1024,12 +1097,9 @@ pub async fn unmount_network_share(rt: &ContainerRuntime, mount_path: &Path) {
     if rt.kind() != EngineKind::Podman || !cfg!(target_os = "macos") {
         return;
     }
-    let Some(mount_dir) = mount_path.to_str() else {
+    let Ok(mount_dir) = validate_vm_mount_path(mount_path) else {
         return;
     };
-    if !mount_dir.starts_with(VM_NAS_MOUNT_ROOT) {
-        return;
-    }
     let script = r#"sudo -n umount -l "$1" >/dev/null 2>&1 || true; sudo -n rmdir "$1" >/dev/null 2>&1 || true"#;
     let remote_cmd = build_podman_ssh_script_command(script, "pockets-nas-umount", &[mount_dir]);
     if let Ok(mut child) = Command::new(rt.binary())

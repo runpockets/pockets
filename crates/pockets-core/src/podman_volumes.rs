@@ -554,10 +554,11 @@ async fn reconfigure_podman_external_drives_macos(
 
     let store = ctx.store();
     let staging_dir = ctx.staging_dir()?;
-    let projects = installed_podman_projects(store.list()?);
+    let all_projects = store.list()?;
+    let projects = installed_podman_projects(all_projects.clone());
 
-    // Stop any active live previews before recreating the VM.
-    for project in &projects {
+    // Stop any active live previews (including unbuilt drafts) before recreating the VM.
+    for project in &all_projects {
         let _ = crate::project_preview::stop_owned(ctx, &project.id).await;
     }
 
@@ -877,12 +878,20 @@ async fn reconfigure_podman_external_drives_macos(
             }
 
             if let Some(archive) = &entry.backup_archive {
-                let target = Target::managed(
+                let target = match Target::managed(
                     entry.project.installed_manifest(),
                     &entry.project.id,
                     &new_image_id,
-                )?
-                .with_network_mode(entry.project.network_mode);
+                ) {
+                    Ok(t) => t.with_network_mode(entry.project.network_mode),
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Could not prepare restore target for {pocket_name:?} ({err}). Restore manually from {}.",
+                            archive.display()
+                        ));
+                        continue;
+                    }
+                };
                 if let Err(err) =
                     pocket::restore_volume_with_runtime(&new_rt, &target, archive, &staging_dir)
                         .await
@@ -904,11 +913,13 @@ async fn reconfigure_podman_external_drives_macos(
         let _ = std::fs::remove_dir_all(&migration_dir);
     }
 
-    if new_detection.capabilities.external_drives_shared != Some(true) {
-        warnings.push(
+    if new_detection.capabilities.external_drives_shared != Some(share_volumes) {
+        let msg = if share_volumes {
             "Podman machine restarted, but /Volumes did not appear in VM mounts yet. Refresh runtime status or verify Podman machine mounts."
-                .to_owned(),
-        );
+        } else {
+            "Podman machine restarted, but /Volumes still appears in VM mounts. Refresh runtime status or verify Podman machine mounts."
+        };
+        warnings.push(msg.to_owned());
     }
 
     engine::invalidate_engine_probe_cache();

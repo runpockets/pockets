@@ -226,10 +226,7 @@
     iframe.className = "shell-frame";
     iframe.title = entry.name;
     iframe.setAttribute("referrerpolicy", "no-referrer");
-    iframe.setAttribute(
-      "allow",
-      "clipboard-read; clipboard-write; fullscreen; autoplay; camera; microphone; geolocation",
-    );
+    iframe.setAttribute("allow", "fullscreen; clipboard-write");
     iframe.src = entry.url;
     shellFrameHost.replaceChildren(iframe);
   }
@@ -426,11 +423,21 @@
       btn.textContent = action === "start" ? "Starting…" : "Stopping…";
 
       try {
+        const tokenMeta = document.querySelector(
+          'meta[name="pockets-portal-token"]',
+        );
+        const portalToken = tokenMeta
+          ? (tokenMeta.getAttribute("content") || "").trim()
+          : "";
+        const reqHeaders = { "X-Pockets-Portal": "1" };
+        if (portalToken) {
+          reqHeaders["X-Pockets-Portal-Token"] = portalToken;
+        }
         const resp = await window.fetch(
           `/_control/${encodeURIComponent(slug)}/${action}`,
           {
             method: "POST",
-            headers: { "X-Pockets-Portal": "1" },
+            headers: reqHeaders,
           },
         );
         let payload = null;

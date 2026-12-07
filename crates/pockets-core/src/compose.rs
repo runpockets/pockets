@@ -6,7 +6,7 @@
 //! and without reading any host file outside the snapshot directory.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::{Mapping, Value};
 
@@ -25,6 +25,7 @@ const MAX_YAML_ANCHORS: usize = 64;
 const MAX_YAML_ALIASES: usize = 128;
 const MAX_EXPANDED_NODES: usize = 8_192;
 const MAX_YAML_DEPTH: usize = 32;
+const MAX_INTERP_DEPTH: usize = 16;
 
 /// Controls how `${VAR:?err}` variables declared in `manifest.runtimeVariables`
 /// are handled during compilation.
@@ -268,9 +269,37 @@ pub fn compile_compose_app_plan(
         }
     }
 
+    // Init-only services (`depends_on: { condition: service_completed_successfully }`)
+    // default to `restart: no` when no explicit `restart:` policy was declared.
+    let init_services: BTreeSet<String> = services
+        .values()
+        .flat_map(|svc| {
+            svc.depends_on
+                .iter()
+                .filter(|(_, cond)| **cond == DependencyCondition::Completed)
+                .map(|(dep, _)| dep.clone())
+        })
+        .collect();
+    for init_name in &init_services {
+        let explicit_restart = services_map
+            .get(Value::String(init_name.clone()))
+            .and_then(Value::as_mapping)
+            .and_then(|m| map_get(m, "restart"))
+            .is_some_and(|v| !v.is_null());
+        if !explicit_restart {
+            if let Some(svc) = services.get_mut(init_name) {
+                svc.restart = RestartPolicy::No;
+            }
+        }
+    }
+
     // Validate depends_on references and compute deterministic DAG startup order.
     let startup_order = topological_sort_services(&services)?;
     let is_multi_service = services.len() > 1;
+    let custom_networks: BTreeSet<String> = declared_networks
+        .into_iter()
+        .filter(|name| name != "default")
+        .collect();
 
     Ok(AppPlan {
         pocket_id: manifest.metadata.id.clone(),
@@ -291,6 +320,7 @@ pub fn compile_compose_app_plan(
         startup_order,
         volumes,
         external_folders,
+        custom_networks,
         internal_networks,
         warnings,
     })
@@ -319,24 +349,119 @@ pub fn compile_app_plan(
 /// Pockets' "Set up wrapper with AI" flow until adapted by the user's agent.
 pub const PLACEHOLDER_COMPOSE_MARKER: &str = "# POCKETS-WRAPPER-PLACEHOLDER";
 
+const EXCLUDED_SNAPSHOT_DIRS: &[&str] = &[
+    "data",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "target",
+    ".git",
+];
+
+/// Resolves `rel_path` strictly inside `snapshot_root`, rejecting symlinks on
+/// `snapshot_root`, every intermediate directory component, and the leaf file,
+/// rejecting excluded/hidden intermediate directories, and confirming canonical
+/// containment within `snapshot_root`.
+pub(crate) fn resolve_contained_snapshot_file(
+    snapshot_root: &Path,
+    rel_path: &str,
+    label: &str,
+) -> Result<(PathBuf, u64), String> {
+    manifest::validate_relative_snapshot_path(label, rel_path)?;
+    let root_meta = std::fs::symlink_metadata(snapshot_root)
+        .map_err(|e| format!("{label} root could not be inspected: {e}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "{label} root must be a regular directory inside the Pocket folder."
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(snapshot_root)
+        .map_err(|e| format!("{label} root could not be resolved: {e}"))?;
+
+    let clean = rel_path.strip_prefix("./").unwrap_or(rel_path);
+    if clean.is_empty() || clean == "." {
+        return Err(format!(
+            "{label} {rel_path:?} must refer to a regular file inside the Pocket folder."
+        ));
+    }
+    let segments: Vec<&str> = clean.split('/').collect();
+    let mut cur = snapshot_root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        if !is_last && (seg.starts_with('.') || EXCLUDED_SNAPSHOT_DIRS.contains(seg)) {
+            return Err(format!(
+                "{label} {rel_path:?} cannot traverse hidden or excluded directory {seg:?}."
+            ));
+        }
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("{label} {rel_path:?} could not be read: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{label} {rel_path:?} must not traverse or point to a symbolic link."
+            ));
+        }
+        if is_last {
+            if !meta.is_file() {
+                return Err(format!(
+                    "{label} {rel_path:?} must be a regular file inside the Pocket folder."
+                ));
+            }
+            let canonical_leaf = std::fs::canonicalize(&cur)
+                .map_err(|e| format!("{label} {rel_path:?} could not be resolved: {e}"))?;
+            if !canonical_leaf.starts_with(&canonical_root) {
+                return Err(format!("{label} {rel_path:?} escapes the Pocket folder."));
+            }
+            return Ok((cur, meta.len()));
+        } else if !meta.is_dir() {
+            return Err(format!(
+                "{label} {rel_path:?} has a non-directory path component {seg:?}."
+            ));
+        }
+    }
+    Err(format!(
+        "{label} {rel_path:?} must be a regular file inside the Pocket folder."
+    ))
+}
+
+/// Reads a contained snapshot file up to `max_bytes` as UTF-8, checking
+/// intermediate symlinks and canonical containment before reading.
+pub(crate) fn read_contained_snapshot_utf8(
+    snapshot_root: &Path,
+    rel_path: &str,
+    label: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    let (full, len) = resolve_contained_snapshot_file(snapshot_root, rel_path, label)?;
+    if len as usize > max_bytes {
+        return Err(format!(
+            "{label} {rel_path:?} exceeds Pockets' {} KiB limit.",
+            max_bytes / 1024
+        ));
+    }
+    let file = std::fs::File::open(&full)
+        .map_err(|e| format!("{label} {rel_path:?} could not be opened: {e}"))?;
+    let mut buf = Vec::with_capacity((len as usize).min(max_bytes));
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{label} {rel_path:?} could not be read: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} {rel_path:?} exceeds Pockets' {} KiB limit.",
+            max_bytes / 1024
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("{label} {rel_path:?} could not be read as UTF-8: {e}"))
+}
+
 fn load_bounded_compose_yaml(snapshot_root: &Path, rel_path: &str) -> Result<Value, String> {
-    manifest::validate_relative_snapshot_path("compose file", rel_path)?;
-    let clean = rel_path.trim_start_matches("./");
-    let full = snapshot_root.join(clean);
-    let meta = std::fs::symlink_metadata(&full)
-        .map_err(|e| format!("Compose file {rel_path:?} could not be read: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "Compose file {rel_path:?} must be a regular file inside the Pocket folder."
-        ));
-    }
-    if meta.len() as usize > MAX_COMPOSE_BYTES {
-        return Err(format!(
-            "Compose file {rel_path:?} exceeds Pockets' 256 KiB limit."
-        ));
-    }
-    let raw = std::fs::read_to_string(&full)
-        .map_err(|e| format!("Compose file {rel_path:?} could not be read as UTF-8: {e}"))?;
+    let raw =
+        read_contained_snapshot_utf8(snapshot_root, rel_path, "Compose file", MAX_COMPOSE_BYTES)?;
     if raw.contains(PLACEHOLDER_COMPOSE_MARKER) {
         return Err(format!(
             "Compose file {rel_path:?} is still the unadapted Pockets wrapper placeholder. Adapt it in your coding tool (see POCKETS.md) and remove the {PLACEHOLDER_COMPOSE_MARKER} header before building."
@@ -589,16 +714,9 @@ fn parse_top_level_configs(
                 "Compose config {name:?} must specify a snapshot-relative `file:` path."
             ));
         };
-        manifest::validate_relative_snapshot_path(&format!("configs.{name}.file"), file)?;
-        let clean = file.trim_start_matches("./");
-        let full = snapshot_root.join(clean);
-        let meta = std::fs::symlink_metadata(&full)
-            .map_err(|e| format!("Compose config file {file:?} is missing or unreadable: {e}"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "Compose config file {file:?} must be a regular file inside the Pocket folder."
-            ));
-        }
+        let field = format!("configs.{name}.file");
+        resolve_contained_snapshot_file(snapshot_root, file, &field)?;
+        let clean = file.strip_prefix("./").unwrap_or(file);
         configs.insert(name.to_owned(), clean.to_owned());
     }
     Ok(configs)
@@ -1112,28 +1230,15 @@ fn parse_env_file_in_snapshot(
     rel_path: &str,
 ) -> Result<BTreeMap<String, String>, String> {
     manifest::validate_relative_snapshot_path("env_file", rel_path)?;
-    let clean = rel_path.trim_start_matches("./");
-    if clean == ".env" || clean.ends_with("/.env") {
-        return Err(
-            "Compose `env_file` cannot read `.env` (secrets must be configured through Pockets `runtimeVariables`)."
-                .to_owned(),
-        );
-    }
-    let full = snapshot_root.join(clean);
-    let meta = std::fs::symlink_metadata(&full)
-        .map_err(|e| format!("Compose env_file {rel_path:?} could not be read: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let clean = rel_path.strip_prefix("./").unwrap_or(rel_path);
+    let file_name = clean.rsplit('/').next().unwrap_or(clean);
+    if file_name.starts_with(".env") && !matches!(file_name, ".env.defaults" | ".env.example") {
         return Err(format!(
-            "Compose env_file {rel_path:?} must be a regular file inside the Pocket folder."
+            "Compose `env_file` cannot read {rel_path:?} (only `.env.defaults` and `.env.example` are permitted; secrets must be configured through Pockets `runtimeVariables`)."
         ));
     }
-    if meta.len() > 64 * 1024 {
-        return Err(format!(
-            "Compose env_file {rel_path:?} exceeds Pockets' 64 KiB limit."
-        ));
-    }
-    let content = std::fs::read_to_string(&full)
-        .map_err(|e| format!("Compose env_file {rel_path:?} is not valid UTF-8: {e}"))?;
+    let content =
+        read_contained_snapshot_utf8(snapshot_root, rel_path, "Compose env_file", 64 * 1024)?;
     let mut vars = BTreeMap::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -1147,6 +1252,7 @@ fn parse_env_file_in_snapshot(
         if key.is_empty() {
             continue;
         }
+        validate_compose_env_key(&format!("Compose env_file {rel_path:?}"), key)?;
         let val = strip_quotes(raw_v.trim());
         vars.insert(key.to_owned(), val);
     }
@@ -1163,6 +1269,18 @@ fn strip_quotes(s: &str) -> String {
     }
 }
 
+fn validate_compose_env_key(scope: &str, key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.starts_with('#')
+        || key.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || key.contains('=')
+        || key.contains(',')
+    {
+        return Err(format!("{scope} has invalid variable name {key:?}."));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_service_environment(
     svc_name: &str,
@@ -1174,7 +1292,10 @@ fn parse_service_environment(
     environment: &mut BTreeMap<String, String>,
     secret_env_keys: &mut BTreeSet<String>,
 ) -> Result<(), String> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    // `(key, value, already_resolved)` — passthrough list entries (`- MY_VAR`)
+    // already look up their resolved value from `interp_vars` and must NOT be
+    // interpolated a second time (which would corrupt `$`-containing secrets).
+    let mut pairs: Vec<(String, String, bool)> = Vec::new();
     if let Some(map) = val.as_mapping() {
         for (k, v) in map {
             let key = scalar_to_string(k, &format!("services.{svc_name}.environment key"))?;
@@ -1183,17 +1304,17 @@ fn parse_service_environment(
             } else {
                 scalar_to_string(v, &format!("services.{svc_name}.environment.{key}"))?
             };
-            pairs.push((key, val_str));
+            pairs.push((key, val_str, false));
         }
     } else if let Some(seq) = val.as_sequence() {
         for item in seq {
             let entry = scalar_to_string(item, &format!("services.{svc_name}.environment"))?;
             if let Some((k, v)) = entry.split_once('=') {
-                pairs.push((k.to_owned(), v.to_owned()));
+                pairs.push((k.to_owned(), v.to_owned(), false));
             } else {
                 let k = entry.trim().to_owned();
                 let v = interp_vars.get(&k).cloned().unwrap_or_default();
-                pairs.push((k, v));
+                pairs.push((k, v, true));
             }
         }
     } else if !val.is_null() {
@@ -1202,11 +1323,14 @@ fn parse_service_environment(
         ));
     }
 
-    for (key, raw_val) in pairs {
-        if key.is_empty() || key.contains('=') || key.contains('\n') || key.contains('\r') {
-            return Err(format!(
-                "services.{svc_name}.environment has invalid variable name {key:?}."
-            ));
+    for (key, raw_val, already_resolved) in pairs {
+        validate_compose_env_key(&format!("services.{svc_name}.environment"), &key)?;
+        if secret_vars.contains(&key) {
+            secret_env_keys.insert(key.clone());
+        }
+        if already_resolved {
+            environment.insert(key, raw_val);
+            continue;
         }
         // Track any referenced secret variables so Pockets handles them through
         // its secret delivery channel rather than exposing them in plain metadata.
@@ -1214,9 +1338,6 @@ fn parse_service_environment(
             if secret_vars.contains(&referenced) {
                 secret_env_keys.insert(key.clone());
             }
-        }
-        if secret_vars.contains(&key) {
-            secret_env_keys.insert(key.clone());
         }
         let resolved = interpolate_string(
             &raw_val,
@@ -1611,6 +1732,22 @@ pub fn interpolate_string(
     mode: CompileMode,
     field: &str,
 ) -> Result<String, String> {
+    interpolate_string_depth(input, vars, declared_vars, mode, field, 0)
+}
+
+fn interpolate_string_depth(
+    input: &str,
+    vars: &BTreeMap<String, String>,
+    declared_vars: &BTreeSet<String>,
+    mode: CompileMode,
+    field: &str,
+    recursion_depth: usize,
+) -> Result<String, String> {
+    if recursion_depth > MAX_INTERP_DEPTH {
+        return Err(format!(
+            "{field} exceeds maximum variable interpolation nesting depth ({MAX_INTERP_DEPTH})."
+        ));
+    }
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -1653,7 +1790,8 @@ pub fn interpolate_string(
                     ));
                 }
                 let expr: String = chars[start..end].iter().collect();
-                let resolved = eval_braced_expr(&expr, vars, declared_vars, mode, field)?;
+                let resolved =
+                    eval_braced_expr(&expr, vars, declared_vars, mode, field, recursion_depth + 1)?;
                 out.push_str(&resolved);
                 i = end + 1;
             }
@@ -1685,7 +1823,13 @@ fn eval_braced_expr(
     declared_vars: &BTreeSet<String>,
     mode: CompileMode,
     field: &str,
+    recursion_depth: usize,
 ) -> Result<String, String> {
+    if recursion_depth > MAX_INTERP_DEPTH {
+        return Err(format!(
+            "{field} exceeds maximum variable interpolation nesting depth ({MAX_INTERP_DEPTH})."
+        ));
+    }
     // Split variable name from optional operator (`:-`, `-`, `:?`, `?`).
     let name_end = expr
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1704,14 +1848,28 @@ fn eval_braced_expr(
             let default_raw = &r[2..];
             match present {
                 Some(v) if !v.is_empty() => Ok(v.clone()),
-                _ => interpolate_string(default_raw, vars, declared_vars, mode, field),
+                _ => interpolate_string_depth(
+                    default_raw,
+                    vars,
+                    declared_vars,
+                    mode,
+                    field,
+                    recursion_depth,
+                ),
             }
         }
         r if r.starts_with('-') => {
             let default_raw = &r[1..];
             match present {
                 Some(v) => Ok(v.clone()),
-                None => interpolate_string(default_raw, vars, declared_vars, mode, field),
+                None => interpolate_string_depth(
+                    default_raw,
+                    vars,
+                    declared_vars,
+                    mode,
+                    field,
+                    recursion_depth,
+                ),
             }
         }
         r if r.starts_with(":?") => {

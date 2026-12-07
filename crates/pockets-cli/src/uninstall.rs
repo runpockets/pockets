@@ -238,7 +238,11 @@ pub fn resolve_plan(
         || inspection
             .podman_inventory
             .as_ref()
-            .is_some_and(|inv| inv.has_pockets_resources() || !inv.engine_reachable);
+            .is_some_and(|inv| inv.has_pockets_resources() || !inv.engine_reachable)
+        || inspection
+            .docker_inventory
+            .as_ref()
+            .is_some_and(|inv| inv.has_pockets_resources());
 
     let remove_data = match flags.remove_data {
         Some(choice) => choice,

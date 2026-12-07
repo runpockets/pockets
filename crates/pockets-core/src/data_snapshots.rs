@@ -263,6 +263,16 @@ pub(crate) async fn capture_pre_update_v2_with_runtime(
     project: &Project,
     source_dir: &Path,
 ) -> Result<Option<DataSnapshot>, String> {
+    capture_pre_update_v2_with_limit(store, rt, project, source_dir, MAX_AUTO_SNAPSHOT_BYTES).await
+}
+
+async fn capture_pre_update_v2_with_limit(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    project: &Project,
+    source_dir: &Path,
+    max_bytes: u64,
+) -> Result<Option<DataSnapshot>, String> {
     let plan = crate::compose::compile_app_plan(
         project.installed_manifest(),
         source_dir,
@@ -278,24 +288,25 @@ pub(crate) async fn capture_pre_update_v2_with_runtime(
     }
     let root_dir = backups_root(store);
     let dir = project_backup_dir(store, &project.id)?;
+    let staging_dir = store
+        .root()
+        .parent()
+        .unwrap_or_else(|| store.root())
+        .join("tmp");
     let prepare_root = root_dir.clone();
     let prepare_dir = dir.clone();
+    let prepare_staging = staging_dir.clone();
     tokio::task::spawn_blocking(move || {
         ensure_private_dir(&prepare_root)?;
-        ensure_private_dir(&prepare_dir)
+        ensure_private_dir(&prepare_dir)?;
+        ensure_private_dir(&prepare_staging)
     })
     .await
     .map_err(|_| "Preparing data snapshot directory was interrupted.".to_owned())??;
 
     let snapshot_id = Uuid::new_v4().simple().to_string();
     let dest = dir.join(format!("{snapshot_id}.tar"));
-    let staging_dir = store
-        .root()
-        .parent()
-        .unwrap_or_else(|| store.root())
-        .join("tmp");
-    let _ = std::fs::create_dir_all(&staging_dir);
-    match crate::backup_v2::export_plan_backup(
+    match crate::backup_v2::export_plan_backup_with_limit(
         rt,
         &project.id,
         &plan,
@@ -303,6 +314,7 @@ pub(crate) async fn capture_pre_update_v2_with_runtime(
         &staging_dir,
         crate::backup_v2::BackupScope::AutoPreUpdate,
         None,
+        Some(max_bytes),
     )
     .await
     {
@@ -320,6 +332,14 @@ pub(crate) async fn capture_pre_update_v2_with_runtime(
         .await
         .map(|meta| meta.len())
         .unwrap_or(0);
+    if bytes > max_bytes {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(format!(
+            "Automatic pre-update snapshot exceeded the {} MiB limit ({} MiB). Export a manual backup instead.",
+            max_bytes / (1024 * 1024),
+            bytes / (1024 * 1024)
+        ));
+    }
     let created_at_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -341,20 +361,31 @@ pub(crate) async fn capture_pre_update_v2_with_runtime(
     };
     let entry_for_index = entry.clone();
     let index_dir = dir.clone();
+    let dest_for_cleanup = dest.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut index = read_index(&index_dir);
         index.snapshots.push(entry_for_index);
         index
             .snapshots
             .sort_by_key(|item| std::cmp::Reverse(item.created_at_seconds));
+        let mut evicted_ids = Vec::new();
         while index.snapshots.len() > MAX_RETAINED_SNAPSHOTS {
             if let Some(evicted) = index.snapshots.pop() {
-                if validate_snapshot_id(&evicted.id).is_ok() {
-                    let _ = std::fs::remove_file(index_dir.join(format!("{}.tar", evicted.id)));
-                }
+                evicted_ids.push(evicted.id);
             }
         }
-        write_index(&index_dir, &index)
+        // Commit index BEFORE deleting evicted snapshots so I/O failures never
+        // destroy older good backups or orphan the newly written archive.
+        if let Err(err) = write_index(&index_dir, &index) {
+            let _ = std::fs::remove_file(&dest_for_cleanup);
+            return Err(err);
+        }
+        for evicted_id in evicted_ids {
+            if validate_snapshot_id(&evicted_id).is_ok() {
+                let _ = std::fs::remove_file(index_dir.join(format!("{evicted_id}.tar")));
+            }
+        }
+        Ok(())
     })
     .await
     .map_err(|_| "Recording data snapshot index was interrupted.".to_owned())??;
@@ -369,8 +400,9 @@ async fn capture_pre_update_with_limit(
     max_bytes: u64,
 ) -> Result<Option<DataSnapshot>, String> {
     if project.installed_manifest().is_v2() {
-        let snapshot_dir = store.source_path(&project.id)?;
-        return capture_pre_update_v2_with_runtime(store, rt, project, &snapshot_dir).await;
+        let snapshot_dir = crate::project_lifecycle::installed_snapshot_dir(store, project)?;
+        return capture_pre_update_v2_with_limit(store, rt, project, &snapshot_dir, max_bytes)
+            .await;
     }
 
     if !pocket::has_owned_volume_with_runtime(rt, target).await? {

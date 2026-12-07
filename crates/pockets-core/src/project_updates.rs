@@ -42,46 +42,77 @@ fn prepare_installation(
             }
         } else if installed.manifest.is_v2() && current.manifest.is_v2() {
             let snapshot_dir = store.source_path(&current.id)?;
-            if let (Ok(prev_plan), Ok(cand_plan)) = (
-                crate::compose::compile_app_plan(
-                    &installed.manifest,
-                    &snapshot_dir,
-                    &Default::default(),
-                    crate::compose::CompileMode::StaticValidation,
-                ),
-                crate::compose::compile_app_plan(
-                    &current.manifest,
-                    &snapshot_dir,
-                    &Default::default(),
-                    crate::compose::CompileMode::StaticValidation,
-                ),
-            ) {
-                let esc = crate::storage_grants::diff_storage_permissions(&prev_plan, &cand_plan);
-                if esc.requires_approval() {
-                    let mut reasons = Vec::new();
-                    if !esc.added_folders.is_empty() {
-                        reasons.push(format!(
-                            "new external folders: {}",
-                            esc.added_folders.join(", ")
-                        ));
-                    }
-                    if !esc.escalated_to_read_write.is_empty() {
-                        reasons.push(format!(
-                            "read-only -> read-write escalation: {}",
-                            esc.escalated_to_read_write.join(", ")
-                        ));
-                    }
-                    if !esc.added_services_or_targets.is_empty() {
-                        reasons.push(format!(
-                            "expanded mount targets: {}",
-                            esc.added_services_or_targets.join(", ")
-                        ));
-                    }
-                    return Err(format!(
-                        "This update requests expanded host folder permissions ({}) and requires explicit user approval before applying.",
-                        reasons.join("; ")
+            let prev_snapshot_dir = installed
+                .revision_id
+                .as_deref()
+                .and_then(|rev_id| {
+                    crate::revisions::revision_source_dir(store, &current.id, rev_id)
+                        .filter(|dir| dir.is_dir())
+                })
+                .unwrap_or_else(|| snapshot_dir.clone());
+            let prev_plan = crate::compose::compile_app_plan(
+                &installed.manifest,
+                &prev_snapshot_dir,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            )
+            .map_err(|err| {
+                format!(
+                    "Could not verify permission changes against the currently installed version: {err}"
+                )
+            })?;
+            let cand_plan = crate::compose::compile_app_plan(
+                &current.manifest,
+                &snapshot_dir,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            )
+            .map_err(|err| {
+                format!("Could not compile the updated Pocket to check storage permissions: {err}")
+            })?;
+            let esc = crate::storage_grants::diff_storage_permissions(&prev_plan, &cand_plan);
+            if esc.requires_approval() {
+                let mut reasons = Vec::new();
+                if !esc.added_folders.is_empty() {
+                    reasons.push(format!(
+                        "new external folders: {}",
+                        esc.added_folders.join(", ")
                     ));
                 }
+                if !esc.escalated_to_read_write.is_empty() {
+                    reasons.push(format!(
+                        "read-only -> read-write escalation: {}",
+                        esc.escalated_to_read_write.join(", ")
+                    ));
+                }
+                if !esc.added_services_or_targets.is_empty() {
+                    reasons.push(format!(
+                        "expanded mount targets: {}",
+                        esc.added_services_or_targets.join(", ")
+                    ));
+                }
+                return Err(format!(
+                    "This update requests expanded host folder permissions ({}) and requires explicit user approval before applying.",
+                    reasons.join("; ")
+                ));
+            }
+        } else if !installed.manifest.is_v2() && current.manifest.is_v2() {
+            let snapshot_dir = store.source_path(&current.id)?;
+            let cand_plan = crate::compose::compile_app_plan(
+                &current.manifest,
+                &snapshot_dir,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            )
+            .map_err(|err| {
+                format!("Could not compile the updated Pocket to check storage permissions: {err}")
+            })?;
+            if !cand_plan.external_folders.is_empty() {
+                let folders: Vec<String> = cand_plan.external_folders.keys().cloned().collect();
+                return Err(format!(
+                    "This update switches to v1alpha2 and requests host folder permissions (new external folders: {}) and requires explicit user approval before applying.",
+                    folders.join(", ")
+                ));
             }
         }
     }

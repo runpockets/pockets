@@ -230,10 +230,25 @@ pub(crate) async fn read_response_bounded(
     Ok(out)
 }
 
+fn is_safe_remote_redirect(url: &reqwest::Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    // Permit loopback HTTP only for isolated local mock HTTP test servers.
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+}
+
 pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(format!("pockets/{APP_VERSION}"))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !is_safe_remote_redirect(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|err| format!("Could not initialize HTTPS client: {err}"))
 }
@@ -1371,8 +1386,8 @@ async fn inspect_github_repo_from_bases(
             // Confirm the repository exists and is public, and pick up its default branch.
             let branch = probe_github_repo_branch(&client, api_base, &repo).await?;
             if let Some(ref b) = branch {
-                default_branch = Some(b.clone());
                 if b != "HEAD" && valid_branch_ref(b) {
+                    default_branch = Some(b.clone());
                     git_ref = b.clone();
                     let retry_url = format!(
                         "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
@@ -1635,6 +1650,8 @@ pub async fn import_github_repo(
 }
 
 const MAX_MATERIALIZED_SYMLINK_BYTES: u64 = 1024 * 1024;
+const MAX_MATERIALIZED_SYMLINKS: usize = 256;
+const MAX_MATERIALIZED_SYMLINK_TOTAL_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Removes or safely materializes symlinks inside an imported `SourceSnapshot`
 /// staging directory so upstream repo symlinks (such as `CLAUDE.md -> AGENTS.md`)
@@ -1643,6 +1660,8 @@ fn sanitize_imported_snapshot_symlinks(root: &Path) -> Result<(), String> {
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|err| format!("Could not resolve staging root: {err}"))?;
     let mut stack = vec![canonical_root.clone()];
+    let mut materialized_count = 0usize;
+    let mut materialized_bytes = 0u64;
 
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
@@ -1654,18 +1673,31 @@ fn sanitize_imported_snapshot_symlinks(root: &Path) -> Result<(), String> {
                 .map_err(|err| format!("Could not inspect staged entry: {err}"))?;
             let ft = meta.file_type();
             if ft.is_symlink() {
-                let in_tree_file = std::fs::canonicalize(&path).ok().filter(|target| {
-                    target.starts_with(&canonical_root)
-                        && std::fs::metadata(target)
-                            .is_ok_and(|m| m.is_file() && m.len() <= MAX_MATERIALIZED_SYMLINK_BYTES)
+                let in_tree_file = std::fs::canonicalize(&path).ok().and_then(|target| {
+                    if !target.starts_with(&canonical_root) {
+                        return None;
+                    }
+                    let tmeta = std::fs::metadata(&target).ok()?;
+                    if !tmeta.is_file() || tmeta.len() > MAX_MATERIALIZED_SYMLINK_BYTES {
+                        return None;
+                    }
+                    if materialized_count >= MAX_MATERIALIZED_SYMLINKS
+                        || materialized_bytes.saturating_add(tmeta.len())
+                            > MAX_MATERIALIZED_SYMLINK_TOTAL_BYTES
+                    {
+                        return None;
+                    }
+                    Some((target, tmeta.len()))
                 });
-                if let Some(target) = in_tree_file {
+                if let Some((target, len)) = in_tree_file {
                     let bytes = std::fs::read(&target)
                         .map_err(|err| format!("Could not read in-tree symlink target: {err}"))?;
                     std::fs::remove_file(&path)
                         .map_err(|err| format!("Could not remove staged symlink: {err}"))?;
                     std::fs::write(&path, bytes)
                         .map_err(|err| format!("Could not materialize staged symlink: {err}"))?;
+                    materialized_count += 1;
+                    materialized_bytes = materialized_bytes.saturating_add(len);
                 } else {
                     std::fs::remove_file(&path)
                         .map_err(|err| format!("Could not remove staged symlink: {err}"))?;

@@ -374,7 +374,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       expect.stringContaining("pockets validate"),
     );
     expect(writeText).toHaveBeenCalledWith(
-      expect.stringContaining("v1alpha1 (single container / Live Preview) vs v1alpha2"),
+      expect.stringContaining(
+        "v1alpha1 (single container / Live Preview) vs v1alpha2",
+      ),
     );
   });
 
@@ -419,7 +421,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       fireEvent.click(screen.getByRole("button", { name: "Copy AI prompt" }));
     });
     expect(writeText).toHaveBeenCalledWith(
-      expect.stringContaining("recreating Media Stack (Compose) inside pocket/"),
+      expect.stringContaining(
+        "recreating Media Stack (Compose) inside pocket/",
+      ),
     );
     expect(writeText).toHaveBeenCalledWith(
       expect.stringContaining("compose.volumeBindings"),

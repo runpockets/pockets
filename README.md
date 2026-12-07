@@ -20,7 +20,7 @@ _Example: "Pocketizing" the open-source [Glance](https://github.com/glanceapp/gl
 
 ## Install
 
-Pockets installs **Podman** alongside the `pockets` binary so you can get started in one command.
+Pockets works with **Docker** or **Podman** (auto-detected on macOS and Linux; the Linux installer installs Podman automatically if neither runtime is present).
 
 ### macOS (Homebrew)
 
@@ -73,15 +73,15 @@ Choose **New pocket** in the dashboard (or run `pockets new "My App"`, `pockets 
 
 ### 2. Develop with Live Preview
 
-Open the Pocket folder in your preferred coding tool and click **Start** in **Workspace preview**.
+Open the Pocket folder in your preferred coding tool and click **Start** in **Live Preview Workspace**.
 
-- Saved edits refresh automatically (CSS swaps without restarting; code edits restart and reload after `/health` passes).
+- Saved edits refresh automatically (dependency-free root `server.js` reloads instantly with live CSS swaps; custom `Containerfile` stacks rebuild cleanly into the isolated preview sandbox).
 - Preview runs in an isolated container with a disposable preview data volume and explicit per-host HTTPS API approvals (`previewApis` in `pocket.yaml`).
 - External edits never overwrite your installed app or its data until you click **Build & start** / **Update**.
 
 ### 3. Own it locally (and reach it from your phone)
 
-- Each installed Pocket gets a persistent loopback address (`http://<name>.localhost:18788+`) backed by a dedicated Podman named volume, with an optional **Offline mode** toggle (zero outbound internet, LAN, or DNS) and an installed container **Logs** viewer.
+- Each installed Pocket gets a persistent loopback address (`http://<name>.localhost:18788+`) backed by managed Docker or Podman named volumes (plus optional user-selected external drives and direct SMB/CIFS NAS shares for `v1alpha2` Compose Pockets), an optional **Offline mode** toggle (zero outbound internet, LAN, or DNS), and an installed container **Logs** viewer.
 - Store plain config and API secrets separately per environment (**Preview** vs **Installed app**) in an owner-only (`0600`) local vault inside Pockets' data directory.
 - Export and restore `.tar` data volume backups right from the browser (plus automatic pre-update data volume snapshots before every Update, up to 500 MiB, last 3 kept), inspect version diffs, roll back installed versions, and monitor per-Pocket CPU & memory.
 - Toggle **Share on your tailnet** to publish a Pocket privately over HTTPS via `tailscale serve` (plus a port `443` Pocket Launcher and scannable QR code). Containers stay strictly on `127.0.0.1` and `tailscale funnel` is never used.
@@ -92,7 +92,7 @@ Open the Pocket folder in your preferred coding tool and click **Start** in **Wo
 
 ```sh
 pockets                     # Start daemon (if needed) and open dashboard in browser
-pockets doctor [--json]     # Check Podman, Tailscale, data dir, and daemon status
+pockets doctor [--bootstrap] [--json]  # Check Docker/Podman, Tailscale, data dir, and daemon status
 pockets url [--rotate]      # Print a one-time sign-in URL for another browser (--rotate revokes old sessions)
 pockets auth rotate         # Rotate the session key and revoke all existing browser sessions
 pockets list [--json]       # List registered Pockets

@@ -908,6 +908,20 @@ impl PreviewShares {
             let _ = disable_port_serve(port).await;
         }
     }
+
+    /// Tears down every active preview Tailscale Serve route (called on daemon
+    /// shutdown / self-update reexec so ephemeral preview ports are never leaked).
+    pub async fn clear_all(&self) {
+        let ports: Vec<u16> = {
+            let mut guard = self.active.lock().await;
+            let entries: Vec<u16> = guard.values().map(|(port, _)| *port).collect();
+            guard.clear();
+            entries
+        };
+        for port in ports {
+            let _ = disable_port_serve(port).await;
+        }
+    }
 }
 
 /// Publishes a local loopback HTTP port (`127.0.0.1:<port>`) privately over

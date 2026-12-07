@@ -82,6 +82,12 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return nodes;
 }
 
+function safeExternalHttpsUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return /^https:\/\//i.test(trimmed) ? trimmed : null;
+}
+
 export default function AppUpdateModal({
   open,
   status,
@@ -278,10 +284,10 @@ export default function AppUpdateModal({
                 <li key={index}>{renderInlineMarkdown(note)}</li>
               ))}
             </ul>
-            {status.releaseUrl && (
+            {safeExternalHttpsUrl(status.releaseUrl) && (
               <a
                 className="app-update-release-link"
-                href={status.releaseUrl}
+                href={safeExternalHttpsUrl(status.releaseUrl)!}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -403,10 +409,10 @@ export default function AppUpdateModal({
                   "Check again"
                 )}
               </button>
-              {status.releaseUrl && (
+              {safeExternalHttpsUrl(status.releaseUrl) && (
                 <a
                   className="app-update-release-link app-update-release-link-centered"
-                  href={status.releaseUrl}
+                  href={safeExternalHttpsUrl(status.releaseUrl)!}
                   target="_blank"
                   rel="noopener noreferrer"
                 >

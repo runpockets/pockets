@@ -1266,6 +1266,8 @@ pub(crate) async fn stop_with_runtime(
     if previews.active_count() == 0 {
         let _ = rt.network_remove(PREVIEW_NETWORK).await;
     }
+    let preview_img_tag = crate::builder::preview_tag(session_id);
+    let _ = crate::runtime::run(rt.binary(), &["rmi", "-f", &preview_img_tag]).await;
     Ok(had_entry)
 }
 
@@ -1756,6 +1758,7 @@ fn preview_run_args(
         network.to_owned(),
         "--memory".to_owned(),
         PREVIEW_MEMORY.to_owned(),
+        "--pids-limit=256".to_owned(),
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges".to_owned(),
         // The starter binds `process.env.HOST`; inside the container it must
@@ -1805,6 +1808,7 @@ fn preview_containerfile_run_args(
         network.to_owned(),
         "--memory".to_owned(),
         PREVIEW_MEMORY.to_owned(),
+        "--pids-limit=256".to_owned(),
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges".to_owned(),
         "--env=HOST=0.0.0.0".to_owned(),
@@ -3276,9 +3280,10 @@ if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{vinspect}'; fi"#,
                 format!("volume inspect {}", volume_of()),
                 format!("volume rm {}", volume_of()),
                 format!("network rm {PREVIEW_NETWORK}"),
+                format!("rmi -f {}", crate::builder::preview_tag(SESSION)),
             ],
             "owned container by ID, then volume by proved name, then the \
-             shared network once no active preview remains"
+             shared network once no active preview remains, then prune the preview image"
         );
         let status = status(&previews, SESSION, 0).expect("entry survives");
         assert_eq!(status.state, PreviewState::Stopped);

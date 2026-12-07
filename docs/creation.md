@@ -25,7 +25,10 @@ installation and updates without needing a model connection for this workflow.
 3. Use **Open folder** or **Copy folder path** beside the linked path. Open the
    folder as your coding tool’s workspace. The starter’s `AGENTS.md` points to
    the runtime requirements in `POCKETS.md`.
-4. **Or start from an existing Pocket → GitHub** lets you pull any public Pocket repository directly, or wrap/import any non-Pocket GitHub repository (`Create wrapper`, `Import Compose`, or `Download source`).
+4. **Or start from an existing Pocket → GitHub / Paste Compose / Guided Example:**
+   - **GitHub** lets you pull any public Pocket repository directly, or wrap/import any non-Pocket GitHub repository (`Create wrapper`, `Import Compose`, or `Download source`).
+   - **Paste Compose** lets you paste any upstream Docker Compose snippet to scaffold a `pockets.dev/v1alpha2` Pocket directly.
+   - **Guided Example** (`My todo list`) walks through editing and previewing a ready-to-run starter Pocket.
    - When importing a non-Pocket repository, you can leave **Watch upstream repository for updates** checked (or add a watched GitHub repo later under **Updates → Watch upstream** on any linked Pocket without a Git `origin`).
    - Watched repositories track new GitHub releases, tags, and commits. Because wrapped Pockets are adapted rather than direct Git clones of a Pocket repo, Pockets does not auto-pull them — when a new release appears, click **Copy AI upgrade prompt** to have your coding tool review and apply the upgrade, then click **Update** in Pockets.
 5. Choose **Start** in the preview pane. Saved source edits refresh automatically
@@ -41,9 +44,10 @@ installation and updates without needing a model connection for this workflow.
    `.localhost` site on its assigned port. Installed-app **Open** starts the
    app and opens the same address. **Stop** retains data.
 
-The current preview profile supports a dependency-free root `server.js` with
-the Node image already cached and Podman operational. Use **Preview API access**
-for approved, read-only HTTPS requests. Use clearly labeled sample data for
+Live Preview supports both dependency-free root `server.js` apps (instant live
+reload with cached Node) and adapted custom `Containerfile` stacks (cached preview
+builds into the isolated preview sandbox) on Docker or Podman. Use **Preview API
+access** for approved, read-only HTTPS requests. Use clearly labeled sample data for
 unsupported connections. See [live preview](live-preview.md) for the runtime contract.
 
 Source capture excludes local data, secrets and caches. It never copies local
@@ -70,13 +74,13 @@ rollbacks keep its active values. Use development credentials for Preview,
 since linked code runs again on live reload.
 
 Runtime settings belong to the native Pocket ID. Relinking source, restoring a
-revision, and updating an install preserve the saved settings. Pockets sends
-values to [Podman secrets](https://docs.podman.io/en/latest/markdown/podman-secret-create.1.html)
-through standard input. The engine retains the secrets while the container
-definition needs them. Values stay out of source, build contexts, revision
-history, and engine command arguments. Deleting the Pocket clears its settings.
-App code can read its assigned values and should keep them out of its own logs
-and HTTP responses.
+revision, and updating an install preserve the saved settings. On Podman, Pockets
+sends values to [Podman secrets](https://docs.podman.io/en/latest/markdown/podman-secret-create.1.html)
+through standard input; on Docker, Pockets uses an ephemeral `0600` `--env-file`
+removed immediately after launch. Values stay out of source, build contexts,
+revision history, and engine command arguments. Deleting the Pocket clears its
+settings. App code can read its assigned values and should keep them out of its
+own logs and HTTP responses.
 
 ## Source creation tools (agents and developers)
 

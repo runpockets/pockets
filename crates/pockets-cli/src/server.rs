@@ -40,6 +40,7 @@ include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
 pub const DEFAULT_PORT: u16 = 18786;
 const COOKIE_NAME: &str = "pockets_session";
+const FAVICON_COOKIE_NAME: &str = "pockets_favicon";
 const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
 const BACKUP_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const BOOTSTRAP_CODE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -638,16 +639,27 @@ pub async fn probe_running_daemon(record: &DaemonRecord) -> bool {
     if stream.write_all(req.as_bytes()).await.is_err() {
         return false;
     }
-    let mut buf = [0u8; 512];
-    match tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let text = String::from_utf8_lossy(&buf[..n]);
-            text.starts_with("HTTP/1.1 200")
-                && text.contains("\"ok\":true")
-                && text.contains("\"version\"")
+    let mut response_bytes = Vec::new();
+    let mut buf = [0u8; 1024];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    response_bytes.extend_from_slice(&buf[..n]);
+                    if response_bytes.len() > 8192 {
+                        break;
+                    }
+                }
+            }
         }
-        _ => false,
+    })
+    .await;
+    if response_bytes.is_empty() {
+        return false;
     }
+    let text = String::from_utf8_lossy(&response_bytes);
+    text.starts_with("HTTP/1.1 200") && text.contains("\"ok\":true") && text.contains("\"version\"")
 }
 
 /// Notifies a running local daemon to reload its active Tailscale Serve
@@ -951,6 +963,29 @@ pub async fn run_daemon(
     let mut restart_rx = pockets_core::app_update::subscribe_restart();
     let mut restart_exe: Option<PathBuf> = None;
 
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let storage_monitor_ctx = ctx.clone();
+    let _storage_monitor_guard = AbortOnDrop(tokio::spawn(async move {
+        let mut monitor = pockets_core::storage_monitor::StorageDisconnectMonitor::default();
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate startup tick so daemon boot remains instant.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let _ = pockets_core::storage_monitor::handle_disconnected_storage(
+                &storage_monitor_ctx,
+                &mut monitor,
+            )
+            .await;
+        }
+    }));
+
     loop {
         tokio::select! {
             accept = listener.accept() => {
@@ -997,7 +1032,9 @@ pub async fn run_daemon(
         }
     }
 
+    drop(_storage_monitor_guard);
     drop(listener);
+    ctx.tailscale_preview_shares.clear_all().await;
     ctx.tailscale_portal.stop().await;
 
     if let Some(exe) = restart_exe {
@@ -1175,18 +1212,42 @@ fn is_https_request(headers: &HeaderMap, host: &str, extra: &[TrustedOrigin]) ->
         .any(|trusted| trusted.is_https && trusted.hosts.iter().any(|h| h == &lower))
 }
 
+fn browser_cookie_token(master: &str) -> String {
+    pockets_core::derive_scoped_token("pockets-browser-cookie-v1", master)
+}
+
+fn browser_bearer_token(master: &str) -> String {
+    pockets_core::derive_scoped_token("pockets-browser-bearer-v1", master)
+}
+
+fn favicon_cookie_token(master: &str) -> String {
+    pockets_core::derive_scoped_token("pockets-favicon-cookie-v1", master)
+}
+
 /// Builds a host-only `Set-Cookie` header (no `Domain` attribute). Because
 /// browsers still share host-only cookies across ports on the same hostname,
 /// `pockets_core::local_sites` reserves `pockets.localhost` exclusively for
-/// the dashboard so managed Pockets can never share this host.
-fn session_cookie_header(token: &str, secure: bool) -> String {
+/// the dashboard so managed Pockets can never share this host. On multi-port
+/// remote hostnames (Tailscale / `--public-url`), only `pockets_favicon` is
+/// set as a cookie while RPC/backup auth uses an origin-bound Bearer token.
+fn named_cookie_header(name: &str, token: &str, secure: bool) -> String {
     if secure {
-        format!(
-            "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age=31536000"
-        )
+        format!("{name}={token}; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age=31536000")
     } else {
-        format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
+        format!("{name}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
     }
+}
+
+fn session_cookie_header(master_token: &str, secure: bool) -> String {
+    named_cookie_header(COOKIE_NAME, &browser_cookie_token(master_token), secure)
+}
+
+fn favicon_cookie_header(master_token: &str, secure: bool) -> String {
+    named_cookie_header(
+        FAVICON_COOKIE_NAME,
+        &favicon_cookie_token(master_token),
+        secure,
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1200,29 +1261,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_authenticated_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
-    if let Some(auth) = headers
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
-    {
-        if let Some(bearer) = auth.strip_prefix("Bearer ") {
-            if constant_time_eq(bearer.trim().as_bytes(), expected_token.as_bytes()) {
-                return true;
-            }
-        }
-    }
-    false
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .map(str::trim)
 }
 
-fn is_authenticated_cookie(headers: &HeaderMap, expected_token: &str) -> bool {
+/// Verifies the raw CLI master `session.key` Bearer token (used by loopback
+/// management endpoints such as `/auth/bootstrap-code` and `/auth/reload-tailscale`).
+fn is_authenticated_master_bearer(headers: &HeaderMap, master_token: &str) -> bool {
+    extract_bearer(headers)
+        .is_some_and(|bearer| constant_time_eq(bearer.as_bytes(), master_token.as_bytes()))
+}
+
+/// Verifies either the CLI master `session.key` or the origin-bound browser
+/// Bearer token (derived from `session.key`, never stored in a cookie).
+fn is_authenticated_bearer(headers: &HeaderMap, master_token: &str) -> bool {
+    let Some(bearer) = extract_bearer(headers) else {
+        return false;
+    };
+    let browser_bearer = browser_bearer_token(master_token);
+    constant_time_eq(bearer.as_bytes(), master_token.as_bytes())
+        || constant_time_eq(bearer.as_bytes(), browser_bearer.as_bytes())
+}
+
+fn has_matching_cookie(headers: &HeaderMap, cookie_name: &str, expected: &str) -> bool {
     if let Some(cookie_header) = headers
         .get(header::COOKIE)
         .and_then(|val| val.to_str().ok())
     {
         for part in cookie_header.split(';') {
             if let Some((name, val)) = part.trim().split_once('=') {
-                if name.trim() == COOKIE_NAME
-                    && constant_time_eq(val.trim().as_bytes(), expected_token.as_bytes())
+                if name.trim() == cookie_name
+                    && constant_time_eq(val.trim().as_bytes(), expected.as_bytes())
                 {
                     return true;
                 }
@@ -1232,9 +1305,25 @@ fn is_authenticated_cookie(headers: &HeaderMap, expected_token: &str) -> bool {
     false
 }
 
-fn is_authenticated(headers: &HeaderMap, expected_token: &str) -> bool {
-    is_authenticated_bearer(headers, expected_token)
-        || is_authenticated_cookie(headers, expected_token)
+/// Verifies the decoupled loopback browser session cookie (`pockets_session`).
+/// Never accepts the raw CLI `session.key`.
+fn is_authenticated_cookie(headers: &HeaderMap, master_token: &str) -> bool {
+    has_matching_cookie(headers, COOKIE_NAME, &browser_cookie_token(master_token))
+}
+
+fn is_authenticated_favicon(headers: &HeaderMap, master_token: &str, remote_client: bool) -> bool {
+    is_authenticated_bearer(headers, master_token)
+        || (!remote_client && is_authenticated_cookie(headers, master_token))
+        || has_matching_cookie(
+            headers,
+            FAVICON_COOKIE_NAME,
+            &favicon_cookie_token(master_token),
+        )
+}
+
+#[cfg(test)]
+fn is_authenticated(headers: &HeaderMap, master_token: &str) -> bool {
+    is_authenticated_bearer(headers, master_token) || is_authenticated_cookie(headers, master_token)
 }
 
 fn percent_decode_query_value(input: &str) -> String {
@@ -1265,7 +1354,7 @@ fn favicon_response(asset: Option<pockets_core::favicon::FaviconAsset>) -> Respo
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+                "default-src 'none'; sandbox; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
             )
             .header(header::CACHE_CONTROL, "private, max-age=300")
             .body(ResponseBody::full(Bytes::from(asset.bytes)))
@@ -1398,7 +1487,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                 )
             } else {
                 let current_token = state.current_token();
-                if !is_authenticated_bearer(req.headers(), &current_token) {
+                if !is_authenticated_master_bearer(req.headers(), &current_token) {
                     json_response(
                         StatusCode::UNAUTHORIZED,
                         json!({ "error": "Authentication required." }),
@@ -1425,7 +1514,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                 )
             } else {
                 let current_token = state.current_token();
-                if !is_authenticated_bearer(req.headers(), &current_token) {
+                if !is_authenticated_master_bearer(req.headers(), &current_token) {
                     json_response(
                         StatusCode::UNAUTHORIZED,
                         json!({ "error": "Authentication required." }),
@@ -1476,6 +1565,25 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                         "error": "This Pockets sign-in link is invalid, expired, or was already used. Run `pockets open` or `pockets url` for a fresh link."
                     }),
                 )
+            } else if remote_client {
+                // Multi-port remote origins (Tailscale / --public-url) share the
+                // hostname with Pockets and Live Previews on other ports. Never set
+                // `pockets_session` as a cookie there; deliver an origin-bound Bearer
+                // token via URL fragment (not sent in Referer/logs) plus a narrowly
+                // scoped read-only `pockets_favicon` cookie for <img> icon loads.
+                let browser_token = browser_bearer_token(&current_token);
+                let favicon_cookie = favicon_cookie_header(&current_token, secure_cookie);
+                let mut builder = Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(
+                        header::LOCATION,
+                        format!("/#pockets_session={browser_token}"),
+                    )
+                    .header(header::CACHE_CONTROL, "no-store");
+                if let Ok(val) = favicon_cookie.parse::<header::HeaderValue>() {
+                    builder = builder.header(header::SET_COOKIE, val);
+                }
+                builder.body(ResponseBody::empty()).unwrap()
             } else {
                 let cookie = session_cookie_header(&current_token, secure_cookie);
                 let mut builder = Response::builder()
@@ -1540,10 +1648,16 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                                         }),
                                     )
                                 } else {
-                                    let cookie =
-                                        session_cookie_header(&current_token, secure_cookie);
-                                    let mut resp =
-                                        json_response(StatusCode::OK, json!({ "ok": true }));
+                                    let browser_token = browser_bearer_token(&current_token);
+                                    let mut resp = json_response(
+                                        StatusCode::OK,
+                                        json!({ "ok": true, "sessionToken": browser_token }),
+                                    );
+                                    let cookie = if remote_client {
+                                        favicon_cookie_header(&current_token, secure_cookie)
+                                    } else {
+                                        session_cookie_header(&current_token, secure_cookie)
+                                    };
                                     if let Ok(val) = cookie.parse() {
                                         resp.headers_mut().insert(header::SET_COOKIE, val);
                                     }
@@ -1562,7 +1676,9 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
         {
             let current_token = state.current_token();
             let bearer_ok = is_authenticated_bearer(req.headers(), &current_token);
-            let cookie_ok = !bearer_ok && is_authenticated_cookie(req.headers(), &current_token);
+            let cookie_ok = !remote_client
+                && !bearer_ok
+                && is_authenticated_cookie(req.headers(), &current_token);
             if !bearer_ok && !cookie_ok {
                 json_response(
                     StatusCode::UNAUTHORIZED,
@@ -1620,7 +1736,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
 
         (&Method::GET, "/api/hub/favicon") => {
             let current_token = state.current_token();
-            if !is_authenticated(req.headers(), &current_token) {
+            if !is_authenticated_favicon(req.headers(), &current_token, remote_client) {
                 json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
@@ -1640,7 +1756,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                 .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
         {
             let current_token = state.current_token();
-            if !is_authenticated(req.headers(), &current_token) {
+            if !is_authenticated_favicon(req.headers(), &current_token, remote_client) {
                 json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
@@ -1662,7 +1778,9 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                 .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
         {
             let current_token = state.current_token();
-            if !is_authenticated(req.headers(), &current_token) {
+            let allowed = is_authenticated_bearer(req.headers(), &current_token)
+                || (!remote_client && is_authenticated_cookie(req.headers(), &current_token));
+            if !allowed {
                 json_response(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "Authentication required." }),
@@ -1684,7 +1802,9 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
         {
             let current_token = state.current_token();
             let bearer_ok = is_authenticated_bearer(req.headers(), &current_token);
-            let cookie_ok = !bearer_ok && is_authenticated_cookie(req.headers(), &current_token);
+            let cookie_ok = !remote_client
+                && !bearer_ok
+                && is_authenticated_cookie(req.headers(), &current_token);
             if !bearer_ok && !cookie_ok {
                 json_response(
                     StatusCode::UNAUTHORIZED,
@@ -1731,6 +1851,11 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
     headers
         .entry(header::REFERRER_POLICY)
         .or_insert(header::HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src http://127.0.0.1:* http://localhost:* http://*.localhost:* https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ));
 
     // Attach CORS headers only when an explicitly configured dev origin matches.
     if let (Some(dev), Some(origin)) = (state.dev_origin.as_deref(), request_origin.as_deref()) {
@@ -2245,11 +2370,29 @@ mod tests {
         let mut headers = HeaderMap::new();
         assert!(!is_authenticated(&headers, &token));
 
-        headers.insert(
+        // Raw master session.key must NOT be accepted as a browser cookie.
+        let mut raw_cookie_headers = HeaderMap::new();
+        raw_cookie_headers.insert(
             header::COOKIE,
             format!("other=1; pockets_session={token}").parse().unwrap(),
         );
+        assert!(!is_authenticated_cookie(&raw_cookie_headers, &token));
+
+        let cookie_val = browser_cookie_token(&token);
+        headers.insert(
+            header::COOKIE,
+            format!("other=1; pockets_session={cookie_val}")
+                .parse()
+                .unwrap(),
+        );
         assert!(is_authenticated(&headers, &token));
+        // Decoupled cookie token must NOT be accepted as Authorization: Bearer.
+        let mut replay_bearer = HeaderMap::new();
+        replay_bearer.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {cookie_val}").parse().unwrap(),
+        );
+        assert!(!is_authenticated_bearer(&replay_bearer, &token));
 
         let mut bearer_headers = HeaderMap::new();
         bearer_headers.insert(
@@ -2323,6 +2466,11 @@ mod tests {
 
         let ready = rx.await.expect("daemon should become ready");
         let port = ready.port;
+        let record = read_daemon_record(&ctx).expect("daemon.json should be written on startup");
+        assert!(
+            probe_running_daemon(&record).await,
+            "probe_running_daemon must read past full security headers to verify /api/health body"
+        );
 
         // 1. Old permanent ?token= bootstrap URLs are rejected.
         let legacy_resp = raw_http(
@@ -2394,8 +2542,15 @@ mod tests {
             "first bootstrap must succeed: {boot_resp}"
         );
         assert!(
-            boot_resp.contains(&format!("pockets_session={initial_token}")),
-            "bootstrap must set session cookie: {boot_resp}"
+            boot_resp.contains(&format!(
+                "pockets_session={}",
+                browser_cookie_token(&initial_token)
+            )),
+            "bootstrap must set decoupled session cookie: {boot_resp}"
+        );
+        assert!(
+            !boot_resp.contains(&initial_token),
+            "bootstrap cookie must never expose raw master session.key: {boot_resp}"
         );
 
         // 4. Replaying the same ?code= is rejected.
@@ -2428,10 +2583,11 @@ mod tests {
             "pre-rotation code must be revoked: {stale_code_resp}"
         );
 
+        let initial_cookie = browser_cookie_token(&initial_token);
         let stale_cookie_resp = raw_http(
             port,
             &format!(
-                "POST /api/rpc/detect_runtime HTTP/1.1\r\nHost: pockets.localhost:{port}\r\nCookie: pockets_session={initial_token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST /api/rpc/detect_runtime HTTP/1.1\r\nHost: pockets.localhost:{port}\r\nCookie: pockets_session={initial_cookie}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
         )
         .await;
@@ -2456,8 +2612,11 @@ mod tests {
             "fresh bootstrap code must succeed: {fresh_boot_resp}"
         );
         assert!(
-            fresh_boot_resp.contains(&format!("pockets_session={rotated_token}")),
-            "cookie must use rotated token: {fresh_boot_resp}"
+            fresh_boot_resp.contains(&format!(
+                "pockets_session={}",
+                browser_cookie_token(&rotated_token)
+            )),
+            "cookie must use rotated decoupled token: {fresh_boot_resp}"
         );
 
         handle.abort();
@@ -2502,6 +2661,11 @@ mod tests {
 
         let ready = rx.await.expect("daemon should become ready");
         let port = ready.port;
+        let record = read_daemon_record(&ctx).expect("daemon.json should be written on startup");
+        assert!(
+            probe_running_daemon(&record).await,
+            "probe_running_daemon must read past full security headers to verify /api/health body"
+        );
         let ts_host = format!("mac-mini.tail05bb5.ts.net:{port}");
         let ts_origin = format!("https://{ts_host}");
 
@@ -2538,8 +2702,24 @@ mod tests {
             "reloaded tailnet host must be allowed: {boot_resp}"
         );
         assert!(
-            boot_resp.contains("; Secure;"),
-            "tailnet HTTPS session cookie must be Secure: {boot_resp}"
+            boot_resp.contains(&format!(
+                "location: /#pockets_session={}",
+                browser_bearer_token(&token)
+            )) || boot_resp.contains(&format!(
+                "Location: /#pockets_session={}",
+                browser_bearer_token(&token)
+            )),
+            "tailnet bootstrap must hand off origin-bound bearer token via fragment: {boot_resp}"
+        );
+        assert!(
+            !boot_resp
+                .to_ascii_lowercase()
+                .contains("set-cookie: pockets_session="),
+            "tailnet bootstrap must not set ambient pockets_session cookie across ports: {boot_resp}"
+        );
+        assert!(
+            boot_resp.contains("pockets_favicon=") && boot_resp.contains("; Secure;"),
+            "tailnet HTTPS favicon cookie must be Secure: {boot_resp}"
         );
         assert_eq!(
             read_daemon_record(&ctx).and_then(|r| r.remote_url),

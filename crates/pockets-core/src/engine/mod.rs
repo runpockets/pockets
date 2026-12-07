@@ -958,6 +958,20 @@ impl ContainerRuntime {
                 };
             }
         }
+        if host_str.is_empty()
+            || host_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || host_str.contains(',')
+            || host_str.contains('"')
+        {
+            return MountVisibilityReport {
+                visible: false,
+                writable: None,
+                message: Some(
+                    "Host storage path contains unsupported characters (commas, quotes, or control characters)."
+                        .to_owned(),
+                ),
+            };
+        }
         let mount_spec = if check_writable {
             format!("type=bind,source={host_str},target=/probe")
         } else {

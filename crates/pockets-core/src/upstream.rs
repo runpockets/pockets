@@ -745,6 +745,18 @@ fn sanitize_github_html_url(raw: Option<String>) -> Option<String> {
     })
 }
 
+fn encode_url_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn parse_release_notes(body: &str) -> Vec<String> {
     let mut notes = Vec::new();
     let mut in_fence = false;
@@ -850,9 +862,10 @@ async fn fetch_github_upstream_latest(
                 .name
                 .map(|n| n.trim().to_owned())
                 .filter(|n| !n.is_empty() && n != &tag);
+            let encoded_tag = encode_url_path_segment(&tag);
             let html_url = sanitize_github_html_url(release.html_url).or_else(|| {
                 Some(format!(
-                    "https://github.com/{owner}/{repo}/releases/tag/{tag}"
+                    "https://github.com/{owner}/{repo}/releases/tag/{encoded_tag}"
                 ))
             });
             let notes = release
@@ -911,12 +924,13 @@ async fn fetch_github_upstream_latest(
                         .and_then(|c| c.sha)
                         .map(|s| short_sha(s.trim()))
                         .filter(|s| !s.is_empty());
+                    let encoded_tag = encode_url_path_segment(&tag);
                     return Ok(CachedUpstreamLatest {
                         kind: WatchedRefKind::Tag,
                         ref_id: tag.clone(),
                         release_name: None,
                         release_url: Some(format!(
-                            "https://github.com/{owner}/{repo}/releases/tag/{tag}"
+                            "https://github.com/{owner}/{repo}/releases/tag/{encoded_tag}"
                         )),
                         short_commit,
                         notes: Vec::new(),

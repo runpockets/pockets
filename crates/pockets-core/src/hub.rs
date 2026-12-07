@@ -861,15 +861,19 @@ pub async fn check_hub_submission(
                             ..
                         } = &svc.source
                         {
-                            let ctx_rel = context.trim_start_matches("./").trim_end_matches('/');
-                            let ctx_dir = if ctx_rel.is_empty() || ctx_rel == "." {
-                                audit_root_clone.clone()
-                            } else {
-                                audit_root_clone.join(ctx_rel)
-                            };
+                            let ctx_rel = context.strip_prefix("./").unwrap_or(context).trim_end_matches('/');
                             let cf_name = containerfile.as_deref().unwrap_or("Containerfile");
-                            let cf_path = ctx_dir.join(cf_name);
-                            match std::fs::read_to_string(&cf_path) {
+                            let rel_cf = if ctx_rel.is_empty() || ctx_rel == "." {
+                                cf_name.to_owned()
+                            } else {
+                                format!("{ctx_rel}/{cf_name}")
+                            };
+                            match crate::compose::read_contained_snapshot_utf8(
+                                &audit_root_clone,
+                                &rel_cf,
+                                &format!("Service '{svc_name}' Containerfile"),
+                                256 * 1024,
+                            ) {
                                 Ok(text) => {
                                     for issue in audit_containerfile(&text) {
                                         issues.push(format!("Service '{svc_name}': {issue}"));

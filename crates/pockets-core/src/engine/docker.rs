@@ -119,6 +119,8 @@ impl DockerAdapter {
         let mut args = vec![
             "build".to_owned(),
             "--pull=false".to_owned(),
+            "--add-host=host.docker.internal:127.0.0.1".to_owned(),
+            "--add-host=host.containers.internal:127.0.0.1".to_owned(),
             "--file".to_owned(),
             containerfile.to_owned(),
             "--tag".to_owned(),
@@ -187,14 +189,16 @@ impl DockerAdapter {
 
     pub async fn stop_container(&self, id: &str, timeout_secs: u32) -> Result<(), String> {
         let secs = timeout_secs.to_string();
-        runtime::run(&self.bin, &["stop", "--time", &secs, id])
+        let cmd_timeout = Duration::from_secs(u64::from(timeout_secs).saturating_add(15));
+        runtime::run_with_timeout(&self.bin, &["stop", "--time", &secs, id], cmd_timeout)
             .await
             .map(|_| ())
     }
 
     pub async fn restart_container(&self, id: &str, timeout_secs: u32) -> Result<(), String> {
         let secs = timeout_secs.to_string();
-        runtime::run(&self.bin, &["restart", "--time", &secs, id])
+        let cmd_timeout = Duration::from_secs(u64::from(timeout_secs).saturating_add(15));
+        runtime::run_with_timeout(&self.bin, &["restart", "--time", &secs, id], cmd_timeout)
             .await
             .map(|_| ())
     }
@@ -512,11 +516,16 @@ impl DockerAdapter {
             .ok_or("Temporary environment file path is not valid UTF-8.")?
             .to_owned();
 
-        // Splice `--env-file <path>` immediately after `"run"`.
-        if base_args.first().map(String::as_str) == Some("run") {
+        // Splice `--env-file <path>` immediately after `"run"` or `"create"`.
+        if matches!(
+            base_args.first().map(String::as_str),
+            Some("run" | "create")
+        ) {
             base_args.splice(1..1, ["--env-file".to_owned(), env_arg]);
         } else {
-            return Err("Internal error: Docker launch args must begin with `run`.".into());
+            return Err(
+                "Internal error: Docker launch args must begin with `run` or `create`.".into(),
+            );
         }
 
         let refs: Vec<&str> = base_args.iter().map(String::as_str).collect();

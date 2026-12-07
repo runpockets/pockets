@@ -614,12 +614,13 @@ fn commit_built_image_with_binding(
     let mut record = store.load(id)?;
     guard_buildable(&record)?;
     if !service_images.is_empty() {
+        let archived_rev = crate::revisions::archive_current(store, id, "Initial build").ok();
         record.installed = Some(projects::InstalledRevision {
             image_id: image_id.clone(),
             manifest: record.manifest.clone(),
             source_digest: record.source_digest.clone(),
-            revision_id: None,
-            built_at_seconds: None,
+            revision_id: archived_rev.as_ref().map(|r| r.id.clone()),
+            built_at_seconds: archived_rev.as_ref().map(|r| r.created_at_seconds),
             service_images,
         });
     }
