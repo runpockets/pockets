@@ -1578,7 +1578,7 @@ pub enum GitHubImportStrategy {
 
 fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
     format!(
-        "Read POCKETS.md and set up {name} ({repo_url}) as a pockets.dev/v1alpha2 Compose Pocket \
+        "Read AGENTS.md and POCKETS.md first, then set up {name} ({repo_url}) as a pockets.dev/v1alpha2 Compose Pocket \
          in this folder: (1) look up its official published container image and recommended Docker \
          Compose configuration (check README.md here or the project's docs); (2) replace the \
          placeholder compose.yaml (removing the # POCKETS-WRAPPER-PLACEHOLDER header) with a \
@@ -1590,8 +1590,8 @@ fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
          compose.externalFolderBindings for any user media or library folders (defaulting to \
          access: read-only, never hardcoding host paths), and runtimeVariables for required \
          settings/secrets; (4) set metadata.version in pocket.yaml to the pinned upstream release \
-         version, keep metadata.id unchanged, run `pockets validate`, and record a \
-         one-line summary in POCKETS_CHANGES.md when done."
+         version, keep metadata.id in pocket.yaml unchanged, verify with `pockets validate`, and \
+         record a one-line summary in POCKETS_CHANGES.md when done."
     )
 }
 
@@ -2596,10 +2596,13 @@ services:
         assert!(imported.join("README.md").is_file());
         assert!(!imported.join(".git").exists());
         assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
+        assert!(result.ai_prompt.contains("AGENTS.md"));
+        assert!(result.ai_prompt.contains("POCKETS.md"));
         assert!(result
             .ai_prompt
             .contains("https://github.com/jellyfin/jellyfin"));
         assert!(result.ai_prompt.contains("POCKETS-WRAPPER-PLACEHOLDER"));
+        assert!(result.ai_prompt.contains("pockets validate"));
 
         // Opting into upstream watch seeds the watch record at the current upstream release.
         let watch_status = crate::upstream::check_project_upstream(&ctx, &result.project.id, false)

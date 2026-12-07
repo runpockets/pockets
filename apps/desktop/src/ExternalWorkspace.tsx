@@ -39,19 +39,27 @@ export interface PocketizeSourceInfo {
 }
 
 export function buildStarterPrompt(projectName: string): string {
-  return `Read AGENTS.md and POCKETS.md in this folder first so you know Pockets' runtime contract, security rules, and when to use v1alpha1 (single container / Live Preview) vs v1alpha2 (multi-service / Compose). Then help me plan and build ${projectName} here. Keep metadata.id in pocket.yaml unchanged, verify with \`pockets validate\` and tests when done, and add a one-line summary to POCKETS_CHANGES.md.\n\nHere is what I want to build: `;
+  return `Read AGENTS.md and POCKETS.md in this folder first so you know Pockets' runtime contract, security rules, and when to use v1alpha1 (single container / Live Preview) vs v1alpha2 (multi-service / Compose). Then help me plan and build ${projectName} here. Keep metadata.id in pocket.yaml unchanged, verify with \`pockets validate\` and tests when done, and record a one-line summary in POCKETS_CHANGES.md.\n\nHere is what I want to build: `;
 }
 
 export function buildCleanRoomPocketizePrompt(
   projectName: string,
   source: PocketizeSourceInfo,
 ): string {
-  const stackClause = source.detectedStack ? ` (${source.detectedStack})` : "";
-  if (source.targetSubfolder) {
-    const sub = source.targetSubfolder;
-    return `Read ${sub}/AGENTS.md and ${sub}/POCKETS.md, then recreate ${projectName}${stackClause} inside ${sub}/ using the existing project in this folder as reference. Keep metadata.id in ${sub}/pocket.yaml unchanged, persist app state under DATA_DIR (/data), declare any required environment variables under runtimeVariables in ${sub}/pocket.yaml, declare any external read-only HTTPS hosts under previewApis, and record a one-line summary in ${sub}/POCKETS_CHANGES.md when done.`;
+  const prefix = source.targetSubfolder ? `${source.targetSubfolder}/` : "";
+  const isCompose =
+    source.detectedStack === "Compose" || Boolean(source.composeFile);
+  if (isCompose) {
+    const targetClause = source.targetSubfolder
+      ? `inside ${source.targetSubfolder}/ using the existing project in this folder as reference`
+      : `from ${source.folderPath} inside this Pocket`;
+    return `Read ${prefix}AGENTS.md and ${prefix}POCKETS.md first, then walk me through recreating ${projectName} (Compose) ${targetClause} as a pockets.dev/v1alpha2 Compose Pocket: (1) adapt the Compose services into ${prefix}compose.yaml and ${prefix}pocket.yaml and confirm which service, port, and healthcheck path should be compose.entrypoint; (2) review each volume with me and configure compose.volumeBindings (small DB/config as type: managed + backupPolicy: auto; large media/uploads as type: user-selected + backupPolicy: manual or exclude; caches as backupPolicy: exclude); (3) replace any raw host bind mounts with abstract compose.externalFolderBindings (defaulting to access: read-only, never hardcoding local host paths); (4) set an appropriate \`mem_limit\` per service for its workload (e.g. 512m-1g for light web apps, 2g-4g for media servers/databases, 4g-8g for ML/indexing; range 16m-16g); (5) declare required settings and secrets under runtimeVariables (never committing .env values), remove any unused build: blocks when running published images, and remove any disallowed directives (privileged, network_mode: host, engine sockets); (6) keep metadata.id in ${prefix}pocket.yaml unchanged, verify with \`pockets validate\`, and record a one-line summary in ${prefix}POCKETS_CHANGES.md when done.`;
   }
-  return `Read AGENTS.md and POCKETS.md, then recreate the ${projectName} app from ${source.folderPath}${stackClause} inside this Pocket. Keep metadata.id in pocket.yaml unchanged, persist app state under DATA_DIR (/data), declare any required environment variables under runtimeVariables in pocket.yaml, declare any external read-only HTTPS hosts under previewApis, and record a one-line summary in POCKETS_CHANGES.md when done.`;
+  const stackClause = source.detectedStack ? ` (${source.detectedStack})` : "";
+  const recreateClause = source.targetSubfolder
+    ? `recreate ${projectName}${stackClause} inside ${source.targetSubfolder}/ using the existing project in this folder as reference`
+    : `recreate the ${projectName} app from ${source.folderPath}${stackClause} inside this Pocket`;
+  return `Read ${prefix}AGENTS.md and ${prefix}POCKETS.md first so you know Pockets' runtime contract, security rules, and when to use v1alpha1 (single container / Live Preview) vs v1alpha2 (multi-service / Compose). Then ${recreateClause}: ensure the HTTP server binds 0.0.0.0 on PORT (matching web.port in ${prefix}pocket.yaml), serves GET /health returning 200, persists app state under DATA_DIR (/data), declares any required environment variables under runtimeVariables and any external read-only HTTPS hosts under previewApis in ${prefix}pocket.yaml, and uses a non-root Containerfile with a writable /data directory (or compose.yaml if multi-service v1alpha2 is a better fit). Keep metadata.id in ${prefix}pocket.yaml unchanged, verify with \`pockets validate\` and tests when done, and record a one-line summary in ${prefix}POCKETS_CHANGES.md.`;
 }
 
 function detectStackFromFiles(files?: string[]): string | null {
@@ -83,7 +91,7 @@ export function buildPocketizePrompt(
   const containerStep = hasDockerfile
     ? "replace the placeholder Containerfile by adapting the existing Dockerfile into a non-root container with a writable /data directory (removing the # POCKETS-PLACEHOLDER-CONTAINERFILE header)"
     : "replace the placeholder Containerfile with a clean non-root container for this app and a writable /data directory (removing the # POCKETS-PLACEHOLDER-CONTAINERFILE header)";
-  return `Read POCKETS.md and adapt this existing ${projectName}${stackClause} project to run as a Pocket: ensure the HTTP server binds 0.0.0.0 on PORT (matching web.port in pocket.yaml), serves GET /health returning 200, persists app state under DATA_DIR (/data), declares any required environment variables under runtimeVariables in pocket.yaml, and ${containerStep}. Keep metadata.id in pocket.yaml unchanged and record a one-line summary in POCKETS_CHANGES.md when done.`;
+  return `Read AGENTS.md and POCKETS.md first, then adapt this existing ${projectName}${stackClause} project to run as a Pocket: ensure the HTTP server binds 0.0.0.0 on PORT (matching web.port in pocket.yaml), serves GET /health returning 200, persists app state under DATA_DIR (/data), declares any required environment variables under runtimeVariables and any external read-only HTTPS hosts under previewApis in pocket.yaml, and ${containerStep}. Keep metadata.id in pocket.yaml unchanged, verify with \`pockets validate\` and tests when done, and record a one-line summary in POCKETS_CHANGES.md.`;
 }
 
 function ProjectTitleFavicon({
@@ -214,6 +222,7 @@ export default function ExternalWorkspace({
     !isStarterHandoff &&
     (isV2 ||
       pocketizeSource?.importMode === "compose_config" ||
+      pocketizeSource?.detectedStack === "Compose" ||
       Boolean(pocketizeSource?.composeFile));
   const isInPlacePlaceholder =
     !isStarterHandoff &&

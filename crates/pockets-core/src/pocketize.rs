@@ -50,10 +50,12 @@ Pockets can build and run it cleanly:\n\
    serve `GET /health` returning HTTP `200` when the app is ready.\n\
 3. **Move persistent state to `DATA_DIR`** (defaults to `/data`), including\n\
    databases, JSON files, uploads, or caches.\n\
-4. **Declare environment variables** under `runtimeVariables` in `pocket.yaml`\n\
-   (never commit `.env` values; `.env*` files are excluded from snapshots).\n\
+4. **Declare environment variables and APIs** under `runtimeVariables` and\n\
+   `previewApis` in `pocket.yaml` (never commit `.env` values; `.env*` files\n\
+   are excluded from snapshots).\n\
 5. **Remove `# POCKETS-PLACEHOLDER-CONTAINERFILE`** from `Containerfile` once\n\
-   adapted, then add a one-line summary to `POCKETS_CHANGES.md`.\n\
+   adapted, verify with `pockets validate` (and tests if applicable), and\n\
+   record a one-line summary in `POCKETS_CHANGES.md`.\n\
 \n\
 > Note: Live Preview currently runs dependency-free root `server.js` apps.\n\
 > For frameworks, npm dependencies, or other languages (Python, Go, Rust,\n\
@@ -321,7 +323,7 @@ pub fn build_ai_prompt(
 ) -> String {
     if detected_stack == Some("Compose") {
         return format!(
-            "Read POCKETS.md and walk me through adapting this existing {name} (Compose) project \
+            "Read AGENTS.md and POCKETS.md first, then walk me through adapting this existing {name} (Compose) project \
              as a pockets.dev/v1alpha2 Pocket: (1) inspect the Compose file and pocket.yaml and \
              confirm which service, port, and healthcheck path should be compose.entrypoint; \
              (2) review each volume with me and configure compose.volumeBindings (small DB/config \
@@ -334,8 +336,8 @@ pub fn build_ai_prompt(
              (5) declare required settings and secrets under runtimeVariables (never committing \
              .env values), remove any unused build: blocks when running published images, and \
              remove any disallowed directives (privileged, network_mode: host, engine sockets); \
-             (6) run `pockets validate`, keep metadata.id unchanged, and record \
-             a one-line summary in POCKETS_CHANGES.md when done."
+             (6) keep metadata.id in pocket.yaml unchanged, verify with `pockets validate`, and \
+             record a one-line summary in POCKETS_CHANGES.md when done."
         );
     }
     let stack_clause = match detected_stack {
@@ -350,12 +352,13 @@ pub fn build_ai_prompt(
         "replace the placeholder Containerfile with a clean non-root container for this app and a writable /data directory (removing the # POCKETS-PLACEHOLDER-CONTAINERFILE header)"
     };
     format!(
-        "Read POCKETS.md and adapt this existing {name}{stack_clause} project to run as a Pocket: \
+        "Read AGENTS.md and POCKETS.md first, then adapt this existing {name}{stack_clause} project to run as a Pocket: \
          ensure the HTTP server binds 0.0.0.0 on PORT (matching web.port in pocket.yaml), \
          serves GET /health returning 200, persists app state under DATA_DIR (/data), \
-         declares any required environment variables under runtimeVariables in pocket.yaml, \
-         and {container_step}. Keep metadata.id in pocket.yaml unchanged and record a one-line \
-         summary in POCKETS_CHANGES.md when done."
+         declares any required environment variables under runtimeVariables and any external \
+         read-only HTTPS hosts under previewApis in pocket.yaml, and {container_step}. \
+         Keep metadata.id in pocket.yaml unchanged, verify with `pockets validate` and tests \
+         when done, and record a one-line summary in POCKETS_CHANGES.md."
     )
 }
 
@@ -923,7 +926,10 @@ mod tests {
         assert!(ensure_containerfile_adapted(&result.project.containerfile).is_err());
         assert_eq!(result.files_updated, vec!["AGENTS.md".to_owned()]);
         assert!(result.ai_prompt.contains("Python"));
+        assert!(result.ai_prompt.contains("AGENTS.md"));
         assert!(result.ai_prompt.contains("POCKETS.md"));
+        assert!(result.ai_prompt.contains("previewApis"));
+        assert!(result.ai_prompt.contains("pockets validate"));
 
         // Existing app code is untouched and AGENTS.md kept its original content.
         assert_eq!(
@@ -1108,9 +1114,12 @@ mod tests {
         // Compose handoff prompt should walk the user through v1alpha2 choices
         // (entrypoint, volume tiers/backupPolicy, externalFolderBindings, runtimeVariables)
         // rather than asking for a single-container Containerfile.
+        assert!(result.ai_prompt.contains("AGENTS.md"));
+        assert!(result.ai_prompt.contains("POCKETS.md"));
         assert!(result.ai_prompt.contains("v1alpha2"));
         assert!(result.ai_prompt.contains("compose.volumeBindings"));
         assert!(result.ai_prompt.contains("compose.externalFolderBindings"));
+        assert!(result.ai_prompt.contains("pockets validate"));
         assert!(!result.ai_prompt.contains("Containerfile"));
 
         // Resulting folder must also pass validate_path cleanly.

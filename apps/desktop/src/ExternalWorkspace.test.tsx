@@ -228,7 +228,13 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       fireEvent.click(screen.getByRole("button", { name: "Copy AI prompt" }));
     });
     expect(writeText).toHaveBeenCalledWith(
-      expect.stringContaining("Read POCKETS.md"),
+      expect.stringContaining("Read AGENTS.md and POCKETS.md"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("previewApis"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("pockets validate"),
     );
     expect(screen.getByText("Copied prompt")).toBeTruthy();
   });
@@ -363,6 +369,63 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     });
     expect(writeText).toHaveBeenCalledWith(
       expect.stringContaining("recreate Dabn (Rust) inside pocket/"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("pockets validate"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("v1alpha1 (single container / Live Preview) vs v1alpha2"),
+    );
+  });
+
+  it("tailors the clean-room prompt for a local Compose folder using v1alpha2 guidance", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    render(
+      <ExternalWorkspace
+        projectId="proj-compose-local"
+        projectName="Media Stack"
+        linked
+        pocketizeSource={{
+          folderPath: "~/Code/personal/media-stack",
+          folderName: "media-stack",
+          detectedStack: "Compose",
+          targetSubfolder: "pocket",
+        }}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByRole("region", { name: "Finish setup" });
+    expect(card.textContent).toContain("pocket/AGENTS.md");
+    expect(card.textContent).toContain("pocket/compose.yaml");
+    expect(card.textContent).toContain("pockets.dev/v1alpha2");
+    expect(card.textContent).toContain(
+      "Compose Pockets run directly rather than through Live Preview",
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy AI prompt" }));
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("recreating Media Stack (Compose) inside pocket/"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("compose.volumeBindings"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("pockets validate"),
     );
   });
 
