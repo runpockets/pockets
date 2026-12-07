@@ -1057,13 +1057,14 @@ fn render_launcher_page(
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 {token_meta}
 {HEAD_META_LINKS}
 <title>{page_title}</title>
 <style>{BASE_CSS}</style>
 </head>
 <body{body_class}>
+<div class="ios-blur-fix" aria-hidden="true"></div>
 <main{main_hidden}>
   <header class="launcher-header">
     <div class="brand">
@@ -1130,7 +1131,7 @@ fn render_simple_page(title: &str, message: &str, show_home_link: bool) -> Strin
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 {HEAD_META_LINKS}
 <title>{title_esc} — Pockets</title>
 <style>{BASE_CSS}</style>
@@ -1318,6 +1319,21 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
 .empty { color: var(--dim); }
 .back a { color: var(--text); }
 
+/* Suppresses the iOS/iPadOS 26+ standalone PWA top-edge progressive blur
+   that otherwise washes out the top header bar (WebKit bug #301994). */
+@media (display-mode: standalone) {
+  .ios-blur-fix {
+    position: fixed;
+    inset: 0 0 auto;
+    height: 11px;
+    z-index: 2147483647;
+    pointer-events: none;
+    background-color: var(--bg);
+    -webkit-background-clip: text;
+    background-clip: text;
+  }
+}
+
 /* Mobile Pocket Shell */
 .shell {
   --bar-bg: var(--chrome);
@@ -1336,7 +1352,10 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
 }
 .shell[hidden] { display: none; }
 .shell-bar {
-  flex: 0 0 auto;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
   display: flex;
   align-items: center;
   min-height: var(--bar-total-h);
@@ -1344,8 +1363,8 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
   background: var(--bar-bg);
   border-bottom: 1px solid var(--bar-border);
   border-radius: 0;
-  position: relative;
   z-index: 28;
+  transition: transform 180ms ease, opacity 120ms ease;
 }
 .shell.is-fullscreen::before {
   content: "";
@@ -1359,17 +1378,12 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
   pointer-events: none;
 }
 .shell.is-fullscreen .shell-bar {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  transform: translateY(calc(-1 * var(--bar-h)));
+  transform: translateY(calc(-1 * (var(--bar-h) + 1px)));
   opacity: 0;
-  transition: transform 180ms ease, opacity 120ms ease;
   pointer-events: none;
 }
 .shell.is-fullscreen.is-pulling .shell-bar {
-  transform: translateY(calc(-1 * var(--bar-h) + var(--pull-dy, 0px)));
+  transform: translateY(calc(-1 * (var(--bar-h) + 1px) + var(--pull-dy, 0px)));
   opacity: 1;
   transition: none;
 }
@@ -1677,6 +1691,7 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
   flex: 1 1 auto;
   min-height: 0;
   position: relative;
+  padding-top: calc(var(--bar-total-h) + 1px);
   background: var(--bar-bg);
 }
 .shell.is-fullscreen .shell-frame-host {
@@ -1744,6 +1759,12 @@ mod tests {
         assert!(html.contains(r#"rel="manifest" href="/manifest.webmanifest""#));
         assert!(html.contains(r#"name="apple-mobile-web-app-title" content="Pockets""#));
         assert!(html.contains(r#"name="apple-mobile-web-app-status-bar-style" content="default""#));
+        assert!(html.contains(r#"name="viewport" content="width=device-width, initial-scale=1""#));
+        assert!(!html.contains("viewport-fit=cover"));
+        assert!(html.contains(r#"class="ios-blur-fix" aria-hidden="true""#));
+        assert!(BASE_CSS.contains("background-clip: text;"));
+        assert!(BASE_CSS
+            .contains(".shell-bar {\n  position: fixed;\n  top: 0;\n  left: 0;\n  right: 0;"));
         assert!(html.contains(
             r##"name="theme-color" content="#f7f6f3" media="(prefers-color-scheme: light)""##
         ));
