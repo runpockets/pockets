@@ -27,6 +27,10 @@ const AGENTS_APPEND_SECTION: &str = "## Working on this Pocket\n\
 Read `POCKETS.md` for the Pockets runtime requirements and verification steps.\n\
 Work in this folder and preserve `metadata.id` in `pocket.yaml`.\n\
 \n\
+When writing or updating `README.md`, link back to [Pockets](https://github.com/runpockets/pockets)\n\
+and include instructions for installing this Pocket (via **New pocket → GitHub**,\n\
+`pockets add <owner/repo>`, or `pockets link .`) so visitors know how to run it.\n\
+\n\
 When you finish a change, add one line to the end of `POCKETS_CHANGES.md`\n\
 saying what changed, written like a commit message (for example\n\
 `- Add price alerts to the watchlist`). Pockets uses these lines to name the\n\
@@ -929,9 +933,10 @@ mod tests {
         let agents = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
         assert!(agents.starts_with("# Repo rules\nUse pytest.\n\n## Working on this Pocket"));
         assert!(agents.contains("POCKETS.md"));
-        assert!(std::fs::read_to_string(repo.join("POCKETS.md"))
-            .unwrap()
-            .contains("Adapting an existing project"));
+        assert!(agents.contains("https://github.com/runpockets/pockets"));
+        let pockets_md = std::fs::read_to_string(repo.join("POCKETS.md")).unwrap();
+        assert!(pockets_md.contains("Adapting an existing project"));
+        assert!(pockets_md.contains("https://github.com/runpockets/pockets"));
     }
 
     #[test]

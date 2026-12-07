@@ -153,8 +153,28 @@ configuration as a side effect of edits.
   to `2g` when omitted). Cgroup memory limits are upper ceilings, not reserved
   RAM.
 
-The README documents optional local/container commands. Report the changes,
-checks performed and any runtime limitations when handing back to the user.
+## Documenting this Pocket (`README.md`)
+
+When writing or updating `README.md` for this Pocket, make sure visitors who
+discover the repository on GitHub understand what Pockets is and how to install
+and run the app:
+
+- Link back to the Pockets repository
+  (`[Pockets](https://github.com/runpockets/pockets)`) in the intro or **Run in
+  Pockets** / **Install** section so readers know how to install Pockets first.
+- Include brief install instructions for this Pocket:
+  - **In Pockets:** install [Pockets](https://github.com/runpockets/pockets),
+    then add the repository via **New pocket → GitHub** or
+    `pockets add <owner/repo>` (use the real `owner/repo` slug if a GitHub
+    remote is configured, or keep `<owner/repo>` as a placeholder until
+    published).
+  - **From a local clone:** run `pockets link .` (or choose **Link project** in
+    Pockets), then click **Build & start**.
+- Document what the app does, any `runtimeVariables`, `previewApis`, or
+  `externalFolders` it uses, and optional local/container commands.
+
+Report the changes, checks performed and any runtime limitations when handing
+back to the user.
 
 ## Publishing to Pockets Hub (optional)
 
@@ -169,8 +189,10 @@ If the user plans to publish this Pocket to GitHub and submit it to Pockets Hub:
 - For pure dependency-free Node apps with no native binaries, declare
   `architectures: [arm64, amd64]` in `pocket.yaml` so both Apple Silicon and
   Linux/Intel users can pull and build it.
-- Replace the starter `README.md` with documentation for this app and update
-  (or replace) `LICENSE`.
+- Replace the starter `README.md` with documentation for this app — keeping a
+  link back to `[Pockets](https://github.com/runpockets/pockets)` and install
+  instructions (`pockets add <owner/repo>` / **New pocket → GitHub**) — and
+  update (or replace) `LICENSE`.
 - Keep the final `USER` in `Containerfile` non-root (`USER node`), avoid
   `curl | sh` or hardcoded `ENV` secrets, and never commit `.env` or key files.
 - _Optional (suggested):_ add a browser-tab icon (`public/favicon.svg` or a

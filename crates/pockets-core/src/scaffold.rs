@@ -252,6 +252,9 @@ mod tests {
         assert!(agent_instructions.contains("POCKETS.md"));
         assert!(!agent_instructions.contains("POCKETS_BRIEF.md"));
         assert!(agent_instructions.contains("POCKETS_CHANGES.md"));
+        assert!(agent_instructions.contains("https://github.com/runpockets/pockets"));
+        let readme = std::fs::read_to_string(folder.join("README.md")).unwrap();
+        assert!(readme.contains("https://github.com/runpockets/pockets"));
         assert!(
             std::fs::read_to_string(folder.join(crate::versions::CHANGES_FILE))
                 .unwrap()
@@ -265,6 +268,7 @@ mod tests {
         assert!(runtime_instructions.contains("read-only"));
         assert!(runtime_instructions.contains("lib/cache.js"));
         assert!(runtime_instructions.contains("stale-while-revalidate"));
+        assert!(runtime_instructions.contains("https://github.com/runpockets/pockets"));
         let containerfile = std::fs::read_to_string(folder.join("Containerfile")).unwrap();
         assert!(
             crate::hub::audit_containerfile(&containerfile).is_empty(),
@@ -372,6 +376,10 @@ mod tests {
         assert!(first_dir.join("server.js").is_file());
         assert!(first_dir.join("POCKETS.md").is_file());
         assert!(first_dir.join("AGENTS.md").is_file());
+        let todo_readme = std::fs::read_to_string(first_dir.join("README.md")).unwrap();
+        assert!(todo_readme.contains("https://github.com/runpockets/pockets"));
+        let todo_agents = std::fs::read_to_string(first_dir.join("AGENTS.md")).unwrap();
+        assert!(todo_agents.contains("https://github.com/runpockets/pockets"));
         let containerfile = std::fs::read_to_string(first_dir.join("Containerfile")).unwrap();
         assert!(
             crate::hub::audit_containerfile(&containerfile).is_empty(),

@@ -1,26 +1,37 @@
 # `__POCKET_NAME__`
 
-A starter Pocket built from the basic template: a dependency-free Node HTTP
-server with an HTTP health check and `/data` wired as the Pocket storage
-volume. It shows the contract Pockets expects: replace `server.js` with your
-own app and keep the lifecycle bits.
+A starter Pocket for [Pockets](https://github.com/runpockets/pockets) built from
+the basic template: a dependency-free Node HTTP server with an HTTP health check
+and `/data` wired as the Pocket storage volume. It shows the contract Pockets
+expects: replace `server.js` with your own app and keep the lifecycle bits.
 
 ## Run in Pockets
 
-If this project was created in Pockets it is already registered. Otherwise,
-choose **Link project** (or run `pockets link .` in this folder). Open **Manage**, then
-click **Start** in **Workspace preview** with Podman operational and the Node preview
-image cached. Saved edits in your coding tool refresh automatically.
+This app is a Pocket built for [Pockets](https://github.com/runpockets/pockets),
+an open-source, local-first platform for running personal web apps.
+
+1. **Install Pockets:** follow the setup instructions at
+   [github.com/runpockets/pockets](https://github.com/runpockets/pockets).
+2. **Add this Pocket:**
+   - **From GitHub:** open **New pocket → GitHub** in Pockets (or run
+     `pockets add <owner/repo>`).
+   - **From a local clone:** run `pockets link .` in this folder (or choose
+     **Link project** in Pockets). If this project was created in Pockets, it is
+     already registered.
+3. **Preview or install:** open **Manage** and click **Start** in **Workspace
+   preview** (saved edits in your coding tool refresh automatically), or choose
+   **Build & start** / **Update** to install it as a persistent local Pocket,
+   then click **Open**.
 
 Open this folder as your coding tool’s workspace. `AGENTS.md` points to the
 runtime requirements in `POCKETS.md`. Ask your coding tool to build the app
 you want right in this folder.
 
-Preview runs dependency-free Node code. Declare HTTPS services in `previewApis`
-in `pocket.yaml` so Pockets can request approval while Preview runs. Configure
-variables in **Runtime variables**. Stop discards preview data. After reviewing
-the result, choose **Build & start** / **Update** to capture and install that version,
-then **Open** for the installed app. Installed-app Stop preserves its data.
+Preview runs dependency-free Node code (or falls back to cached `Containerfile`
+builds for custom stacks). Declare HTTPS services in `previewApis` in
+`pocket.yaml` so Pockets can request approval while Preview runs. Configure
+variables in **Runtime variables**. Preview Stop discards preview data;
+installed-app Stop preserves its data.
 
 Pockets manages images, localhost ports and readiness. Source and build output
 are available under **Technical details**. Local development `data/` is not

@@ -89,16 +89,16 @@ test("create renders a valid project into a parent directory whose name contains
     assert.match(content, /^\*\.pem$/m, `${dotfile} ignores *.pem`);
   }
 
-  // Title Case display name reached the rendered text files.
-  assert.match(
-    await readFile(path.join(dest, "README.md"), "utf8"),
-    /My New Pocket/,
-  );
+  // Title Case display name and Pockets repo link reached the rendered text files.
+  const readme = await readFile(path.join(dest, "README.md"), "utf8");
+  assert.match(readme, /My New Pocket/);
+  assert.match(readme, /https:\/\/github\.com\/runpockets\/pockets/);
   const agentInstructions = await readFile(
     path.join(dest, "AGENTS.md"),
     "utf8",
   );
   assert.match(agentInstructions, /POCKETS\.md/);
+  assert.match(agentInstructions, /https:\/\/github\.com\/runpockets\/pockets/);
   assert.doesNotMatch(agentInstructions, /POCKETS_BRIEF\.md/);
 
   const runtimeInstructions = await readFile(
@@ -109,6 +109,10 @@ test("create renders a valid project into a parent directory whose name contains
   assert.match(runtimeInstructions, /stale-while-revalidate/);
   assert.match(runtimeInstructions, /fetchApi/);
   assert.match(runtimeInstructions, /read-only/i);
+  assert.match(
+    runtimeInstructions,
+    /https:\/\/github\.com\/runpockets\/pockets/,
+  );
 
   const manifestText = await readFile(manifestPath, "utf8");
   assert.match(manifestText, /# previewApis:/);

@@ -1,14 +1,18 @@
 # `__POCKET_NAME__`
 
-A guided example Pocket: a dependency-free Node todo list with an indigo
-accent theme, dark/light toggle, completion counter, and persistent JSON
-storage under `/data`.
+A guided example Pocket for [Pockets](https://github.com/runpockets/pockets): a
+dependency-free Node todo list with an indigo accent theme, dark/light toggle,
+completion counter, and persistent JSON storage under `/data`.
 
 ## Run in Pockets
 
-Open this Pocket in Pockets, click **Start** in **Live Preview Workspace** to
-try it immediately, or click **Build & start** to install it as a persistent
-local Pocket.
+1. Install [Pockets](https://github.com/runpockets/pockets) if you haven't
+   already.
+2. Add this Pocket from GitHub via **New pocket → GitHub** (or
+   `pockets add <owner/repo>`), or link a local clone with `pockets link .`.
+3. Open it in Pockets and click **Start** in **Live Preview Workspace** to try
+   it immediately, or click **Build & start** to install it as a persistent
+   local Pocket.
 
 ## Endpoints
 
