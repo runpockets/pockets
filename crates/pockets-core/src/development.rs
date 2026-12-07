@@ -22,6 +22,30 @@ struct FolderIdentity {
     inode: u64,
 }
 
+impl FolderIdentity {
+    /// Matches a persisted folder identity against the live directory.
+    ///
+    /// `st_dev` (`device`) is assigned dynamically across reboots and remounts
+    /// on macOS APFS and dynamic Unix filesystems, so persisted checks match
+    /// on the persistent `inode` (paired with canonical-path and `is_dir`
+    /// checks in `checked_folder_with_identity`). Within a single operation,
+    /// exact `(device, inode)` equality still detects live mount swaps.
+    fn matches_persisted(&self, live: &Self) -> bool {
+        self.inode == live.inode
+    }
+}
+
+fn same_persisted_identity(
+    recorded: Option<&FolderIdentity>,
+    live: Option<&FolderIdentity>,
+) -> bool {
+    match (recorded, live) {
+        (Some(a), Some(b)) => a.matches_persisted(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Link {
@@ -142,7 +166,10 @@ fn folder_identity(metadata: &std::fs::Metadata) -> Option<FolderIdentity> {
     })
 }
 
-fn checked_folder(store: &Store, link: &Link) -> Result<PathBuf, String> {
+fn checked_folder_with_identity(
+    store: &Store,
+    link: &Link,
+) -> Result<(PathBuf, Option<FolderIdentity>), String> {
     let folder = link
         .folder
         .as_ref()
@@ -151,7 +178,10 @@ fn checked_folder(store: &Store, link: &Link) -> Result<PathBuf, String> {
     let metadata = std::fs::symlink_metadata(folder).map_err(|_| {
         "The linked folder is unavailable. Locate it again with Relink folder.".to_owned()
     })?;
-    if !metadata.is_dir() || folder_identity(&metadata) != link.identity {
+    let current_identity = folder_identity(&metadata);
+    if !metadata.is_dir()
+        || !same_persisted_identity(link.identity.as_ref(), current_identity.as_ref())
+    {
         return Err(
             "The linked folder was replaced. Select its real directory with Relink folder.".into(),
         );
@@ -161,7 +191,11 @@ fn checked_folder(store: &Store, link: &Link) -> Result<PathBuf, String> {
     if canonical != *folder {
         return Err("The linked folder now resolves elsewhere. Relink its real directory.".into());
     }
-    Ok(canonical)
+    Ok((canonical, current_identity))
+}
+
+fn checked_folder(store: &Store, link: &Link) -> Result<PathBuf, String> {
+    checked_folder_with_identity(store, link).map(|(canonical, _)| canonical)
 }
 
 pub(crate) fn status(store: &Store, id: &str) -> Result<DevelopmentStatus, String> {
@@ -271,13 +305,17 @@ pub fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project,
                         .into(),
                 );
             }
+            let current_identity = folder_identity(&metadata);
             let link = Link {
                 version: 1,
                 project_id: project.id.clone(),
                 folder: Some(folder),
-                identity: folder_identity(&metadata),
+                identity: current_identity.clone(),
                 _legacy_cli_access: false,
-                preview_hosts: if previous.identity == folder_identity(&metadata) {
+                preview_hosts: if same_persisted_identity(
+                    previous.identity.as_ref(),
+                    current_identity.as_ref(),
+                ) {
                     previous.preview_hosts
                 } else {
                     Vec::new()
@@ -345,8 +383,8 @@ fn normalize_preview_hosts(hosts: &[String]) -> Result<Vec<String>, String> {
 
 pub(crate) fn preview_approval_scope(store: &Store, id: &str) -> Result<String, String> {
     let link = read_link(store, id)?.ok_or("Link a development folder first.")?;
-    checked_folder(store, &link)?;
-    serde_json::to_string(&(id, link.folder, link.identity))
+    let (folder, current_identity) = checked_folder_with_identity(store, &link)?;
+    serde_json::to_string(&(id, folder, current_identity))
         .map_err(|_| "The preview approval scope could not be read.".to_owned())
 }
 
@@ -400,9 +438,14 @@ pub(crate) fn export(store: &Store, id: &str, parent: &Path) -> Result<Project, 
 pub(crate) fn sync(store: &Store, id: &str) -> Result<Project, String> {
     let project = store.load(id)?;
     let link = read_link(store, id)?.ok_or("Link a development folder first.")?;
-    let folder = checked_folder(store, &link)?;
+    let (folder, before_identity) = checked_folder_with_identity(store, &link)?;
     let (files, manifest, summary) = crate::source::capture_approved(&folder, "the linked folder")?;
-    checked_folder(store, &link)?;
+    let (_, after_identity) = checked_folder_with_identity(store, &link)?;
+    if after_identity != before_identity {
+        return Err(
+            "The linked folder was replaced. Select its real directory with Relink folder.".into(),
+        );
+    }
     if manifest.metadata.id != project.manifest.metadata.id {
         return Err("The linked manifest's metadata.id changed. Restore it before syncing.".into());
     }
@@ -765,6 +808,59 @@ mod tests {
         assert!(status(&store, &project.id).is_err());
         assert!(unlink(&store, &project.id).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_device_id_with_matching_inode_remains_available_after_reboot() {
+        let (_temp, store, root) = fixture();
+        let project = link(&store, None, &root).unwrap();
+        set_preview_hosts(&store, &project.id, &["api.example.com".into()]).unwrap();
+
+        let path = metadata_path(&store, &project.id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let original_device = record["identity"]["device"].as_u64().unwrap();
+        record["identity"]["device"] = serde_json::Value::from(original_device.wrapping_add(4));
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let current_status = status(&store, &project.id).unwrap();
+        assert!(current_status.linked && current_status.available);
+        assert!(current_status.error.is_none());
+        assert_eq!(
+            folder(&store, &project.id).unwrap(),
+            std::fs::canonicalize(&root).unwrap()
+        );
+        assert_eq!(
+            preview_hosts(&store, &project.id).unwrap(),
+            ["api.example.com"]
+        );
+        assert!(sync(&store, &project.id).is_ok());
+
+        // Relinking the same folder refreshes the recorded device id without clearing preview hosts.
+        assert_eq!(link(&store, Some(&project.id), &root).unwrap(), project);
+        let refreshed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["identity"]["device"].as_u64().unwrap(),
+            original_device
+        );
+        assert_eq!(
+            preview_hosts(&store, &project.id).unwrap(),
+            ["api.example.com"]
+        );
+
+        // A changed inode is still rejected as a replaced folder.
+        let mut wrong_inode = refreshed;
+        let original_inode = wrong_inode["identity"]["inode"].as_u64().unwrap();
+        wrong_inode["identity"]["inode"] = serde_json::Value::from(original_inode.wrapping_add(1));
+        std::fs::write(&path, serde_json::to_vec(&wrong_inode).unwrap()).unwrap();
+        let replaced_status = status(&store, &project.id).unwrap();
+        assert!(!replaced_status.available);
+        assert!(replaced_status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("replaced")));
     }
 
     #[test]
