@@ -32,6 +32,11 @@ pub const VOLUME_LABEL: &str = "dev.pockets.volume";
 const LOOPBACK_IP: &str = "127.0.0.1";
 const DEPENDENCY_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 const DEPENDENCY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SINGLE_SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const MULTI_SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(90);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const READY_INSPECT_EVERY_POLLS: u32 = 4;
+const CRASH_LOOP_RESTART_THRESHOLD: u32 = 2;
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Per-service runtime status surfaced inside [`crate::PocketView::services`].
@@ -335,10 +340,23 @@ pub async fn start_plan(
             format!("Missing pinned image digest for service {svc_name:?}; rebuild the Pocket.")
         })?;
 
-        // 1. Wait on upstream dependencies.
+        // 1. Wait on upstream dependencies. When a dependency declares its own
+        //    container healthcheck (e.g. Postgres `pg_isready` or Valkey `ping`),
+        //    promote short-form `depends_on` (`Started`) to `Healthy` so
+        //    dependents don't race against database initialization or a
+        //    crash-looping upstream service.
         for (dep_name, cond) in &svc.depends_on {
-            if let Err(err) =
-                wait_for_dependency(rt, project_id, dep_name, *cond, DEPENDENCY_WAIT_TIMEOUT).await
+            let dep_svc = plan.services.get(dep_name);
+            let effective_cond = effective_dependency_condition(*cond, dep_svc);
+            if let Err(err) = wait_for_dependency(
+                rt,
+                project_id,
+                dep_name,
+                dep_svc,
+                effective_cond,
+                DEPENDENCY_WAIT_TIMEOUT,
+            )
+            .await
             {
                 rollback_started(rt, project_id, plan, &started_containers).await;
                 return Err(err);
@@ -396,24 +414,14 @@ pub async fn start_plan(
         ));
     };
 
-    if let Err(err) = crate::health::wait_ready(&url, &plan.entrypoint.healthcheck).await {
-        let ep_name = service_container_name(project_id, &plan.entrypoint.service);
-        let log_tail = rt
-            .container_logs(&ep_name, 40)
-            .await
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+    let ready_timeout = if plan.is_multi_service {
+        MULTI_SERVICE_READY_TIMEOUT
+    } else {
+        SINGLE_SERVICE_READY_TIMEOUT
+    };
+    if let Err(err) = wait_for_entrypoint_ready(rt, project_id, plan, &url, ready_timeout).await {
         rollback_started(rt, project_id, plan, &started_containers).await;
-        return Err(match log_tail {
-            Some(tail) => format!(
-                "Pocket entrypoint {:?} did not become ready at {}: {err}\nRecent logs:\n{tail}",
-                plan.entrypoint.service, plan.entrypoint.healthcheck
-            ),
-            None => format!(
-                "Pocket entrypoint {:?} did not become ready at {}: {err}",
-                plan.entrypoint.service, plan.entrypoint.healthcheck
-            ),
-        });
+        return Err(err);
     }
 
     inspect_plan(rt, project_id, plan).await
@@ -825,10 +833,76 @@ async fn rollback_started(
     remove_owned_plan_networks(rt, project_id, plan).await;
 }
 
+fn effective_dependency_condition(
+    cond: DependencyCondition,
+    dep_svc: Option<&ServicePlan>,
+) -> DependencyCondition {
+    if cond == DependencyCondition::Started && dep_svc.is_some_and(|svc| svc.healthcheck.is_some())
+    {
+        DependencyCondition::Healthy
+    } else {
+        cond
+    }
+}
+
+fn is_crash_looping(info: &InspectedService) -> bool {
+    (info.restarting && info.restart_count >= CRASH_LOOP_RESTART_THRESHOLD)
+        || info.restart_count > CRASH_LOOP_RESTART_THRESHOLD
+}
+
+fn capability_failure_hint(
+    svc_name: &str,
+    svc: Option<&ServicePlan>,
+    logs: &str,
+) -> Option<String> {
+    if !svc.is_some_and(|s| s.security.capabilities.is_empty()) {
+        return None;
+    }
+    let lower = logs.to_ascii_lowercase();
+    let looks_like_cap_drop = lower.contains("operation not permitted")
+        || lower.contains("cannot change ownership")
+        || lower.contains("changing ownership")
+        || lower.contains("gosu:")
+        || lower.contains("su-exec:")
+        || lower.contains("setpriv:");
+    if !looks_like_cap_drop {
+        return None;
+    }
+    Some(format!(
+        "Hint: Service {svc_name:?} hit a permission error while dropping privileges or \
+         changing file ownership. Pockets drops all Linux capabilities by default \
+         (--cap-drop=ALL). Official database and cache images (such as Postgres, \
+         Redis/Valkey, MariaDB, MySQL, or MongoDB) typically need narrow entrypoint \
+         capabilities in compose.yaml:\n  \
+         cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]"
+    ))
+}
+
+fn format_service_failure_with_hint(
+    headline: String,
+    svc_name: &str,
+    svc: Option<&ServicePlan>,
+    logs: &str,
+) -> String {
+    let trimmed = logs.trim();
+    let hint = capability_failure_hint(svc_name, svc, trimmed);
+    let mut out = headline;
+    if !trimmed.is_empty() {
+        out.push('\n');
+        out.push_str(trimmed);
+    }
+    if let Some(hint) = hint {
+        out.push('\n');
+        out.push_str(&hint);
+    }
+    out
+}
+
 async fn wait_for_dependency(
     rt: &ContainerRuntime,
     project_id: &str,
     dep_name: &str,
+    dep_svc: Option<&ServicePlan>,
     cond: DependencyCondition,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -845,35 +919,72 @@ async fn wait_for_dependency(
 
         match cond {
             DependencyCondition::Started => {
-                if info.running {
+                if is_crash_looping(&info) {
+                    let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
+                    return Err(format_service_failure_with_hint(
+                        format!(
+                            "Dependency service {dep_name:?} is crash-looping (exit code {:?}, {} restarts).",
+                            info.exit_code, info.restart_count
+                        ),
+                        dep_name,
+                        dep_svc,
+                        &logs,
+                    ));
+                }
+                if info.running && !info.restarting {
                     return Ok(());
                 }
                 if !info.restarting && info.exit_code.is_some() {
                     let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
-                    return Err(format!(
-                        "Dependency service {dep_name:?} exited before starting (code {:?}).\n{logs}",
-                        info.exit_code
+                    return Err(format_service_failure_with_hint(
+                        format!(
+                            "Dependency service {dep_name:?} exited before starting (code {:?}).",
+                            info.exit_code
+                        ),
+                        dep_name,
+                        dep_svc,
+                        &logs,
                     ));
                 }
             }
             DependencyCondition::Healthy => {
+                if is_crash_looping(&info) {
+                    let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
+                    return Err(format_service_failure_with_hint(
+                        format!(
+                            "Dependency service {dep_name:?} is crash-looping while waiting for healthcheck (exit code {:?}, {} restarts).",
+                            info.exit_code, info.restart_count
+                        ),
+                        dep_name,
+                        dep_svc,
+                        &logs,
+                    ));
+                }
                 if info.running {
                     match info.health_status.as_deref() {
                         Some("healthy") => return Ok(()),
                         None => return Ok(()), // No container healthcheck configured; running satisfies readiness.
                         Some("unhealthy") => {
                             let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
-                            return Err(format!(
-                                "Dependency service {dep_name:?} became unhealthy.\n{logs}"
+                            return Err(format_service_failure_with_hint(
+                                format!("Dependency service {dep_name:?} became unhealthy."),
+                                dep_name,
+                                dep_svc,
+                                &logs,
                             ));
                         }
                         _ => {}
                     }
                 } else if !info.restarting {
                     let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
-                    return Err(format!(
-                        "Dependency service {dep_name:?} exited while waiting for healthcheck (code {:?}).\n{logs}",
-                        info.exit_code
+                    return Err(format_service_failure_with_hint(
+                        format!(
+                            "Dependency service {dep_name:?} exited while waiting for healthcheck (code {:?}).",
+                            info.exit_code
+                        ),
+                        dep_name,
+                        dep_svc,
+                        &logs,
                     ));
                 }
             }
@@ -883,9 +994,14 @@ async fn wait_for_dependency(
                         return Ok(());
                     }
                     let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
-                    return Err(format!(
-                        "Init service {dep_name:?} failed with exit code {:?}.\n{logs}",
-                        info.exit_code
+                    return Err(format_service_failure_with_hint(
+                        format!(
+                            "Init service {dep_name:?} failed with exit code {:?}.",
+                            info.exit_code
+                        ),
+                        dep_name,
+                        dep_svc,
+                        &logs,
                     ));
                 }
             }
@@ -893,12 +1009,225 @@ async fn wait_for_dependency(
 
         if start.elapsed() >= timeout {
             let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
-            return Err(format!(
-                "Timed out waiting for dependency service {dep_name:?} ({cond:?}).\n{logs}"
+            return Err(format_service_failure_with_hint(
+                format!("Timed out waiting for dependency service {dep_name:?} ({cond:?})."),
+                dep_name,
+                dep_svc,
+                &logs,
             ));
         }
         tokio::time::sleep(DEPENDENCY_POLL_INTERVAL).await;
     }
+}
+
+/// Polls the entrypoint's loopback health endpoint until it responds 2xx or
+/// `timeout` expires, while also monitoring companion services so a crashed,
+/// unhealthy, or crash-looping dependency fails fast with its own logs before
+/// rollback removes the containers.
+async fn wait_for_entrypoint_ready(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    url: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let ownership = project_ownership_value(project_id);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut poll_count: u32 = 0;
+
+    loop {
+        match tokio::time::timeout_at(
+            deadline,
+            crate::health::is_ready(url, &plan.entrypoint.healthcheck),
+        )
+        .await
+        {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_elapsed) => {
+                return Err(collect_readiness_failure_diagnostics(
+                    rt,
+                    project_id,
+                    plan,
+                    &ownership,
+                    format!(
+                        "Pocket entrypoint {:?} did not become ready at {}: \
+                         The Pocket was not reachable at {}{} after {} seconds. \
+                         Make sure the Pocket container is running and its web server \
+                         has started, then try again.",
+                        plan.entrypoint.service,
+                        plan.entrypoint.healthcheck,
+                        url.trim_end_matches('/'),
+                        plan.entrypoint.healthcheck,
+                        timeout.as_secs(),
+                    ),
+                )
+                .await);
+            }
+        }
+
+        poll_count = poll_count.saturating_add(1);
+        if poll_count.is_multiple_of(READY_INSPECT_EVERY_POLLS) {
+            if let Some(fail_msg) =
+                detect_failed_service_during_startup(rt, project_id, plan, &ownership).await
+            {
+                return Err(fail_msg);
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(collect_readiness_failure_diagnostics(
+                rt,
+                project_id,
+                plan,
+                &ownership,
+                format!(
+                    "Pocket entrypoint {:?} did not become ready at {}: \
+                     The Pocket was not reachable at {}{} after {} seconds. \
+                     Make sure the Pocket container is running and its web server \
+                     has started, then try again.",
+                    plan.entrypoint.service,
+                    plan.entrypoint.healthcheck,
+                    url.trim_end_matches('/'),
+                    plan.entrypoint.healthcheck,
+                    timeout.as_secs(),
+                ),
+            )
+            .await);
+        }
+        tokio::time::sleep((deadline - now).min(READY_POLL_INTERVAL)).await;
+    }
+}
+
+async fn detect_failed_service_during_startup(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    ownership: &str,
+) -> Option<String> {
+    for svc_name in &plan.startup_order {
+        if is_init_only_service(plan, svc_name) {
+            continue;
+        }
+        let cname = service_container_name(project_id, svc_name);
+        let Ok(Some(info)) = inspect_owned_service(rt, &cname, ownership).await else {
+            continue;
+        };
+        let is_ep = svc_name == &plan.entrypoint.service;
+        let reason = if is_crash_looping(&info) {
+            Some(format!(
+                "Service {svc_name:?} is crash-looping during startup (exit code {:?}, {} restarts).",
+                info.exit_code, info.restart_count
+            ))
+        } else if info.health_status.as_deref() == Some("unhealthy") {
+            Some(format!(
+                "Service {svc_name:?} became unhealthy during startup."
+            ))
+        } else if !info.running && !info.restarting && info.exit_code.is_some() {
+            Some(format!(
+                "Service {svc_name:?} exited during startup (code {:?}).",
+                info.exit_code
+            ))
+        } else {
+            None
+        };
+        if let Some(headline) = reason {
+            let svc_plan = plan.services.get(svc_name);
+            let logs = rt.container_logs(&info.id, 30).await.unwrap_or_default();
+            let mut msg = format_service_failure_with_hint(headline, svc_name, svc_plan, &logs);
+            if !is_ep {
+                let ep_name = service_container_name(project_id, &plan.entrypoint.service);
+                if let Ok(ep_logs) = rt.container_logs(&ep_name, 15).await {
+                    let trimmed = ep_logs.trim();
+                    if !trimmed.is_empty() {
+                        msg.push_str(&format!(
+                            "\nRecent {:?} logs:\n{trimmed}",
+                            plan.entrypoint.service
+                        ));
+                    }
+                }
+            }
+            return Some(msg);
+        }
+    }
+    None
+}
+
+async fn collect_readiness_failure_diagnostics(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    ownership: &str,
+    headline: String,
+) -> String {
+    let mut out = headline;
+    let mut hints: Vec<String> = Vec::new();
+
+    // Check companion services first so a failing database/broker is obvious.
+    for svc_name in &plan.startup_order {
+        if svc_name == &plan.entrypoint.service || is_init_only_service(plan, svc_name) {
+            continue;
+        }
+        let cname = service_container_name(project_id, svc_name);
+        let Ok(Some(info)) = inspect_owned_service(rt, &cname, ownership).await else {
+            continue;
+        };
+        let unhealthy_or_stopped = !info.running
+            || info.restarting
+            || info.restart_count > 0
+            || matches!(
+                info.health_status.as_deref(),
+                Some("unhealthy") | Some("starting")
+            );
+        if !unhealthy_or_stopped {
+            continue;
+        }
+        let state_desc = if info.restarting {
+            format!("restarting ({} restarts)", info.restart_count)
+        } else if !info.running {
+            format!("exited (code {:?})", info.exit_code)
+        } else if let Some(health) = info.health_status.as_deref() {
+            format!("running ({health})")
+        } else {
+            format!("restarted {} times", info.restart_count)
+        };
+        let logs = rt.container_logs(&info.id, 25).await.unwrap_or_default();
+        let trimmed = logs.trim();
+        if let Some(hint) = capability_failure_hint(svc_name, plan.services.get(svc_name), trimmed)
+        {
+            hints.push(hint);
+        }
+        if trimmed.is_empty() {
+            out.push_str(&format!("\nService {svc_name:?} status: {state_desc}."));
+        } else {
+            out.push_str(&format!(
+                "\nService {svc_name:?} ({state_desc}) recent logs:\n{trimmed}"
+            ));
+        }
+    }
+
+    let ep_name = service_container_name(project_id, &plan.entrypoint.service);
+    if let Ok(ep_logs) = rt.container_logs(&ep_name, 40).await {
+        let trimmed = ep_logs.trim();
+        if !trimmed.is_empty() {
+            if let Some(hint) = capability_failure_hint(
+                &plan.entrypoint.service,
+                plan.services.get(&plan.entrypoint.service),
+                trimmed,
+            ) {
+                hints.push(hint);
+            }
+            out.push_str(&format!("\nRecent logs:\n{trimmed}"));
+        }
+    }
+
+    for hint in hints {
+        out.push('\n');
+        out.push_str(&hint);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1267,6 +1596,7 @@ struct InspectedService {
     id: String,
     running: bool,
     restarting: bool,
+    restart_count: u32,
     exit_code: Option<i64>,
     health_status: Option<String>,
     loopback_port: Option<u16>,
@@ -1278,6 +1608,8 @@ struct RawServiceInspect {
     id: String,
     #[serde(rename = "Name", default)]
     name: String,
+    #[serde(rename = "RestartCount", default)]
+    restart_count: u32,
     #[serde(rename = "State", default)]
     state: Option<RawServiceState>,
     #[serde(rename = "Config", default)]
@@ -1374,6 +1706,7 @@ async fn inspect_owned_service(
         id: entry.id.clone(),
         running: state.is_some_and(|s| s.running),
         restarting: state.is_some_and(|s| s.restarting),
+        restart_count: entry.restart_count,
         exit_code: state.and_then(|s| s.exit_code),
         health_status: state
             .and_then(|s| s.health.as_ref())
@@ -1556,5 +1889,131 @@ externalFolders:
         assert!(docker_args.contains(&format!(
             "type=volume,source=pockets-nas-{project_id}-nas-uploads,target=/mnt/nas-uploads,volume-nocopy"
         )));
+    }
+
+    #[test]
+    fn short_form_depends_on_promotes_to_healthy_when_dependency_has_healthcheck() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: db-app
+  name: DB App
+  version: "1.0.0"
+  description: App with database
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: app
+  port: 8080
+  healthcheck: /health
+services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready"]
+  cache:
+    image: docker.io/library/alpine:3.20
+  app:
+    image: docker.io/library/alpine:3.20
+    dependsOn:
+      db:
+        condition: started
+      cache:
+        condition: started
+"#;
+        let plan = AppPlan::from_manifest(&crate::manifest::parse_manifest(yaml).unwrap()).unwrap();
+        assert_eq!(
+            effective_dependency_condition(DependencyCondition::Started, plan.services.get("db")),
+            DependencyCondition::Healthy
+        );
+        assert_eq!(
+            effective_dependency_condition(
+                DependencyCondition::Started,
+                plan.services.get("cache")
+            ),
+            DependencyCondition::Started
+        );
+        assert_eq!(
+            effective_dependency_condition(DependencyCondition::Completed, plan.services.get("db")),
+            DependencyCondition::Completed
+        );
+    }
+
+    #[test]
+    fn crash_loop_and_capability_hint_detect_cap_drop_database_failures() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: db-app
+  name: DB App
+  version: "1.0.0"
+  description: App with database
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: app
+  port: 8080
+  healthcheck: /health
+services:
+  database:
+    image: docker.io/library/postgres:17-alpine
+  database_with_caps:
+    image: docker.io/library/postgres:17-alpine
+    security:
+      capabilities: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+  app:
+    image: docker.io/library/alpine:3.20
+"#;
+        let plan = AppPlan::from_manifest(&crate::manifest::parse_manifest(yaml).unwrap()).unwrap();
+
+        let healthy_info = InspectedService {
+            id: "a".repeat(12),
+            running: true,
+            restarting: false,
+            restart_count: 0,
+            exit_code: Some(0),
+            health_status: Some("healthy".to_owned()),
+            loopback_port: None,
+        };
+        assert!(!is_crash_looping(&healthy_info));
+
+        let looping_info = InspectedService {
+            id: "b".repeat(12),
+            running: false,
+            restarting: true,
+            restart_count: 2,
+            exit_code: Some(1),
+            health_status: None,
+            loopback_port: None,
+        };
+        assert!(is_crash_looping(&looping_info));
+
+        let hint = capability_failure_hint(
+            "database",
+            plan.services.get("database"),
+            "chown: changing ownership of '/var/lib/postgresql/data': Operation not permitted",
+        );
+        assert!(hint.is_some());
+        assert!(hint
+            .unwrap()
+            .contains("CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID"));
+
+        // Do not emit the missing-capability hint when capabilities are already granted.
+        assert!(capability_failure_hint(
+            "database_with_caps",
+            plan.services.get("database_with_caps"),
+            "chown: changing ownership of '/var/lib/postgresql/data': Operation not permitted",
+        )
+        .is_none());
+
+        // Do not emit the hint for unrelated errors.
+        assert!(capability_failure_hint(
+            "database",
+            plan.services.get("database"),
+            "FATAL: password authentication failed for user postgres",
+        )
+        .is_none());
     }
 }

@@ -3552,4 +3552,178 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
       .filter((cmd) => cmd === "open_project" || cmd === "start_project");
     expect(lifecycleCalls).toEqual(["start_project", "open_project"]);
   });
+
+  it("clears a stale missing-storage start error once the required folder is granted", async () => {
+    const immichManifest = {
+      ...INSTALLED.manifest,
+      apiVersion: "pockets.dev/v1alpha2",
+      metadata: {
+        ...INSTALLED.manifest.metadata,
+        id: "immich",
+        name: "Immich",
+      },
+    };
+    const immichProject = {
+      ...INSTALLED,
+      id: "p-immich",
+      phase: "installed" as const,
+      manifest: immichManifest,
+      installed: {
+        manifest: immichManifest,
+        imageId: INSTALLED.builtImageId,
+        sourceDigest: INSTALLED.sourceDigest,
+        builtAt: 1700000000,
+      },
+    };
+    let granted = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [immichProject];
+        case "project_status":
+          return {
+            state: "stopped",
+            url: null,
+            message: "Stopped.",
+            ready: false,
+            services: [
+              { name: "immich-server", state: "stopped", isEntrypoint: true },
+              { name: "database", state: "stopped", isEntrypoint: false },
+            ],
+          };
+        case "start_project":
+          throw new Error(
+            'This Pocket needs user-approved storage before starting: storage location for volume "immich-library".',
+          );
+        case "list_storage_slots":
+          return [
+            {
+              kind: "user-selected-volume",
+              name: "immich-library",
+              service: "immich-server",
+              mountTarget: "/data",
+              access: "read-write",
+              required: true,
+            },
+          ];
+        case "list_storage_grants":
+          return granted
+            ? [
+                {
+                  kind: "user-selected-volume",
+                  name: "immich-library",
+                  service: "immich-server",
+                  mountTarget: "/data",
+                  hostPath: "/srv/photos/immich",
+                  access: "read-write",
+                },
+              ]
+            : [];
+        case "check_storage_health":
+          return granted
+            ? [
+                {
+                  name: "immich-library",
+                  service: "immich-server",
+                  mountTarget: "/data",
+                  hostPath: "/srv/photos/immich",
+                  state: "ready",
+                },
+              ]
+            : [];
+        case "project_backup_coverage":
+          return {
+            autoVolumes: ["pgdata"],
+            manualVolumes: [],
+            excludedVolumes: ["immich-library (user-selected host folder)"],
+            externalFolders: [],
+            hasDatabaseWorkload: true,
+            notes: [],
+          };
+        case "detect_runtime_overview":
+          return { engines: [] };
+        case "set_storage_grant":
+          granted = true;
+          return {
+            grant: {
+              kind: "user-selected-volume",
+              name: "immich-library",
+              service: "immich-server",
+              mountTarget: "/data",
+              hostPath: "/srv/photos/immich",
+              access: "read-write",
+            },
+            health: {
+              name: "immich-library",
+              service: "immich-server",
+              mountTarget: "/data",
+              hostPath: "/srv/photos/immich",
+              state: "ready",
+            },
+          };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        case "project_revisions":
+        case "project_versions":
+          return [];
+        case "tailscale_status":
+          return {
+            cliFound: false,
+            loggedIn: false,
+            serveAvailable: false,
+            hostName: null,
+            dnsName: null,
+            shares: [],
+          };
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    try {
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="live"
+          workspace={{ project: immichProject, host }}
+        />,
+      );
+
+      const card = await within(host).findByRole("article", {
+        name: "Installed app",
+      });
+      fireEvent.click(
+        await within(card).findByRole("button", {
+          name: "Start installed app",
+        }),
+      );
+      await within(card).findByText(
+        /This Pocket needs user-approved storage before starting/,
+      );
+
+      const storageSummary = within(card).getByText("Storage & permissions");
+      const storageDetails = storageSummary.closest("details")!;
+      storageDetails.open = true;
+      fireEvent(storageDetails, new Event("toggle"));
+
+      const setBtn = await within(card).findByRole("button", {
+        name: "Set immich-library",
+      });
+      fireEvent.click(setBtn);
+
+      await waitFor(() => {
+        expect(
+          within(card).queryByText(
+            /This Pocket needs user-approved storage before starting/,
+          ),
+        ).toBeNull();
+      });
+      await within(card).findByText("1 folder · connected");
+    } finally {
+      host.remove();
+    }
+  });
 });

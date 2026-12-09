@@ -348,19 +348,30 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
   overflow-wrap: anywhere;
 }
 
+/* Every item carries a leading separator that sits in the column gap. The
+   first item on each line has its separator pushed outside the row's box,
+   where `overflow: hidden` clips it — so a wrapped line never starts with
+   an orphaned "·". */
 .creation-card-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem 0.5rem;
+  gap: 0.25rem 1.2rem;
   margin: 0.45rem 0 0;
+  overflow: hidden;
   font-size: 12px;
   color: var(--text-dim);
 }
 
-.creation-card-meta-item + .creation-card-meta-item::before {
+.creation-card-meta-item {
+  position: relative;
+}
+
+.creation-card-meta-item::before {
   content: "·";
-  margin-right: 0.5rem;
+  position: absolute;
+  left: -0.6rem;
+  transform: translateX(-50%);
   color: var(--text-faint);
 }
 
@@ -677,11 +688,13 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
 /* Primary card actions sit directly under the URL and resource usage. */
 .creation-card-actions {
   margin-top: 0;
+  container-type: inline-size;
 }
 
-/* One row that never wraps: the main actions share the width, Stop and
-   the ⋯ menu keep their own size, and anything rare or destructive lives
-   in the menu. */
+/* One row: the main actions share the width, Stop and the ⋯ menu keep
+   their own size, and anything rare or destructive lives in the menu.
+   Labels are never clipped on both sides — on narrow cards Stop/Start
+   drop to icon-only and the row tightens (see the container query below). */
 .creation-card-buttons {
   display: flex;
   flex-wrap: nowrap;
@@ -701,9 +714,14 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
   padding: 0 12px;
 }
 
+/* Main actions keep at least their label's width when there is room and
+   share any slack; if squeezed, the label stays anchored to the start so
+   a clipped word still reads ("Upda", never "isit"). */
 .creation-card-buttons > button {
-  flex: 1 1 0;
+  flex: 1 1 auto;
   min-width: 0;
+  justify-content: center;
+  justify-content: safe center;
   white-space: nowrap;
   overflow: hidden;
 }
@@ -712,6 +730,42 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
 .creation-card-buttons > button.creation-start {
   flex: none;
   gap: 7px;
+}
+
+/* A crowded row (Update + Visit + Manage + Stop + ⋯) doesn't fit at normal
+   card widths: Stop/Start become square icon buttons whose label stays in
+   the accessibility tree, and the row tightens its padding. */
+@container (max-width: 460px) {
+  .creation-card-buttons:has(> .creation-build) > button {
+    padding: 0 9px;
+  }
+
+  .creation-card-buttons:has(> .creation-build) > button.creation-stop,
+  .creation-card-buttons:has(> .creation-build) > button.creation-start {
+    width: 34px;
+    padding: 0;
+  }
+
+  .creation-card-buttons:has(> .creation-build) .creation-lifecycle-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+
+/* Very narrow cards also drop Visit's icon and close up the gaps. */
+@container (max-width: 320px) {
+  .creation-card-actions > .creation-card-buttons {
+    gap: var(--space-4);
+  }
+
+  .creation-card-buttons > button.creation-visit svg {
+    display: none;
+  }
 }
 
 .creation-stop-icon {
@@ -992,6 +1046,10 @@ button.creation-delete:disabled {
   background: var(--surface);
 }
 
+.creation-modal--wide {
+  max-width: 30rem;
+}
+
 .creation-modal-title {
   margin: 0;
 }
@@ -999,6 +1057,10 @@ button.creation-delete:disabled {
 .creation-modal-warning {
   margin: 0;
   color: var(--danger);
+}
+
+.creation-modal-note {
+  margin: 0;
 }
 
 .creation-modal-label {
@@ -1024,8 +1086,43 @@ button.creation-delete:disabled {
 
 .creation-modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
+}
+
+.resource-memory-warning {
+  margin-top: 0.5rem;
+}
+
+.resource-service-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+}
+
+.resource-service-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.resource-service-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.resource-legacy-override {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
 }
 
 /* The enlarge overlay, mounted on the shared `.creation-modal-backdrop`

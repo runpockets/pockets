@@ -1651,6 +1651,9 @@ async fn run_add(ctx: AppContext, source: String) -> Result<(), String> {
 
 async fn run_start(ctx: AppContext, id: Option<String>) -> Result<(), String> {
     let resolved = resolve_project_id(&ctx, id)?;
+    if let Some(warning) = project_lifecycle::check_project_memory_budget(&ctx, &resolved).await {
+        eprintln!("warning: {warning}");
+    }
     let view = project_lifecycle::start_project(&ctx, resolved).await?;
     println!(
         "{:?} (ready={}) {}",

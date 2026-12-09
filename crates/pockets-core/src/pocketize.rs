@@ -335,8 +335,12 @@ pub fn build_ai_prompt(
              `mem_limit` per service in the Compose file for its workload (e.g. 512m-1g for light \
              web apps, 2g-4g for media servers/databases, 4g-8g for ML/indexing; range 16m-16g); \
              (5) declare required settings and secrets under runtimeVariables (never committing \
-             .env values), remove any unused build: blocks when running published images, and \
-             remove any disallowed directives (privileged, network_mode: host, engine sockets); \
+             .env values), add `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]` on \
+             official database/cache services (Postgres, Redis/Valkey, MariaDB, MySQL, Mongo) \
+             since Pockets drops all capabilities by default (`--cap-drop=ALL`), use \
+             `depends_on` with `condition: service_healthy` where supported, remove any unused \
+             build: blocks when running published images, and remove any disallowed directives \
+             (privileged, network_mode: host, engine sockets); \
              (6) keep metadata.id in pocket.yaml unchanged, verify with `pockets validate`, and \
              record a one-line summary in POCKETS_CHANGES.md when done."
         );

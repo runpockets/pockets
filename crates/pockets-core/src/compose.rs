@@ -256,7 +256,9 @@ pub fn compile_compose_app_plan(
         }
     }
 
-    // Adjust default stop grace period for services mounting database volumes.
+    // Adjust default stop grace period for services mounting database volumes,
+    // and warn when database/cache services omit `cap_add` / `user:` under
+    // Pockets' default `--cap-drop=ALL`.
     for svc in services.values_mut() {
         let mounts_db = svc.mounts.iter().any(|m| match m {
             ServiceMount::Volume { volume_name, .. } => volumes
@@ -266,6 +268,18 @@ pub fn compile_compose_app_plan(
         });
         if mounts_db && svc.stop_grace_period_secs < DEFAULT_DATABASE_STOP_GRACE_SECS {
             svc.stop_grace_period_secs = DEFAULT_DATABASE_STOP_GRACE_SECS;
+        }
+        if svc.security.capabilities.is_empty()
+            && svc.user.is_none()
+            && (mounts_db || uses_privilege_dropping_db_or_cache_image(&svc.source))
+        {
+            warnings.push(format!(
+                "Service {:?} runs a database/cache image without `cap_add` or `user:`. \
+                 Pockets drops all Linux capabilities by default (--cap-drop=ALL), so official \
+                 entrypoints that run `chown`/`gosu` usually need \
+                 `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]`.",
+                svc.name
+            ));
         }
     }
 
@@ -324,6 +338,35 @@ pub fn compile_compose_app_plan(
         internal_networks,
         warnings,
     })
+}
+
+fn uses_privilege_dropping_db_or_cache_image(source: &ServiceImageSource) -> bool {
+    let ServiceImageSource::Prebuilt { image } = source else {
+        return false;
+    };
+    let without_digest = image.split('@').next().unwrap_or(image);
+    let last_seg = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    let repo_name = last_seg
+        .split(':')
+        .next()
+        .unwrap_or(last_seg)
+        .to_ascii_lowercase();
+    matches!(
+        repo_name.as_str(),
+        "postgres"
+            | "postgis"
+            | "timescaledb"
+            | "timescaledb-ha"
+            | "mariadb"
+            | "mysql"
+            | "percona"
+            | "percona-server"
+            | "mongo"
+            | "mongodb"
+            | "redis"
+            | "valkey"
+            | "rabbitmq"
+    )
 }
 
 /// Compiles ANY [`Manifest`] (`v1alpha1`, native `v1alpha2`, or Compose `v1alpha2`)
@@ -1683,6 +1726,71 @@ fn parse_bounded_memory(field: &str, raw: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
+/// Validates bounded YAML syntax for a Compose file and computes its aggregate
+/// `(total_memory_bytes, service_count)` budget without needing a local project
+/// folder. Services that omit `mem_limit` / `deploy.resources.limits.memory`
+/// default to [`crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES`].
+pub(crate) fn summarize_compose_memory_from_str(
+    yaml: &str,
+    file_label: &str,
+) -> Result<(u64, u32), String> {
+    let root = parse_bounded_yaml_str(yaml, file_label)?;
+    let Some(services) = root
+        .as_mapping()
+        .and_then(|m| map_get(m, "services"))
+        .and_then(Value::as_mapping)
+    else {
+        return Ok((crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES, 1));
+    };
+
+    let mut total_bytes: u64 = 0;
+    let mut count: u32 = 0;
+    for (svc_key, svc_val) in services {
+        let Some(svc_name) = svc_key.as_str() else {
+            continue;
+        };
+        let mut mem_bytes = crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES;
+        if let Some(svc_map) = svc_val.as_mapping() {
+            if let Some(mem) = map_get(svc_map, "mem_limit") {
+                if let Ok(s) = scalar_to_string(mem, &format!("services.{svc_name}.mem_limit")) {
+                    if let Ok(parsed) =
+                        parse_bounded_memory(&format!("services.{svc_name}.mem_limit"), &s)
+                    {
+                        mem_bytes = parsed;
+                    }
+                }
+            }
+            if let Some(mem) = map_get(svc_map, "deploy")
+                .and_then(Value::as_mapping)
+                .and_then(|d| map_get(d, "resources"))
+                .and_then(Value::as_mapping)
+                .and_then(|r| map_get(r, "limits"))
+                .and_then(Value::as_mapping)
+                .and_then(|l| map_get(l, "memory"))
+            {
+                if let Ok(s) = scalar_to_string(
+                    mem,
+                    &format!("services.{svc_name}.deploy.resources.limits.memory"),
+                ) {
+                    if let Ok(parsed) = parse_bounded_memory(
+                        &format!("services.{svc_name}.deploy.resources.limits.memory"),
+                        &s,
+                    ) {
+                        mem_bytes = parsed;
+                    }
+                }
+            }
+        }
+        total_bytes = total_bytes.saturating_add(mem_bytes);
+        count = count.saturating_add(1);
+    }
+
+    if count == 0 {
+        return Ok((crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES, 1));
+    }
+    Ok((total_bytes, count))
+}
+
 fn parse_bounded_cpus(field: &str, raw: &str) -> Result<f64, String> {
     let val: f64 = raw
         .parse()
@@ -2272,5 +2380,93 @@ compose:
                 || err.contains("repetition limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn warns_when_database_or_cache_service_omits_entrypoint_cap_add() {
+        let manifest = manifest::parse_manifest(
+            r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: cap-warn-test
+  name: Cap Warn Test
+  version: "1.0.0"
+  description: Test cap_add warnings
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: app
+    port: 8080
+    healthcheck: /health
+"#,
+        )
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("compose.yaml"),
+            r#"
+services:
+  app:
+    image: docker.io/library/alpine:3.20
+  database:
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+  redis:
+    image: docker.io/valkey/valkey:9
+  db_with_caps:
+    image: docker.io/library/postgres:17-alpine
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+"#,
+        )
+        .unwrap();
+
+        let plan = compile_compose_app_plan(
+            &manifest,
+            tmp.path(),
+            &BTreeMap::new(),
+            CompileMode::StaticValidation,
+        )
+        .expect("compiles");
+
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("\"database\"") && w.contains("cap_add")));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("\"redis\"") && w.contains("cap_add")));
+        assert!(!plan.warnings.iter().any(|w| w.contains("\"db_with_caps\"")));
+        assert!(!plan.warnings.iter().any(|w| w.contains("\"app\"")));
+    }
+
+    #[test]
+    fn summarizes_compose_memory_from_str_with_limits_and_defaults() {
+        let yaml = r#"
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:v1.132.0
+    mem_limit: 2g
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:v1.132.0
+    deploy:
+      resources:
+        limits:
+          memory: 4g
+  database:
+    image: ghcr.io/immich-app/postgres:14
+  redis:
+    image: docker.io/valkey/valkey:9
+    mem_limit: 512m
+"#;
+        let (total, count) =
+            summarize_compose_memory_from_str(yaml, "compose.yaml").expect("summarizes");
+        assert_eq!(count, 4);
+        // 2 GiB + 4 GiB + 2 GiB (default) + 512 MiB = 8.5 GiB
+        let expected = (2 * 1024 + 4 * 1024 + 2 * 1024 + 512) * 1024 * 1024;
+        assert_eq!(total, expected);
     }
 }

@@ -1443,4 +1443,82 @@ describe("InstalledRuntimeControls", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders per-service memory dropdowns for multi-service Compose Pockets and sends service on update", async () => {
+    const MIB = 1024 * 1024;
+    const GIB = 1024 * 1024 * 1024;
+    const project = sampleProject({
+      developmentLinked: true,
+      manifest: {
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          id: "immich",
+          name: "Immich",
+          version: "1.0.0",
+          description: "Photo library.",
+        },
+        runtime: {
+          image: "ghcr.io/immich-app/immich-server:v1.132.0",
+          architectures: ["arm64", "amd64"],
+        },
+        web: { port: 2283, healthcheck: "/api/server/ping" },
+        storage: { name: "data", path: "/data" },
+      },
+      serviceCount: 4,
+      defaultTotalMemoryLimitBytes: 8.5 * GIB,
+      serviceDefaultMemoryLimits: {
+        database: 2 * GIB,
+        "immich-machine-learning": 4 * GIB,
+        "immich-server": 2 * GIB,
+        redis: 512 * MIB,
+      },
+      serviceMemoryLimits: {},
+    });
+    const onUpdated = vi.fn();
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "set_project_memory_limit") {
+          return Promise.resolve({
+            ...project,
+            serviceMemoryLimits: {
+              [String(args?.service)]: args?.memoryBytes,
+            },
+          });
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={onUpdated}
+      />,
+    );
+
+    expect(screen.getByText("8.5 GiB total")).toBeTruthy();
+    const mlSelect = screen.getByLabelText(
+      "Memory limit for immich-machine-learning",
+    ) as HTMLSelectElement;
+    expect(mlSelect.value).toBe("");
+
+    fireEvent.change(mlSelect, { target: { value: String(6 * GIB) } });
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_project_memory_limit", {
+        id: project.id,
+        service: "immich-machine-learning",
+        memoryBytes: 6 * GIB,
+      });
+    });
+    expect(screen.getByText("10.5 GiB total · 1 custom")).toBeTruthy();
+    expect(
+      screen.getByText(/Local memory overrides apply only on this machine/i),
+    ).toBeTruthy();
+    expect(onUpdated).toHaveBeenCalledTimes(1);
+  });
 });

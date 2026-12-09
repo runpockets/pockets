@@ -10,12 +10,20 @@ import type { PocketizeSourceInfo } from "./ExternalWorkspace";
 import { TitleBar } from "./TitleBar";
 import { IconButton, StatusPip } from "./Status";
 import {
+  IconAlertTriangle,
   IconCheck,
   IconFolderOpen,
   IconPanelLeft,
   IconPanelRight,
 } from "./Icons";
+import { formatMemoryCap } from "./formatBytes";
 import { formatVersionTag } from "./formatVersion";
+import {
+  ENGINE_MEMORY_WARN_RATIO,
+  formatEngineDisplayName,
+  formatMemoryBudget,
+  type MemoryRuntimeOverview,
+} from "./memoryBudget";
 import "./NewProject.css";
 
 const FOLDER_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -37,6 +45,8 @@ export interface HubPocket {
   previewApis?: PreviewApi[];
   runtimeVariables?: RuntimeVariable[];
   existingProjectId?: string | null;
+  memoryBudgetBytes?: number | null;
+  serviceCount?: number | null;
 }
 
 export interface HubCatalogResponse {
@@ -77,6 +87,8 @@ export interface GitHubPocketPreview {
   hostSupported: boolean;
   hostError?: string | null;
   existingProjectId?: string | null;
+  memoryBudgetBytes?: number | null;
+  serviceCount?: number | null;
 }
 
 interface PocketizeResultPayload {
@@ -228,9 +240,76 @@ function HubPocketFavicon({
   );
 }
 
+function formatHubRamFact(
+  memoryBudgetBytes?: number | null,
+  serviceCount?: number | null,
+): string | null {
+  if (
+    typeof memoryBudgetBytes !== "number" ||
+    !Number.isFinite(memoryBudgetBytes) ||
+    memoryBudgetBytes <= 0
+  ) {
+    return null;
+  }
+  const budget = formatMemoryBudget(memoryBudgetBytes);
+  if (
+    typeof serviceCount === "number" &&
+    Number.isFinite(serviceCount) &&
+    serviceCount > 1
+  ) {
+    return `Up to ${budget} RAM (${Math.floor(serviceCount)} services)`;
+  }
+  return `Up to ${budget} RAM`;
+}
+
+function hubMemoryHeadsUp(
+  memoryBudgetBytes: number | null | undefined,
+  activeEngine: "podman" | "docker" | null | undefined,
+  runtimeOverview: MemoryRuntimeOverview | null | undefined,
+): string | null {
+  if (
+    typeof memoryBudgetBytes !== "number" ||
+    !Number.isFinite(memoryBudgetBytes) ||
+    memoryBudgetBytes <= 0 ||
+    !runtimeOverview ||
+    !Array.isArray(runtimeOverview.engines)
+  ) {
+    return null;
+  }
+  const targetEngine = activeEngine ?? runtimeOverview.defaultEngine;
+  const entry = runtimeOverview.engines.find(
+    (e) => e.engine === targetEngine && e.state === "ready",
+  );
+  const usableBytes = entry?.capabilities.memoryBytes ?? null;
+  if (
+    typeof usableBytes !== "number" ||
+    !Number.isFinite(usableBytes) ||
+    usableBytes <= 0
+  ) {
+    return null;
+  }
+  const threshold = Math.floor(usableBytes * ENGINE_MEMORY_WARN_RATIO);
+  if (memoryBudgetBytes <= threshold) {
+    return null;
+  }
+  const engineLabel = formatEngineDisplayName(targetEngine);
+  if (memoryBudgetBytes > usableBytes) {
+    if (entry?.capabilities.vmIsolated) {
+      const configuredGib = Math.max(
+        1,
+        Math.round(usableBytes / (1024 * 1024 * 1024)),
+      );
+      return `Needs more ${engineLabel} memory (${configuredGib} GiB set)`;
+    }
+    return `Exceeds available RAM (${formatMemoryCap(usableBytes)} usable)`;
+  }
+  return `Close to ${engineLabel}'s ${formatMemoryCap(usableBytes)} usable RAM`;
+}
+
 function HubPocketCard({
   pocket,
   activeEngine,
+  runtimeOverview,
   busy,
   isPulling,
   onPullRepo,
@@ -238,12 +317,22 @@ function HubPocketCard({
 }: {
   pocket: HubPocket;
   activeEngine?: "podman" | "docker" | null;
+  runtimeOverview?: MemoryRuntimeOverview | null;
   busy: boolean;
   isPulling: boolean;
   onPullRepo: (repo: string) => void;
   onSelectProject?: (id: string) => void;
 }) {
   const alreadyAdded = Boolean(pocket.existingProjectId);
+  const ramFact = formatHubRamFact(
+    pocket.memoryBudgetBytes,
+    pocket.serviceCount,
+  );
+  const memoryHeadsUp = hubMemoryHeadsUp(
+    pocket.memoryBudgetBytes,
+    activeEngine,
+    runtimeOverview,
+  );
 
   return (
     <li className="new-project-hub-card">
@@ -287,6 +376,14 @@ function HubPocketCard({
           ) : (
             <span className="new-project-hub-source-text">{pocket.repo}</span>
           )}
+          {ramFact && (
+            <>
+              <span className="new-project-hub-facts-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="new-project-hub-ram">{ramFact}</span>
+            </>
+          )}
         </p>
       </div>
 
@@ -310,6 +407,11 @@ function HubPocketCard({
             {!pocket.hostSupported && pocket.hostError ? (
               <span className="new-project-hub-foot-error">
                 {pocket.hostError}
+              </span>
+            ) : memoryHeadsUp ? (
+              <span className="new-project-hub-foot-warn">
+                <IconAlertTriangle size={12} />
+                <span>{memoryHeadsUp}</span>
               </span>
             ) : (
               <span className="new-project-hub-foot-hint">
@@ -335,6 +437,7 @@ export default function NewProject({
   sidebarCollapsed,
   previewCollapsed,
   activeEngine,
+  runtimeOverview,
   onToggleSidebar,
   onTogglePreview,
   onCreated,
@@ -343,6 +446,7 @@ export default function NewProject({
   sidebarCollapsed: boolean;
   previewCollapsed: boolean;
   activeEngine?: "podman" | "docker" | null;
+  runtimeOverview?: MemoryRuntimeOverview | null;
   onToggleSidebar: () => void;
   onTogglePreview: () => void;
   onCreated: (project: Project, pocketizeSource?: PocketizeSourceInfo) => void;
@@ -1169,6 +1273,7 @@ export default function NewProject({
                         key={pocket.repo}
                         pocket={pocket}
                         activeEngine={activeEngine}
+                        runtimeOverview={runtimeOverview}
                         busy={busy}
                         isPulling={pullingRepo === pocket.repo}
                         onPullRepo={(repo) => void pullGitHubRepo(repo)}
@@ -1344,13 +1449,16 @@ export default function NewProject({
                           ) : repoPreview.composeFile ? (
                             <>
                               Found <code>{repoPreview.composeFile}</code>,
-                              which references local repo files. Choose how to
-                              set this up for your coding tool:
+                              which needs files from this repository to build or
+                              run. Download source is recommended unless this
+                              app also publishes a container image:
                             </>
                           ) : (
                             <>
                               No <code>pocket.yaml</code> or Compose file found.
-                              Choose how to set this up for your coding tool:
+                              Create wrapper is recommended if this app
+                              publishes a container image; download source to
+                              build or customize it locally:
                             </>
                           )}
                         </p>
@@ -1387,13 +1495,21 @@ export default function NewProject({
                                   aria-hidden="true"
                                 />
                                 <span className="new-project-choice-body">
-                                  <span className="new-project-choice-title">
-                                    Create wrapper
+                                  <span className="new-project-choice-header">
+                                    <span className="new-project-choice-title">
+                                      Create wrapper
+                                    </span>
+                                    {!repoPreview.composeFile && (
+                                      <span className="new-project-choice-recommended">
+                                        Recommended
+                                      </span>
+                                    )}
                                   </span>
                                   <span className="new-project-choice-desc">
-                                    Lightweight folder only (no source code).
-                                    Your coding tool researches the app and
-                                    configures its container.
+                                    Best for running a published container
+                                    image. Lightweight folder only (no source
+                                    code): your coding tool researches the app
+                                    and configures its container.
                                   </span>
                                 </span>
                               </label>
@@ -1421,13 +1537,20 @@ export default function NewProject({
                                   aria-hidden="true"
                                 />
                                 <span className="new-project-choice-body">
-                                  <span className="new-project-choice-title">
-                                    Download source
+                                  <span className="new-project-choice-header">
+                                    <span className="new-project-choice-title">
+                                      Download source
+                                    </span>
+                                    {Boolean(repoPreview.composeFile) && (
+                                      <span className="new-project-choice-recommended">
+                                        Recommended
+                                      </span>
+                                    )}
                                   </span>
                                   <span className="new-project-choice-desc">
-                                    Fetches the latest repo files (no git
-                                    history) so your coding tool can build or
-                                    customize the app locally.
+                                    Best for building from source or customizing
+                                    the app. Fetches the latest repo files (no
+                                    git history) into a local folder.
                                   </span>
                                 </span>
                               </label>

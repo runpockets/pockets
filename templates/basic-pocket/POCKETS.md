@@ -154,6 +154,13 @@ configuration as a side effect of edits.
   `4g`–`8g` for ML/indexing workloads; supported range `16m`–`16g`, defaulting
   to `2g` when omitted). Cgroup memory limits are upper ceilings, not reserved
   RAM.
+- Pockets runs every container with `--cap-drop=ALL` and `no-new-privileges`.
+  Official database and cache images (such as Postgres, Redis/Valkey, MariaDB,
+  MySQL, or MongoDB) that run `chown` and drop privileges with `gosu`/`su-exec`
+  in their entrypoint require explicit narrow capabilities in `compose.yaml`:
+  `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]`. Pair those services
+  with a `healthcheck:` and `depends_on: { <service>: { condition: service_healthy } }`
+  so app servers wait for database initialization before connecting.
 
 ## Documenting this Pocket (`README.md`)
 

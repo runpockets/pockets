@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::development;
 use crate::git;
 use crate::github_install::{
-    fetch_validated_manifest, fetch_validated_manifest_and_containerfile,
-    fetch_validated_manifest_from_bases, find_existing_project_for_repo, http_client,
+    fetch_validated_manifest_and_containerfile, fetch_validated_remote_pocket,
+    fetch_validated_remote_pocket_from_bases, find_existing_project_for_repo, http_client,
     parse_github_repo, read_response_bounded, GitHubRepo,
 };
 use crate::manifest::{Architecture, PreviewApi, RuntimeVariable};
@@ -56,6 +56,10 @@ struct RawHubEntry {
     tags: Vec<String>,
     #[serde(default)]
     verified: bool,
+    #[serde(default)]
+    memory_budget_bytes: Option<u64>,
+    #[serde(default)]
+    service_count: Option<u32>,
 }
 
 /// One curated Pocket returned to the New Pocket UI.
@@ -89,6 +93,10 @@ pub struct HubPocket {
     pub runtime_variables: Vec<RuntimeVariable>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_budget_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_count: Option<u32>,
 }
 
 /// Response returned by `list_hub_pockets`.
@@ -204,6 +212,8 @@ fn fallback_pocket(repo: &GitHubRepo, entry: &RawHubEntry) -> HubPocket {
         preview_apis: Vec::new(),
         runtime_variables: Vec::new(),
         existing_project_id: None,
+        memory_budget_bytes: entry.memory_budget_bytes,
+        service_count: entry.service_count,
     }
 }
 
@@ -213,15 +223,16 @@ async fn enrich_entry(
     custom_bases: Option<(&str, &str)>,
 ) -> Option<HubPocket> {
     let repo = parse_github_repo(&entry.repo).ok()?;
-    let manifest_result = match custom_bases {
+    let assets_result = match custom_bases {
         Some((raw_base, api_base)) => {
-            fetch_validated_manifest_from_bases(client, raw_base, api_base, &repo).await
+            fetch_validated_remote_pocket_from_bases(client, raw_base, api_base, &repo).await
         }
-        None => fetch_validated_manifest(client, &repo).await,
+        None => fetch_validated_remote_pocket(client, &repo).await,
     };
 
-    match manifest_result {
-        Ok(manifest) => {
+    match assets_result {
+        Ok(assets) => {
+            let manifest = assets.manifest;
             let host_error = manifest.validate_host().err();
             let host_supported = host_error.is_none();
             Some(HubPocket {
@@ -246,6 +257,8 @@ async fn enrich_entry(
                 preview_apis: manifest.preview_apis,
                 runtime_variables: manifest.runtime_variables,
                 existing_project_id: None,
+                memory_budget_bytes: assets.memory_budget_bytes.or(entry.memory_budget_bytes),
+                service_count: assets.service_count.or(entry.service_count),
             })
         }
         Err(_) => Some(fallback_pocket(&repo, &entry)),
@@ -718,6 +731,65 @@ fn format_version_tag(version: &str) -> String {
     }
 }
 
+fn format_memory_bytes_human(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GiB", bytes / GIB)
+        } else {
+            format!("{:.1} GiB", bytes as f64 / GIB as f64)
+        }
+    } else {
+        format!("{} MiB", bytes / MIB)
+    }
+}
+
+fn local_memory_override_submission_check(
+    project: &crate::projects::Project,
+    is_compose: bool,
+) -> SubmissionCheck {
+    let mut parts = Vec::new();
+    for (svc, &bytes) in &project.service_memory_limits {
+        parts.push(format!("{svc}: {}", format_memory_bytes_human(bytes)));
+    }
+    if let Some(bytes) = project.memory_limit_bytes {
+        let label = if project.manifest.is_v2() {
+            format!("all other services: {}", format_memory_bytes_human(bytes))
+        } else {
+            format_memory_bytes_human(bytes)
+        };
+        parts.push(label);
+    }
+    let summary = parts.join(", ");
+    let target_file = if is_compose {
+        project
+            .manifest
+            .v2
+            .as_ref()
+            .and_then(|v2| v2.compose.as_ref())
+            .map(|c| c.file.as_str())
+            .unwrap_or("compose.yaml")
+    } else {
+        "pocket.yaml"
+    };
+    let detail = if project.manifest.is_v2() {
+        format!(
+            "Local memory override(s) are active ({summary}) and won't be included when you publish. Save the tuned limits in {target_file} (mem_limit), commit & push, and reset Resources to App default so Hub users get the same headroom."
+        )
+    } else {
+        format!(
+            "A local memory override ({summary}) is active in Resources and won't be included when you publish (single-container Pockets default to 512 MiB for Hub users). If your app needs more RAM, consider migrating to v1alpha2 with explicit mem_limit or documenting it in README.md."
+        )
+    };
+    SubmissionCheck {
+        id: "memory_overrides".into(),
+        label: "Local memory overrides".into(),
+        status: "warn".into(),
+        detail,
+    }
+}
+
 /// Evaluates whether a local Pocket meets all strict Pockets Hub submission
 /// requirements, optionally verifying the pushed public GitHub repository.
 pub async fn check_hub_submission(
@@ -953,6 +1025,11 @@ pub async fn check_hub_submission(
             status: "fail".into(),
             detail: hygiene_issues.join(" "),
         });
+    }
+
+    // 2b. Warn when local UI memory overrides aren't saved in compose.yaml / pocket.yaml
+    if project.has_local_memory_overrides() {
+        checks.push(local_memory_override_submission_check(&project, is_compose));
     }
 
     // 3. GitHub repo & optional live remote verification
@@ -1602,5 +1679,54 @@ storage:
         assert_eq!(bad_sec.status, "fail");
         assert!(bad_sec.detail.contains("privileged"), "{}", bad_sec.detail);
         assert!(!bad_report.ready_to_submit);
+    }
+
+    #[test]
+    fn hub_submission_warns_when_local_service_memory_overrides_are_active() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: immich
+  name: Immich
+  version: 1.0.0
+  description: Self-hosted photo library.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: immich-server
+    port: 2283
+    healthcheck: /api/server/ping
+"#;
+        let manifest = crate::manifest::parse_manifest(yaml).expect("valid v2 manifest");
+        let summary = crate::projects::SourceSummary {
+            files: vec!["pocket.yaml".into(), "compose.yaml".into()],
+            total_bytes: 256,
+            containerfile: "# compose\n".into(),
+            source_digest: "a".repeat(64),
+        };
+        let mut project = crate::projects::Project::new(manifest, summary).expect("project");
+        assert!(!project.has_local_memory_overrides());
+
+        project
+            .service_memory_limits
+            .insert("immich-machine-learning".into(), 6 * 1024 * 1024 * 1024);
+        assert!(project.has_local_memory_overrides());
+
+        let check = local_memory_override_submission_check(&project, true);
+        assert_eq!(check.id, "memory_overrides");
+        assert_eq!(check.status, "warn");
+        assert!(
+            check.detail.contains("immich-machine-learning: 6 GiB"),
+            "got {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("compose.yaml"),
+            "got {}",
+            check.detail
+        );
     }
 }

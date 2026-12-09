@@ -800,6 +800,9 @@ case "$1" in
     ;;
   network)
     case "$2" in
+      ls)
+        printf '[]\n'
+        ;;
       inspect)
         printf '%s\n' '{net_inspect_json}'
         ;;

@@ -352,10 +352,15 @@ const MAX_POCKET_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Updates the owner-configured container memory ceiling override for an
 /// installed Pocket (`None` restores the manifest / Compose default).
+///
+/// When `service` is `Some(name)`, updates only that named service's override
+/// in `project.service_memory_limits`; when `service` is `None`, updates the
+/// project-wide `project.memory_limit_bytes` override.
 pub async fn set_project_memory_limit(
     ctx: &AppContext,
     id: String,
     memory_bytes: Option<u64>,
+    service: Option<String>,
 ) -> Result<Project, String> {
     if let Some(bytes) = memory_bytes {
         if !(MIN_POCKET_MEMORY_BYTES..=MAX_POCKET_MEMORY_BYTES).contains(&bytes) {
@@ -365,12 +370,233 @@ pub async fn set_project_memory_limit(
             );
         }
     }
+    let normalized_service = match service {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            {
+                return Err(format!("Invalid service name {raw:?}."));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
     let mut project = store.load(&id)?;
-    project.memory_limit_bytes = memory_bytes;
+    match normalized_service {
+        Some(svc_name) => {
+            if let Some(bytes) = memory_bytes {
+                project.service_memory_limits.insert(svc_name, bytes);
+            } else {
+                project.service_memory_limits.remove(&svc_name);
+            }
+        }
+        None => {
+            project.memory_limit_bytes = memory_bytes;
+        }
+    }
     store.save(&project)?;
     Ok(project)
+}
+
+/// Applies project-wide and per-service memory ceiling overrides onto a compiled
+/// `v1alpha2` [`crate::app_plan::AppPlan`]. Per-service overrides take precedence
+/// over `project.memory_limit_bytes`.
+pub(crate) fn apply_memory_overrides(project: &Project, plan: &mut crate::app_plan::AppPlan) {
+    for (svc_name, svc) in plan.services.iter_mut() {
+        if let Some(&override_bytes) = project.service_memory_limits.get(svc_name) {
+            svc.resources.memory_bytes = override_bytes;
+        } else if let Some(override_bytes) = project.memory_limit_bytes {
+            svc.resources.memory_bytes = override_bytes;
+        }
+    }
+}
+
+const DEFAULT_V1_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+const ENGINE_MEMORY_WARN_RATIO: f64 = 0.85;
+
+/// Computes `(total_memory_bytes, service_count)` for `project` using the
+/// installed snapshot (or working source for drafts) and any per-Pocket or
+/// per-service memory overrides.
+pub(crate) fn planned_memory_budget(store: &Store, project: &Project) -> (u64, u32) {
+    if project.installed_manifest().is_v2() {
+        let compiled = installed_snapshot_dir(store, project).ok().and_then(|dir| {
+            crate::compose::compile_app_plan(
+                project.installed_manifest(),
+                &dir,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            )
+            .ok()
+        });
+        if let Some(mut plan) = compiled {
+            apply_memory_overrides(project, &mut plan);
+            let count = u32::try_from(plan.services.len()).unwrap_or(1).max(1);
+            return (plan.total_memory_bytes(), count);
+        }
+        let per_service = project
+            .memory_limit_bytes
+            .unwrap_or(crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES);
+        (per_service, 1)
+    } else {
+        (
+            project
+                .memory_limit_bytes
+                .unwrap_or(DEFAULT_V1_MEMORY_BYTES),
+            1,
+        )
+    }
+}
+
+/// Aggregate memory footprint of other already-running Pockets on the same
+/// container engine.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OtherRunningMemory {
+    pub count: usize,
+    pub usage_bytes: u64,
+    pub limit_bytes: u64,
+}
+
+/// Returns a warning if `project`'s configured memory budget — alone or combined
+/// with other running Pockets on the same engine — exceeds or leaves little
+/// headroom within the target container engine's available RAM.
+pub(crate) fn project_memory_budget_warning(
+    store: &Store,
+    project: &Project,
+    engine_kind: EngineKind,
+    caps: &engine::RuntimeCapabilities,
+    other_running: OtherRunningMemory,
+) -> Option<String> {
+    let avail = caps.memory_bytes.filter(|&b| b > 0)?;
+    let (needed, service_count) = planned_memory_budget(store, project);
+    let threshold = (avail as f64 * ENGINE_MEMORY_WARN_RATIO) as u64;
+    let combined_usage = needed.saturating_add(other_running.usage_bytes);
+    let combined_limits = needed.saturating_add(other_running.limit_bytes);
+
+    let alone_warns = needed > threshold;
+    let usage_warns = other_running.usage_bytes > 0 && combined_usage > threshold;
+    let limits_overcommit = other_running.limit_bytes > 0 && combined_limits > avail;
+
+    if !alone_warns && !usage_warns && !limits_overcommit {
+        return None;
+    }
+
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let needed_gib = needed as f64 / gib;
+    let avail_gib = avail as f64 / gib;
+    let scope = if service_count > 1 {
+        format!("across {service_count} services")
+    } else {
+        "for its container".to_owned()
+    };
+    let engine_label = engine_kind.display_name();
+    let other_noun = if other_running.count == 1 {
+        "1 other running Pocket".to_owned()
+    } else {
+        format!("{} other running Pockets", other_running.count)
+    };
+
+    let body = if needed > avail {
+        let mut msg = format!(
+            "Pocket '{}' budgets {needed_gib:.1} GiB RAM {scope}, which exceeds the {avail_gib:.1} GiB available to {engine_label}",
+            project.manifest.metadata.name
+        );
+        if other_running.count > 0 && other_running.limit_bytes > 0 {
+            let total_lim_gib = combined_limits as f64 / gib;
+            msg.push_str(&format!(
+                " ({total_lim_gib:.1} GiB combined with {other_noun})"
+            ));
+        }
+        msg
+    } else if limits_overcommit {
+        let other_lim_gib = other_running.limit_bytes as f64 / gib;
+        let total_lim_gib = combined_limits as f64 / gib;
+        let usage_note = if other_running.usage_bytes > 0 {
+            let other_use_gib = other_running.usage_bytes as f64 / gib;
+            format!(", {other_use_gib:.1} GiB currently used")
+        } else {
+            String::new()
+        };
+        format!(
+            "Pocket '{}' budgets {needed_gib:.1} GiB RAM {scope}. Together with {other_noun} on {engine_label} ({other_lim_gib:.1} GiB configured{usage_note}), combined limits reach {total_lim_gib:.1} GiB and exceed the {avail_gib:.1} GiB available to {engine_label}",
+            project.manifest.metadata.name
+        )
+    } else if usage_warns {
+        let other_use_gib = other_running.usage_bytes as f64 / gib;
+        format!(
+            "Pocket '{}' budgets {needed_gib:.1} GiB RAM {scope}, while {other_noun} on {engine_label} currently use {other_use_gib:.1} GiB of {avail_gib:.1} GiB available RAM",
+            project.manifest.metadata.name
+        )
+    } else {
+        format!(
+            "Pocket '{}' budgets {needed_gib:.1} GiB RAM {scope}, which leaves little headroom in {engine_label}'s {avail_gib:.1} GiB available RAM",
+            project.manifest.metadata.name
+        )
+    };
+
+    let advice = if engine_kind == EngineKind::Podman && caps.vm_isolated {
+        " Increase Podman VM memory in Pockets (Container runtime) or with `podman machine set --memory <MiB>` to avoid OOM crashes."
+    } else if engine_kind == EngineKind::Docker && caps.vm_isolated {
+        " Increase Docker's memory limit in Docker Desktop settings or lower this Pocket's memory limit to avoid OOM crashes."
+    } else {
+        " Lower this Pocket's memory limit or stop other running Pockets if you see out-of-memory crashes."
+    };
+    Some(format!("{body}.{advice}"))
+}
+
+/// Checks whether starting `id` would exceed or crowd its target container
+/// engine's available RAM (including other running Pockets on that engine),
+/// returning an advisory warning when so.
+pub async fn check_project_memory_budget(ctx: &AppContext, id: &str) -> Option<String> {
+    let store = ctx.store();
+    let project = store.load(id).ok()?;
+    let engine_kind = project.effective_runtime_binding().engine;
+    let overview = engine::detect_overview(ctx.data_dir()).await;
+    let det = overview
+        .engines
+        .iter()
+        .find(|e| e.engine == engine_kind && e.state == crate::runtime::RuntimeState::Ready)?;
+
+    let mut other_running = OtherRunningMemory::default();
+    if let Ok(snapshot) = crate::resource_monitor::resource_snapshot(ctx).await {
+        for pocket in snapshot.pockets {
+            if pocket.id == project.id {
+                continue;
+            }
+            if pocket.state != crate::resource_monitor::MonitorState::Running {
+                continue;
+            }
+            if pocket.engine.is_some_and(|e| e != engine_kind) {
+                continue;
+            }
+            other_running.count += 1;
+            other_running.usage_bytes = other_running
+                .usage_bytes
+                .saturating_add(pocket.memory_bytes.unwrap_or(0));
+            let limit = pocket.memory_limit_bytes.or_else(|| {
+                store
+                    .load(&pocket.id)
+                    .ok()
+                    .map(|p| planned_memory_budget(&store, &p).0)
+            });
+            if let Some(limit_bytes) = limit {
+                other_running.limit_bytes = other_running.limit_bytes.saturating_add(limit_bytes);
+            }
+        }
+    }
+
+    project_memory_budget_warning(
+        &store,
+        &project,
+        engine_kind,
+        &det.capabilities,
+        other_running,
+    )
 }
 
 /// Best-effort startup recovery: starts installed Pockets that were left
@@ -1341,11 +1567,7 @@ pub(crate) async fn start_v2_project_with_runtime(
         values,
         crate::compose::CompileMode::RuntimeExecution,
     )?;
-    if let Some(override_bytes) = project.memory_limit_bytes {
-        for svc in plan.services.values_mut() {
-            svc.resources.memory_bytes = override_bytes;
-        }
-    }
+    apply_memory_overrides(project, &mut plan);
     // Idempotent start: if all services are already running, return immediately
     // without re-checking port availability (the running Pocket itself owns the port).
     let current = crate::orchestrator::inspect_plan(rt, id, &plan).await?;
@@ -2101,5 +2323,139 @@ exit 0
         assert_eq!(reloaded.manifest, built.manifest);
         assert_eq!(reloaded.built_image_id, built.built_image_id);
         assert_eq!(reloaded.summary(), built.summary());
+    }
+
+    #[test]
+    fn memory_budget_warning_flags_oversubscribed_pocket_and_clears_with_headroom() {
+        let dir = tempfile::TempDir::new().expect("temp store root");
+        let store = Store::new(dir.path().join("projects"));
+        let mut project = draft(&store);
+        project.memory_limit_bytes = Some(6 * 1024 * 1024 * 1024);
+
+        let mut small_vm = engine::RuntimeCapabilities::empty(EngineKind::Podman);
+        small_vm.memory_bytes = Some(4 * 1024 * 1024 * 1024);
+        small_vm.vm_isolated = true;
+
+        let warn = project_memory_budget_warning(
+            &store,
+            &project,
+            EngineKind::Podman,
+            &small_vm,
+            OtherRunningMemory::default(),
+        )
+        .expect("6 GiB Pocket on 4 GiB VM must warn");
+        assert!(warn.contains("6.0 GiB"), "got {warn}");
+        assert!(warn.contains("exceeds"), "got {warn}");
+        assert!(warn.contains("podman machine set --memory"), "got {warn}");
+
+        let mut large_vm = engine::RuntimeCapabilities::empty(EngineKind::Podman);
+        large_vm.memory_bytes = Some(12 * 1024 * 1024 * 1024);
+        large_vm.vm_isolated = true;
+
+        assert!(
+            project_memory_budget_warning(
+                &store,
+                &project,
+                EngineKind::Podman,
+                &large_vm,
+                OtherRunningMemory::default(),
+            )
+            .is_none(),
+            "6 GiB Pocket on 12 GiB VM should have ample headroom"
+        );
+
+        // Starting a 6 GiB Pocket on a 12 GiB VM while another running Pocket
+        // is already configured for 8 GiB (even if currently idle at 512 MiB)
+        // must warn because combined configured limits (14 GiB) exceed 12 GiB.
+        let combined_warn = project_memory_budget_warning(
+            &store,
+            &project,
+            EngineKind::Podman,
+            &large_vm,
+            OtherRunningMemory {
+                count: 1,
+                usage_bytes: 512 * 1024 * 1024,
+                limit_bytes: 8 * 1024 * 1024 * 1024,
+            },
+        )
+        .expect("combined 14 GiB limits on 12 GiB VM must warn");
+        assert!(combined_warn.contains("14.0 GiB"), "got {combined_warn}");
+        assert!(
+            combined_warn.contains("1 other running Pocket"),
+            "got {combined_warn}"
+        );
+    }
+
+    #[test]
+    fn apply_memory_overrides_targets_individual_services_without_inflating_others() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: immich
+  name: Immich
+  version: 1.0.0
+  description: Photo library.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: immich-server
+    port: 2283
+    healthcheck: /api/server/ping
+"#;
+        let compose = r#"
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:v1.132.0
+    mem_limit: 2g
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:v1.132.0
+    mem_limit: 4g
+  database:
+    image: ghcr.io/immich-app/postgres:14
+    mem_limit: 2g
+  redis:
+    image: docker.io/valkey/valkey:9
+    mem_limit: 512m
+"#;
+        std::fs::write(dir.path().join("compose.yaml"), compose).unwrap();
+        let manifest = crate::manifest::parse_manifest(yaml).expect("manifest");
+        let mut plan = crate::compose::compile_app_plan(
+            &manifest,
+            dir.path(),
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )
+        .expect("plan");
+
+        let summary = crate::projects::SourceSummary {
+            files: vec!["pocket.yaml".into(), "compose.yaml".into()],
+            total_bytes: 256,
+            containerfile: "# compose\n".into(),
+            source_digest: "a".repeat(64),
+        };
+        let mut project = Project::new(manifest, summary).expect("project");
+        project
+            .service_memory_limits
+            .insert("immich-machine-learning".into(), 6 * 1024 * 1024 * 1024);
+
+        apply_memory_overrides(&project, &mut plan);
+        assert_eq!(
+            plan.services["immich-machine-learning"]
+                .resources
+                .memory_bytes,
+            6 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            plan.services["redis"].resources.memory_bytes,
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            plan.total_memory_bytes(),
+            (2 * 1024 + 6 * 1024 + 2 * 1024 + 512) * 1024 * 1024
+        );
     }
 }

@@ -119,6 +119,10 @@ pub struct GitHubPocketPreview {
     pub host_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_budget_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -328,13 +332,22 @@ async fn probe_github_repo_branch(
     Ok(meta.and_then(|m| m.default_branch))
 }
 
+const DEFAULT_V1_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) struct RemotePocketAssets {
+    pub manifest: Manifest,
+    pub containerfile: Option<String>,
+    pub memory_budget_bytes: Option<u64>,
+    pub service_count: Option<u32>,
+}
+
 async fn validate_remote_pocket_assets(
     client: &reqwest::Client,
     raw_base: &str,
     repo: &GitHubRepo,
     git_ref: &str,
     yaml: &str,
-) -> Result<(Manifest, Option<String>), String> {
+) -> Result<RemotePocketAssets, String> {
     let manifest = manifest::parse_manifest(yaml)
         .map_err(|err| format!("{} has an invalid pocket.yaml: {err}", repo.display_slug()))?;
 
@@ -346,16 +359,21 @@ async fn validate_remote_pocket_assets(
             );
             match fetch_bounded_raw_file(client, &compose_url, &compose.file).await? {
                 RawFileResult::Found(text) if !text.trim().is_empty() => {
-                    crate::compose::parse_bounded_yaml_str(&text, &compose.file).map_err(
-                        |err| {
-                            format!(
-                                "{} has an invalid {}: {err}",
-                                repo.display_slug(),
-                                compose.file
-                            )
-                        },
-                    )?;
-                    return Ok((manifest, None));
+                    let (total_mem, svc_count) =
+                        crate::compose::summarize_compose_memory_from_str(&text, &compose.file)
+                            .map_err(|err| {
+                                format!(
+                                    "{} has an invalid {}: {err}",
+                                    repo.display_slug(),
+                                    compose.file
+                                )
+                            })?;
+                    return Ok(RemotePocketAssets {
+                        manifest,
+                        containerfile: None,
+                        memory_budget_bytes: Some(total_mem),
+                        service_count: Some(svc_count),
+                    });
                 }
                 RawFileResult::Found(_) => {
                     return Err(format!(
@@ -373,7 +391,19 @@ async fn validate_remote_pocket_assets(
                 }
             }
         }
-        return Ok((manifest, None));
+        let (mem, count) = match crate::app_plan::AppPlan::from_manifest(&manifest) {
+            Ok(plan) => (
+                Some(plan.total_memory_bytes()),
+                u32::try_from(plan.services.len()).ok(),
+            ),
+            Err(_) => (Some(crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES), Some(1)),
+        };
+        return Ok(RemotePocketAssets {
+            manifest,
+            containerfile: None,
+            memory_budget_bytes: mem,
+            service_count: count,
+        });
     }
 
     let containerfile_url = format!(
@@ -387,7 +417,12 @@ async fn validate_remote_pocket_assets(
                 repo.display_slug()
             ))
         }
-        RawFileResult::Found(text) if !text.trim().is_empty() => Ok((manifest, Some(text))),
+        RawFileResult::Found(text) if !text.trim().is_empty() => Ok(RemotePocketAssets {
+            manifest,
+            containerfile: Some(text),
+            memory_budget_bytes: Some(DEFAULT_V1_MEMORY_BYTES),
+            service_count: Some(1),
+        }),
         RawFileResult::Found(_) => Err(format!(
             "{} is not a valid Pocket repository: Containerfile is empty.",
             repo.display_slug()
@@ -402,12 +437,12 @@ async fn validate_remote_pocket_assets(
 /// Validates and parses the `pocket.yaml` + `Containerfile` (or `v1alpha2`
 /// `compose.file`) of a remote GitHub repository using raw GitHub URLs
 /// (avoiding API rate limits in the common case).
-pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
+pub(crate) async fn fetch_validated_remote_pocket_from_bases(
     client: &reqwest::Client,
     raw_base: &str,
     api_base: &str,
     repo: &GitHubRepo,
-) -> Result<(Manifest, Option<String>), String> {
+) -> Result<RemotePocketAssets, String> {
     let mut git_ref = "HEAD".to_owned();
     let manifest_url = format!(
         "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
@@ -453,19 +488,39 @@ pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
     validate_remote_pocket_assets(client, raw_base, repo, &git_ref, &yaml).await
 }
 
+pub(crate) async fn fetch_validated_remote_pocket(
+    client: &reqwest::Client,
+    repo: &GitHubRepo,
+) -> Result<RemotePocketAssets, String> {
+    fetch_validated_remote_pocket_from_bases(client, RAW_GITHUB_BASE, GITHUB_API_BASE, repo).await
+}
+
+pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
+    client: &reqwest::Client,
+    raw_base: &str,
+    api_base: &str,
+    repo: &GitHubRepo,
+) -> Result<(Manifest, Option<String>), String> {
+    fetch_validated_remote_pocket_from_bases(client, raw_base, api_base, repo)
+        .await
+        .map(|assets| (assets.manifest, assets.containerfile))
+}
+
+#[allow(dead_code)]
 pub(crate) async fn fetch_validated_manifest_from_bases(
     client: &reqwest::Client,
     raw_base: &str,
     api_base: &str,
     repo: &GitHubRepo,
 ) -> Result<Manifest, String> {
-    fetch_validated_manifest_and_containerfile_from_bases(client, raw_base, api_base, repo)
+    fetch_validated_remote_pocket_from_bases(client, raw_base, api_base, repo)
         .await
-        .map(|(manifest, _)| manifest)
+        .map(|assets| assets.manifest)
 }
 
 /// Fetches and validates a public GitHub Pocket's manifest using the default
 /// GitHub endpoints. Shared by both repo inspection and the Pockets Hub catalog.
+#[allow(dead_code)]
 pub(crate) async fn fetch_validated_manifest(
     client: &reqwest::Client,
     repo: &GitHubRepo,
@@ -552,7 +607,8 @@ pub async fn inspect_github_pocket(
 ) -> Result<GitHubPocketPreview, String> {
     let repo = parse_github_repo(source)?;
     let client = http_client(INSPECT_TIMEOUT)?;
-    let manifest = fetch_validated_manifest(&client, &repo).await?;
+    let assets = fetch_validated_remote_pocket(&client, &repo).await?;
+    let manifest = assets.manifest;
     let host_error = manifest.validate_host().err();
     let host_supported = host_error.is_none();
 
@@ -581,6 +637,8 @@ pub async fn inspect_github_pocket(
         host_supported,
         host_error,
         existing_project_id,
+        memory_budget_bytes: assets.memory_budget_bytes,
+        service_count: assets.service_count,
     })
 }
 
@@ -848,6 +906,9 @@ fn looks_like_repo_config_mount(source: &str) -> bool {
         return true;
     }
     let last_segment = lower.rsplit('/').next().unwrap_or("");
+    if last_segment == ".env" || last_segment.ends_with(".env.local") {
+        return false;
+    }
     let Some((_, ext)) = last_segment.rsplit_once('.') else {
         return false;
     };
@@ -997,14 +1058,22 @@ fn analyze_remote_compose(compose_path: &str, raw_yaml: &str) -> RemoteComposeAn
                 }
             }
 
-            for local_key in ["extends", "configs", "secrets"] {
+            if let Some(extends_val) = map_lookup(smap, "extends") {
+                let references_external_file = match extends_val.as_mapping() {
+                    Some(ext_map) => map_lookup(ext_map, "file").is_some(),
+                    None => true,
+                };
+                if references_external_file {
+                    needs_repo_files = true;
+                }
+            }
+            for local_key in ["configs", "secrets"] {
                 if map_lookup(smap, local_key).is_some() {
                     needs_repo_files = true;
                 }
             }
 
             if map_lookup(smap, "env_file").is_some() {
-                needs_repo_files = true;
                 has_env_refs = true;
             }
 
@@ -1407,8 +1476,9 @@ async fn inspect_github_repo_from_bases(
     };
 
     if let Some(yaml) = pocket_yaml {
-        let (manifest, _) =
+        let assets =
             validate_remote_pocket_assets(&client, raw_base, &repo, &git_ref, &yaml).await?;
+        let manifest = assets.manifest;
         let host_error = manifest.validate_host().err();
         let host_supported = host_error.is_none();
 
@@ -1597,7 +1667,11 @@ fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
          in this folder: (1) look up its official published container image and recommended Docker \
          Compose configuration (check README.md here or the project's docs); (2) replace the \
          placeholder compose.yaml (removing the # POCKETS-WRAPPER-PLACEHOLDER header) with a \
-         pinned release image tag, non-root user where supported, and a realistic `mem_limit` \
+         pinned release image tag, non-root user where supported (or \
+         `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]` on official database/cache \
+         services like Postgres, Redis/Valkey, MariaDB, MySQL, or Mongo since Pockets runs with \
+         `--cap-drop=ALL`), healthcheck-gated `depends_on` (`condition: service_healthy`), and a \
+         realistic `mem_limit` \
          sized to the workload (e.g. 512m-1g for light apps, 2g-4g for media servers/databases, \
          4g-8g for ML/indexing; range 16m-16g); (3) configure \
          compose.entrypoint (service, port, healthcheck), compose.volumeBindings (small config/DB \
@@ -1858,16 +1932,39 @@ async fn import_github_repo_from_bases(
                         }
                     }
                 }
-                for env_name in [".env.example", ".env.sample"] {
+                let compose_parent = Path::new(&compose_path)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .filter(|p| !p.is_empty());
+                let mut env_candidates: Vec<(String, &str)> = Vec::new();
+                if let Some(dir) = compose_parent {
+                    for (remote_name, local_name) in [
+                        (".env.example", ".env.example"),
+                        ("example.env", ".env.example"),
+                        (".env.sample", ".env.example"),
+                        (".env.defaults", ".env.defaults"),
+                    ] {
+                        env_candidates.push((format!("{dir}/{remote_name}"), local_name));
+                    }
+                }
+                for (remote_name, local_name) in [
+                    (".env.example", ".env.example"),
+                    ("example.env", ".env.example"),
+                    (".env.sample", ".env.example"),
+                    (".env.defaults", ".env.defaults"),
+                ] {
+                    env_candidates.push((remote_name.to_owned(), local_name));
+                }
+                for (remote_rel, local_name) in env_candidates {
                     let env_url = format!(
-                        "{raw_base}/{}/{}/{git_ref}/{env_name}",
+                        "{raw_base}/{}/{}/{git_ref}/{remote_rel}",
                         inspection.owner, inspection.repo
                     );
                     if let Ok(RawFileResult::Found(text)) =
-                        fetch_bounded_raw_file(&client, &env_url, env_name).await
+                        fetch_bounded_raw_file(&client, &env_url, &remote_rel).await
                     {
                         if !text.trim().is_empty() {
-                            let _ = std::fs::write(staging.join(env_name), text.as_bytes());
+                            let _ = std::fs::write(staging.join(local_name), text.as_bytes());
                             break;
                         }
                     }
@@ -2744,6 +2841,157 @@ volumes:
         assert!(!imported_dir.join(".git").exists());
         assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
         assert_eq!(result.project.manifest.web.port, 8080);
+    }
+
+    #[tokio::test]
+    async fn treats_image_only_compose_with_env_file_as_compose_config_and_fetches_sibling_example_env(
+    ) {
+        const IMMICH_COMPOSE: &str = "\
+name: immich
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
+    volumes:
+      - ${UPLOAD_LOCATION}:/data
+      - /etc/localtime:/etc/localtime:ro
+    env_file:
+      - .env
+    ports:
+      - '2283:2283'
+    depends_on:
+      - redis
+      - database
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}
+    volumes:
+      - model-cache:/cache
+    env_file:
+      - .env
+  redis:
+    image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+  database:
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+    volumes:
+      - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
+volumes:
+  model-cache:
+";
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/immich-app/immich",
+                200,
+                r#"{"default_branch":"main"}"#,
+            ),
+            (
+                "/immich-app/immich/main/docker/docker-compose.yml",
+                200,
+                IMMICH_COMPOSE,
+            ),
+            (
+                "/immich-app/immich/main/docker/example.env",
+                200,
+                "UPLOAD_LOCATION=./library\nDB_DATA_LOCATION=./postgres\nDB_PASSWORD=postgres\n",
+            ),
+            ("/immich-app/immich/main/README.md", 200, "# Immich\n"),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let dest_parent = temp.path().join("workspace");
+
+        let (inspection, _) =
+            inspect_github_repo_from_bases(&ctx, &base, &base, "immich-app/immich")
+                .await
+                .expect("immich compose repo must inspect cleanly");
+        assert_eq!(inspection.mode, GitHubImportMode::ComposeConfig);
+        assert_eq!(
+            inspection.compose_file.as_deref(),
+            Some("docker/docker-compose.yml")
+        );
+        assert_eq!(
+            inspection.services,
+            vec![
+                "immich-server",
+                "immich-machine-learning",
+                "redis",
+                "database"
+            ]
+        );
+        assert!(inspection
+            .adaptation_notes
+            .iter()
+            .any(|n| n.contains("runtimeVariables")));
+
+        let result = import_github_repo_from_bases(
+            &ctx,
+            &base,
+            &base,
+            "immich-app/immich",
+            "file:///must-not-clone-immich",
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+            GitHubImportStrategy::Auto,
+            false,
+        )
+        .await
+        .expect("compose-config import must succeed without git clone");
+
+        let imported_dir = dest_parent.join("immich");
+        assert!(imported_dir.join("docker-compose.yml").is_file());
+        assert!(imported_dir.join(".env.example").is_file());
+        assert!(std::fs::read_to_string(imported_dir.join(".env.example"))
+            .unwrap()
+            .contains("UPLOAD_LOCATION=./library"));
+        assert!(!imported_dir.join(".git").exists());
+        assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
+        assert_eq!(result.project.manifest.web.port, 2283);
+    }
+
+    #[test]
+    fn analyze_remote_compose_distinguishes_same_file_and_external_extends_and_dotenv_mounts() {
+        let same_file_extends = "\
+services:
+  base:
+    image: ghcr.io/example/app:1.0.0
+  web:
+    extends:
+      service: base
+    image: ghcr.io/example/app:1.0.0
+    volumes:
+      - ./.env:/app/.env:ro
+";
+        assert_eq!(
+            analyze_remote_compose("compose.yaml", same_file_extends).mode,
+            GitHubImportMode::ComposeConfig
+        );
+
+        let external_extends = "\
+services:
+  web:
+    extends:
+      file: hwaccel.yml
+      service: gpu
+    image: ghcr.io/example/app:1.0.0
+";
+        assert_eq!(
+            analyze_remote_compose("compose.yaml", external_extends).mode,
+            GitHubImportMode::SourceSnapshot
+        );
+
+        let config_mount = "\
+services:
+  web:
+    image: docker.io/library/nginx:1.27
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+";
+        assert_eq!(
+            analyze_remote_compose("compose.yaml", config_mount).mode,
+            GitHubImportMode::SourceSnapshot
+        );
     }
 
     #[test]

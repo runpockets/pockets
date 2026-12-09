@@ -222,6 +222,8 @@ pub struct RuntimeCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootless: Option<bool>,
     pub vm_isolated: bool,
     pub secrets_mode: SecretsDeliveryMode,
@@ -241,6 +243,7 @@ impl RuntimeCapabilities {
             cpu_cores: None,
             host_cpu_cores: runtime::host_cpu_cores(),
             memory_bytes: None,
+            host_memory_bytes: runtime::host_memory_bytes(),
             rootless: None,
             vm_isolated,
             secrets_mode: match engine {

@@ -766,6 +766,10 @@ describe("New project", () => {
     }) as HTMLInputElement;
     expect(wrapperRadio.checked).toBe(true);
     expect(sourceRadio.checked).toBe(false);
+    expect(wrapperRadio.closest("label")?.textContent).toContain("Recommended");
+    expect(sourceRadio.closest("label")?.textContent).not.toContain(
+      "Recommended",
+    );
     expect(preview.textContent).toContain("researches the app");
 
     const watchCheckbox = within(preview).getByRole("checkbox", {
@@ -881,6 +885,10 @@ describe("New project", () => {
     }) as HTMLInputElement;
     expect(sourceRadio.checked).toBe(true);
     expect(wrapperRadio.checked).toBe(false);
+    expect(sourceRadio.closest("label")?.textContent).toContain("Recommended");
+    expect(wrapperRadio.closest("label")?.textContent).not.toContain(
+      "Recommended",
+    );
 
     await act(async () => {
       fireEvent.click(
@@ -980,5 +988,84 @@ describe("New project", () => {
         aiPrompt: expect.stringContaining("v1alpha2"),
       }),
     );
+  });
+
+  it("advertises RAM budgets on Pockets Hub cards and flags Pockets exceeding runtime memory", async () => {
+    const MIB = 1024 * 1024;
+    const GIB = 1024 * 1024 * 1024;
+    stubInvoke({
+      list_hub_pockets: () => ({
+        source: "remote",
+        hubUrl:
+          "https://raw.githubusercontent.com/runpockets/pockets-hub/main/catalog.json",
+        pockets: [
+          {
+            repo: "runpockets/immich-pocket",
+            repoUrl: "https://github.com/runpockets/immich-pocket",
+            id: "immich",
+            name: "Immich",
+            description: "Self-hosted photo and video library.",
+            version: "1.132.0",
+            verified: true,
+            metadataSource: "repo",
+            hostSupported: true,
+            memoryBudgetBytes: 8.5 * GIB,
+            serviceCount: 4,
+          },
+          {
+            repo: "runpockets/notes-pocket",
+            repoUrl: "https://github.com/runpockets/notes-pocket",
+            id: "notes",
+            name: "Notes",
+            description: "Lightweight local notes.",
+            version: "0.2.0",
+            verified: true,
+            metadataSource: "repo",
+            hostSupported: true,
+            memoryBudgetBytes: 512 * MIB,
+            serviceCount: 1,
+          },
+        ],
+      }),
+    });
+
+    render(
+      <NewProject
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        activeEngine="podman"
+        runtimeOverview={{
+          defaultEngine: "podman",
+          engines: [
+            {
+              engine: "podman",
+              state: "ready",
+              capabilities: {
+                memoryBytes: Math.round(3.85 * GIB),
+                hostMemoryBytes: 64 * GIB,
+                vmIsolated: true,
+              },
+            },
+          ],
+        }}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+
+    const immichHeading = await screen.findByRole("heading", {
+      name: "Immich",
+    });
+    const immichCard = immichHeading.closest("li")!;
+    expect(immichCard.textContent).toContain("Up to 8.5 GiB RAM (4 services)");
+    expect(immichCard.textContent).toContain(
+      "Needs more Podman memory (4 GiB set)",
+    );
+
+    const notesHeading = screen.getByRole("heading", { name: "Notes" });
+    const notesCard = notesHeading.closest("li")!;
+    expect(notesCard.textContent).toContain("Up to 512 MiB RAM");
+    expect(notesCard.textContent).not.toContain("Needs more Podman memory");
   });
 });

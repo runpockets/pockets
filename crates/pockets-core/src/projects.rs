@@ -214,6 +214,11 @@ pub struct Project {
     /// manifest / Compose limit (or Pockets' default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional per-service memory ceiling overrides in bytes for multi-service
+    /// `v1alpha2` Compose Pockets (`service_name -> bytes`, `16 MiB ..= 16 GiB`).
+    /// Takes precedence over `memory_limit_bytes` for the named service.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub service_memory_limits: std::collections::BTreeMap<String, u64>,
 }
 
 impl Project {
@@ -245,7 +250,14 @@ impl Project {
             desired_running: false,
             runtime_binding: None,
             memory_limit_bytes: None,
+            service_memory_limits: std::collections::BTreeMap::new(),
         })
+    }
+
+    /// True when this Pocket has any local UI-configured memory ceiling
+    /// override that is not persisted inside its `compose.yaml` / `pocket.yaml`.
+    pub fn has_local_memory_overrides(&self) -> bool {
+        self.memory_limit_bytes.is_some() || !self.service_memory_limits.is_empty()
     }
 
     /// Returns the persisted engine binding for this project, defaulting

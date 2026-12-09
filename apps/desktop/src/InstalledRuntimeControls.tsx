@@ -2,7 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import type { Project, ServiceStatusView } from "./CreationPanel";
 import { ExternalDrivesControl } from "./ExternalDrivesControl";
-import { IconFolder, IconNas } from "./Icons";
+import { IconAlertTriangle, IconFolder, IconNas } from "./Icons";
+import {
+  describeMemoryWarningShort,
+  evaluateStartMemoryWarning,
+  formatMemoryBudget,
+  getPocketMemoryBudget,
+  type MemoryRuntimeOverview,
+  type MemoryUsageLike,
+  type OtherRunningProjectContext,
+} from "./memoryBudget";
 import { Segmented } from "./Status";
 
 interface StorageGrant {
@@ -49,6 +58,7 @@ interface BackupCoverageReport {
 }
 
 const MEMORY_LIMIT_PRESETS: Array<{ label: string; bytes: number }> = [
+  { label: "256 MiB", bytes: 256 * 1024 * 1024 },
   { label: "512 MiB", bytes: 512 * 1024 * 1024 },
   { label: "1 GiB", bytes: 1024 * 1024 * 1024 },
   { label: "2 GiB", bytes: 2 * 1024 * 1024 * 1024 },
@@ -136,6 +146,9 @@ interface InstalledRuntimeControlsProps {
   runtimeReady: boolean;
   busy: boolean;
   services?: ServiceStatusView[];
+  runtimeOverview?: MemoryRuntimeOverview | null;
+  usageByProject?: Record<string, MemoryUsageLike>;
+  otherRunningContext?: OtherRunningProjectContext;
   onUpdated: () => void;
 }
 
@@ -154,6 +167,9 @@ export function InstalledRuntimeControls({
   runtimeReady,
   busy,
   services,
+  runtimeOverview,
+  usageByProject,
+  otherRunningContext,
   onUpdated,
 }: InstalledRuntimeControlsProps) {
   const isV2 =
@@ -176,6 +192,9 @@ export function InstalledRuntimeControls({
   const [pendingMemoryBytes, setPendingMemoryBytes] = useState<
     number | null | undefined
   >(undefined);
+  const [pendingServiceMemoryLimits, setPendingServiceMemoryLimits] = useState<
+    Record<string, number | null>
+  >({});
   const [memoryBusy, setMemoryBusy] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [memoryRestartNotice, setMemoryRestartNotice] = useState(false);
@@ -244,12 +263,32 @@ export function InstalledRuntimeControls({
     }
   }, [pendingMemoryBytes, serverMemoryBytes]);
 
+  useEffect(() => {
+    setPendingServiceMemoryLimits((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      const serverMap = project.serviceMemoryLimits ?? {};
+      let changed = false;
+      const next: Record<string, number | null> = {};
+      for (const key of keys) {
+        const serverVal = serverMap[key] ?? null;
+        if (serverVal === prev[key]) {
+          changed = true;
+        } else {
+          next[key] = prev[key];
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [project.serviceMemoryLimits]);
+
   // Reset per-project UI state when switching Pockets.
   useEffect(() => {
     setPendingMode(null);
     setNetworkError(null);
     setRestartNotice(false);
     setPendingMemoryBytes(undefined);
+    setPendingServiceMemoryLimits({});
     setMemoryError(null);
     setMemoryRestartNotice(false);
     setLogs(null);
@@ -295,6 +334,45 @@ export function InstalledRuntimeControls({
   const isOffline = effectiveMode === "offline";
   const effectiveMemoryBytes =
     pendingMemoryBytes !== undefined ? pendingMemoryBytes : serverMemoryBytes;
+  const effectiveServiceMemoryLimits: Record<string, number> = (() => {
+    const merged: Record<string, number> = {
+      ...(project.serviceMemoryLimits ?? {}),
+    };
+    for (const [svc, val] of Object.entries(pendingServiceMemoryLimits)) {
+      if (val === null) {
+        delete merged[svc];
+      } else {
+        merged[svc] = val;
+      }
+    }
+    return merged;
+  })();
+  const perServiceDefaults = Object.entries(
+    project.serviceDefaultMemoryLimits ?? {},
+  );
+  const showPerServiceMemory = isV2 && perServiceDefaults.length > 1;
+  const customServiceOverrideCount = Object.keys(
+    effectiveServiceMemoryLimits,
+  ).length;
+  const hasAnyMemoryOverride =
+    effectiveMemoryBytes !== null || customServiceOverrideCount > 0;
+  const currentBudget = getPocketMemoryBudget(
+    project,
+    effectiveMemoryBytes,
+    effectiveServiceMemoryLimits,
+  );
+  const effectiveServiceCount = Math.max(
+    1,
+    project.serviceCount ?? (serviceList.length > 0 ? serviceList.length : 1),
+  );
+  const memoryBudgetWarning = evaluateStartMemoryWarning(
+    project,
+    runtimeOverview,
+    usageByProject,
+    effectiveMemoryBytes,
+    otherRunningContext,
+    effectiveServiceMemoryLimits,
+  );
   const defaultMemoryLabel = (() => {
     const baseBytes = project.defaultMemoryLimitBytes ?? null;
     const maxBytes = project.defaultMemoryLimitMaxBytes ?? null;
@@ -330,6 +408,49 @@ export function InstalledRuntimeControls({
         onUpdated();
       } catch (err) {
         setPendingMemoryBytes(undefined);
+        setMemoryError(errorMessage(err));
+      } finally {
+        setMemoryBusy(false);
+      }
+    },
+    [busy, memoryBusy, onUpdated, project.id, running],
+  );
+
+  const handleChangeServiceMemoryLimit = useCallback(
+    async (serviceName: string, rawValue: string) => {
+      if (memoryBusy || busy) return;
+      const nextBytes = rawValue === "" ? null : Number(rawValue);
+      if (
+        nextBytes !== null &&
+        (!Number.isFinite(nextBytes) || nextBytes <= 0)
+      ) {
+        return;
+      }
+      setMemoryBusy(true);
+      setMemoryError(null);
+      setPendingServiceMemoryLimits((prev) => ({
+        ...prev,
+        [serviceName]: nextBytes,
+      }));
+      try {
+        const updated = await invoke<Project>("set_project_memory_limit", {
+          id: project.id,
+          service: serviceName,
+          memoryBytes: nextBytes,
+        });
+        const confirmed = updated?.serviceMemoryLimits?.[serviceName] ?? null;
+        setPendingServiceMemoryLimits((prev) => ({
+          ...prev,
+          [serviceName]: confirmed,
+        }));
+        setMemoryRestartNotice(running);
+        onUpdated();
+      } catch (err) {
+        setPendingServiceMemoryLimits((prev) => {
+          const next = { ...prev };
+          delete next[serviceName];
+          return next;
+        });
         setMemoryError(errorMessage(err));
       } finally {
         setMemoryBusy(false);
@@ -1348,52 +1469,146 @@ export function InstalledRuntimeControls({
         <summary className="section-disclosure">
           Resources
           <span className="creation-disclosure-meta">
-            {effectiveMemoryBytes !== null
-              ? `${formatMemoryLimit(effectiveMemoryBytes)} limit`
-              : defaultMemoryLabel}
+            {showPerServiceMemory
+              ? `${formatMemoryBudget(currentBudget.totalBytes)} total${customServiceOverrideCount > 0 ? ` · ${customServiceOverrideCount} custom` : ""}`
+              : effectiveMemoryBytes !== null
+                ? `${formatMemoryLimit(effectiveMemoryBytes)} limit`
+                : defaultMemoryLabel}
           </span>
         </summary>
         <div className="creation-tailscale-body">
-          <div className="creation-tailscale-row">
-            <div className="creation-tailscale-label">
-              <span>Memory limit</span>
-              <p className="hint">
-                Upper RAM ceiling per container (does not reserve RAM while
-                idle). Increase if this Pocket needs more headroom for media
-                scanning, transcoding, or large workloads.
-              </p>
-            </div>
-            <select
-              className="resource-limit-select"
-              aria-label={`Memory limit for ${project.manifest.metadata.name}`}
-              value={
-                effectiveMemoryBytes === null
-                  ? ""
-                  : String(effectiveMemoryBytes)
-              }
-              disabled={busy || memoryBusy}
-              onChange={(e) => void handleChangeMemoryLimit(e.target.value)}
-            >
-              <option value="">{defaultMemoryLabel}</option>
-              {MEMORY_LIMIT_PRESETS.map((opt) => (
-                <option key={opt.bytes} value={String(opt.bytes)}>
-                  {opt.label}
-                </option>
-              ))}
-              {effectiveMemoryBytes !== null &&
-                !MEMORY_LIMIT_PRESETS.some(
-                  (opt) => opt.bytes === effectiveMemoryBytes,
-                ) && (
-                  <option value={String(effectiveMemoryBytes)}>
-                    {formatMemoryLimit(effectiveMemoryBytes)}
+          {showPerServiceMemory ? (
+            <>
+              <div className="creation-tailscale-label">
+                <span>Service memory limits</span>
+                <p className="hint">
+                  Upper RAM ceiling per service (does not reserve RAM while
+                  idle). Tune individual services without inflating every
+                  container.
+                </p>
+              </div>
+              {effectiveMemoryBytes !== null && (
+                <div className="resource-legacy-override">
+                  <span className="hint">
+                    All-services override active (
+                    {formatMemoryLimit(effectiveMemoryBytes)} each).
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy || memoryBusy}
+                    onClick={() => void handleChangeMemoryLimit("")}
+                  >
+                    Clear override
+                  </button>
+                </div>
+              )}
+              <div className="resource-service-list">
+                {perServiceDefaults.map(([svcName, defaultBytes]) => {
+                  const overrideBytes =
+                    effectiveServiceMemoryLimits[svcName] ?? null;
+                  const fallbackLabel =
+                    effectiveMemoryBytes !== null
+                      ? `Override (${formatMemoryLimit(effectiveMemoryBytes)})`
+                      : `App default (${formatMemoryLimit(defaultBytes)})`;
+                  return (
+                    <div key={svcName} className="resource-service-row">
+                      <span className="resource-service-name">{svcName}</span>
+                      <select
+                        className="resource-limit-select"
+                        aria-label={`Memory limit for ${svcName}`}
+                        value={
+                          overrideBytes === null ? "" : String(overrideBytes)
+                        }
+                        disabled={busy || memoryBusy}
+                        onChange={(e) =>
+                          void handleChangeServiceMemoryLimit(
+                            svcName,
+                            e.target.value,
+                          )
+                        }
+                      >
+                        <option value="">{fallbackLabel}</option>
+                        {MEMORY_LIMIT_PRESETS.map((opt) => (
+                          <option key={opt.bytes} value={String(opt.bytes)}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        {overrideBytes !== null &&
+                          !MEMORY_LIMIT_PRESETS.some(
+                            (opt) => opt.bytes === overrideBytes,
+                          ) && (
+                            <option value={String(overrideBytes)}>
+                              {formatMemoryLimit(overrideBytes)}
+                            </option>
+                          )}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <div className="creation-tailscale-row">
+              <div className="creation-tailscale-label">
+                <span>Memory limit</span>
+                <p className="hint">
+                  Upper RAM ceiling per container (does not reserve RAM while
+                  idle).
+                  {effectiveMemoryBytes !== null && effectiveServiceCount > 1
+                    ? ` Applies to each of the ${effectiveServiceCount} services (${formatMemoryBudget(effectiveMemoryBytes * effectiveServiceCount)} combined).`
+                    : " Increase if this Pocket needs more headroom for media scanning, transcoding, or large workloads."}
+                </p>
+              </div>
+              <select
+                className="resource-limit-select"
+                aria-label={`Memory limit for ${project.manifest.metadata.name}`}
+                value={
+                  effectiveMemoryBytes === null
+                    ? ""
+                    : String(effectiveMemoryBytes)
+                }
+                disabled={busy || memoryBusy}
+                onChange={(e) => void handleChangeMemoryLimit(e.target.value)}
+              >
+                <option value="">{defaultMemoryLabel}</option>
+                {MEMORY_LIMIT_PRESETS.map((opt) => (
+                  <option key={opt.bytes} value={String(opt.bytes)}>
+                    {opt.label}
                   </option>
-                )}
-            </select>
-          </div>
+                ))}
+                {effectiveMemoryBytes !== null &&
+                  !MEMORY_LIMIT_PRESETS.some(
+                    (opt) => opt.bytes === effectiveMemoryBytes,
+                  ) && (
+                    <option value={String(effectiveMemoryBytes)}>
+                      {formatMemoryLimit(effectiveMemoryBytes)}
+                    </option>
+                  )}
+              </select>
+            </div>
+          )}
+          {hasAnyMemoryOverride && project.developmentLinked && (
+            <p className="hint">
+              Local memory overrides apply only on this machine — update{" "}
+              <code>{isV2 ? "mem_limit in compose.yaml" : "your Pocket"}</code>{" "}
+              before publishing to Pockets Hub.
+            </p>
+          )}
           {memoryRestartNotice && (
             <p className="hint" role="status">
               Restart this Pocket to apply the updated memory limit.
             </p>
+          )}
+          {memoryBudgetWarning && (
+            <div
+              className="runtime-warning-banner resource-memory-warning"
+              role="note"
+            >
+              <div className="runtime-warning-content">
+                <IconAlertTriangle size={14} className="runtime-warning-icon" />
+                <span>{describeMemoryWarningShort(memoryBudgetWarning)}</span>
+              </div>
+            </div>
           )}
           {memoryError && (
             <div className="error-row">

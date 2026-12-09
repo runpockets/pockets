@@ -223,6 +223,8 @@ struct SetMemoryLimitArgs {
     id: String,
     #[serde(default)]
     memory_bytes: Option<u64>,
+    #[serde(default)]
+    service: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -824,8 +826,13 @@ async fn dispatch_lifecycle(
         "set_project_memory_limit" => {
             let args: SetMemoryLimitArgs = parse_args(body)?;
             to_json(
-                project_lifecycle::set_project_memory_limit(ctx, args.id, args.memory_bytes)
-                    .await?,
+                project_lifecycle::set_project_memory_limit(
+                    ctx,
+                    args.id,
+                    args.memory_bytes,
+                    args.service,
+                )
+                .await?,
             )
         }
         "list_project_data_snapshots" => {

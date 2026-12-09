@@ -24,6 +24,12 @@ import { IconExternalLink, IconPlus } from "./Icons";
 import { FileIcon } from "./FileIcon";
 import { InstalledRuntimeControls } from "./InstalledRuntimeControls";
 import {
+  evaluateStartMemoryWarning,
+  type MemoryRuntimeOverview,
+  type StartMemoryWarning,
+} from "./memoryBudget";
+import { MemoryWarningModal } from "./MemoryWarningModal";
+import {
   PreUpdateSnapshots,
   type RestoreSnapshotResult,
 } from "./PreUpdateSnapshots";
@@ -140,8 +146,12 @@ export interface Project {
     context?: string | null;
   } | null;
   memoryLimitBytes?: number | null;
+  serviceMemoryLimits?: Record<string, number>;
   defaultMemoryLimitBytes?: number | null;
   defaultMemoryLimitMaxBytes?: number | null;
+  defaultTotalMemoryLimitBytes?: number | null;
+  serviceCount?: number | null;
+  serviceDefaultMemoryLimits?: Record<string, number>;
 }
 
 function pocketLogoInitial(name: string): string {
@@ -581,6 +591,11 @@ export interface CreationPanelProps {
   /** Number of virtual CPU cores available to the container runtime, used to
    *  normalize per-Pocket CPU into a 0–100% share of total capacity. */
   cpuCores?: number | null;
+  /** Detected container engines and memory capacities, used to warn before
+   *  starting a Pocket whose memory budget exceeds available runtime RAM. */
+  runtimeOverview?: MemoryRuntimeOverview | null;
+  /** Called after the user resizes Podman VM memory from a pre-start warning. */
+  onRuntimeOverviewUpdated?: (overview?: MemoryRuntimeOverview) => void;
   workspace?: { project: Project; host: HTMLElement };
 }
 
@@ -615,6 +630,8 @@ export default function CreationPanel({
   refreshKey = 0,
   usageByProject,
   cpuCores,
+  runtimeOverview,
+  onRuntimeOverviewUpdated,
   workspace,
 }: CreationPanelProps) {
   const { setOverlay } = useOverlay();
@@ -687,6 +704,11 @@ export default function CreationPanel({
     url: string;
   } | null>(null);
   const [qrCopied, setQrCopied] = useState(false);
+  const [memoryWarning, setMemoryWarning] = useState<{
+    warning: StartMemoryWarning;
+    actionLabel: "start" | "build & start";
+    proceed: () => void;
+  } | null>(null);
   // The confirmation's strength follows the record's persisted phase: only
   // an installed pocket pays the typed-name gate; a draft's confirmation is
   // satisfied by the Delete Pocket button alone. Read by the confirm guard
@@ -1025,9 +1047,22 @@ export default function CreationPanel({
     [loadStatus, refresh, refreshStatuses, startAndOpen],
   );
 
+  const getOtherRunningContext = useCallback(() => {
+    const allProjects =
+      projects.status === "ready" ? projects.value : undefined;
+    const runningIds: string[] = [];
+    for (const [id, entry] of Object.entries(statuses)) {
+      if (entry.status === "ready" && entry.value.state === "running") {
+        runningIds.push(id);
+      }
+    }
+    return { projects: allProjects, runningProjectIds: runningIds };
+  }, [projects, statuses]);
+
   /**
    * The card's Visit / Open button: opens directly when the Pocket is already
-   * running and ready, otherwise runs the start-then-open sequence.
+   * running and ready, otherwise checks memory headroom and runs the
+   * start-then-open sequence.
    */
   const handleOpen = useCallback(
     (project: Project) => {
@@ -1039,13 +1074,38 @@ export default function CreationPanel({
       if (alreadyReady) {
         return openReadyProject(project.id, project.manifest.metadata.name);
       }
+      const warning = evaluateStartMemoryWarning(
+        project,
+        runtimeOverview,
+        usageByProject,
+        undefined,
+        getOtherRunningContext(),
+      );
+      if (warning) {
+        setMemoryWarning({
+          warning,
+          actionLabel: "start",
+          proceed: () => {
+            setMemoryWarning(null);
+            void startAndOpen(project.id, project.manifest.metadata.name);
+          },
+        });
+        return;
+      }
       return startAndOpen(project.id, project.manifest.metadata.name);
     },
-    [openReadyProject, startAndOpen, statuses],
+    [
+      getOtherRunningContext,
+      openReadyProject,
+      runtimeOverview,
+      startAndOpen,
+      statuses,
+      usageByProject,
+    ],
   );
 
   /** Starts a stopped Pocket without opening it in a browser tab. */
-  const handleStart = useCallback(
+  const runStart = useCallback(
     async (project: Project) => {
       const id = project.id;
       setLifecycle({
@@ -1073,6 +1133,31 @@ export default function CreationPanel({
     [applyStatus, loadStatus],
   );
 
+  const handleStart = useCallback(
+    (project: Project) => {
+      const warning = evaluateStartMemoryWarning(
+        project,
+        runtimeOverview,
+        usageByProject,
+        undefined,
+        getOtherRunningContext(),
+      );
+      if (warning) {
+        setMemoryWarning({
+          warning,
+          actionLabel: "start",
+          proceed: () => {
+            setMemoryWarning(null);
+            void runStart(project);
+          },
+        });
+        return;
+      }
+      void runStart(project);
+    },
+    [getOtherRunningContext, runStart, runtimeOverview, usageByProject],
+  );
+
   /**
    * Starts the one build operation allowed at a time — the same command
    * serves a fresh draft's Build and start and a built Pocket's Update. The
@@ -1090,7 +1175,7 @@ export default function CreationPanel({
    * the only thing that crosses. An Update passes false: applying a new
    * version to a Pocket the user is looking at must not hijack their browser.
    */
-  const handleBuild = useCallback(
+  const runBuild = useCallback(
     async (project: Project, openAfter: boolean) => {
       const seq = ++buildSeqRef.current;
       stopPolling();
@@ -1207,6 +1292,33 @@ export default function CreationPanel({
       }
     },
     [loadStatus, refresh, runtimeReady, startAndOpen, stopPolling],
+  );
+
+  const handleBuild = useCallback(
+    (project: Project, openAfter: boolean) => {
+      if (openAfter) {
+        const warning = evaluateStartMemoryWarning(
+          project,
+          runtimeOverview,
+          usageByProject,
+          undefined,
+          getOtherRunningContext(),
+        );
+        if (warning) {
+          setMemoryWarning({
+            warning,
+            actionLabel: "build & start",
+            proceed: () => {
+              setMemoryWarning(null);
+              void runBuild(project, true);
+            },
+          });
+          return;
+        }
+      }
+      void runBuild(project, openAfter);
+    },
+    [getOtherRunningContext, runBuild, runtimeOverview, usageByProject],
   );
 
   const handleStop = useCallback(
@@ -1944,6 +2056,9 @@ export default function CreationPanel({
       build={activeBuild && activeBuild.id === project.id ? activeBuild : null}
       status={statuses[project.id]}
       usage={usageByProject?.[project.id] ?? null}
+      usageByProject={usageByProject}
+      otherRunningContext={getOtherRunningContext()}
+      runtimeOverview={runtimeOverview}
       cpuCores={cpuCores ?? null}
       operation={
         lifecycle && lifecycle.id === project.id ? lifecycle.operation : null
@@ -2424,6 +2539,15 @@ export default function CreationPanel({
           </div>,
           document.body,
         )}
+      {memoryWarning !== null && (
+        <MemoryWarningModal
+          warning={memoryWarning.warning}
+          actionLabel={memoryWarning.actionLabel}
+          onCancel={() => setMemoryWarning(null)}
+          onProceed={memoryWarning.proceed}
+          onRuntimeOverviewUpdated={onRuntimeOverviewUpdated}
+        />
+      )}
     </section>
   );
 }
@@ -2437,6 +2561,9 @@ function ProjectCard({
   build,
   status,
   usage,
+  usageByProject,
+  otherRunningContext,
+  runtimeOverview,
   cpuCores,
   operation,
   startingOnly,
@@ -2492,6 +2619,9 @@ function ProjectCard({
   build: ActiveBuild | null;
   status: LoadState<PocketStatus> | undefined;
   usage: PocketUsage | null;
+  usageByProject?: Record<string, PocketUsage>;
+  otherRunningContext?: { projects?: Project[]; runningProjectIds?: string[] };
+  runtimeOverview?: MemoryRuntimeOverview | null;
   cpuCores: number | null;
   operation: LifecycleOperation | null;
   startingOnly: boolean;
@@ -3167,24 +3297,34 @@ function ProjectCard({
                   type="button"
                   className="creation-start"
                   aria-label={inWorkspace ? "Start installed app" : undefined}
+                  title={startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
                   onClick={() => onStart(project)}
                   disabled={!canStart}
                 >
                   <span className="creation-start-icon" aria-hidden="true" />
-                  {startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
+                  <span className="creation-lifecycle-label">
+                    {startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
+                  </span>
                 </button>
               ) : (
                 <button
                   type="button"
                   className="creation-stop"
                   aria-label={inWorkspace ? "Stop installed app" : undefined}
+                  title={
+                    operation === "stopping"
+                      ? LIFECYCLE_LABELS.stopping
+                      : "Stop"
+                  }
                   onClick={() => onStop(project)}
                   disabled={!canStop}
                 >
                   <span className="creation-stop-icon" aria-hidden="true" />
-                  {operation === "stopping"
-                    ? LIFECYCLE_LABELS.stopping
-                    : "Stop"}
+                  <span className="creation-lifecycle-label">
+                    {operation === "stopping"
+                      ? LIFECYCLE_LABELS.stopping
+                      : "Stop"}
+                  </span>
                 </button>
               ))}
             {(onAskDelete || (running && statusValue?.url)) && (
@@ -3480,7 +3620,13 @@ function ProjectCard({
                 services={
                   status?.status === "ready" ? status.value.services : undefined
                 }
-                onUpdated={onRestored}
+                runtimeOverview={runtimeOverview}
+                usageByProject={usageByProject}
+                otherRunningContext={otherRunningContext}
+                onUpdated={() => {
+                  onDismissOperationError();
+                  onRestored();
+                }}
               />
             )}
             <details

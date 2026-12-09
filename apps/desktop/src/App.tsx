@@ -70,6 +70,11 @@ import { FullscreenProvider, useFullscreen } from "./useFullscreen";
 import { OverlayProvider } from "./OverlayContext";
 import { formatMemoryCap } from "./formatBytes";
 import {
+  evaluateStartMemoryWarning,
+  type StartMemoryWarning,
+} from "./memoryBudget";
+import { MemoryWarningModal } from "./MemoryWarningModal";
+import {
   CHAT_MIN_WIDTH,
   PREVIEW_MIN_WIDTH,
   loadLayout,
@@ -107,6 +112,7 @@ interface EngineCapabilities {
   cpuCores?: number | null;
   hostCpuCores?: number | null;
   memoryBytes?: number | null;
+  hostMemoryBytes?: number | null;
   rootless?: boolean | null;
   vmIsolated: boolean;
   secretsMode: "nativeEngineSecrets" | "ephemeralEnvFile";
@@ -628,6 +634,37 @@ export default function App() {
           ? (selectedStatus.value.tailscale?.url ?? selectedStatus.value.url)
           : selectedStatus.value.url) ?? null)
       : null;
+  const [runtimeOverview, setRuntimeOverview] =
+    useState<RuntimeOverview | null>(null);
+  const [switchingRuntime, setSwitchingRuntime] = useState(false);
+  const [pendingStartWarning, setPendingStartWarning] = useState<{
+    warning: StartMemoryWarning;
+    resolve: (proceed: boolean) => void;
+  } | null>(null);
+
+  const confirmStartMemory = useCallback(
+    (project: Project): Promise<boolean> => {
+      const runningProjectIds: string[] = [];
+      for (const [id, entry] of Object.entries(catalog.statuses)) {
+        if (entry.status === "ready" && entry.value.state === "running") {
+          runningProjectIds.push(id);
+        }
+      }
+      const warning = evaluateStartMemoryWarning(
+        project,
+        runtimeOverview,
+        usageByProject,
+        undefined,
+        { projects: catalog.projects, runningProjectIds },
+      );
+      if (!warning) return Promise.resolve(true);
+      return new Promise<boolean>((resolve) => {
+        setPendingStartWarning({ warning, resolve });
+      });
+    },
+    [catalog.projects, catalog.statuses, runtimeOverview, usageByProject],
+  );
+
   const installedPreviewView =
     selectedProject !== null && selectedInstalledBuilt
       ? {
@@ -639,6 +676,8 @@ export default function App() {
             selectedProject.builtImageId ??
             selectedProject.sourceDigest,
           onStart: async () => {
+            const ok = await confirmStartMemory(selectedProject);
+            if (!ok) return;
             await invoke("start_project", { id: selectedProject.id });
             setRefreshKey((value) => value + 1);
           },
@@ -673,10 +712,6 @@ export default function App() {
       cancelled = true;
     };
   }, [paneHidden, previewProjectId]);
-
-  const [runtimeOverview, setRuntimeOverview] =
-    useState<RuntimeOverview | null>(null);
-  const [switchingRuntime, setSwitchingRuntime] = useState(false);
 
   const refreshRuntimeOverview = useCallback(async () => {
     try {
@@ -1250,6 +1285,7 @@ export default function App() {
                               : null) ??
                             null
                           }
+                          runtimeOverview={runtimeOverview}
                           onToggleSidebar={toggleSidebar}
                           onTogglePreview={togglePreview}
                           onCreated={handleDevelopmentCreated}
@@ -1274,6 +1310,9 @@ export default function App() {
                             preview.status?.state === "updating"
                           }
                           onRestartInstalled={async () => {
+                            const ok =
+                              await confirmStartMemory(selectedProject);
+                            if (!ok) return;
                             await invoke("stop_project", {
                               id: selectedProject.id,
                             });
@@ -1441,6 +1480,17 @@ export default function App() {
                           refreshKey={refreshKey}
                           usageByProject={usageByProject}
                           cpuCores={sidebarCapacity.cpuCores}
+                          runtimeOverview={runtimeOverview}
+                          onRuntimeOverviewUpdated={(updated) => {
+                            if (
+                              updated &&
+                              Array.isArray(updated.engines) &&
+                              "active" in updated
+                            ) {
+                              setRuntimeOverview(updated as RuntimeOverview);
+                            }
+                            void refreshRuntime();
+                          }}
                           workspace={
                             selectedProject && workspaceControls
                               ? {
@@ -1573,6 +1623,31 @@ export default function App() {
             onClose={() => setUpdateModalOpen(false)}
             onRecheck={() => void checkAppUpdate(true)}
           />
+          {pendingStartWarning !== null && (
+            <MemoryWarningModal
+              warning={pendingStartWarning.warning}
+              onCancel={() => {
+                const { resolve } = pendingStartWarning;
+                setPendingStartWarning(null);
+                resolve(false);
+              }}
+              onProceed={() => {
+                const { resolve } = pendingStartWarning;
+                setPendingStartWarning(null);
+                resolve(true);
+              }}
+              onRuntimeOverviewUpdated={(updated) => {
+                if (
+                  updated &&
+                  Array.isArray(updated.engines) &&
+                  "active" in updated
+                ) {
+                  setRuntimeOverview(updated as RuntimeOverview);
+                }
+                void refreshRuntime();
+              }}
+            />
+          )}
         </div>
       </FullscreenProvider>
     </OverlayProvider>
@@ -1811,6 +1886,17 @@ function RuntimePanel({
         </div>
       </div>
 
+      {detection.status === "ready" &&
+        detection.value.state !== "ready" &&
+        detection.value.message && (
+          <div className="runtime-warning-banner" role="status">
+            <div className="runtime-warning-content">
+              <IconAlertTriangle size={14} className="runtime-warning-icon" />
+              <span>{detection.value.message}</span>
+            </div>
+          </div>
+        )}
+
       {showDualVmBanner && (
         <div className="runtime-warning-banner" role="note">
           <div className="runtime-warning-content">
@@ -1936,7 +2022,9 @@ function RuntimePanel({
         <details className="runtime-details">
           <summary>Technical details</summary>
           <div className="runtime-details-body">
-            <p className="muted">{detection.value.message}</p>
+            {detection.value.state === "ready" && (
+              <p className="muted">{detection.value.message}</p>
+            )}
             {overview && overview.engines.length > 0 && (
               <div className="runtime-engine-list">
                 {overview.engines.map((eng) => {

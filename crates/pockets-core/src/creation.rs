@@ -156,35 +156,76 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     } else {
                         (true, Vec::new())
                     };
-                let (default_memory_limit_bytes, default_memory_limit_max_bytes) =
-                    if project.installed_manifest().is_v2() {
-                        let range = store
-                            .source_path(&project.id)
-                            .ok()
-                            .and_then(|dir| {
-                                crate::compose::compile_app_plan(
-                                    project.installed_manifest(),
-                                    &dir,
-                                    &Default::default(),
-                                    crate::compose::CompileMode::StaticValidation,
-                                )
-                                .ok()
-                            })
-                            .and_then(|plan| {
-                                let mut iter =
-                                    plan.services.values().map(|s| s.resources.memory_bytes);
-                                let first = iter.next()?;
-                                let (min_b, max_b) =
-                                    iter.fold((first, first), |(lo, hi), b| (lo.min(b), hi.max(b)));
-                                Some((min_b, (max_b != min_b).then_some(max_b)))
-                            });
-                        match range {
-                            Some((min_b, max_b)) => (Some(min_b), max_b),
-                            None => (Some(crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES), None),
-                        }
+                let (
+                    default_memory_limit_bytes,
+                    default_memory_limit_max_bytes,
+                    default_total_memory_limit_bytes,
+                    service_count,
+                    service_default_memory_limits,
+                ) = if project.installed_manifest().is_v2() {
+                    let plan_dir = if project.installed.is_some() {
+                        crate::project_lifecycle::installed_snapshot_dir(&store, &project).ok()
                     } else {
-                        (Some(512 * 1024 * 1024), None)
+                        crate::development::linked_folder(&store, &project.id)
+                            .ok()
+                            .flatten()
+                            .filter(|d| d.is_dir())
+                            .or_else(|| store.source_path(&project.id).ok())
                     };
+                    let stats = plan_dir
+                        .and_then(|dir| {
+                            crate::compose::compile_app_plan(
+                                project.installed_manifest(),
+                                &dir,
+                                &Default::default(),
+                                crate::compose::CompileMode::StaticValidation,
+                            )
+                            .ok()
+                        })
+                        .and_then(|plan| {
+                            let count = u32::try_from(plan.services.len()).ok()?;
+                            if count == 0 {
+                                return None;
+                            }
+                            let total = plan.total_memory_bytes();
+                            let per_service: std::collections::BTreeMap<String, u64> = plan
+                                .services
+                                .iter()
+                                .map(|(name, svc)| (name.clone(), svc.resources.memory_bytes))
+                                .collect();
+                            let mut iter = plan.services.values().map(|s| s.resources.memory_bytes);
+                            let first = iter.next()?;
+                            let (min_b, max_b) =
+                                iter.fold((first, first), |(lo, hi), b| (lo.min(b), hi.max(b)));
+                            Some((
+                                min_b,
+                                (max_b != min_b).then_some(max_b),
+                                total,
+                                count,
+                                per_service,
+                            ))
+                        });
+                    match stats {
+                        Some((min_b, max_b, total, count, per_service)) => {
+                            (Some(min_b), max_b, Some(total), Some(count), per_service)
+                        }
+                        None => (
+                            Some(crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES),
+                            None,
+                            Some(crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES),
+                            Some(1),
+                            std::collections::BTreeMap::new(),
+                        ),
+                    }
+                } else {
+                    (
+                        Some(512 * 1024 * 1024),
+                        None,
+                        Some(512 * 1024 * 1024),
+                        Some(1),
+                        std::collections::BTreeMap::new(),
+                    )
+                };
                 ProjectView {
                     project,
                     development_linked,
@@ -194,6 +235,9 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     preview_unavailable_reason,
                     default_memory_limit_bytes,
                     default_memory_limit_max_bytes,
+                    default_total_memory_limit_bytes,
+                    service_count,
+                    service_default_memory_limits,
                 }
             })
             .collect::<Vec<_>>())
@@ -219,6 +263,12 @@ pub struct ProjectView {
     pub default_memory_limit_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_memory_limit_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_total_memory_limit_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub service_default_memory_limits: std::collections::BTreeMap<String, u64>,
 }
 
 /// Imports one Pocket folder and returns the persisted record.
