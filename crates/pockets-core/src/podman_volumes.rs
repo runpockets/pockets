@@ -934,17 +934,17 @@ async fn reconfigure_podman_external_drives_macos(
 }
 
 const MIN_PODMAN_VM_MEMORY_MIB: u64 = 1024;
-const MAX_PODMAN_VM_MEMORY_MIB: u64 = 16384;
+const MAX_PODMAN_VM_MEMORY_MIB: u64 = 65536;
 
 /// Validates a requested macOS Podman VM memory allocation in MiB against both
-/// Pockets' safe bounds (1 GiB ..= 16 GiB) and host physical RAM (at most 75%).
+/// Pockets' safe bounds (1 GiB ..= 64 GiB) and host physical RAM (at most 75%).
 pub(crate) fn validate_podman_vm_memory_mib(
     memory_mib: u64,
     host_memory_bytes: Option<u64>,
 ) -> Result<(), String> {
     if !(MIN_PODMAN_VM_MEMORY_MIB..=MAX_PODMAN_VM_MEMORY_MIB).contains(&memory_mib) {
         return Err(format!(
-            "Podman VM memory must be between 1 GiB (1024 MiB) and 16 GiB (16384 MiB); got {memory_mib} MiB."
+            "Podman VM memory must be between 1 GiB (1024 MiB) and 64 GiB (65536 MiB); got {memory_mib} MiB."
         ));
     }
     if let Some(host_bytes) = host_memory_bytes {
@@ -1116,6 +1116,10 @@ mod tests {
         assert!(validate_podman_vm_memory_mib(12288, host_16g).is_ok());
         assert!(validate_podman_vm_memory_mib(16384, host_16g).is_err());
         assert!(validate_podman_vm_memory_mib(512, host_16g).is_err());
-        assert!(validate_podman_vm_memory_mib(32768, Some(64 * 1024 * 1024 * 1024)).is_err());
+        assert!(validate_podman_vm_memory_mib(32768, Some(64 * 1024 * 1024 * 1024)).is_ok());
+        assert!(validate_podman_vm_memory_mib(49152, Some(64 * 1024 * 1024 * 1024)).is_ok());
+        assert!(validate_podman_vm_memory_mib(65536, Some(64 * 1024 * 1024 * 1024)).is_err());
+        assert!(validate_podman_vm_memory_mib(65536, Some(128 * 1024 * 1024 * 1024)).is_ok());
+        assert!(validate_podman_vm_memory_mib(81920, Some(128 * 1024 * 1024 * 1024)).is_err());
     }
 }

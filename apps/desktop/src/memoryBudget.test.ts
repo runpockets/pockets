@@ -257,16 +257,24 @@ describe("memoryBudget", () => {
     expect(warning!.recommendedCoversBudget).toBe(false);
   });
 
-  it("offers no resize button when Podman VM is already at the 16 GiB max", () => {
+  it("recommends up to 32 GiB on a 128 GiB Mac and offers no resize button at the 64 GiB max", () => {
     const huge: MemoryProjectLike = {
       ...makeImmichProject(6 * GIB), // 4 * 6 GiB = 24 GiB
     };
-    const warning = evaluateStartMemoryWarning(
+    const from16 = evaluateStartMemoryWarning(
       huge,
       makeOverview({ podmanMemBytes: Math.round(15.5 * GIB) }),
     );
-    expect(warning).not.toBeNull();
-    expect(warning!.recommendedPodmanMemoryMib).toBeNull();
+    expect(from16).not.toBeNull();
+    expect(from16!.recommendedPodmanMemoryMib).toBe(32768);
+    expect(from16!.recommendedCoversBudget).toBe(true);
+
+    const atMax = evaluateStartMemoryWarning(
+      makeImmichProject(20 * GIB), // 4 * 20 GiB = 80 GiB
+      makeOverview({ podmanMemBytes: Math.round(62 * GIB) }),
+    );
+    expect(atMax).not.toBeNull();
+    expect(atMax!.recommendedPodmanMemoryMib).toBeNull();
   });
 
   it("formats byte budgets cleanly", () => {

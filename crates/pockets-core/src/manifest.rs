@@ -1227,9 +1227,9 @@ fn validate_v2(v2: &ManifestV2, runtime_variables: &[RuntimeVariable]) -> Result
         if let Some(res) = &svc.resources {
             if let Some(mem) = &res.memory {
                 let bytes = parse_byte_size(&format!("services.{svc_name}.resources.memory"), mem)?;
-                if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&bytes) {
+                if !(16 * 1024 * 1024..=64 * 1024 * 1024 * 1024).contains(&bytes) {
                     return Err(format!(
-                        "services.{svc_name}.resources.memory must be between 16m and 16g (got {mem:?})."
+                        "services.{svc_name}.resources.memory must be between 16m and 64g (got {mem:?})."
                     ));
                 }
             }

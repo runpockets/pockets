@@ -348,7 +348,7 @@ pub async fn set_project_network_mode(
 }
 
 const MIN_POCKET_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_POCKET_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_POCKET_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Updates the owner-configured container memory ceiling override for an
 /// installed Pocket (`None` restores the manifest / Compose default).
@@ -365,7 +365,7 @@ pub async fn set_project_memory_limit(
     if let Some(bytes) = memory_bytes {
         if !(MIN_POCKET_MEMORY_BYTES..=MAX_POCKET_MEMORY_BYTES).contains(&bytes) {
             return Err(
-                "Memory limit must be between 16 MiB and 16 GiB (or cleared to use the Pocket default)."
+                "Memory limit must be between 16 MiB and 64 GiB (or cleared to use the Pocket default)."
                     .to_owned(),
             );
         }

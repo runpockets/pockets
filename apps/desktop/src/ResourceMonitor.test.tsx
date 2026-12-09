@@ -488,4 +488,50 @@ describe("ResourceMonitor refresh lifecycle", () => {
     });
     expect(invokeMock).toHaveBeenCalledTimes(3);
   });
+
+  it("displays used / limit memory per Pocket and per service when limits are reported", async () => {
+    const MIB = 1024 * 1024;
+    const GIB = 1024 * 1024 * 1024;
+    invokeMock.mockResolvedValueOnce({
+      sampledAtMs: 1_700_000_000_000,
+      pockets: [
+        {
+          id: "immich",
+          name: "Immich",
+          state: "running",
+          cpuPercent: 18,
+          memoryBytes: 1536 * MIB,
+          memoryLimitBytes: 8.5 * GIB,
+          services: [
+            {
+              name: "immich-server",
+              state: "running",
+              cpuPercent: 10,
+              memoryBytes: 512 * MIB,
+              memoryLimitBytes: 2 * GIB,
+            },
+            {
+              name: "immich-machine-learning",
+              state: "running",
+              cpuPercent: 8,
+              memoryBytes: 1024 * MIB,
+              memoryLimitBytes: 6 * GIB,
+            },
+          ],
+        },
+      ],
+      totals: { cpuPercent: 18, memoryBytes: 1536 * MIB },
+      warnings: [],
+    });
+
+    render(<ResourceMonitor />);
+    openMonitor();
+
+    const table = await screen.findByRole("table");
+    expect(table.textContent).toContain("/ 8.5 GiB");
+    expect(table.textContent).toContain("↳ immich-server");
+    expect(table.textContent).toContain("/ 2 GiB");
+    expect(table.textContent).toContain("↳ immich-machine-learning");
+    expect(table.textContent).toContain("/ 6 GiB");
+  });
 });

@@ -67,6 +67,10 @@ const MEMORY_LIMIT_PRESETS: Array<{ label: string; bytes: number }> = [
   { label: "8 GiB", bytes: 8 * 1024 * 1024 * 1024 },
   { label: "12 GiB", bytes: 12 * 1024 * 1024 * 1024 },
   { label: "16 GiB", bytes: 16 * 1024 * 1024 * 1024 },
+  { label: "24 GiB", bytes: 24 * 1024 * 1024 * 1024 },
+  { label: "32 GiB", bytes: 32 * 1024 * 1024 * 1024 },
+  { label: "48 GiB", bytes: 48 * 1024 * 1024 * 1024 },
+  { label: "64 GiB", bytes: 64 * 1024 * 1024 * 1024 },
 ];
 
 function formatMemoryLimit(bytes: number): string {
@@ -365,6 +369,27 @@ export function InstalledRuntimeControls({
     1,
     project.serviceCount ?? (serviceList.length > 0 ? serviceList.length : 1),
   );
+  const targetEngine =
+    project.runtimeBinding?.engine ?? runtimeOverview?.defaultEngine;
+  const targetEngineEntry = runtimeOverview?.engines.find(
+    (entry) => entry.engine === targetEngine,
+  );
+  const hostMemoryBytes =
+    targetEngineEntry?.capabilities.hostMemoryBytes ?? null;
+  const availableMemoryPresets = MEMORY_LIMIT_PRESETS.filter((opt) => {
+    // Always offer up to 16 GiB; show 24–64 GiB when host RAM supports it
+    // (or when host RAM is unknown).
+    if (opt.bytes <= 16 * 1024 * 1024 * 1024) return true;
+    if (
+      typeof hostMemoryBytes === "number" &&
+      Number.isFinite(hostMemoryBytes) &&
+      hostMemoryBytes > 0
+    ) {
+      return opt.bytes <= hostMemoryBytes;
+    }
+    return true;
+  });
+
   const memoryBudgetWarning = evaluateStartMemoryWarning(
     project,
     runtimeOverview,
@@ -1528,13 +1553,13 @@ export function InstalledRuntimeControls({
                         }
                       >
                         <option value="">{fallbackLabel}</option>
-                        {MEMORY_LIMIT_PRESETS.map((opt) => (
+                        {availableMemoryPresets.map((opt) => (
                           <option key={opt.bytes} value={String(opt.bytes)}>
                             {opt.label}
                           </option>
                         ))}
                         {overrideBytes !== null &&
-                          !MEMORY_LIMIT_PRESETS.some(
+                          !availableMemoryPresets.some(
                             (opt) => opt.bytes === overrideBytes,
                           ) && (
                             <option value={String(overrideBytes)}>
@@ -1571,13 +1596,13 @@ export function InstalledRuntimeControls({
                 onChange={(e) => void handleChangeMemoryLimit(e.target.value)}
               >
                 <option value="">{defaultMemoryLabel}</option>
-                {MEMORY_LIMIT_PRESETS.map((opt) => (
+                {availableMemoryPresets.map((opt) => (
                   <option key={opt.bytes} value={String(opt.bytes)}>
                     {opt.label}
                   </option>
                 ))}
                 {effectiveMemoryBytes !== null &&
-                  !MEMORY_LIMIT_PRESETS.some(
+                  !availableMemoryPresets.some(
                     (opt) => opt.bytes === effectiveMemoryBytes,
                   ) && (
                     <option value={String(effectiveMemoryBytes)}>

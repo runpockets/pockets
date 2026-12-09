@@ -1,6 +1,11 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
-import { formatBytes, formatPercent, normalizeCpuPercent } from "./formatBytes";
+import {
+  formatBytes,
+  formatMemoryCap,
+  formatPercent,
+  normalizeCpuPercent,
+} from "./formatBytes";
 import "./ResourceMonitor.css";
 
 interface ServiceUsage {
@@ -8,6 +13,7 @@ interface ServiceUsage {
   state: "running" | "stopped" | "unavailable";
   cpuPercent: number | null;
   memoryBytes: number | null;
+  memoryLimitBytes?: number | null;
 }
 
 /** Per-Pocket usage. Pocket CPU is per virtual core: 100% is one core. */
@@ -17,6 +23,7 @@ interface PocketUsage {
   state: "running" | "stopped" | "unavailable";
   cpuPercent: number | null;
   memoryBytes: number | null;
+  memoryLimitBytes?: number | null;
   services?: ServiceUsage[];
 }
 
@@ -79,6 +86,25 @@ function memoryText(
   return `${used} of ${formatBytes(totalBytes)}`;
 }
 
+function memoryWithLimit(bytes: number | null, limitBytes?: number | null) {
+  const used = memoryText(bytes);
+  if (used === null) return <Dash />;
+  if (
+    typeof limitBytes === "number" &&
+    Number.isFinite(limitBytes) &&
+    limitBytes > 0
+  ) {
+    return (
+      <>
+        {used}{" "}
+        <span className="resource-mem-limit">
+          / {formatMemoryCap(limitBytes)}
+        </span>
+      </>
+    );
+  }
+  return used;
+}
 function formatTime(ms: number): string | null {
   const date = new Date(ms);
   return Number.isFinite(date.getTime()) ? date.toLocaleTimeString() : null;
@@ -367,7 +393,10 @@ export default function ResourceMonitor({
                                 ) ?? <Dash />}
                               </td>
                               <td className="resource-col-num">
-                                {memoryText(pocket.memoryBytes) ?? <Dash />}
+                                {memoryWithLimit(
+                                  pocket.memoryBytes,
+                                  pocket.memoryLimitBytes,
+                                )}
                               </td>
                             </tr>
                             {pocket.services &&
@@ -400,7 +429,10 @@ export default function ResourceMonitor({
                                     ) ?? <Dash />}
                                   </td>
                                   <td className="resource-col-num">
-                                    {memoryText(svc.memoryBytes) ?? <Dash />}
+                                    {memoryWithLimit(
+                                      svc.memoryBytes,
+                                      svc.memoryLimitBytes,
+                                    )}
                                   </td>
                                 </tr>
                               ))}

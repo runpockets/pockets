@@ -106,11 +106,11 @@ export const ENGINE_MEMORY_WARN_RATIO = 0.85;
 const VM_USABLE_RATIO = 0.95;
 
 export const PODMAN_VM_MEMORY_PRESETS_MIB = [
-  2048, 4096, 6144, 8192, 12288, 16384,
+  2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536,
 ] as const;
 
 const MIN_PODMAN_VM_MEMORY_MIB = 1024;
-const MAX_PODMAN_VM_MEMORY_MIB = 16384;
+const MAX_PODMAN_VM_MEMORY_MIB = 65536;
 
 export function formatEngineDisplayName(engine: MemoryEngineKind): string {
   return engine === "docker" ? "Docker" : "Podman";
@@ -237,9 +237,27 @@ export function getPocketMemoryBudget(
 }
 
 /**
+ * Estimates the configured Podman VM memory in MiB from Linux guest usable RAM.
+ * Guest kernels reserve ~2–5% of VM RAM (which is > 1 GiB on 32–64 GiB VMs),
+ * so values within [90%, 101%] of a standard preset snap cleanly to that preset.
+ */
+export function estimatePodmanVmMemoryMib(usableBytes: number): number {
+  for (const presetMib of PODMAN_VM_MEMORY_PRESETS_MIB) {
+    const presetBytes = presetMib * MIB;
+    if (usableBytes >= presetBytes * 0.9 && usableBytes <= presetBytes * 1.01) {
+      return presetMib;
+    }
+  }
+  return Math.max(
+    MIN_PODMAN_VM_MEMORY_MIB,
+    Math.round(usableBytes / GIB) * 1024,
+  );
+}
+
+/**
  * Computes the maximum safe macOS Podman VM memory in MiB, mirroring
  * `validate_podman_vm_memory_mib` in `podman_volumes.rs` (75% of host RAM,
- * capped at 16 GiB).
+ * capped at 64 GiB).
  */
 export function maxSafePodmanMemoryMib(
   hostMemoryBytes?: number | null,
@@ -370,10 +388,7 @@ export function evaluateStartMemoryWarning(
 
   const vmIsolated = engineEntry?.capabilities.vmIsolated === true;
   const currentVmMemoryMib = vmIsolated
-    ? Math.max(
-        MIN_PODMAN_VM_MEMORY_MIB,
-        Math.round(engineUsableBytes / GIB) * 1024,
-      )
+    ? estimatePodmanVmMemoryMib(engineUsableBytes)
     : null;
 
   const sizingDemandBytes = Math.max(combinedUsageBytes, combinedLimitsBytes);

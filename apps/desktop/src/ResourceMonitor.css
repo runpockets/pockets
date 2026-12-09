@@ -127,6 +127,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+.resource-mem-limit {
+  color: var(--text-dim);
+}
+
 .resource-col-note {
   font-weight: 400;
   text-transform: none;

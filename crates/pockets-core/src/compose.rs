@@ -1718,9 +1718,9 @@ fn parse_service_resources(svc_name: &str, svc_map: &Mapping) -> Result<Resource
 
 fn parse_bounded_memory(field: &str, raw: &str) -> Result<u64, String> {
     let bytes = manifest::parse_byte_size(field, raw)?;
-    if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&bytes) {
+    if !(16 * 1024 * 1024..=64 * 1024 * 1024 * 1024).contains(&bytes) {
         return Err(format!(
-            "{field} must be between 16m and 16g (got {raw:?})."
+            "{field} must be between 16m and 64g (got {raw:?})."
         ));
     }
     Ok(bytes)

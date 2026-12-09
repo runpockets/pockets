@@ -151,7 +151,7 @@ configuration as a side effect of edits.
   in `compose.yaml` — or `resources.memory` in native `v1alpha2` `pocket.yaml` —
   sized to the app's actual workload (for example `512m`–`1g` for lightweight
   web/API services, `2g`–`4g` for media servers, databases, or full stacks, and
-  `4g`–`8g` for ML/indexing workloads; supported range `16m`–`16g`, defaulting
+  `4g`–`8g` for ML/indexing workloads; supported range `16m`–`64g`, defaulting
   to `2g` when omitted). Cgroup memory limits are upper ceilings, not reserved
   RAM.
 - Pockets runs every container with `--cap-drop=ALL` and `no-new-privileges`.

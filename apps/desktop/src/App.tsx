@@ -70,7 +70,10 @@ import { FullscreenProvider, useFullscreen } from "./useFullscreen";
 import { OverlayProvider } from "./OverlayContext";
 import { formatMemoryCap } from "./formatBytes";
 import {
+  estimatePodmanVmMemoryMib,
   evaluateStartMemoryWarning,
+  maxSafePodmanMemoryMib,
+  PODMAN_VM_MEMORY_PRESETS_MIB,
   type StartMemoryWarning,
 } from "./memoryBudget";
 import { MemoryWarningModal } from "./MemoryWarningModal";
@@ -1755,12 +1758,14 @@ function RuntimePanel({
     podmanEngine?.state === "ready" && podmanEngine.capabilities.vmIsolated
       ? (podmanEngine.capabilities.memoryBytes ?? null)
       : null;
+  const podmanHostBytes = podmanEngine?.capabilities.hostMemoryBytes ?? null;
+  const podmanMaxSafeMib = maxSafePodmanMemoryMib(podmanHostBytes);
+  const podmanMemoryPresetsMib: number[] = PODMAN_VM_MEMORY_PRESETS_MIB.filter(
+    (mib) => mib <= podmanMaxSafeMib,
+  );
   const podmanVmMemoryMib =
     podmanUsableBytes && podmanUsableBytes > 0
-      ? Math.max(
-          1024,
-          Math.round(podmanUsableBytes / (1024 * 1024 * 1024)) * 1024,
-        )
+      ? estimatePodmanVmMemoryMib(podmanUsableBytes)
       : null;
   const [selectedPodmanMemMib, setSelectedPodmanMemMib] = useState<
     number | null
@@ -1956,14 +1961,12 @@ function RuntimePanel({
                   setSelectedPodmanMemMib(Number(e.target.value));
                 }}
               >
-                {[2048, 4096, 6144, 8192, 12288, 16384].map((mib) => (
+                {podmanMemoryPresetsMib.map((mib) => (
                   <option key={mib} value={String(mib)}>
                     {mib / 1024} GiB
                   </option>
                 ))}
-                {![2048, 4096, 6144, 8192, 12288, 16384].includes(
-                  effectivePodmanMemMib,
-                ) && (
+                {!podmanMemoryPresetsMib.includes(effectivePodmanMemMib) && (
                   <option value={String(effectivePodmanMemMib)}>
                     {Math.round((effectivePodmanMemMib / 1024) * 10) / 10} GiB
                   </option>
