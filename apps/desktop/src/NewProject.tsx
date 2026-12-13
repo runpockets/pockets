@@ -31,6 +31,7 @@ const FOLDER_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export interface HubPocket {
   repo: string;
   repoUrl: string;
+  branch?: string | null;
   id?: string | null;
   name: string;
   description: string;
@@ -64,6 +65,7 @@ export interface GitHubRepoInspection {
   repo: string;
   slug: string;
   repoUrl: string;
+  branch?: string | null;
   defaultBranch?: string | null;
   suggestedName: string;
   suggestedId: string;
@@ -83,6 +85,7 @@ export interface GitHubPocketPreview {
   repo: string;
   slug: string;
   repoUrl: string;
+  branch?: string | null;
   manifest: ProjectManifest;
   hostSupported: boolean;
   hostError?: string | null;
@@ -122,6 +125,11 @@ export interface PocketizeInspection {
   hasServerJs: boolean;
   hasDockerfile: boolean;
   hasContainerfile: boolean;
+  composeFile?: string | null;
+  gitBranch?: string | null;
+  gitIsRoot?: boolean;
+  gitIsNonDefaultBranch?: boolean;
+  inPlaceBlocker?: string | null;
   filesToAdd: string[];
   filesToUpdate: string[];
   existingFilesKept: string[];
@@ -196,16 +204,27 @@ function capabilitySummary(
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+function formatRepoSpec(repo: string, branch?: string | null): string {
+  const trimmedBranch = branch?.trim();
+  return trimmedBranch ? `${repo}@${trimmedBranch}` : repo;
+}
+
 function HubPocketFavicon({
   repo,
+  branch,
   existingProjectId,
 }: {
   repo: string;
+  branch?: string | null;
   existingProjectId?: string | null;
 }) {
+  const trimmedBranch = branch?.trim();
+  const faviconQuery = trimmedBranch
+    ? `repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(trimmedBranch)}`
+    : `repo=${encodeURIComponent(repo)}`;
   const src = existingProjectId
     ? `/api/projects/${encodeURIComponent(existingProjectId)}/favicon`
-    : `/api/hub/favicon?repo=${encodeURIComponent(repo)}`;
+    : `/api/hub/favicon?${faviconQuery}`;
   const [loadState, setLoadState] = useState<{
     src: string;
     status: "loaded" | "missing";
@@ -320,10 +339,11 @@ function HubPocketCard({
   runtimeOverview?: MemoryRuntimeOverview | null;
   busy: boolean;
   isPulling: boolean;
-  onPullRepo: (repo: string) => void;
+  onPullRepo: (repo: string, branch?: string | null) => void;
   onSelectProject?: (id: string) => void;
 }) {
   const alreadyAdded = Boolean(pocket.existingProjectId);
+  const repoLabel = formatRepoSpec(pocket.repo, pocket.branch);
   const ramFact = formatHubRamFact(
     pocket.memoryBudgetBytes,
     pocket.serviceCount,
@@ -341,6 +361,7 @@ function HubPocketCard({
           <div className="new-project-hub-identity">
             <HubPocketFavicon
               repo={pocket.repo}
+              branch={pocket.branch}
               existingProjectId={pocket.existingProjectId}
             />
             <h3 className="new-project-hub-name">{pocket.name}</h3>
@@ -368,13 +389,13 @@ function HubPocketCard({
               rel="noopener noreferrer"
               className="new-project-hub-source-link"
             >
-              <span>{pocket.repo}</span>
+              <span>{repoLabel}</span>
               <span className="new-project-hub-source-arrow" aria-hidden="true">
                 ↗
               </span>
             </a>
           ) : (
-            <span className="new-project-hub-source-text">{pocket.repo}</span>
+            <span className="new-project-hub-source-text">{repoLabel}</span>
           )}
           {ramFact && (
             <>
@@ -422,7 +443,7 @@ function HubPocketCard({
               type="button"
               className="button-primary new-project-hub-action"
               disabled={busy || !pocket.hostSupported}
-              onClick={() => onPullRepo(pocket.repo)}
+              onClick={() => onPullRepo(pocket.repo, pocket.branch)}
             >
               {isPulling ? "Adding…" : "Add to Pockets"}
             </button>
@@ -488,6 +509,9 @@ export default function NewProject({
   const [pocketizeName, setPocketizeName] = useState("");
   const [pocketizeId, setPocketizeId] = useState("");
   const [pocketizeCustomId, setPocketizeCustomId] = useState(false);
+  const [pocketizeMode, setPocketizeMode] = useState<"in_place" | "separate">(
+    "separate",
+  );
   const [pocketizeCustomParent, setPocketizeCustomParent] = useState<
     string | null
   >(null);
@@ -613,6 +637,11 @@ export default function NewProject({
         setPocketizeName(inspection.suggestedName);
         setPocketizeId(inspection.suggestedId);
         setPocketizeCustomId(false);
+        setPocketizeMode(
+          inspection.gitIsNonDefaultBranch && !inspection.inPlaceBlocker
+            ? "in_place"
+            : "separate",
+        );
         setPocketizeCustomParent(null);
       }
     } catch (failure) {
@@ -672,12 +701,38 @@ export default function NewProject({
     setBusy(true);
     setError(null);
     setPocketizeError(null);
-    const insideSource = pocketizeCustomParent === null;
-    const parentPath = pocketizeCustomParent ?? pocketizePlan.folderPath;
-    const targetFolderName = insideSource
-      ? pocketizePlan.suggestedSubfolder || "pocket"
-      : pocketizeId;
     try {
+      if (pocketizeMode === "in_place") {
+        const result = await invoke<PocketizeResultPayload | null>(
+          "pocketize_development_folder",
+          {
+            folderPath: pocketizePlan.folderPath,
+            name: pocketizeName.trim(),
+            id: pocketizeId,
+          },
+        );
+        if (result !== null) {
+          onCreated(
+            { ...result.project, developmentLinked: true },
+            {
+              folderPath: pocketizePlan.folderPath,
+              folderName: pocketizePlan.folderName,
+              detectedStack: pocketizePlan.detectedStack ?? null,
+              targetSubfolder: null,
+              aiPrompt: result.aiPrompt,
+              composeFile: pocketizePlan.composeFile ?? null,
+              inPlace: true,
+            },
+          );
+        }
+        return;
+      }
+
+      const insideSource = pocketizeCustomParent === null;
+      const parentPath = pocketizeCustomParent ?? pocketizePlan.folderPath;
+      const targetFolderName = insideSource
+        ? pocketizePlan.suggestedSubfolder || "pocket"
+        : pocketizeId;
       const created = await invoke<Project | null>(
         "create_development_project",
         {
@@ -699,7 +754,7 @@ export default function NewProject({
         );
       }
     } catch (failure) {
-      if (mounted.current) setPocketizeError(String(failure));
+      if (mounted.current) setPocketizeError(formatError(failure));
     } finally {
       inFlight.current = false;
       if (mounted.current) setBusy(false);
@@ -735,12 +790,14 @@ export default function NewProject({
   async function pullGitHubRepo(
     source: string,
     origin: "hub" | "github" = "hub",
+    branch?: string | null,
   ) {
     const trimmed = source.trim();
+    const trimmedBranch = branch?.trim() || undefined;
     if (inFlight.current || trimmed === "") return;
     inFlight.current = true;
     setBusy(true);
-    setPullingRepo(trimmed);
+    setPullingRepo(formatRepoSpec(trimmed, trimmedBranch));
     setError(null);
     if (origin === "github") {
       setInspectError(null);
@@ -748,9 +805,11 @@ export default function NewProject({
       setHubError(null);
     }
     try {
-      const project = await invoke<Project>("add_github_pocket", {
-        source: trimmed,
-      });
+      const payload: Record<string, unknown> = { source: trimmed };
+      if (trimmedBranch) {
+        payload.branch = trimmedBranch;
+      }
+      const project = await invoke<Project>("add_github_pocket", payload);
       onCreated({ ...project, developmentLinked: true });
     } catch (failure) {
       if (mounted.current) {
@@ -776,7 +835,7 @@ export default function NewProject({
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
-    setPullingRepo(inspection.slug);
+    setPullingRepo(formatRepoSpec(inspection.slug, inspection.branch));
     setError(null);
     setInspectError(null);
     const isWrapper = strategy === "compose_wrapper";
@@ -788,6 +847,9 @@ export default function NewProject({
         folderName: inspection.suggestedId,
         watchUpstream: watchGithubUpstream,
       };
+      if (inspection.branch) {
+        payload.branch = inspection.branch;
+      }
       if (strategy !== "auto") {
         payload.strategy = strategy;
       }
@@ -919,6 +981,7 @@ export default function NewProject({
   const pocketizeValid =
     pocketizePlan !== null &&
     pocketizePlan.blockers.length === 0 &&
+    !(pocketizeMode === "in_place" && Boolean(pocketizePlan.inPlaceBlocker)) &&
     pocketizeName.trim() !== "" &&
     pocketizeName.length <= 80 &&
     pocketizeIdValid;
@@ -1268,18 +1331,26 @@ export default function NewProject({
                   <p className="hint">Loading featured Pockets…</p>
                 ) : hubPockets.length > 0 ? (
                   <ul className="new-project-hub-grid">
-                    {hubPockets.map((pocket) => (
-                      <HubPocketCard
-                        key={pocket.repo}
-                        pocket={pocket}
-                        activeEngine={activeEngine}
-                        runtimeOverview={runtimeOverview}
-                        busy={busy}
-                        isPulling={pullingRepo === pocket.repo}
-                        onPullRepo={(repo) => void pullGitHubRepo(repo)}
-                        onSelectProject={onSelectProject}
-                      />
-                    ))}
+                    {hubPockets.map((pocket) => {
+                      const pocketKey = formatRepoSpec(
+                        pocket.repo,
+                        pocket.branch,
+                      );
+                      return (
+                        <HubPocketCard
+                          key={pocketKey}
+                          pocket={pocket}
+                          activeEngine={activeEngine}
+                          runtimeOverview={runtimeOverview}
+                          busy={busy}
+                          isPulling={pullingRepo === pocketKey}
+                          onPullRepo={(repo, branch) =>
+                            void pullGitHubRepo(repo, "hub", branch)
+                          }
+                          onSelectProject={onSelectProject}
+                        />
+                      );
+                    })}
                   </ul>
                 ) : null}
               </div>
@@ -1316,7 +1387,7 @@ export default function NewProject({
                         setRepoPreview(null);
                         setInspectError(null);
                       }}
-                      placeholder="owner/repo or https://github.com/owner/repo"
+                      placeholder="owner/repo, owner/repo@branch, or GitHub URL"
                     />
                     <button
                       type="submit"
@@ -1373,11 +1444,11 @@ export default function NewProject({
                           rel="noopener noreferrer"
                           className="new-project-repo-slug new-project-repo-link"
                         >
-                          {repoPreview.slug}
+                          {formatRepoSpec(repoPreview.slug, repoPreview.branch)}
                         </a>
                       ) : (
                         <span className="new-project-repo-slug">
-                          {repoPreview.slug}
+                          {formatRepoSpec(repoPreview.slug, repoPreview.branch)}
                         </span>
                       )}
                     </div>
@@ -1628,10 +1699,15 @@ export default function NewProject({
                           className="button-primary new-project-action-right"
                           disabled={busy || !repoPreview.hostSupported}
                           onClick={() =>
-                            void pullGitHubRepo(repoPreview.slug, "github")
+                            void pullGitHubRepo(
+                              repoPreview.slug,
+                              "github",
+                              repoPreview.branch,
+                            )
                           }
                         >
-                          {pullingRepo === repoPreview.slug
+                          {pullingRepo ===
+                          formatRepoSpec(repoPreview.slug, repoPreview.branch)
                             ? "Pulling…"
                             : "Pull Pocket"}
                         </button>
@@ -1647,7 +1723,8 @@ export default function NewProject({
                             )
                           }
                         >
-                          {pullingRepo === repoPreview.slug
+                          {pullingRepo ===
+                          formatRepoSpec(repoPreview.slug, repoPreview.branch)
                             ? githubImportChoice === "compose_wrapper"
                               ? "Creating…"
                               : "Downloading…"
@@ -1664,7 +1741,8 @@ export default function NewProject({
                             void importAndPocketizeGitHubRepo(repoPreview)
                           }
                         >
-                          {pullingRepo === repoPreview.slug
+                          {pullingRepo ===
+                          formatRepoSpec(repoPreview.slug, repoPreview.branch)
                             ? "Importing…"
                             : "Import Compose"}
                         </button>
@@ -1839,10 +1917,9 @@ export default function NewProject({
                 {pocketizePlan === null ? (
                   <>
                     <p className="hint">
-                      Link an existing Pocket folder, or choose any local
-                      project to convert it into a Pocket. Pockets creates a
-                      separate <code>pocket/</code> folder and never changes
-                      your existing files.
+                      Link an existing Pocket folder, adapt a local repository
+                      or fork in place, or create a separate starter Pocket
+                      alongside an existing project.
                     </p>
                     <div className="new-project-folder-actions">
                       <button
@@ -1869,6 +1946,11 @@ export default function NewProject({
                           {pocketizePlan.detectedStack && (
                             <span className="new-project-folder-picked-stack">
                               {pocketizePlan.detectedStack}
+                            </span>
+                          )}
+                          {pocketizePlan.gitBranch && (
+                            <span className="new-project-folder-picked-branch">
+                              branch: {pocketizePlan.gitBranch}
                             </span>
                           )}
                         </div>
@@ -2017,90 +2099,259 @@ export default function NewProject({
                           </div>
                         </div>
 
-                        {(() => {
-                          const insideSource = pocketizeCustomParent === null;
-                          const targetSubfolder =
-                            pocketizePlan.suggestedSubfolder || "pocket";
-                          const targetPath = joinPathForDisplay(
-                            pocketizeCustomParent ?? pocketizePlan.folderPath,
-                            insideSource
-                              ? targetSubfolder
-                              : pocketizeId || pocketizePlan.suggestedId,
-                          );
-                          return (
-                            <div className="new-project-pocketize-destination">
-                              <div className="new-project-pocketize-destination-row">
-                                <span className="new-project-folder-prefix">
-                                  Creates
+                        <div
+                          className="new-project-choice-group"
+                          role="radiogroup"
+                          aria-label="Pocket setup method"
+                        >
+                          <label
+                            className="new-project-choice"
+                            data-selected={String(pocketizeMode === "in_place")}
+                          >
+                            <input
+                              type="radio"
+                              name="local-pocketize-mode"
+                              value="in_place"
+                              checked={pocketizeMode === "in_place"}
+                              disabled={
+                                busy || Boolean(pocketizePlan.inPlaceBlocker)
+                              }
+                              onChange={() => {
+                                setPocketizeMode("in_place");
+                                setPocketizeError(null);
+                              }}
+                            />
+                            <span
+                              className="new-project-choice-indicator"
+                              aria-hidden="true"
+                            />
+                            <span className="new-project-choice-body">
+                              <span className="new-project-choice-header">
+                                <span className="new-project-choice-title">
+                                  Adapt this folder in place
                                 </span>
-                                <code className="new-project-folder-value">
-                                  {targetPath}
-                                </code>
-                                <span
-                                  className="new-project-folder-sep"
-                                  aria-hidden="true"
-                                >
-                                  ·
-                                </span>
-                                <button
-                                  type="button"
-                                  className="new-project-link-button"
-                                  disabled={busy}
-                                  onClick={() => void choosePocketizeLocation()}
-                                >
-                                  Change location
-                                </button>
-                                {!insideSource && (
-                                  <>
-                                    <span
-                                      className="new-project-folder-sep"
-                                      aria-hidden="true"
-                                    >
-                                      ·
+                                {pocketizePlan.inPlaceBlocker ? (
+                                  <span className="new-project-choice-recommended">
+                                    Unavailable
+                                  </span>
+                                ) : (
+                                  Boolean(
+                                    pocketizePlan.gitIsNonDefaultBranch,
+                                  ) && (
+                                    <span className="new-project-choice-recommended">
+                                      Recommended
                                     </span>
-                                    <button
-                                      type="button"
-                                      className="new-project-link-button"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        setPocketizeCustomParent(null)
-                                      }
-                                    >
-                                      Inside {pocketizePlan.folderName}
-                                    </button>
+                                  )
+                                )}
+                              </span>
+                              <span className="new-project-choice-desc">
+                                {pocketizePlan.inPlaceBlocker ? (
+                                  <>
+                                    {pocketizePlan.inPlaceBlocker} Use a
+                                    separate folder (or wrap a published
+                                    container image) instead.
+                                  </>
+                                ) : (
+                                  <>
+                                    Best for forks or repos you want to publish
+                                    to Pockets Hub. Adds{" "}
+                                    <code>pocket.yaml</code> at the root and
+                                    links this top-level folder without
+                                    modifying your source files.
                                   </>
                                 )}
-                              </div>
-                              <ul className="new-project-pocketize-steps">
+                              </span>
+                            </span>
+                          </label>
+                          <label
+                            className="new-project-choice"
+                            data-selected={String(pocketizeMode === "separate")}
+                          >
+                            <input
+                              type="radio"
+                              name="local-pocketize-mode"
+                              value="separate"
+                              checked={pocketizeMode === "separate"}
+                              disabled={busy}
+                              onChange={() => {
+                                setPocketizeMode("separate");
+                                setPocketizeError(null);
+                              }}
+                            />
+                            <span
+                              className="new-project-choice-indicator"
+                              aria-hidden="true"
+                            />
+                            <span className="new-project-choice-body">
+                              <span className="new-project-choice-header">
+                                <span className="new-project-choice-title">
+                                  Create separate folder
+                                </span>
+                                {Boolean(pocketizePlan.inPlaceBlocker) && (
+                                  <span className="new-project-choice-recommended">
+                                    Recommended
+                                  </span>
+                                )}
+                              </span>
+                              <span className="new-project-choice-desc">
+                                Best for recreating an app from scratch without
+                                touching the original repo. Scaffolds a fresh
+                                starter Pocket in a separate folder.
+                              </span>
+                            </span>
+                          </label>
+                        </div>
+
+                        {pocketizeMode === "in_place" ? (
+                          <div className="new-project-pocketize-destination">
+                            <div className="new-project-pocketize-destination-row">
+                              <span className="new-project-folder-prefix">
+                                Links
+                              </span>
+                              <code className="new-project-folder-value">
+                                {pocketizePlan.folderPath}
+                              </code>
+                            </div>
+                            <ul className="new-project-pocketize-steps">
+                              {pocketizePlan.filesToAdd.length > 0 && (
                                 <li>
-                                  {insideSource ? (
+                                  Adds{" "}
+                                  <code>
+                                    {pocketizePlan.filesToAdd.join(", ")}
+                                  </code>{" "}
+                                  at the root — your existing source files are
+                                  not overwritten.
+                                </li>
+                              )}
+                              {pocketizePlan.filesToUpdate.length > 0 && (
+                                <li>
+                                  Appends Pockets notes to{" "}
+                                  <code>
+                                    {pocketizePlan.filesToUpdate.join(", ")}
+                                  </code>
+                                  .
+                                </li>
+                              )}
+                              {pocketizePlan.gitIsRoot &&
+                              pocketizePlan.gitBranch ? (
+                                pocketizePlan.gitIsNonDefaultBranch ? (
+                                  <li>
+                                    Working on branch{" "}
+                                    <code>{pocketizePlan.gitBranch}</code> —{" "}
+                                    <strong>Submit to Pockets Hub</strong> will
+                                    auto-fill this branch so <code>main</code>/
+                                    <code>master</code> stays clean for upstream
+                                    updates.
+                                  </li>
+                                ) : (
+                                  <li>
+                                    Currently on branch{" "}
+                                    <code>{pocketizePlan.gitBranch}</code>. If
+                                    this is an upstream fork, switch to a
+                                    dedicated branch (for example,{" "}
+                                    <code>git checkout -b pockets</code>) before
+                                    committing so{" "}
+                                    <code>{pocketizePlan.gitBranch}</code> stays
+                                    clean for upstream syncs.
+                                  </li>
+                                )
+                              ) : (
+                                <li>
+                                  Links this top-level folder directly and gives
+                                  you a tailored prompt for your coding tool to
+                                  finish adapting it.
+                                </li>
+                              )}
+                            </ul>
+                          </div>
+                        ) : (
+                          (() => {
+                            const insideSource = pocketizeCustomParent === null;
+                            const targetSubfolder =
+                              pocketizePlan.suggestedSubfolder || "pocket";
+                            const targetPath = joinPathForDisplay(
+                              pocketizeCustomParent ?? pocketizePlan.folderPath,
+                              insideSource
+                                ? targetSubfolder
+                                : pocketizeId || pocketizePlan.suggestedId,
+                            );
+                            return (
+                              <div className="new-project-pocketize-destination">
+                                <div className="new-project-pocketize-destination-row">
+                                  <span className="new-project-folder-prefix">
+                                    Creates
+                                  </span>
+                                  <code className="new-project-folder-value">
+                                    {targetPath}
+                                  </code>
+                                  <span
+                                    className="new-project-folder-sep"
+                                    aria-hidden="true"
+                                  >
+                                    ·
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="new-project-link-button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void choosePocketizeLocation()
+                                    }
+                                  >
+                                    Change location
+                                  </button>
+                                  {!insideSource && (
                                     <>
-                                      Creates a fresh starter Pocket in{" "}
-                                      <code>{targetSubfolder}/</code> without
-                                      modifying your existing{" "}
-                                      <code>{pocketizePlan.folderName}</code>{" "}
-                                      files.
-                                    </>
-                                  ) : (
-                                    <>
-                                      Creates a fresh starter Pocket at{" "}
-                                      <code>{targetPath}</code> without
-                                      modifying your original{" "}
-                                      <code>{pocketizePlan.folderName}</code>{" "}
-                                      folder.
+                                      <span
+                                        className="new-project-folder-sep"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="new-project-link-button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          setPocketizeCustomParent(null)
+                                        }
+                                      >
+                                        Inside {pocketizePlan.folderName}
+                                      </button>
                                     </>
                                   )}
-                                </li>
-                                <li>
-                                  Does not auto-convert or run existing code.
-                                  Next, you’ll get a tailored prompt for your
-                                  coding tool to recreate the app here with Live
-                                  Preview.
-                                </li>
-                              </ul>
-                            </div>
-                          );
-                        })()}
+                                </div>
+                                <ul className="new-project-pocketize-steps">
+                                  <li>
+                                    {insideSource ? (
+                                      <>
+                                        Creates a fresh starter Pocket in{" "}
+                                        <code>{targetSubfolder}/</code> without
+                                        modifying your existing{" "}
+                                        <code>{pocketizePlan.folderName}</code>{" "}
+                                        files.
+                                      </>
+                                    ) : (
+                                      <>
+                                        Creates a fresh starter Pocket at{" "}
+                                        <code>{targetPath}</code> without
+                                        modifying your original{" "}
+                                        <code>{pocketizePlan.folderName}</code>{" "}
+                                        folder.
+                                      </>
+                                    )}
+                                  </li>
+                                  <li>
+                                    Does not auto-convert or run existing code.
+                                    Next, you’ll get a tailored prompt for your
+                                    coding tool to recreate the app here with
+                                    Live Preview.
+                                  </li>
+                                </ul>
+                              </div>
+                            );
+                          })()
+                        )}
 
                         {pocketizePlan.blockers.map((blocker) => (
                           <p key={blocker} role="alert" className="error">
@@ -2125,7 +2376,13 @@ export default function NewProject({
                             className="button-primary"
                             disabled={busy || !pocketizeValid}
                           >
-                            {busy ? "Creating…" : "Create Pocket"}
+                            {pocketizeMode === "in_place"
+                              ? busy
+                                ? "Adapting…"
+                                : "Adapt & link folder"
+                              : busy
+                                ? "Creating…"
+                                : "Create Pocket"}
                           </button>
                         </div>
                       </form>

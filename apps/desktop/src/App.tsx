@@ -18,6 +18,10 @@ import ExternalWorkspace, {
   type PocketizeSourceInfo,
 } from "./ExternalWorkspace";
 import type { GuidedPreviewPhase } from "./ExampleGuidedPreview";
+import type { UpstreamStatus, UpstreamSummary } from "./UpstreamUpdates";
+
+const UPSTREAM_INITIAL_DELAY_MS = 5_000;
+const UPSTREAM_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
 const POCKETIZE_HANDOFF_STORAGE_KEY = "pockets:pocketize-handoff";
 
@@ -80,6 +84,8 @@ import { MemoryWarningModal } from "./MemoryWarningModal";
 import {
   CHAT_MIN_WIDTH,
   PREVIEW_MIN_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
   loadLayout,
   saveLayout,
   type LayoutState,
@@ -337,6 +343,14 @@ export default function App() {
       return next;
     });
   }, []);
+  const setSidebarWidth = useCallback((width: number | null) => {
+    setLayout((current) => {
+      if (current.sidebarWidth === width) return current;
+      const next: LayoutState = { ...current, sidebarWidth: width };
+      saveLayout(next);
+      return next;
+    });
+  }, []);
   const setPreviewWidth = useCallback((width: number | null) => {
     setLayout((current) => {
       if (current.previewWidth === width) return current;
@@ -346,23 +360,49 @@ export default function App() {
     });
   }, []);
 
-  // Divider geometry (v3 §6.2): the preview floor is 340px and the chat
-  // floor 360px, so the live maximum follows the window width — with the
-  // sidebar open the pockets track (248px + 1px border) is off the table
-  // too. `window.innerWidth` is the honest stand-in for the workspace
-  // track in both directions: the shell is the full window at every width.
+  // Divider geometry (v3 §6.2): the sidebar stays between 248px and 380px
+  // (yielding further on tight windows so chat and preview keep their 360px
+  // and 340px floors). `window.innerWidth` is the honest stand-in for the
+  // shell width: the shell is the full window at every width.
   const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
-  // The live drag value stays out of `layout` (and out of storage) until the
+  // Live drag values stay out of `layout` (and out of storage) until the
   // interaction ends — a 60 Hz drag must not hammer localStorage (v3 §8.2).
+  const [dragSidebarWidth, setDragSidebarWidth] = useState<number | null>(null);
   const [dragPreviewWidth, setDragPreviewWidth] = useState<number | null>(null);
+  const sidebarMax = Math.max(
+    SIDEBAR_MIN_WIDTH,
+    Math.min(
+      SIDEBAR_MAX_WIDTH,
+      windowWidth -
+        1 -
+        CHAT_MIN_WIDTH -
+        (isWorkspace && !layout.previewCollapsed ? 1 + PREVIEW_MIN_WIDTH : 0),
+    ),
+  );
+  const clampSidebarWidth = useCallback(
+    (value: number) =>
+      Math.min(sidebarMax, Math.max(SIDEBAR_MIN_WIDTH, Math.round(value))),
+    [sidebarMax],
+  );
+  const explicitSidebarWidth = dragSidebarWidth ?? layout.sidebarWidth;
+  const activeSidebarWidth = clampSidebarWidth(
+    explicitSidebarWidth ?? SIDEBAR_MIN_WIDTH,
+  );
+  const commitSidebarWidth = useCallback(
+    (width: number | null) => {
+      setDragSidebarWidth(null);
+      setSidebarWidth(width);
+    },
+    [setSidebarWidth],
+  );
   const workspaceWidth = Math.max(
     0,
-    windowWidth - (layout.sidebarCollapsed ? 0 : 249),
+    windowWidth - (layout.sidebarCollapsed ? 0 : activeSidebarWidth + 1),
   );
   const dividerMax = Math.max(
     PREVIEW_MIN_WIDTH,
@@ -469,6 +509,9 @@ export default function App() {
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [upstreamByProject, setUpstreamByProject] = useState<
+    Record<string, UpstreamSummary>
+  >({});
 
   const checkAppUpdate = useCallback(async (force: boolean) => {
     setCheckingUpdate(true);
@@ -486,10 +529,72 @@ export default function App() {
     }
   }, []);
 
+  const checkAllUpstreams = useCallback(async () => {
+    try {
+      const summaries = await invoke<Record<string, UpstreamSummary>>(
+        "check_all_upstreams",
+        { force: false },
+      );
+      if (summaries && typeof summaries === "object") {
+        setUpstreamByProject(summaries);
+      }
+    } catch {
+      // Non-fatal: background upstream checks fail silently when offline.
+    }
+  }, []);
+
+  const handleUpstreamStatusChange = useCallback(
+    (projectId: string, status: UpstreamStatus) => {
+      setUpstreamByProject((prev) => {
+        if (status.state === "unlinked" || status.state === "noRemote") {
+          if (!(projectId in prev)) return prev;
+          const next = { ...prev };
+          delete next[projectId];
+          return next;
+        }
+        return {
+          ...prev,
+          [projectId]: {
+            state: status.state,
+            mode: status.mode,
+            currentVersion: status.currentVersion,
+            upstreamVersion: status.upstreamVersion,
+            latestRef: status.latestRef,
+            behind: status.behind,
+          },
+        };
+      });
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!inTauri) return;
     void checkAppUpdate(false);
   }, [inTauri, checkAppUpdate]);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    const initialTimer = window.setTimeout(() => {
+      void checkAllUpstreams();
+    }, UPSTREAM_INITIAL_DELAY_MS);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void checkAllUpstreams();
+      }
+    }, UPSTREAM_POLL_INTERVAL_MS);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void checkAllUpstreams();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [inTauri, checkAllUpstreams]);
 
   const applyResourceSnapshot = useCallback((snapshot: ResourceSnapshot) => {
     const next: Record<string, PocketUsage> = {};
@@ -1157,48 +1262,67 @@ export default function App() {
             <div
               className="shell"
               data-sidebar-collapsed={String(layout.sidebarCollapsed)}
+              style={
+                !layout.sidebarCollapsed && explicitSidebarWidth !== null
+                  ? {
+                      gridTemplateColumns: `${activeSidebarWidth}px 1px minmax(0, 1fr)`,
+                    }
+                  : undefined
+              }
             >
               {!layout.sidebarCollapsed && (
-                <div className="sidebar">
-                  {/* Pocket selection plus (v3 §3) the two section rows and the
-                  host footer; runtime, lifecycle and monitoring live on the
-                  management page, not in this column. */}
-                  <PocketSidebar
-                    catalog={catalog}
-                    selectedProjectId={routeProjectId}
-                    onSelectProject={selectProject}
-                    onNewPocket={newPocket}
-                    page={route.page}
-                    onShowLive={showLivePockets}
-                    onShowDrafts={showDrafts}
-                    onToggleCollapsed={toggleSidebar}
-                    resolvedTheme={resolvedTheme}
-                    onToggleTheme={toggleTheme}
-                    hostLabel="pockets.local"
-                    runningCount={knownStatuses > 0 ? runningPockets : null}
-                    cpuCores={sidebarCapacity.cpuCores}
-                    hostCpuCores={
-                      detection.status === "ready"
-                        ? (detection.value.hostCpuCores ?? null)
-                        : null
-                    }
-                    memoryLimitBytes={sidebarCapacity.memoryLimitBytes}
-                    memoryLimitScope={sidebarCapacity.memoryLimitScope}
-                    runtimeReady={
-                      detection.status === "ready"
-                        ? detection.value.state === "ready"
-                        : undefined
-                    }
-                    runtimeLoading={
-                      detection.status === "loading" ||
-                      refreshingRuntime ||
-                      runtimeAutoPolling
-                    }
-                    onResourceSnapshot={applyResourceSnapshot}
-                    appUpdate={appUpdate}
-                    onOpenAppUpdate={() => setUpdateModalOpen(true)}
+                <>
+                  <div className="sidebar">
+                    {/* Pocket selection plus (v3 §3) the two section rows and the
+                    host footer; runtime, lifecycle and monitoring live on the
+                    management page, not in this column. */}
+                    <PocketSidebar
+                      catalog={catalog}
+                      selectedProjectId={routeProjectId}
+                      onSelectProject={selectProject}
+                      onNewPocket={newPocket}
+                      page={route.page}
+                      onShowLive={showLivePockets}
+                      onShowDrafts={showDrafts}
+                      onToggleCollapsed={toggleSidebar}
+                      resolvedTheme={resolvedTheme}
+                      onToggleTheme={toggleTheme}
+                      hostLabel="pockets.local"
+                      runningCount={knownStatuses > 0 ? runningPockets : null}
+                      cpuCores={sidebarCapacity.cpuCores}
+                      hostCpuCores={
+                        detection.status === "ready"
+                          ? (detection.value.hostCpuCores ?? null)
+                          : null
+                      }
+                      memoryLimitBytes={sidebarCapacity.memoryLimitBytes}
+                      memoryLimitScope={sidebarCapacity.memoryLimitScope}
+                      runtimeReady={
+                        detection.status === "ready"
+                          ? detection.value.state === "ready"
+                          : undefined
+                      }
+                      runtimeLoading={
+                        detection.status === "loading" ||
+                        refreshingRuntime ||
+                        runtimeAutoPolling
+                      }
+                      onResourceSnapshot={applyResourceSnapshot}
+                      appUpdate={appUpdate}
+                      onOpenAppUpdate={() => setUpdateModalOpen(true)}
+                      upstreamByProject={upstreamByProject}
+                    />
+                  </div>
+                  <ColumnDivider
+                    side="left"
+                    ariaLabel="Resize sidebar"
+                    width={activeSidebarWidth}
+                    min={SIDEBAR_MIN_WIDTH}
+                    max={sidebarMax}
+                    onResize={setDragSidebarWidth}
+                    onCommit={commitSidebarWidth}
                   />
-                </div>
+                </>
               )}
 
               <div className="shell-main">
@@ -1483,6 +1607,7 @@ export default function App() {
                           refreshKey={refreshKey}
                           usageByProject={usageByProject}
                           cpuCores={sidebarCapacity.cpuCores}
+                          onUpstreamStatusChange={handleUpstreamStatusChange}
                           runtimeOverview={runtimeOverview}
                           onRuntimeOverviewUpdated={(updated) => {
                             if (

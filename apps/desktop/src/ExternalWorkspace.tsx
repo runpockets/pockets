@@ -36,6 +36,8 @@ export interface PocketizeSourceInfo {
   importMode?: "compose_config" | "source_snapshot" | null;
   /** Detected Compose file when imported from a Compose repository. */
   composeFile?: string | null;
+  /** True when an existing local repository was adapted in place at its root. */
+  inPlace?: boolean;
 }
 
 export function buildStarterPrompt(projectName: string): string {
@@ -449,6 +451,18 @@ export default function ExternalWorkspace({
                       <code>compose.yaml</code> and <code>pocket.yaml</code>{" "}
                       (entrypoint, volumes, external folders, and runtime
                       secrets) for Pockets.
+                    </>
+                  ) : pocketizeSource.inPlace ? (
+                    <>
+                      Open{" "}
+                      {linkedFolderPath ? (
+                        <code>{linkedFolderPath}</code>
+                      ) : (
+                        "this folder"
+                      )}{" "}
+                      in your coding tool and paste this prompt to finish
+                      adapting <code>{pocketizeSource.folderName}</code> in
+                      place for Pockets.
                     </>
                   ) : (
                     <>

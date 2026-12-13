@@ -840,6 +840,16 @@
   flex: none;
 }
 
+.new-project-folder-picked-branch {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  flex: none;
+}
+
 .new-project-folder-picked-path {
   font-family: var(--font-mono);
   font-size: 12px;

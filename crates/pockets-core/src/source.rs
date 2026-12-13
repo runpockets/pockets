@@ -783,13 +783,49 @@ fn primary_definition_content(
     }
     Ok("# Prebuilt OCI images — no local Containerfile\n".to_owned())
 }
+/// Reads normalized `snapshot.include` prefixes from a folder's root
+/// `pocket.yaml` (symlink-safe and capped at `MAX_ROOT_CONFIG_BYTES`). Returns
+/// an empty list if the manifest is missing or invalid so the main approval
+/// step reports the canonical manifest error.
+fn read_snapshot_includes(root: &Path) -> Vec<String> {
+    let path = root.join(MANIFEST_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_ROOT_CONFIG_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(bytes) = read_capped(&path, MAX_ROOT_CONFIG_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(yaml) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(manifest) = parse_manifest(yaml) else {
+        return Vec::new();
+    };
+    manifest
+        .snapshot
+        .map(|s| {
+            s.include
+                .iter()
+                .filter_map(|raw| crate::manifest::normalize_snapshot_include(raw).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Captures the approved snapshot of `root` as sorted
 /// (relative path, bytes) pairs. Exclusions are decided before any
 /// stat or open of the excluded contents.
 fn capture_snapshot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let includes = read_snapshot_includes(root);
     let mut files = Vec::new();
     let mut total = 0u64;
-    capture_dir(root, "", 0, &mut files, &mut total)?;
+    capture_dir(root, "", 0, &includes, &mut files, &mut total)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
@@ -802,6 +838,7 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
         root: &Path,
         rel: &str,
         depth: usize,
+        includes: &[String],
         entries: &mut Vec<(String, std::fs::Metadata)>,
         total: &mut u64,
         directories: &mut usize,
@@ -812,7 +849,13 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
         for item in std::fs::read_dir(root.join(rel)).map_err(|e| e.to_string())? {
             let item = item.map_err(|e| e.to_string())?;
             let file_name = item.file_name();
-            if is_excluded(&file_name.to_string_lossy(), rel.is_empty()) {
+            let lossy = file_name.to_string_lossy();
+            let candidate_rel = if rel.is_empty() {
+                lossy.as_ref().to_owned()
+            } else {
+                format!("{rel}/{lossy}")
+            };
+            if is_excluded_for_traversal(&candidate_rel, &lossy, rel.is_empty(), includes) {
                 continue;
             }
             let name = file_name
@@ -827,8 +870,19 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
             let meta = std::fs::symlink_metadata(root.join(&path)).map_err(|e| e.to_string())?;
             if meta.is_dir() {
                 *directories += 1;
-                walk(root, &path, depth + 1, entries, total, directories)?;
+                walk(
+                    root,
+                    &path,
+                    depth + 1,
+                    includes,
+                    entries,
+                    total,
+                    directories,
+                )?;
             } else if meta.is_file() {
+                if !is_included_file_path(&path, includes) {
+                    continue;
+                }
                 reject_hardlink(&meta, &path)?;
                 *total = total
                     .checked_add(meta.len())
@@ -864,8 +918,9 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
     {
         return Err("Source root must be a real directory.".into());
     }
+    let includes = read_snapshot_includes(root);
     let mut entries = Vec::new();
-    walk(root, "", 0, &mut entries, &mut 0, &mut 0)?;
+    walk(root, "", 0, &includes, &mut entries, &mut 0, &mut 0)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
     for (path, meta) in entries {
@@ -897,6 +952,7 @@ fn capture_dir(
     root: &Path,
     rel: &str,
     depth: usize,
+    includes: &[String],
     files: &mut Vec<(String, Vec<u8>)>,
     total: &mut u64,
 ) -> Result<(), String> {
@@ -912,7 +968,12 @@ fn capture_dir(
         // Exclusions first: excluded entries are never stat'ed, opened
         // or copied, at any depth.
         let lossy = entry.file_name().to_string_lossy().into_owned();
-        if is_excluded(&lossy, rel.is_empty()) {
+        let candidate_rel = if rel.is_empty() {
+            lossy.clone()
+        } else {
+            format!("{rel}/{lossy}")
+        };
+        if is_excluded_for_traversal(&candidate_rel, &lossy, rel.is_empty(), includes) {
             continue;
         }
         let name = entry.file_name().into_string().map_err(|_| {
@@ -952,7 +1013,7 @@ fn capture_dir(
             ));
         }
         if file_type.is_dir() {
-            capture_dir(root, &child_rel, child_depth, files, total)?;
+            capture_dir(root, &child_rel, child_depth, includes, files, total)?;
             continue;
         }
         if !file_type.is_file() {
@@ -960,6 +1021,9 @@ fn capture_dir(
                 "{child_rel} is neither a regular file nor a directory; \
                  remove it and retry"
             ));
+        }
+        if !is_included_file_path(&child_rel, includes) {
+            continue;
         }
         reject_hardlink(&meta, &child_rel)?;
         if files.len() >= MAX_FILES {
@@ -992,17 +1056,33 @@ fn capture_dir(
     Ok(())
 }
 
-/// Whether `name` is excluded before traversal: an excluded component,
-/// a hidden entry (except the three root ignore files), a credential
-/// name, or a credential extension (case-insensitive).
-fn is_excluded(name: &str, at_root: bool) -> bool {
+fn path_has_hidden_segment(rel: &str) -> bool {
+    let mut segments = rel.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    if segments.clone().next().is_none() && ROOT_IGNORE_EXCEPTIONS.contains(&first) {
+        return false;
+    }
+    first.starts_with('.') || segments.any(|s| s.starts_with('.'))
+}
+
+fn matches_include_prefix(rel: &str, inc: &str) -> bool {
+    rel == inc || rel.starts_with(&format!("{inc}/"))
+}
+
+fn is_ancestor_of_include(rel: &str, inc: &str) -> bool {
+    inc.starts_with(&format!("{rel}/"))
+}
+
+fn is_hard_blocked(name: &str) -> bool {
     if EXCLUDED_COMPONENTS.contains(&name) {
         return true;
     }
-    if name.starts_with('.') {
-        return !(at_root && ROOT_IGNORE_EXCEPTIONS.contains(&name));
-    }
     if CREDENTIAL_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+        return true;
+    }
+    if crate::manifest::is_forbidden_snapshot_segment(name) {
         return true;
     }
     match name.rsplit_once('.') {
@@ -1011,6 +1091,35 @@ fn is_excluded(name: &str, at_root: bool) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether `rel` is excluded before traversal: hard-blocked components and
+/// credentials are never stat'ed; hidden paths (or paths under a hidden
+/// ancestor) are excluded unless matched by or leading to a `snapshot.include`
+/// prefix.
+fn is_excluded_for_traversal(rel: &str, name: &str, at_root: bool, includes: &[String]) -> bool {
+    if is_hard_blocked(name) {
+        return true;
+    }
+    if at_root && ROOT_IGNORE_EXCEPTIONS.contains(&name) {
+        return false;
+    }
+    if !path_has_hidden_segment(rel) {
+        return false;
+    }
+    !includes
+        .iter()
+        .any(|inc| matches_include_prefix(rel, inc) || is_ancestor_of_include(rel, inc))
+}
+
+/// After traversing into an ancestor hidden directory (for example `.github/`
+/// to reach `.github/assets`), only regular files actually inside an included
+/// prefix are captured.
+fn is_included_file_path(rel: &str, includes: &[String]) -> bool {
+    if !path_has_hidden_segment(rel) {
+        return true;
+    }
+    includes.iter().any(|inc| matches_include_prefix(rel, inc))
 }
 
 /// The exact normalized relative-path shape [`crate::projects::Project`]
@@ -1659,5 +1768,60 @@ mod tests {
         let refreshed = refresh_working_snapshot(&draft_store, &draft.id, moved.path())
             .expect("a draft may change its storage");
         assert_eq!(refreshed.manifest.storage.path, "/data2");
+    }
+
+    #[test]
+    fn snapshot_include_captures_only_allowed_hidden_paths_and_blocks_secrets() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        write_file(
+            dir.path(),
+            MANIFEST_FILE,
+            &format!("{TEST_MANIFEST}\nsnapshot:\n  include:\n    - .github/assets/**\n"),
+        );
+        write_file(dir.path(), CONTAINERFILE, "FROM scratch\n");
+        write_file(dir.path(), ".github/assets/hero.webp", "hero-bytes");
+        write_file(dir.path(), ".github/assets/.env", "SECRET=nope");
+        write_file(dir.path(), ".github/assets/private.pem", "KEY");
+        write_file(dir.path(), ".github/workflows/ci.yml", "name: ci\n");
+        write_file(dir.path(), ".git/HEAD", "ref: refs/heads/main\n");
+
+        let (files, manifest, _) =
+            capture_approved(dir.path(), "test folder").expect("capture must succeed");
+        assert_eq!(
+            manifest.snapshot.as_ref().unwrap().include,
+            vec![".github/assets/**"]
+        );
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(
+            paths.contains(&".github/assets/hero.webp"),
+            "allowed hidden asset should be captured: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&".github/workflows/ci.yml"),
+            "sibling hidden directory must stay excluded: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&".github/assets/.env"),
+            ".env inside included dir must stay hard-blocked: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&".github/assets/private.pem"),
+            "private key inside included dir must stay hard-blocked: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&".git/HEAD"),
+            ".git must stay hard-blocked: {paths:?}"
+        );
+
+        // Attempting to allowlist .git or .env in pocket.yaml is rejected.
+        let bad = tempfile::TempDir::new().expect("bad dir");
+        write_file(
+            bad.path(),
+            MANIFEST_FILE,
+            &format!("{TEST_MANIFEST}\nsnapshot:\n  include:\n    - .git\n"),
+        );
+        write_file(bad.path(), CONTAINERFILE, "FROM scratch\n");
+        let err = capture_approved(bad.path(), "bad folder").expect_err("must reject .git");
+        assert!(err.contains("cannot allow sensitive or excluded"), "{err}");
     }
 }

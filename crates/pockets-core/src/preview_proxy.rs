@@ -382,7 +382,7 @@ pub(crate) async fn spawn(
                     let receiver = live.subscribe();
                     let upstream = *loop_upstream.read().unwrap_or_else(|e| e.into_inner());
                     tokio::spawn(async move {
-                        serve_connection(stream, upstream, receiver).await;
+                        serve_connection(stream, local, upstream, receiver).await;
                     });
                 }
             }
@@ -406,6 +406,7 @@ pub(crate) async fn spawn(
 /// panic and never a forward.
 async fn serve_connection(
     stream: TcpStream,
+    local: SocketAddr,
     upstream: SocketAddr,
     receiver: broadcast::Receiver<LiveSignal>,
 ) {
@@ -470,7 +471,15 @@ async fn serve_connection(
         return;
     }
 
-    if let Err(err) = forward(&mut client_read, &mut client_write, upstream, &request).await {
+    if let Err(err) = forward(
+        &mut client_read,
+        &mut client_write,
+        local,
+        upstream,
+        &request,
+    )
+    .await
+    {
         // The client is already gone in most cases; a mid-stream upstream
         // failure is reported honestly as a clean connection close, which
         // browsers surface as a failed load.
@@ -723,6 +732,7 @@ enum RequestFraming {
 async fn forward<R, W>(
     client_read: &mut BufReader<R>,
     client_write: &mut W,
+    local: SocketAddr,
     upstream: SocketAddr,
     request: &Request,
 ) -> io::Result<()>
@@ -740,15 +750,39 @@ where
     let (upstream_read, mut upstream_write) = container.into_split();
     let mut upstream_read = BufReader::new(upstream_read);
 
+    // Derive authoritative forwarding headers from the inbound request so
+    // previewed apps can construct absolute URLs dynamically without static
+    // `PUBLIC_BASE_URL` configuration.
+    let forwarded_host = request
+        .header("host")
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| local.to_string());
+
     if request.wants_upgrade() {
         // Replay the client head verbatim (original Host included): the one
         // flow where `Connection:` survives, so the tunnel is negotiated
         // exactly as the client intended. No body is expected pre-handshake.
+        let mut upgrade_headers: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "x-forwarded-proto" | "x-forwarded-host" | "x-forwarded-for"
+                )
+            })
+            .cloned()
+            .collect();
+        upgrade_headers.push(("X-Forwarded-Proto".to_owned(), "http".to_owned()));
+        upgrade_headers.push(("X-Forwarded-Host".to_owned(), forwarded_host));
+        upgrade_headers.push(("X-Forwarded-For".to_owned(), "127.0.0.1".to_owned()));
         write_head(
             &mut upstream_write,
             &request.method,
             &request.path,
-            &request.headers,
+            &upgrade_headers,
             None,
         )
         .await?;
@@ -786,7 +820,7 @@ where
     // injectable HTML page through the proxy failed; JSON endpoints happened
     // to be probed before the parser reached the poisoned tail.)
     let host = format!("Host: {upstream}");
-    let forwarded: Vec<(String, String)> = request
+    let mut forwarded: Vec<(String, String)> = request
         .headers
         .iter()
         .filter_map(|(name, value)| {
@@ -800,6 +834,9 @@ where
                     | "proxy-authorization"
                     | "proxy-authenticate"
                     | "host"
+                    | "x-forwarded-proto"
+                    | "x-forwarded-host"
+                    | "x-forwarded-for"
             ) {
                 return None;
             }
@@ -826,6 +863,9 @@ where
             Some((name.clone(), value.clone()))
         })
         .collect();
+    forwarded.push(("X-Forwarded-Proto".to_owned(), "http".to_owned()));
+    forwarded.push(("X-Forwarded-Host".to_owned(), forwarded_host));
+    forwarded.push(("X-Forwarded-For".to_owned(), "127.0.0.1".to_owned()));
     write_head(
         &mut upstream_write,
         &request.method,
@@ -1254,6 +1294,7 @@ async fn copy_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err(io::Error::other("chunk payload is not CRLF-terminated"));
         }
         writer.write_all(b"\r\n").await?;
+        writer.flush().await?;
     }
 }
 

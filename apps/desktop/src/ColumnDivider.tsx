@@ -29,16 +29,24 @@ export function ColumnDivider({
   max,
   onResize,
   onCommit,
+  side = "right",
+  ariaLabel = "Resize preview",
 }: {
-  /** Effective preview-column width in px. */
+  /** Effective resized-column width in px. */
   width: number;
   min: number;
   max: number;
-  /** Live width during a drag (a ratio reset arrives as `null`); nothing
+  /** Which side of the divider is resized: `"right"` (default, chat/preview)
+      widens on leftward drag / ArrowLeft; `"left"` (sidebar) widens on
+      rightward drag / ArrowRight. */
+  side?: "left" | "right";
+  /** Accessible label for the separator. Defaults to `"Resize preview"`. */
+  ariaLabel?: string;
+  /** Live width during a drag (a reset arrives as `null`); nothing
       is persisted here. */
   onResize: (width: number | null) => void;
   /** The width when the interaction ended; persist it now. `null` means
-      the built-in ratio. */
+      the built-in default. */
   onCommit: (width: number | null) => void;
 }) {
   const [dragging, setDragging] = useState(false);
@@ -50,6 +58,7 @@ export function ColumnDivider({
     startWidth: number;
     last: number | null;
   } | null>(null);
+  const sign = side === "left" ? 1 : -1;
 
   const clamp = useCallback(
     (value: number) => Math.min(max, Math.max(min, Math.round(value))),
@@ -74,13 +83,14 @@ export function ColumnDivider({
     (event: ReactPointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
       if (drag === null) return;
-      // Dragging left grows the preview column.
-      const next = clamp(drag.startWidth - (event.clientX - drag.startX));
+      const next = clamp(
+        drag.startWidth + sign * (event.clientX - drag.startX),
+      );
       if (next === drag.last) return;
       drag.last = next;
       onResize(next);
     },
-    [clamp, onResize],
+    [clamp, onResize, sign],
   );
 
   const endDrag = useCallback(
@@ -102,8 +112,8 @@ export function ColumnDivider({
       // Keyboard mirror of the drag: 16px steps, Home/End the clamp bounds.
       // Every key press is an interaction of its own, so it commits at once.
       let next: number | null = null;
-      if (event.key === "ArrowLeft") next = clamp(width + 16);
-      else if (event.key === "ArrowRight") next = clamp(width - 16);
+      if (event.key === "ArrowLeft") next = clamp(width - sign * 16);
+      else if (event.key === "ArrowRight") next = clamp(width + sign * 16);
       else if (event.key === "Home") next = min;
       else if (event.key === "End") next = max;
       else return;
@@ -111,7 +121,7 @@ export function ColumnDivider({
       onResize(next);
       onCommit(next);
     },
-    [clamp, width, min, max, onResize, onCommit],
+    [clamp, width, min, max, onResize, onCommit, sign],
   );
 
   const resetToRatio = useCallback(() => {
@@ -124,7 +134,7 @@ export function ColumnDivider({
       className="column-divider"
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize preview"
+      aria-label={ariaLabel}
       aria-valuenow={width}
       aria-valuemin={min}
       aria-valuemax={max}

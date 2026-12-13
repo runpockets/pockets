@@ -412,6 +412,145 @@ describe("New project", () => {
     );
   });
 
+  it("auto-selects Adapt this folder in place for a fork on a non-default branch and calls pocketize_development_folder", async () => {
+    stubInvoke({
+      inspect_pocketize_folder: () => ({
+        folderName: "my-fork",
+        folderPath: "~/Code/forks/my-fork",
+        alreadyPocket: false,
+        suggestedName: "My Fork",
+        suggestedId: "my-fork",
+        suggestedSubfolder: "pocket",
+        detectedStack: "Node.js",
+        hasServerJs: false,
+        hasDockerfile: true,
+        hasContainerfile: false,
+        gitBranch: "pockets",
+        gitIsRoot: true,
+        gitIsNonDefaultBranch: true,
+        filesToAdd: ["pocket.yaml", "Containerfile", "POCKETS.md"],
+        filesToUpdate: ["AGENTS.md"],
+        existingFilesKept: [],
+        warnings: [],
+        blockers: [],
+      }),
+      pocketize_development_folder: () => ({
+        project,
+        filesAdded: ["pocket.yaml", "Containerfile", "POCKETS.md"],
+        filesUpdated: ["AGENTS.md"],
+        existingFilesKept: [],
+        aiPrompt: "Read AGENTS.md and POCKETS.md first, then adapt My Fork.",
+      }),
+    });
+    const { onCreated } = renderForm();
+    fireEvent.click(screen.getByRole("tab", { name: "Local folder" }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Choose local folder…" }),
+      );
+    });
+
+    const card = await screen.findByRole("form", {
+      name: "Project folder review",
+    });
+    expect(screen.getByText("branch: pockets")).toBeTruthy();
+
+    const inPlaceRadio = within(card).getByRole("radio", {
+      name: /Adapt this folder in place/i,
+    }) as HTMLInputElement;
+    expect(inPlaceRadio.checked).toBe(true);
+    expect(inPlaceRadio.closest("label")?.textContent).toContain("Recommended");
+    expect(within(card).getByText(/Submit to Pockets Hub/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(
+        within(card).getByRole("button", { name: "Adapt & link folder" }),
+      );
+    });
+
+    expect(native).toHaveBeenCalledWith("pocketize_development_folder", {
+      folderPath: "~/Code/forks/my-fork",
+      name: "My Fork",
+      id: "my-fork",
+    });
+    expect(onCreated).toHaveBeenCalledWith(
+      {
+        ...project,
+        developmentLinked: true,
+      },
+      {
+        folderPath: "~/Code/forks/my-fork",
+        folderName: "my-fork",
+        detectedStack: "Node.js",
+        targetSubfolder: null,
+        aiPrompt: "Read AGENTS.md and POCKETS.md first, then adapt My Fork.",
+        composeFile: null,
+        inPlace: true,
+      },
+    );
+  });
+
+  it("disables Adapt in place upfront and recommends Create separate folder when a large fork exceeds snapshot limits", async () => {
+    stubInvoke({
+      inspect_pocketize_folder: () => ({
+        folderName: "Mindustry",
+        folderPath: "~/Code/external/Mindustry",
+        alreadyPocket: false,
+        suggestedName: "Mindustry",
+        suggestedId: "mindustry",
+        suggestedSubfolder: "pocket",
+        detectedStack: null,
+        hasServerJs: false,
+        hasDockerfile: false,
+        hasContainerfile: false,
+        gitBranch: "pockets-integration",
+        gitIsRoot: true,
+        gitIsNonDefaultBranch: true,
+        inPlaceBlocker:
+          "This folder holds more than 2000 files (excluding .git, node_modules, venv, __pycache__, dist, target, and data).",
+        filesToAdd: ["pocket.yaml", "Containerfile"],
+        filesToUpdate: [],
+        existingFilesKept: [],
+        warnings: [],
+        blockers: [],
+      }),
+    });
+    renderForm();
+    fireEvent.click(screen.getByRole("tab", { name: "Local folder" }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Choose local folder…" }),
+      );
+    });
+
+    const card = await screen.findByRole("form", {
+      name: "Project folder review",
+    });
+    const inPlaceRadio = within(card).getByRole("radio", {
+      name: /Adapt this folder in place/i,
+    }) as HTMLInputElement;
+    const separateRadio = within(card).getByRole("radio", {
+      name: /Create separate folder/i,
+    }) as HTMLInputElement;
+
+    expect(inPlaceRadio.disabled).toBe(true);
+    expect(inPlaceRadio.checked).toBe(false);
+    expect(inPlaceRadio.closest("label")?.textContent).toContain("Unavailable");
+    expect(inPlaceRadio.closest("label")?.textContent).toContain(
+      "more than 2000 files",
+    );
+
+    expect(separateRadio.checked).toBe(true);
+    expect(separateRadio.closest("label")?.textContent).toContain(
+      "Recommended",
+    );
+    expect(
+      within(card)
+        .getByRole("button", { name: "Create Pocket" })
+        .hasAttribute("disabled"),
+    ).toBe(false);
+  });
+
   it("disables Pocketize when inspection reports blockers", async () => {
     stubInvoke({
       inspect_pocketize_folder: () => ({
@@ -1067,5 +1206,72 @@ describe("New project", () => {
     const notesCard = notesHeading.closest("li")!;
     expect(notesCard.textContent).toContain("Up to 512 MiB RAM");
     expect(notesCard.textContent).not.toContain("Needs more Podman memory");
+  });
+
+  it("displays branch-backed Hub entries and passes branch when pulling and loading favicons", async () => {
+    const forkProject = {
+      id: "upstream-fork-id",
+      manifest: { metadata: { name: "Upstream Fork" } },
+    };
+    stubInvoke({
+      list_hub_pockets: () => ({
+        source: "remote",
+        hubUrl:
+          "https://raw.githubusercontent.com/runpockets/pockets-hub/main/catalog.json",
+        pockets: [
+          {
+            repo: "alice/upstream-fork",
+            repoUrl: "https://github.com/alice/upstream-fork/tree/pockets",
+            branch: "pockets",
+            id: "upstream-fork",
+            name: "Upstream Fork",
+            description: "Adapted for Pockets on a dedicated branch.",
+            version: "1.0.0",
+            verified: false,
+            metadataSource: "repo",
+            hostSupported: true,
+          },
+        ],
+      }),
+      add_github_pocket: () => forkProject,
+    });
+
+    const onCreated = vi.fn();
+    render(
+      <NewProject
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onCreated={onCreated}
+      />,
+    );
+
+    const heading = await screen.findByRole("heading", {
+      name: "Upstream Fork",
+    });
+    const card = heading.closest("li")!;
+    const link = card.querySelector("a.new-project-hub-source-link");
+    expect(link?.getAttribute("href")).toBe(
+      "https://github.com/alice/upstream-fork/tree/pockets",
+    );
+    expect(link?.textContent).toContain("alice/upstream-fork@pockets");
+
+    const img = card.querySelector("img.new-project-hub-favicon");
+    expect(img?.getAttribute("src")).toBe(
+      "/api/hub/favicon?repo=alice%2Fupstream-fork&branch=pockets",
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add to Pockets" }));
+    });
+    expect(native).toHaveBeenCalledWith("add_github_pocket", {
+      source: "alice/upstream-fork",
+      branch: "pockets",
+    });
+    expect(onCreated).toHaveBeenCalledWith({
+      ...forkProject,
+      developmentLinked: true,
+    });
   });
 });

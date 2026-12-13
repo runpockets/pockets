@@ -15,6 +15,8 @@ import UpstreamUpdates, {
   type UpstreamPullResult,
   type UpstreamStatus,
 } from "./UpstreamUpdates";
+import appStylesCss from "./styles.css?raw";
+import upstreamCss from "./UpstreamUpdates.css?raw";
 
 vi.mock("./api", () => ({ invoke: vi.fn() }));
 
@@ -198,9 +200,8 @@ describe("UpstreamUpdates", () => {
         id: "p-1",
       }),
     );
-    expect(
-      await screen.findByText(/jellyfin\/jellyfin · Up to date/),
-    ).toBeTruthy();
+    expect(await screen.findByText("Up to date")).toBeTruthy();
+    expect(screen.getByText("jellyfin/jellyfin")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Stop watching" }));
     await waitFor(() =>
@@ -397,6 +398,34 @@ describe("UpstreamUpdates", () => {
         id: "p-1",
         force: true,
       }),
+    );
+  });
+
+  it("shows a compact status badge instead of prefixing long repo names in the summary row", async () => {
+    invokeMock.mockResolvedValue({
+      ...UPDATE_AVAILABLE,
+      state: "upToDate",
+      repo: "example-org/a-very-long-upstream-repository-name",
+      behind: 0,
+      notes: [],
+    } satisfies UpstreamStatus);
+
+    const { container } = render(
+      <UpstreamUpdates projectId="p-1" built workingDigest="d-1" />,
+    );
+
+    const badgeText = await screen.findByText("Up to date");
+    expect(badgeText.className).toBe("upstream-badge-text");
+    const badge = container.querySelector(".upstream-badge");
+    expect(badge?.className).toContain("upstream-badge-ok");
+    expect(badge?.getAttribute("title")).toBe(
+      "example-org/a-very-long-upstream-repository-name · Up to date",
+    );
+    expect(appStylesCss).toMatch(
+      /\.section-disclosure\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow-wrap:\s*normal;/,
+    );
+    expect(upstreamCss).toMatch(
+      /\.upstream-badge-text\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/,
     );
   });
 });

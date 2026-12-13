@@ -264,6 +264,96 @@ describe("PocketSidebar list", () => {
     fireEvent.click(rowA);
     expect(props.onSelectProject).toHaveBeenCalledWith("p-1");
   });
+
+  it("always places running pockets at the top while preserving catalog order within each group", () => {
+    const projects = [
+      makeProject("stopped-a"),
+      makeProject("draft-a", "draft"),
+      makeProject("running-b"),
+      makeProject("checking-a"),
+      makeProject("starting-a"),
+      makeProject("running-a"),
+      makeProject("stopped-b"),
+    ];
+    const { container, rerender, props } = renderSidebar(
+      makeCatalog({
+        projects,
+        statuses: {
+          "stopped-a": readyStatus("stopped", false),
+          "running-b": readyStatus("running", true),
+          "starting-a": readyStatus("running", false),
+          "running-a": readyStatus("running", true),
+          "stopped-b": readyStatus("stopped", false),
+        },
+      }),
+    );
+
+    expect(topLevelRows(container).map(nameOf)).toEqual([
+      "running-b",
+      "starting-a",
+      "running-a",
+      "stopped-a",
+      "draft-a",
+      "checking-a",
+      "stopped-b",
+    ]);
+
+    // When a stopped pocket starts and a running pocket stops, the list
+    // re-orders immediately with running pockets at the top.
+    rerender(
+      <PocketSidebar
+        {...props}
+        catalog={makeCatalog({
+          projects,
+          statuses: {
+            "stopped-a": readyStatus("running", true),
+            "running-b": readyStatus("stopped", false),
+            "starting-a": readyStatus("running", true),
+            "running-a": readyStatus("running", true),
+            "stopped-b": readyStatus("stopped", false),
+          },
+        })}
+      />,
+    );
+
+    expect(topLevelRows(container).map(nameOf)).toEqual([
+      "stopped-a",
+      "starting-a",
+      "running-a",
+      "draft-a",
+      "running-b",
+      "checking-a",
+      "stopped-b",
+    ]);
+  });
+
+  it("keeps a running parent's lineage drafts grouped beneath it at the top", () => {
+    const { container } = renderSidebar(
+      makeCatalog({
+        projects: [
+          makeProject("stopped-first"),
+          makeProject("running-parent"),
+          makeProject("running-parent-copy", "draft", "running-parent"),
+          makeProject("loose-draft", "draft"),
+        ],
+        statuses: {
+          "stopped-first": readyStatus("stopped", false),
+          "running-parent": readyStatus("running", true),
+        },
+      }),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show drafts of running-parent" }),
+    );
+
+    expect(rows(container).map(nameOf)).toEqual([
+      "running-parent",
+      "running-parent-copy",
+      "stopped-first",
+      "loose-draft",
+    ]);
+  });
 });
 
 describe("PocketSidebar lineage grouping", () => {
@@ -1304,5 +1394,58 @@ describe("pocket sidebar layout contract", () => {
     renderSidebar(catalog, { runtimeReady: false });
     expect(screen.getByText("Runtime not ready")).toBeTruthy();
     expect(screen.queryByText("Checking")).toBeNull();
+  });
+
+  it("shows a quiet update cue on Pocket rows with available upstream updates", () => {
+    const outdated = makeProject("coinkiwi", "installed");
+    const current = makeProject("notes", "installed");
+    const catalog = makeCatalog({
+      projects: [outdated, current],
+      statuses: {
+        coinkiwi: {
+          status: "ready",
+          value: {
+            state: "running",
+            url: "http://127.0.0.1:4100",
+            message: "",
+            ready: true,
+          },
+        },
+        notes: {
+          status: "ready",
+          value: { state: "stopped", url: null, message: "", ready: false },
+        },
+      },
+    });
+    renderSidebar(catalog, {
+      upstreamByProject: {
+        coinkiwi: {
+          state: "updateAvailable",
+          mode: "git",
+          currentVersion: "0.4.0",
+          upstreamVersion: "0.5.0",
+          behind: 2,
+        },
+        notes: {
+          state: "upToDate",
+          mode: "git",
+          currentVersion: "1.0.0",
+          behind: 0,
+        },
+      },
+    });
+
+    const cue = screen.getByText("· update");
+    expect(cue.getAttribute("title")).toBe(
+      "Upstream update available (v0.5.0)",
+    );
+    const coinButton = screen
+      .getByText("coinkiwi")
+      .closest("button") as HTMLButtonElement;
+    const notesButton = screen
+      .getByText("notes")
+      .closest("button") as HTMLButtonElement;
+    expect(coinButton.contains(cue)).toBe(true);
+    expect(notesButton.textContent).not.toContain("update");
   });
 });

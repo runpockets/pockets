@@ -33,6 +33,45 @@ const GITHUB_API_BASE: &str = "https://api.github.com";
 pub struct GitHubRepo {
     pub owner: String,
     pub repo: String,
+    pub branch: Option<String>,
+}
+
+fn sanitize_branch_folder_segment(branch: &str) -> String {
+    let lower = branch.to_ascii_lowercase();
+    let is_plain = !lower.is_empty()
+        && lower.len() <= 64
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if is_plain {
+        return lower;
+    }
+    let mut sanitized = String::with_capacity(lower.len().min(48));
+    let mut prev_dash = false;
+    for b in lower.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            sanitized.push(b as char);
+            prev_dash = false;
+        } else if !prev_dash && !sanitized.is_empty() {
+            sanitized.push('-');
+            prev_dash = true;
+        }
+        if sanitized.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = sanitized.trim_matches('-');
+    // FNV-1a 32-bit suffix so distinct normalized names (e.g. `feat/a` vs `feat-a`) never collide.
+    let mut hash: u32 = 0x811c9dc5;
+    for b in branch.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if trimmed.is_empty() {
+        format!("branch-{hash:08x}")
+    } else {
+        format!("{trimmed}-{hash:08x}")
+    }
 }
 
 impl GitHubRepo {
@@ -41,19 +80,64 @@ impl GitHubRepo {
     }
 
     pub fn html_url(&self) -> String {
-        format!("https://github.com/{}/{}", self.owner, self.repo)
+        match self.branch.as_deref() {
+            Some(branch) => format!(
+                "https://github.com/{}/{}/tree/{branch}",
+                self.owner, self.repo
+            ),
+            None => format!("https://github.com/{}/{}", self.owner, self.repo),
+        }
     }
 
     pub fn display_slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
 
+    pub fn source_spec(&self) -> String {
+        match self.branch.as_deref() {
+            Some(branch) => format!("{}/{}@{branch}", self.owner, self.repo),
+            None => self.display_slug(),
+        }
+    }
+
+    pub(crate) fn raw_ref_path(&self) -> String {
+        match self.branch.as_deref() {
+            Some(branch) => format!("refs/heads/{branch}"),
+            None => "HEAD".to_owned(),
+        }
+    }
+
+    pub fn with_branch(mut self, branch: Option<&str>) -> Result<Self, String> {
+        let Some(raw_branch) = branch.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self);
+        };
+        let parsed = parse_github_branch(raw_branch)?;
+        if let Some(ref existing) = self.branch {
+            if existing != &parsed {
+                return Err(format!(
+                    "Conflicting branch names: '{}' in repository reference vs '{}'.",
+                    existing, parsed
+                ));
+            }
+        }
+        self.branch = Some(parsed);
+        Ok(self)
+    }
+
     pub fn repo_folder_name(&self) -> String {
-        format!(
-            "{}__{}",
-            self.owner.to_lowercase(),
-            self.repo.to_lowercase()
-        )
+        match self.branch.as_deref() {
+            Some(branch) => format!(
+                "{}__{}__{}",
+                self.owner.to_lowercase(),
+                self.repo.to_lowercase(),
+                sanitize_branch_folder_segment(branch)
+            ),
+            None => format!(
+                "{}__{}",
+                self.owner.to_lowercase(),
+                self.repo.to_lowercase()
+            ),
+        }
     }
 }
 
@@ -82,6 +166,8 @@ pub struct GitHubRepoInspection {
     pub repo: String,
     pub slug: String,
     pub repo_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     pub suggested_name: String,
@@ -113,6 +199,8 @@ pub struct GitHubPocketPreview {
     pub repo: String,
     pub slug: String,
     pub repo_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub manifest: Manifest,
     pub host_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,17 +238,31 @@ fn valid_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn valid_branch_ref(s: &str) -> bool {
+pub(crate) fn valid_branch_ref(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 200
+        && !s.eq_ignore_ascii_case("HEAD")
         && !s.starts_with('/')
         && !s.ends_with('/')
         && !s.contains("//")
+        && !s.starts_with("refs/")
+        && !s.ends_with(".lock")
         && s.split('/').all(valid_segment)
 }
 
-/// Parses either `owner/repo`, `github.com/owner/repo`, or
-/// `https://github.com/owner/repo[.git]`.
+pub(crate) fn parse_github_branch(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !valid_branch_ref(trimmed) {
+        return Err(
+            "Enter a valid Git branch name (for example, pockets or feature/pockets).".into(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parses `owner/repo`, `owner/repo@branch`, `github.com/owner/repo[@branch]`,
+/// `https://github.com/owner/repo[.git][@branch]`, or
+/// `https://github.com/owner/repo/tree/<branch>`.
 /// Rejects non-HTTPS schemes, non-GitHub hosts, flag-like inputs, and traversal.
 pub fn parse_github_repo(raw: &str) -> Result<GitHubRepo, String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -186,19 +288,42 @@ pub fn parse_github_repo(raw: &str) -> Result<GitHubRepo, String> {
         trimmed
     };
 
-    let mut parts = path.split('/');
+    // Split optional `@<branch>` suffix only when not using `/tree/<branch>`.
+    let (repo_path, at_branch) = match path.split_once('@') {
+        Some((before, after)) => (before, Some(after)),
+        None => (path, None),
+    };
+
+    let mut parts = repo_path.splitn(4, '/');
     let owner = parts.next().unwrap_or("");
     let raw_repo = parts.next().unwrap_or("");
-    if parts.next().is_some() {
-        return Err(
-            "Use owner/repo or https://github.com/owner/repo without extra path segments.".into(),
-        );
-    }
+    let third = parts.next();
+    let fourth = parts.next();
+
+    let branch = match (third, fourth, at_branch) {
+        (None, None, None) => None,
+        (None, None, Some(b)) => Some(parse_github_branch(b)?),
+        (Some("tree"), Some(tree_branch), None) => Some(parse_github_branch(tree_branch)?),
+        (Some("tree"), Some(_), Some(_)) => {
+            return Err(
+                "Specify the branch either via /tree/<branch> or @<branch>, not both.".into(),
+            );
+        }
+        (Some("tree"), None, _) => {
+            return Err("Enter a branch name after /tree/.".into());
+        }
+        _ => {
+            return Err(
+                "Use owner/repo, owner/repo@branch, or https://github.com/owner/repo/tree/<branch>."
+                    .into(),
+            );
+        }
+    };
 
     let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
     if !valid_owner(owner) || !valid_segment(repo) {
         return Err(
-            "Enter a valid GitHub repository like owner/repo or https://github.com/owner/repo."
+            "Enter a valid GitHub repository like owner/repo, owner/repo@branch, or https://github.com/owner/repo."
                 .into(),
         );
     }
@@ -206,6 +331,7 @@ pub fn parse_github_repo(raw: &str) -> Result<GitHubRepo, String> {
     Ok(GitHubRepo {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
+        branch,
     })
 }
 
@@ -443,7 +569,7 @@ pub(crate) async fn fetch_validated_remote_pocket_from_bases(
     api_base: &str,
     repo: &GitHubRepo,
 ) -> Result<RemotePocketAssets, String> {
-    let mut git_ref = "HEAD".to_owned();
+    let mut git_ref = repo.raw_ref_path();
     let manifest_url = format!(
         "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
         repo.owner, repo.repo
@@ -452,6 +578,14 @@ pub(crate) async fn fetch_validated_remote_pocket_from_bases(
     let yaml = match fetch_bounded_raw_file(client, &manifest_url, "pocket.yaml").await? {
         RawFileResult::Found(text) => text,
         RawFileResult::NotFound => {
+            if let Some(ref explicit_branch) = repo.branch {
+                // Distinguish missing/private repo from a missing branch or missing pocket.yaml.
+                let _ = probe_github_repo_branch(client, api_base, repo).await?;
+                return Err(format!(
+                    "Could not find pocket.yaml on branch '{explicit_branch}' of {}. Make sure branch '{explicit_branch}' exists, is pushed to GitHub, and has pocket.yaml at its root.",
+                    repo.display_slug()
+                ));
+            }
             // Distinguish missing/private repo from a repo without pocket.yaml,
             // and retry with the explicit default branch if GitHub reports one.
             if let Some(branch) = probe_github_repo_branch(client, api_base, repo).await? {
@@ -604,8 +738,9 @@ pub(crate) fn find_existing_project_for_repo(
 pub async fn inspect_github_pocket(
     ctx: &AppContext,
     source: &str,
+    branch: Option<&str>,
 ) -> Result<GitHubPocketPreview, String> {
-    let repo = parse_github_repo(source)?;
+    let repo = parse_github_repo(source)?.with_branch(branch)?;
     let client = http_client(INSPECT_TIMEOUT)?;
     let assets = fetch_validated_remote_pocket(&client, &repo).await?;
     let manifest = assets.manifest;
@@ -633,6 +768,7 @@ pub async fn inspect_github_pocket(
         repo: repo.repo.clone(),
         slug: repo.display_slug(),
         repo_url: repo.html_url(),
+        branch: repo.branch.clone(),
         manifest,
         host_supported,
         host_error,
@@ -648,7 +784,12 @@ fn find_git() -> Result<PathBuf, String> {
     })
 }
 
-async fn run_git_clone(git: &Path, url: &str, dest: &Path) -> Result<(), String> {
+async fn run_git_clone(
+    git: &Path,
+    url: &str,
+    branch: Option<&str>,
+    dest: &Path,
+) -> Result<(), String> {
     let dest_str = dest
         .to_str()
         .ok_or("Destination folder path must be valid UTF-8.")?;
@@ -666,7 +807,11 @@ async fn run_git_clone(git: &Path, url: &str, dest: &Path) -> Result<(), String>
     if url.starts_with("https://") {
         cmd.args(["-c", "protocol.file.allow=never"]);
     }
-    cmd.args(["clone", "--depth=1", "--single-branch", "--", url, dest_str])
+    cmd.args(["clone", "--depth=1", "--single-branch"]);
+    if let Some(branch) = branch {
+        cmd.args(["--branch", branch]);
+    }
+    cmd.args(["--", url, dest_str])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -728,14 +873,16 @@ impl Drop for StagingDirGuard {
 }
 
 /// Clones a public GitHub Pocket repository into `<data_dir>/repos/<owner>__<repo>`
-/// (or a custom destination parent when specified), validates its `pocket.yaml`,
-/// and registers it in Pockets without executing any code.
+/// (or `<owner>__<repo>__<branch>` when an explicit branch is specified, or a
+/// custom destination parent), validates its `pocket.yaml`, and registers it
+/// in Pockets without executing any code.
 pub async fn add_github_pocket(
     ctx: &AppContext,
     source: &str,
+    branch: Option<&str>,
     dest_parent: Option<PathBuf>,
 ) -> Result<Project, String> {
-    let repo = parse_github_repo(source)?;
+    let repo = parse_github_repo(source)?.with_branch(branch)?;
     let clone_url = repo.clone_url();
     add_github_pocket_from_url(ctx, &repo, &clone_url, dest_parent).await
 }
@@ -809,7 +956,7 @@ async fn add_github_pocket_from_url(
     ));
     let mut staging_guard = StagingDirGuard::new(staging.clone());
 
-    run_git_clone(&git, clone_url, &staging).await?;
+    run_git_clone(&git, clone_url, repo.branch.as_deref(), &staging).await?;
 
     // Validate the cloned Pocket before claiming `dest` so an invalid repo
     // never lands at the final destination path.
@@ -1438,11 +1585,20 @@ async fn inspect_github_repo_from_bases(
     source: &str,
 ) -> Result<(GitHubRepoInspection, Option<(String, String)>), String> {
     let repo = parse_github_repo(source)?;
+    inspect_github_repo_for_ref(ctx, raw_base, api_base, &repo).await
+}
+
+async fn inspect_github_repo_for_ref(
+    ctx: &AppContext,
+    raw_base: &str,
+    api_base: &str,
+    repo: &GitHubRepo,
+) -> Result<(GitHubRepoInspection, Option<(String, String)>), String> {
     let client = http_client(INSPECT_TIMEOUT)?;
     let suggested_name = crate::pocketize::title_case_name(&repo.repo);
     let suggested_id = crate::pocketize::slugify_folder_name(&repo.repo);
 
-    let mut git_ref = "HEAD".to_owned();
+    let mut git_ref = repo.raw_ref_path();
     let mut default_branch: Option<String> = None;
 
     let manifest_url = format!(
@@ -1453,18 +1609,22 @@ async fn inspect_github_repo_from_bases(
         RawFileResult::Found(text) => Some(text),
         RawFileResult::NotFound => {
             // Confirm the repository exists and is public, and pick up its default branch.
-            let branch = probe_github_repo_branch(&client, api_base, &repo).await?;
+            let branch = probe_github_repo_branch(&client, api_base, repo).await?;
             if let Some(ref b) = branch {
                 if b != "HEAD" && valid_branch_ref(b) {
                     default_branch = Some(b.clone());
-                    git_ref = b.clone();
-                    let retry_url = format!(
-                        "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
-                        repo.owner, repo.repo
-                    );
-                    match fetch_bounded_raw_file(&client, &retry_url, "pocket.yaml").await? {
-                        RawFileResult::Found(text) => Some(text),
-                        RawFileResult::NotFound => None,
+                    if repo.branch.is_none() {
+                        git_ref = b.clone();
+                        let retry_url = format!(
+                            "{raw_base}/{}/{}/{git_ref}/pocket.yaml",
+                            repo.owner, repo.repo
+                        );
+                        match fetch_bounded_raw_file(&client, &retry_url, "pocket.yaml").await? {
+                            RawFileResult::Found(text) => Some(text),
+                            RawFileResult::NotFound => None,
+                        }
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -1477,7 +1637,7 @@ async fn inspect_github_repo_from_bases(
 
     if let Some(yaml) = pocket_yaml {
         let assets =
-            validate_remote_pocket_assets(&client, raw_base, &repo, &git_ref, &yaml).await?;
+            validate_remote_pocket_assets(&client, raw_base, repo, &git_ref, &yaml).await?;
         let manifest = assets.manifest;
         let host_error = manifest.validate_host().err();
         let host_supported = host_error.is_none();
@@ -1505,6 +1665,7 @@ async fn inspect_github_repo_from_bases(
                 repo: repo.repo.clone(),
                 slug: repo.display_slug(),
                 repo_url: repo.html_url(),
+                branch: repo.branch.clone(),
                 default_branch,
                 suggested_name: manifest.metadata.name.clone(),
                 suggested_id: manifest.metadata.id.clone(),
@@ -1558,9 +1719,9 @@ async fn inspect_github_repo_from_bases(
                 analysis.adaptation_notes,
             )
         } else {
-            let (has_df, stack) = probe_remote_stack(&client, raw_base, &repo, &git_ref).await?;
-            // If we got neither default_branch nor any recognizable repo files, verify the repo exists.
-            if default_branch.is_none() && !has_df && stack.is_none() {
+            let (has_df, stack) = probe_remote_stack(&client, raw_base, repo, &git_ref).await?;
+            // If we got neither default_branch nor any recognizable repo files (or an explicit branch had no recognizable files), verify the branch/repo exists.
+            if (default_branch.is_none() || repo.branch.is_some()) && !has_df && stack.is_none() {
                 let readme_url = format!(
                     "{raw_base}/{}/{}/{git_ref}/README.md",
                     repo.owner, repo.repo
@@ -1570,6 +1731,12 @@ async fn inspect_github_repo_from_bases(
                     RawFileResult::Found(_)
                 );
                 if !has_readme {
+                    if let Some(ref b) = repo.branch {
+                        return Err(format!(
+                            "Could not inspect branch '{b}' of {}. Make sure the branch exists and is public.",
+                            repo.display_slug()
+                        ));
+                    }
                     return Err(format!(
                         "Could not inspect {}. Make sure the repository exists and is public.",
                         repo.display_slug()
@@ -1616,6 +1783,7 @@ async fn inspect_github_repo_from_bases(
             repo: repo.repo.clone(),
             slug: repo.display_slug(),
             repo_url: repo.html_url(),
+            branch: repo.branch.clone(),
             default_branch,
             suggested_name,
             suggested_id,
@@ -1639,8 +1807,10 @@ async fn inspect_github_repo_from_bases(
 pub async fn inspect_github_repo(
     ctx: &AppContext,
     source: &str,
+    branch: Option<&str>,
 ) -> Result<GitHubRepoInspection, String> {
-    inspect_github_repo_from_bases(ctx, RAW_GITHUB_BASE, GITHUB_API_BASE, source)
+    let repo = parse_github_repo(source)?.with_branch(branch)?;
+    inspect_github_repo_for_ref(ctx, RAW_GITHUB_BASE, GITHUB_API_BASE, &repo)
         .await
         .map(|(inspection, _)| inspection)
 }
@@ -1698,6 +1868,7 @@ fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
 pub async fn import_github_repo(
     ctx: &AppContext,
     source: &str,
+    branch: Option<&str>,
     dest_parent: PathBuf,
     name: Option<String>,
     id: Option<String>,
@@ -1705,13 +1876,14 @@ pub async fn import_github_repo(
     strategy: GitHubImportStrategy,
     watch_upstream: bool,
 ) -> Result<crate::pocketize::PocketizeResult, String> {
-    let repo = parse_github_repo(source)?;
+    let repo = parse_github_repo(source)?.with_branch(branch)?;
     let clone_url = repo.clone_url();
+    let canonical_source = repo.source_spec();
     import_github_repo_from_bases(
         ctx,
         RAW_GITHUB_BASE,
         GITHUB_API_BASE,
-        source,
+        &canonical_source,
         &clone_url,
         dest_parent,
         name,
@@ -1882,8 +2054,13 @@ async fn import_github_repo_from_bases(
             .map_err(|err| format!("Could not write placeholder compose.yaml: {err}"))?;
 
         let client = http_client(INSPECT_TIMEOUT)?;
-        let git_ref = inspection.default_branch.as_deref().unwrap_or("HEAD");
-        for readme_name in ["README.md", "readme.md"] {
+        let git_ref = inspection
+            .branch
+            .as_deref()
+            .map(|b| format!("refs/heads/{b}"))
+            .or_else(|| inspection.default_branch.clone())
+            .unwrap_or_else(|| "HEAD".to_owned());
+        for readme_name in ["POCKETS_README.md", "README.md", "readme.md"] {
             let url = format!(
                 "{raw_base}/{}/{}/{git_ref}/{readme_name}",
                 inspection.owner, inspection.repo
@@ -1892,7 +2069,12 @@ async fn import_github_repo_from_bases(
                 fetch_bounded_raw_file(&client, &url, readme_name).await
             {
                 if !text.trim().is_empty() {
-                    let _ = std::fs::write(staging.join("README.md"), text.as_bytes());
+                    let target = if readme_name == "POCKETS_README.md" {
+                        "POCKETS_README.md"
+                    } else {
+                        "README.md"
+                    };
+                    let _ = std::fs::write(staging.join(target), text.as_bytes());
                     break;
                 }
             }
@@ -1917,8 +2099,13 @@ async fn import_github_repo_from_bases(
 
                 // Best-effort fetch README and .env.example/.env.sample to give the coding agent context.
                 let client = http_client(INSPECT_TIMEOUT)?;
-                let git_ref = inspection.default_branch.as_deref().unwrap_or("HEAD");
-                for readme_name in ["README.md", "readme.md"] {
+                let git_ref = inspection
+                    .branch
+                    .as_deref()
+                    .map(|b| format!("refs/heads/{b}"))
+                    .or_else(|| inspection.default_branch.clone())
+                    .unwrap_or_else(|| "HEAD".to_owned());
+                for readme_name in ["POCKETS_README.md", "README.md", "readme.md"] {
                     let url = format!(
                         "{raw_base}/{}/{}/{git_ref}/{readme_name}",
                         inspection.owner, inspection.repo
@@ -1927,7 +2114,12 @@ async fn import_github_repo_from_bases(
                         fetch_bounded_raw_file(&client, &url, readme_name).await
                     {
                         if !text.trim().is_empty() {
-                            let _ = std::fs::write(staging.join("README.md"), text.as_bytes());
+                            let target = if readme_name == "POCKETS_README.md" {
+                                "POCKETS_README.md"
+                            } else {
+                                "README.md"
+                            };
+                            let _ = std::fs::write(staging.join(target), text.as_bytes());
                             break;
                         }
                     }
@@ -1972,7 +2164,7 @@ async fn import_github_repo_from_bases(
             }
             GitHubImportMode::SourceSnapshot => {
                 let git = find_git()?;
-                run_git_clone(&git, clone_url, &staging).await?;
+                run_git_clone(&git, clone_url, inspection.branch.as_deref(), &staging).await?;
                 let dot_git = staging.join(".git");
                 if std::fs::symlink_metadata(&dot_git).is_ok() {
                     std::fs::remove_dir_all(&dot_git).map_err(|err| {
@@ -2030,6 +2222,7 @@ async fn import_github_repo_from_bases(
                 let repo_ref = GitHubRepo {
                     owner: inspection.owner.clone(),
                     repo: inspection.repo.clone(),
+                    branch: inspection.branch.clone(),
                 };
                 if let Err(err) = crate::upstream::seed_watch_from_api_base(
                     ctx,
@@ -2138,6 +2331,7 @@ storage:
             GitHubRepo {
                 owner: "runpockets".into(),
                 repo: "coinkiwi".into(),
+                branch: None,
             }
         );
         assert_eq!(
@@ -2145,6 +2339,7 @@ storage:
             GitHubRepo {
                 owner: "runpockets".into(),
                 repo: "coinkiwi".into(),
+                branch: None,
             }
         );
         assert_eq!(
@@ -2152,6 +2347,7 @@ storage:
             GitHubRepo {
                 owner: "runpockets".into(),
                 repo: "coinkiwi".into(),
+                branch: None,
             }
         );
         assert_eq!(
@@ -2159,6 +2355,40 @@ storage:
             GitHubRepo {
                 owner: "runpockets".into(),
                 repo: "coinkiwi".into(),
+                branch: None,
+            }
+        );
+        assert_eq!(
+            parse_github_repo("runpockets/coinkiwi@pockets").unwrap(),
+            GitHubRepo {
+                owner: "runpockets".into(),
+                repo: "coinkiwi".into(),
+                branch: Some("pockets".into()),
+            }
+        );
+        assert_eq!(
+            parse_github_repo("runpockets/coinkiwi@feat/pockets-v2").unwrap(),
+            GitHubRepo {
+                owner: "runpockets".into(),
+                repo: "coinkiwi".into(),
+                branch: Some("feat/pockets-v2".into()),
+            }
+        );
+        assert_eq!(
+            parse_github_repo("https://github.com/runpockets/coinkiwi/tree/pockets/").unwrap(),
+            GitHubRepo {
+                owner: "runpockets".into(),
+                repo: "coinkiwi".into(),
+                branch: Some("pockets".into()),
+            }
+        );
+        assert_eq!(
+            parse_github_repo("https://www.github.com/runpockets/coinkiwi/tree/feat/pockets")
+                .unwrap(),
+            GitHubRepo {
+                owner: "runpockets".into(),
+                repo: "coinkiwi".into(),
+                branch: Some("feat/pockets".into()),
             }
         );
     }
@@ -2176,12 +2406,50 @@ storage:
             "runpockets/../other",
             "runpockets/repo/extra",
             "runpockets/",
+            "runpockets/repo@",
+            "runpockets/repo@HEAD",
+            "runpockets/repo@-flag",
+            "runpockets/repo@../escape",
+            "runpockets/repo@refs/heads/pockets",
+            "https://github.com/runpockets/repo/tree/",
+            "https://github.com/runpockets/repo/blob/main/pocket.yaml",
+            "https://github.com/runpockets/repo/tree/pockets@other",
         ] {
             assert!(
                 parse_github_repo(bad).is_err(),
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn repo_folder_name_and_html_url_reflect_optional_branch() {
+        let default_repo = parse_github_repo("RunPockets/CoinKiwi").unwrap();
+        assert_eq!(default_repo.repo_folder_name(), "runpockets__coinkiwi");
+        assert_eq!(
+            default_repo.html_url(),
+            "https://github.com/RunPockets/CoinKiwi"
+        );
+        assert_eq!(default_repo.source_spec(), "RunPockets/CoinKiwi");
+
+        let branch_repo = parse_github_repo("RunPockets/CoinKiwi@pockets").unwrap();
+        assert_eq!(
+            branch_repo.repo_folder_name(),
+            "runpockets__coinkiwi__pockets"
+        );
+        assert_eq!(
+            branch_repo.html_url(),
+            "https://github.com/RunPockets/CoinKiwi/tree/pockets"
+        );
+        assert_eq!(branch_repo.source_spec(), "RunPockets/CoinKiwi@pockets");
+
+        let slash_a = parse_github_repo("runpockets/fork@feat/pockets").unwrap();
+        let slash_b = parse_github_repo("runpockets/fork@feat-pockets").unwrap();
+        assert_ne!(slash_a.repo_folder_name(), slash_b.repo_folder_name());
+        assert!(!slash_a.repo_folder_name().contains('/'));
+
+        assert!(branch_repo.clone().with_branch(Some("pockets")).is_ok());
+        assert!(branch_repo.with_branch(Some("other")).is_err());
     }
 
     #[tokio::test]
@@ -3008,5 +3276,117 @@ services:
         assert!(!looks_like_published_image("localhost/my-app:1.0"));
         assert!(!looks_like_published_image("localhost:5000/my-app:1.0"));
         assert!(!looks_like_published_image(""));
+    }
+
+    #[tokio::test]
+    async fn validates_and_inspects_explicit_branch_without_falling_back_to_default_branch() {
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/alice/upstream-fork",
+                200,
+                r#"{"default_branch":"master"}"#,
+            ),
+            (
+                "/alice/upstream-fork/refs/heads/pockets/pocket.yaml",
+                200,
+                VALID_MANIFEST,
+            ),
+            (
+                "/alice/upstream-fork/refs/heads/pockets/Containerfile",
+                200,
+                "FROM node:22-alpine\nUSER node\n",
+            ),
+            // Default branch does NOT have pocket.yaml, proving explicit branch is used.
+            (
+                "/alice/upstream-fork/master/README.md",
+                200,
+                "# Upstream Fork\n",
+            ),
+        ])
+        .await;
+
+        let client = http_client(Duration::from_secs(5)).unwrap();
+        let pockets_repo = parse_github_repo("alice/upstream-fork@pockets").unwrap();
+        let manifest = fetch_validated_manifest_from_bases(&client, &base, &base, &pockets_repo)
+            .await
+            .expect("explicit branch with pocket.yaml must pass");
+        assert_eq!(manifest.metadata.id, "coinkiwi");
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let (inspection, _) =
+            inspect_github_repo_from_bases(&ctx, &base, &base, "alice/upstream-fork@pockets")
+                .await
+                .expect("branch inspection must find existing Pocket");
+        assert_eq!(inspection.mode, GitHubImportMode::ExistingPocket);
+        assert_eq!(inspection.branch.as_deref(), Some("pockets"));
+        assert_eq!(
+            inspection.repo_url,
+            "https://github.com/alice/upstream-fork/tree/pockets"
+        );
+
+        let missing_branch = parse_github_repo("alice/upstream-fork@missing").unwrap();
+        let err = fetch_validated_manifest_from_bases(&client, &base, &base, &missing_branch)
+            .await
+            .expect_err("missing branch must fail without falling back");
+        assert!(err.contains("branch 'missing'"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn clones_explicit_non_default_branch_into_branch_suffixed_folder() {
+        let Some(git_bin) = crate::git::find_git() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin-fork");
+        std::fs::create_dir_all(&origin).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new(&git_bin)
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+
+        run_git(&origin, &["init", "-b", "master"]);
+        std::fs::write(origin.join("README.md"), "# Upstream\n").unwrap();
+        run_git(&origin, &["add", "."]);
+        run_git(&origin, &["commit", "-m", "upstream master"]);
+
+        run_git(&origin, &["checkout", "-b", "pockets"]);
+        std::fs::write(origin.join("pocket.yaml"), VALID_MANIFEST).unwrap();
+        std::fs::write(
+            origin.join("Containerfile"),
+            "FROM node:22-alpine\nUSER node\nCMD [\"node\", \"server.js\"]\n",
+        )
+        .unwrap();
+        std::fs::write(origin.join("LICENSE"), "MIT\n").unwrap();
+        run_git(&origin, &["add", "."]);
+        run_git(&origin, &["commit", "-m", "add pockets adaptation"]);
+        // Leave origin HEAD on master to mirror an upstream-tracking GitHub fork!
+        run_git(&origin, &["checkout", "master"]);
+
+        let ctx = AppContext::new(temp.path().join("pockets-data"));
+        let repo = parse_github_repo("alice/fork-app@pockets").unwrap();
+        let project = add_github_pocket_from_url(&ctx, &repo, origin.to_str().unwrap(), None)
+            .await
+            .expect("branch clone must succeed");
+
+        assert_eq!(project.manifest.metadata.id, "coinkiwi");
+        let cloned_dir = ctx
+            .data_dir()
+            .join("repos")
+            .join("alice__fork-app__pockets");
+        assert!(cloned_dir.join("pocket.yaml").is_file());
+        let checked_out =
+            crate::git::run_text(&git_bin, &cloned_dir, &["symbolic-ref", "--short", "HEAD"])
+                .unwrap();
+        assert_eq!(checked_out, "pockets");
     }
 }

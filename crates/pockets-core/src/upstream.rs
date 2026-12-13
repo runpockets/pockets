@@ -44,6 +44,9 @@ use crate::AppContext;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const WATCH_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const FETCH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const BACKGROUND_FETCH_COOLDOWN: Duration = Duration::from_secs(4 * 60 * 60);
+const MAX_CONCURRENT_BACKGROUND_CHECKS: usize = 3;
+const MAX_ETAG_BYTES: usize = 256;
 const MAX_NOTES: usize = 10;
 const MAX_NOTE_CHARS: usize = 200;
 const MAX_ROOT_FILE_BYTES: usize = 128 * 1024;
@@ -162,8 +165,47 @@ impl UpstreamStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamSummary {
+    pub state: UpstreamState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<UpstreamMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_ref: Option<String>,
+    pub behind: u32,
+}
+
+impl UpstreamSummary {
+    fn from_status(status: &UpstreamStatus) -> Self {
+        Self {
+            state: status.state,
+            mode: status.mode,
+            current_version: status.current_version.clone(),
+            upstream_version: status.upstream_version.clone(),
+            latest_ref: status.latest_ref.clone(),
+            behind: status.behind,
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn background_checks_disabled() -> bool {
+    std::env::var("POCKETS_DISABLE_UPDATE_CHECKS")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +221,10 @@ struct CachedUpstreamLatest {
     short_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,13 +269,13 @@ fn cooldowns() -> &'static Mutex<HashMap<PathBuf, Instant>> {
     FETCH_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn should_fetch(folder: &Path, force: bool) -> bool {
+fn should_fetch_with_cooldown(folder: &Path, force: bool, cooldown: Duration) -> bool {
     if force {
         return true;
     }
     let guard = cooldowns().lock().unwrap_or_else(|e| e.into_inner());
     match guard.get(folder) {
-        Some(at) => at.elapsed() >= FETCH_COOLDOWN,
+        Some(at) => at.elapsed() >= cooldown,
         None => true,
     }
 }
@@ -619,13 +665,13 @@ fn watch_cooldown_key(project_id: &str, slug: &str) -> String {
     format!("{project_id}::{slug}")
 }
 
-fn should_fetch_watch(key: &str, force: bool) -> bool {
+fn should_fetch_watch_with_cooldown(key: &str, force: bool, cooldown: Duration) -> bool {
     if force {
         return true;
     }
     let guard = watch_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
     match guard.get(key) {
-        Some(at) => at.elapsed() >= FETCH_COOLDOWN,
+        Some(at) => at.elapsed() >= cooldown,
         None => true,
     }
 }
@@ -826,24 +872,54 @@ struct GitHubCommitResp {
     commit: Option<GitHubCommitDetail>,
 }
 
+fn extract_etag(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_ETAG_BYTES)
+        .map(str::to_owned)
+}
+
+fn matching_etag<'a>(prev: Option<&'a CachedUpstreamLatest>, url: &str) -> Option<&'a str> {
+    let prev = prev?;
+    if prev.etag_url.as_deref() == Some(url) {
+        prev.etag.as_deref().filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
 async fn fetch_github_upstream_latest(
     api_base: &str,
     owner: &str,
     repo: &str,
+    prev: Option<&CachedUpstreamLatest>,
 ) -> Result<CachedUpstreamLatest, String> {
     let client = github_install::http_client(WATCH_FETCH_TIMEOUT)?;
     let slug = format!("{owner}/{repo}");
 
     // 1. Try latest GitHub Release first (most upstream apps publish releases).
     let release_url = format!("{api_base}/repos/{owner}/{repo}/releases/latest");
-    let rel_resp = client
+    let mut rel_req = client
         .get(&release_url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = matching_etag(prev, &release_url) {
+        rel_req = rel_req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let rel_resp = rel_req
         .send()
         .await
         .map_err(|err| format!("Could not reach GitHub while checking {slug}: {err}"))?;
 
+    if rel_resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(cached) = prev {
+            return Ok(cached.clone());
+        }
+    }
+
     if rel_resp.status().is_success() {
+        let etag = extract_etag(&rel_resp);
         let bytes = github_install::read_response_bounded(
             rel_resp,
             MAX_GITHUB_API_BYTES,
@@ -880,6 +956,8 @@ async fn fetch_github_upstream_latest(
                 release_url: html_url,
                 short_commit: None,
                 notes,
+                etag_url: etag.as_ref().map(|_| release_url.clone()),
+                etag,
             });
         }
     } else if rel_resp.status() == reqwest::StatusCode::FORBIDDEN
@@ -897,14 +975,25 @@ async fn fetch_github_upstream_latest(
 
     // 2. Fallback to most recent Git tag for repos that tag releases without GitHub Releases.
     let tags_url = format!("{api_base}/repos/{owner}/{repo}/tags?per_page=1");
-    let tags_resp = client
+    let mut tags_req = client
         .get(&tags_url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = matching_etag(prev, &tags_url) {
+        tags_req = tags_req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let tags_resp = tags_req
         .send()
         .await
         .map_err(|err| format!("Could not reach GitHub while checking tags for {slug}: {err}"))?;
 
+    if tags_resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(cached) = prev {
+            return Ok(cached.clone());
+        }
+    }
+
     if tags_resp.status().is_success() {
+        let etag = extract_etag(&tags_resp);
         let bytes = github_install::read_response_bounded(
             tags_resp,
             MAX_GITHUB_API_BYTES,
@@ -934,6 +1023,8 @@ async fn fetch_github_upstream_latest(
                         )),
                         short_commit,
                         notes: Vec::new(),
+                        etag_url: etag.as_ref().map(|_| tags_url.clone()),
+                        etag,
                     });
                 }
             }
@@ -952,14 +1043,21 @@ async fn fetch_github_upstream_latest(
 
     // 3. Fallback to latest commits on the default branch.
     let commits_url = format!("{api_base}/repos/{owner}/{repo}/commits?per_page={MAX_NOTES}");
-    let commits_resp = client
+    let mut commits_req = client
         .get(&commits_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|err| {
-            format!("Could not reach GitHub while checking commits for {slug}: {err}")
-        })?;
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = matching_etag(prev, &commits_url) {
+        commits_req = commits_req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let commits_resp = commits_req.send().await.map_err(|err| {
+        format!("Could not reach GitHub while checking commits for {slug}: {err}")
+    })?;
+
+    if commits_resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(cached) = prev {
+            return Ok(cached.clone());
+        }
+    }
 
     if commits_resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(format!(
@@ -980,6 +1078,7 @@ async fn fetch_github_upstream_latest(
         ));
     }
 
+    let etag = extract_etag(&commits_resp);
     let bytes = github_install::read_response_bounded(
         commits_resp,
         MAX_GITHUB_API_BYTES,
@@ -1025,6 +1124,8 @@ async fn fetch_github_upstream_latest(
         release_url,
         short_commit: Some(short),
         notes,
+        etag_url: etag.as_ref().map(|_| commits_url),
+        etag,
     })
 }
 
@@ -1143,12 +1244,24 @@ async fn check_watched_upstream_from_api_base(
     project: Project,
     mut watch: WatchedUpstream,
     force: bool,
+    cooldown: Duration,
+    allow_remote: bool,
     api_base: &str,
 ) -> Result<UpstreamStatus, String> {
     let key = watch_cooldown_key(&project.id, &watch.slug());
     let mut updated_cache = false;
-    let fetch_error = if should_fetch_watch(&key, force) || watch.cached_latest.is_none() {
-        match fetch_github_upstream_latest(api_base, &watch.owner, &watch.repo).await {
+    let should_remote = allow_remote
+        && (should_fetch_watch_with_cooldown(&key, force, cooldown)
+            || watch.cached_latest.is_none());
+    let fetch_error = if should_remote {
+        match fetch_github_upstream_latest(
+            api_base,
+            &watch.owner,
+            &watch.repo,
+            watch.cached_latest.as_ref(),
+        )
+        .await
+        {
             Ok(latest) => {
                 mark_watch_fetched(&key);
                 if watch.cached_latest.as_ref() != Some(&latest) {
@@ -1210,7 +1323,7 @@ async fn watch_project_upstream_from_api_base(
         .await
         .map_err(|_| "Loading the Pocket was interrupted.".to_owned())??;
 
-    let fetched = fetch_github_upstream_latest(api_base, &repo.owner, &repo.repo).await;
+    let fetched = fetch_github_upstream_latest(api_base, &repo.owner, &repo.repo, None).await;
     let (latest, fetch_error) = match fetched {
         Ok(latest) => {
             mark_watch_fetched(&watch_cooldown_key(&project.id, &repo.display_slug()));
@@ -1304,6 +1417,17 @@ async fn check_project_upstream_from_api_base(
     force: bool,
     api_base: &str,
 ) -> Result<UpstreamStatus, String> {
+    check_project_upstream_inner(ctx, project_id, force, FETCH_COOLDOWN, true, api_base).await
+}
+
+async fn check_project_upstream_inner(
+    ctx: &AppContext,
+    project_id: &str,
+    force: bool,
+    cooldown: Duration,
+    allow_remote: bool,
+    api_base: &str,
+) -> Result<UpstreamStatus, String> {
     let store = ctx.store();
     let pid = project_id.to_owned();
     let (project, folder, git_bin, has_origin, watched) = tokio::task::spawn_blocking(move || {
@@ -1330,17 +1454,18 @@ async fn check_project_upstream_from_api_base(
 
     if has_origin {
         if let (Some(folder), Some(git_bin)) = (folder, git_bin) {
-            let fetch_error = if should_fetch(&folder, force) {
-                match run_git_fetch(&git_bin, &folder).await {
-                    Ok(()) => {
-                        mark_fetched(&folder);
-                        None
+            let fetch_error =
+                if allow_remote && should_fetch_with_cooldown(&folder, force, cooldown) {
+                    match run_git_fetch(&git_bin, &folder).await {
+                        Ok(()) => {
+                            mark_fetched(&folder);
+                            None
+                        }
+                        Err(err) => Some(err),
                     }
-                    Err(err) => Some(err),
-                }
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
 
             return tokio::task::spawn_blocking(move || {
                 inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
@@ -1351,7 +1476,16 @@ async fn check_project_upstream_from_api_base(
     }
 
     if let Some(watch) = watched {
-        return check_watched_upstream_from_api_base(ctx, project, watch, force, api_base).await;
+        return check_watched_upstream_from_api_base(
+            ctx,
+            project,
+            watch,
+            force,
+            cooldown,
+            allow_remote,
+            api_base,
+        )
+        .await;
     }
 
     if !is_linked {
@@ -1359,6 +1493,90 @@ async fn check_project_upstream_from_api_base(
     }
 
     Ok(UpstreamStatus::empty(UpstreamState::NoRemote))
+}
+
+/// Checks all linked Pockets that track a Git remote or watched GitHub
+/// repository and returns a compact status map keyed by project ID.
+///
+/// Designed for quiet background polling: enforces a 4-hour remote cooldown
+/// unless `force` is true, bounds concurrency, respects
+/// `POCKETS_DISABLE_UPDATE_CHECKS`, and never fails the whole batch when a
+/// single project is offline.
+pub async fn check_all_projects_upstream(
+    ctx: &AppContext,
+    force: bool,
+) -> Result<HashMap<String, UpstreamSummary>, String> {
+    check_all_projects_upstream_from_api_base(
+        ctx,
+        force,
+        !background_checks_disabled(),
+        GITHUB_API_BASE,
+    )
+    .await
+}
+
+async fn check_all_projects_upstream_from_api_base(
+    ctx: &AppContext,
+    force: bool,
+    allow_remote: bool,
+    api_base: &str,
+) -> Result<HashMap<String, UpstreamSummary>, String> {
+    let store = ctx.store();
+    let project_ids: Vec<String> = tokio::task::spawn_blocking(move || {
+        let projects = store.list()?;
+        let mut ids = Vec::new();
+        for project in projects {
+            if development::linked_folder(&store, &project.id)
+                .ok()
+                .flatten()
+                .is_some_and(|dir| dir.is_dir())
+            {
+                ids.push(project.id);
+            }
+        }
+        Ok::<_, String>(ids)
+    })
+    .await
+    .map_err(|_| "Listing Pockets for upstream checks was interrupted.".to_owned())??;
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_BACKGROUND_CHECKS,
+    ));
+    let mut join_set = tokio::task::JoinSet::new();
+    for pid in project_ids {
+        let ctx = ctx.clone();
+        let api_base = api_base.to_owned();
+        let sem = semaphore.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (pid, None);
+            };
+            let result = check_project_upstream_inner(
+                &ctx,
+                &pid,
+                force,
+                BACKGROUND_FETCH_COOLDOWN,
+                allow_remote,
+                &api_base,
+            )
+            .await
+            .ok();
+            (pid, result)
+        });
+    }
+
+    let mut summaries = HashMap::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((pid, Some(status))) = joined {
+            if !matches!(
+                status.state,
+                UpstreamState::Unlinked | UpstreamState::NoRemote
+            ) {
+                summaries.insert(pid, UpstreamSummary::from_status(&status));
+            }
+        }
+    }
+    Ok(summaries)
 }
 
 fn validate_upstream_tree(
@@ -2152,5 +2370,78 @@ mod tests {
         assert_eq!(updated.latest_ref.as_deref(), Some("2222222"));
         assert_eq!(updated.baseline_ref.as_deref(), Some("1111111"));
         assert_eq!(updated.notes, vec!["Fix memory leak".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn watched_upstream_sends_etag_and_reuses_cache_on_304_and_batch_check_summarizes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_tmp, ctx, _dir, project) = setup_local_wrapper_project("1.0.0");
+
+        let seen_if_none_match = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_if_none_match.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let if_none_match = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("if-none-match")
+                            .then(|| v.trim().to_owned())
+                    });
+                    if let Some(val) = if_none_match {
+                        seen.lock().unwrap().push(val.clone());
+                        if val == "\"etag-v1-1-0\"" {
+                            let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"etag-v1-1-0\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    }
+                    let body = r#"{"tag_name":"v1.1.0","name":"Release 1.1.0","html_url":"https://github.com/acme/demo/releases/tag/v1.1.0","body":"- Fast background checks"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"etag-v1-1-0\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let api_base = format!("http://{addr}");
+
+        let first =
+            watch_project_upstream_from_api_base(&ctx, &project.id, "acme/demo", false, &api_base)
+                .await
+                .expect("initial watch");
+        assert_eq!(first.state, UpstreamState::UpdateAvailable);
+        assert_eq!(first.upstream_version.as_deref(), Some("v1.1.0"));
+
+        // Forced re-check sends the stored ETag and cleanly accepts 304 Not Modified.
+        let second = check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
+            .await
+            .expect("304 recheck");
+        assert_eq!(second.state, UpstreamState::UpdateAvailable);
+        assert_eq!(second.upstream_version.as_deref(), Some("v1.1.0"));
+        assert_eq!(second.fetch_error, None);
+        assert_eq!(
+            seen_if_none_match.lock().unwrap().as_slice(),
+            &["\"etag-v1-1-0\"".to_owned()]
+        );
+
+        // Batch check summarizes the watched project (even with allow_remote=false using cache).
+        let batch = check_all_projects_upstream_from_api_base(&ctx, false, false, &api_base)
+            .await
+            .expect("batch check");
+        let summary = batch.get(&project.id).expect("watched project in summary");
+        assert_eq!(summary.state, UpstreamState::UpdateAvailable);
+        assert_eq!(summary.upstream_version.as_deref(), Some("v1.1.0"));
     }
 }

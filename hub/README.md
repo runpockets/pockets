@@ -19,15 +19,16 @@ Each Pocket lives in its own independent GitHub repository. This repository only
    ```json
    {
      "repo": "your-username/your-pocket",
+     "branch": "pockets",
      "name": "Your Pocket",
      "description": "Short one-line description of what your Pocket does.",
      "verified": false
    }
    ```
-   (`name` and `description` are optional fallback fields used if the repo is unreachable — Pockets automatically pulls the live values from your `pocket.yaml`.)
+   (`branch` is optional — omit it to use your repository's default branch, or set it when adapting an upstream fork on a dedicated branch while keeping `main`/`master` clean for upstream updates. `name` and `description` are optional fallback fields used if the repo is unreachable — Pockets automatically pulls the live values from your `pocket.yaml`.)
 
 Automated CI validates every pull request against the strict validator in `scripts/validate-catalog.mjs` before maintainer review.
 
 ### Review queue
 
-Submissions are open and reviewed in batches during early launch while core Pockets stabilizes. While your submission is in the queue, anyone can already install your Pocket directly in Pockets via **New pocket → GitHub** using your `owner/repo` slug.
+Submissions are open and reviewed in batches during early launch while core Pockets stabilizes. While your submission is in the queue, anyone can already install your Pocket directly in Pockets via **New pocket → GitHub** using `owner/repo` (or `owner/repo@branch` / `https://github.com/owner/repo/tree/<branch>`).

@@ -260,6 +260,8 @@ struct ChangeRuntimeSettingsArgs {
 struct AddGitHubArgs {
     source: String,
     #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
     dest_parent: Option<String>,
 }
 
@@ -267,12 +269,16 @@ struct AddGitHubArgs {
 #[serde(rename_all = "camelCase")]
 struct InspectGitHubArgs {
     source: String,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportGitHubRepoArgs {
     source: String,
+    #[serde(default)]
+    branch: Option<String>,
     dest_parent: String,
     #[serde(default)]
     name: Option<String>,
@@ -319,7 +325,16 @@ struct CheckHubSubmissionArgs {
     #[serde(default)]
     repo: Option<String>,
     #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
     verify_remote: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CheckAllUpstreamsArgs {
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -481,6 +496,7 @@ pub async fn dispatch(
         | "import_github_repo"
         | "inspect_pasted_compose"
         | "import_pasted_compose"
+        | "check_all_upstreams"
         | "check_project_upstream"
         | "pull_project_upstream"
         | "watch_project_upstream"
@@ -990,17 +1006,32 @@ async fn dispatch_hub_and_upstream(
 
         "check_hub_submission" => {
             let args: CheckHubSubmissionArgs = parse_args(body)?;
-            to_json(hub::check_hub_submission(ctx, &args.id, args.repo, args.verify_remote).await?)
+            to_json(
+                hub::check_hub_submission(
+                    ctx,
+                    &args.id,
+                    args.repo,
+                    args.branch,
+                    args.verify_remote,
+                )
+                .await?,
+            )
         }
 
         "inspect_github_pocket" => {
             let args: InspectGitHubArgs = parse_args(body)?;
-            to_json(github_install::inspect_github_pocket(ctx, &args.source).await?)
+            to_json(
+                github_install::inspect_github_pocket(ctx, &args.source, args.branch.as_deref())
+                    .await?,
+            )
         }
 
         "inspect_github_repo" => {
             let args: InspectGitHubArgs = parse_args(body)?;
-            to_json(github_install::inspect_github_repo(ctx, &args.source).await?)
+            to_json(
+                github_install::inspect_github_repo(ctx, &args.source, args.branch.as_deref())
+                    .await?,
+            )
         }
 
         "add_github_pocket" => {
@@ -1009,6 +1040,7 @@ async fn dispatch_hub_and_upstream(
                 github_install::add_github_pocket(
                     ctx,
                     &args.source,
+                    args.branch.as_deref(),
                     args.dest_parent.as_deref().map(fs_browser::expand_tilde),
                 )
                 .await?,
@@ -1021,6 +1053,7 @@ async fn dispatch_hub_and_upstream(
                 github_install::import_github_repo(
                     ctx,
                     &args.source,
+                    args.branch.as_deref(),
                     fs_browser::expand_tilde(&args.dest_parent),
                     args.name,
                     args.id,
@@ -1050,6 +1083,15 @@ async fn dispatch_hub_and_upstream(
                 )
                 .await?,
             )
+        }
+
+        "check_all_upstreams" => {
+            let args: CheckAllUpstreamsArgs = if body.is_null() {
+                CheckAllUpstreamsArgs::default()
+            } else {
+                parse_args(body)?
+            };
+            to_json(upstream::check_all_projects_upstream(ctx, args.force).await?)
         }
 
         "check_project_upstream" => {

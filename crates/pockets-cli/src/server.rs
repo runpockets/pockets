@@ -1743,7 +1743,11 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                 )
             } else if let Some(raw_repo) = extract_query_param(&query, "repo") {
                 let repo = percent_decode_query_value(&raw_repo);
-                let asset = pockets_core::favicon::resolve_github_repo_favicon(&repo).await;
+                let branch = extract_query_param(&query, "branch")
+                    .map(|raw| percent_decode_query_value(&raw));
+                let asset =
+                    pockets_core::favicon::resolve_github_repo_favicon(&repo, branch.as_deref())
+                        .await;
                 favicon_response(asset)
             } else {
                 favicon_response(None)

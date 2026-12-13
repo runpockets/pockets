@@ -453,6 +453,39 @@
           "required": {
             "type": "boolean",
             "description": "Whether the Pocket requires this variable to operate normally."
+          },
+          "autoGenerate": {
+            "type": "boolean",
+            "description": "When true on a kind: secret variable, Pockets automatically generates and persists a random 256-bit secret on first launch if unset."
+          }
+        },
+        "if": {
+          "properties": {
+            "autoGenerate": { "const": true }
+          },
+          "required": ["autoGenerate"]
+        },
+        "then": {
+          "properties": {
+            "kind": { "const": "secret" }
+          }
+        }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "description": "Optional snapshot capture overrides for safe hidden directories/files (for example .github/assets). Sensitive paths (.git, .env*, credentials, private keys) remain strictly blocked.",
+      "additionalProperties": false,
+      "properties": {
+        "include": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "pattern": "^(?!/)(?!\\.\\.(?:/|$))(?!.*(?:/\\.\\.(?:/|$)))[^\\s\\u0000-\\u001f:*?\\\\]+(?:/\\*\\*)?$"
           }
         }
       }

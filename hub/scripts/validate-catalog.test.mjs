@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  isValidBranchRef,
   validateCatalogStructure,
   validateComposeFile,
   validateContainerfile,
@@ -211,6 +212,58 @@ test("catalog structure blocks duplicate repos and self-assigned verified:true o
     }),
   );
   assert.equal(validateCatalogStructure(duplicateRepo, base).ok, false);
+
+  const validBranchEntry = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      pockets: [
+        { repo: "runpockets/coinkiwi", verified: true },
+        { repo: "alice/upstream-fork", branch: "pockets", verified: false },
+        {
+          repo: "alice/upstream-fork",
+          branch: "feat/pockets-v2",
+          verified: false,
+        },
+      ],
+    }),
+  );
+  assert.equal(validateCatalogStructure(validBranchEntry, base).ok, true);
+
+  const duplicateBranchEntry = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      pockets: [
+        { repo: "alice/upstream-fork", branch: "pockets", verified: false },
+        { repo: "Alice/Upstream-Fork", branch: "pockets", verified: false },
+      ],
+    }),
+  );
+  assert.equal(validateCatalogStructure(duplicateBranchEntry, base).ok, false);
+
+  for (const badBranch of [
+    "",
+    "HEAD",
+    "-flag",
+    "../escape",
+    "refs/heads/pockets",
+    "pockets.lock",
+    "bad branch",
+  ]) {
+    assert.equal(
+      isValidBranchRef(badBranch),
+      false,
+      `expected invalid: ${badBranch}`,
+    );
+    const badCatalog = Buffer.from(
+      JSON.stringify({
+        version: 1,
+        pockets: [
+          { repo: "alice/upstream-fork", branch: badBranch, verified: false },
+        ],
+      }),
+    );
+    assert.equal(validateCatalogStructure(badCatalog, base).ok, false);
+  }
 });
 
 test("validateLocalPocketDir validates a complete local Pocket directory end-to-end", () => {
@@ -308,6 +361,57 @@ services:
     const badRes = validatePocketManifest(unsafeNative);
     assert.equal(badRes.ok, false);
     assert.ok(badRes.errors.some((e) => e.includes("NET_ADMIN")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("supports autoGenerate secrets, snapshot.include allowlists, and POCKETS_README.md", () => {
+  const withFeatures = `${VALID_MANIFEST}  - name: SESSION_SECRET
+    kind: secret
+    purpose: Signing key for cookies
+    autoGenerate: true
+snapshot:
+  include:
+    - .github/assets/**
+`;
+  const ok = validatePocketManifest(withFeatures);
+  assert.equal(ok.ok, true, ok.errors.join("; "));
+
+  // autoGenerate on kind: plain must be rejected.
+  const badAuto = validatePocketManifest(
+    `${VALID_MANIFEST}  - name: PLAIN_AUTO
+    kind: plain
+    purpose: Invalid plain auto-generate
+    autoGenerate: true
+`,
+  );
+  assert.equal(badAuto.ok, false);
+  assert.ok(badAuto.errors.some((e) => e.includes("autoGenerate")));
+
+  // Sensitive paths in snapshot.include must be rejected.
+  for (const forbidden of [
+    ".git",
+    ".env",
+    ".github/assets/.env.local",
+    "keys/cert.pem",
+  ]) {
+    const badSnap = validatePocketManifest(
+      `${VALID_MANIFEST}snapshot:\n  include:\n    - ${forbidden}\n`,
+    );
+    assert.equal(badSnap.ok, false, `expected ${forbidden} to fail`);
+  }
+
+  // POCKETS_README.md satisfies the Hub README requirement without root README.md.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pockets-hub-fork-"));
+  try {
+    fs.writeFileSync(path.join(tmp, "pocket.yaml"), VALID_MANIFEST);
+    fs.writeFileSync(path.join(tmp, "Containerfile"), VALID_CONTAINERFILE);
+    fs.writeFileSync(path.join(tmp, "POCKETS_README.md"), "# Fork Pocket\n");
+    fs.writeFileSync(path.join(tmp, "LICENSE"), "MIT\n");
+
+    const res = validateLocalPocketDir(tmp);
+    assert.equal(res.ok, true, res.errors.join("; "));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

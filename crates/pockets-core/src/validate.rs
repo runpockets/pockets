@@ -102,6 +102,7 @@ pub fn validate_path(path: &Path) -> ValidationReport {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     let mut containerfile_text: Option<String> = None;
+    let mut captured_paths: Option<Vec<String>> = None;
 
     let mut audit_containerfile = true;
 
@@ -112,6 +113,7 @@ pub fn validate_path(path: &Path) -> ValidationReport {
             total_bytes = summary.total_bytes;
             audit_containerfile = parsed_manifest.requires_root_containerfile();
             containerfile_text = Some(summary.containerfile);
+            captured_paths = Some(summary.files);
 
             if parsed_manifest.is_v2() {
                 match crate::compose::compile_app_plan(
@@ -226,6 +228,13 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                     errors.push(issue);
                 }
             }
+            if let Some(ref paths) = captured_paths {
+                for warning in warn_excluded_copy_sources(cf, paths) {
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+            }
         }
     }
 
@@ -259,6 +268,162 @@ pub fn validate_path(path: &Path) -> ValidationReport {
         errors,
         warnings,
     }
+}
+
+/// Checks Containerfile `COPY` and `ADD` instructions (excluding multi-stage
+/// `--from=...` copies) for context source paths that are absent from the
+/// captured snapshot—catching hidden paths (like `.github/assets`) or excluded
+/// directories (`dist/`, `node_modules/`, `data/`) before a build fails.
+fn warn_excluded_copy_sources(containerfile: &str, captured_paths: &[String]) -> Vec<String> {
+    let mut logical_lines = Vec::new();
+    let mut buf = String::new();
+    for raw in containerfile.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !buf.is_empty() {
+                logical_lines.push(std::mem::take(&mut buf).trim().to_owned());
+            }
+            continue;
+        }
+        if let Some(stripped) = trimmed.strip_suffix('\\') {
+            buf.push_str(stripped);
+            buf.push(' ');
+        } else {
+            buf.push_str(trimmed);
+            logical_lines.push(std::mem::take(&mut buf).trim().to_owned());
+        }
+    }
+    if !buf.trim().is_empty() {
+        logical_lines.push(buf.trim().to_owned());
+    }
+
+    let mut warnings = Vec::new();
+    for line in logical_lines {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(instr_raw) = parts.next() else {
+            continue;
+        };
+        let instr = instr_raw.to_ascii_uppercase();
+        if instr != "COPY" && instr != "ADD" {
+            continue;
+        }
+        let rest = parts.next().unwrap_or("").trim();
+        if rest.is_empty() {
+            continue;
+        }
+        // Skip flags (`--from=...`, `--chown=...`, `--chmod=...`, `--link`, etc.).
+        let mut tokens: Vec<String> = Vec::new();
+        let mut from_stage = false;
+        let mut remaining = rest;
+        while remaining.starts_with("--") {
+            let mut split = remaining.splitn(2, char::is_whitespace);
+            let flag = split.next().unwrap_or("");
+            if flag.to_ascii_lowercase().starts_with("--from=") {
+                from_stage = true;
+            }
+            remaining = split.next().unwrap_or("").trim_start();
+        }
+        if from_stage || remaining.is_empty() {
+            continue;
+        }
+        // Skip heredoc syntax (`COPY <<EOF ...`).
+        if remaining.starts_with("<<") {
+            continue;
+        }
+        if remaining.starts_with('[') {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(remaining) {
+                tokens = arr;
+            }
+        } else {
+            tokens = remaining
+                .split_whitespace()
+                .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_owned())
+                .collect();
+        }
+        if tokens.len() < 2 {
+            continue;
+        }
+        // All arguments except the last (destination) are build-context sources.
+        for raw_src in &tokens[..tokens.len() - 1] {
+            let trimmed = raw_src.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.contains('$')
+            {
+                continue;
+            }
+            let normalized = trimmed
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .trim_end_matches('/');
+            if normalized.is_empty() || normalized == "." || normalized == "*" {
+                continue;
+            }
+            if copy_source_matches_snapshot(normalized, captured_paths) {
+                continue;
+            }
+            let segments: Vec<&str> = normalized.split('/').collect();
+            let forbidden_seg = segments
+                .iter()
+                .find(|seg| crate::manifest::is_forbidden_snapshot_segment(seg));
+            if let Some(seg) = forbidden_seg {
+                warnings.push(format!(
+                    "Containerfile {instr} references '{raw_src}', which contains excluded path component '{seg}'. Pockets strips it from snapshots; build artifacts inside Containerfile or store runtime data under DATA_DIR instead."
+                ));
+            } else if segments.iter().any(|seg| seg.starts_with('.')) {
+                warnings.push(format!(
+                    "Containerfile {instr} references hidden path '{raw_src}', which Pockets excludes from snapshots by default. Add it under snapshot.include in pocket.yaml (or move it out of a hidden folder)."
+                ));
+            } else {
+                warnings.push(format!(
+                    "Containerfile {instr} references '{raw_src}', which is not present in the captured snapshot."
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+fn copy_source_matches_snapshot(pattern: &str, captured_paths: &[String]) -> bool {
+    if !pattern.contains('*') && !pattern.contains('?') {
+        let prefix = format!("{pattern}/");
+        return captured_paths
+            .iter()
+            .any(|p| p == pattern || p.starts_with(&prefix));
+    }
+    captured_paths.iter().any(|p| simple_glob_match(pattern, p))
+}
+
+fn simple_glob_match(pattern: &str, candidate: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = candidate.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]
@@ -373,6 +538,56 @@ compose:
             ready.ready_to_build,
             "expected ready_to_build=true once adapted, got {:?}",
             ready.errors
+        );
+    }
+
+    #[test]
+    fn warns_on_excluded_hidden_copy_until_allowed_in_snapshot_include() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join(".github/assets/landing")).unwrap();
+        std::fs::write(dir.path().join(".github/assets/landing/hero.webp"), b"img").unwrap();
+        std::fs::write(dir.path().join("server.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(dir.path().join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(
+            dir.path().join("Containerfile"),
+            "FROM docker.io/library/node:24-alpine\nWORKDIR /app\nCOPY .github/assets/landing ./landing\nCOPY --from=builder /out ./out\nCOPY server.js ./\nUSER node\nCMD [\"node\", \"server.js\"]\n",
+        )
+        .unwrap();
+
+        let before = validate_path(dir.path());
+        assert!(before.ok, "unexpected errors: {:?}", before.errors);
+        assert!(
+            before
+                .warnings
+                .iter()
+                .any(|w| w.contains(".github/assets/landing") && w.contains("snapshot.include")),
+            "expected hidden COPY warning, got {:?}",
+            before.warnings
+        );
+        assert!(
+            !before.warnings.iter().any(|w| w.contains("/out")),
+            "multi-stage --from COPY should not warn: {:?}",
+            before.warnings
+        );
+
+        // Allowing .github/assets/** clears the warning.
+        std::fs::write(
+            dir.path().join("pocket.yaml"),
+            format!(
+                "{}\nsnapshot:\n  include:\n    - .github/assets/**\n",
+                valid_manifest()
+            ),
+        )
+        .unwrap();
+        let after = validate_path(dir.path());
+        assert!(after.ok, "unexpected errors: {:?}", after.errors);
+        assert!(
+            !after
+                .warnings
+                .iter()
+                .any(|w| w.contains(".github/assets/landing")),
+            "warning should clear once included: {:?}",
+            after.warnings
         );
     }
 }

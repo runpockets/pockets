@@ -15,6 +15,7 @@ type DeclaredVariable = {
   kind: Kind;
   purpose: string;
   required?: boolean;
+  autoGenerate?: boolean;
 };
 type RuntimeSettingsSnapshot = {
   variables: Variable[];
@@ -264,7 +265,8 @@ function Variables({
       (v) => !declaredNames.has(v.name),
     ).length;
     const missingRequired = declaredList.filter(
-      (decl) => decl.required && !savedNames.has(decl.name),
+      (decl) =>
+        decl.required && !decl.autoGenerate && !savedNames.has(decl.name),
     ).length;
     onSummary({
       savedCount: result.variables.length,
@@ -522,12 +524,16 @@ function Variables({
                         </code>
                         <span
                           className={
-                            decl.required && !saved
+                            decl.required && !decl.autoGenerate && !saved
                               ? "runtime-variable-kind runtime-variable-kind-required"
                               : "runtime-variable-kind"
                           }
                         >
-                          {decl.required ? "required" : "optional"}
+                          {decl.autoGenerate
+                            ? "auto"
+                            : decl.required
+                              ? "required"
+                              : "optional"}
                         </span>
                       </div>
                       <p className="runtime-variable-purpose">{decl.purpose}</p>
@@ -580,12 +586,14 @@ function Variables({
                         <>
                           <span
                             className={
-                              decl.required
+                              decl.required && !decl.autoGenerate
                                 ? "runtime-variable-missing"
                                 : "runtime-variable-unset"
                             }
                           >
-                            Not set
+                            {decl.autoGenerate
+                              ? "Auto-generated on start"
+                              : "Not set"}
                           </span>
                           <button
                             type="button"

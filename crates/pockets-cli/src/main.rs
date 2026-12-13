@@ -64,6 +64,7 @@ enum Commands {
     },
     Add {
         source: String,
+        branch: Option<String>,
     },
     Start {
         id: Option<String>,
@@ -344,18 +345,35 @@ fn parse_cli(raw: &[String]) -> Result<Cli, String> {
         }
         "add" => {
             let mut source = None;
-            for arg in args {
-                if arg.starts_with('-') {
-                    return Err(format!("Unknown option for add: {arg}"));
-                } else if source.is_some() {
-                    return Err(format!("Unexpected argument: {arg}"));
-                } else {
-                    source = Some(arg.clone());
+            let mut branch = None;
+            let mut idx = 0;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--branch" | "-b" => {
+                        branch = Some(
+                            args.get(idx + 1)
+                                .ok_or("Missing value for --branch")?
+                                .clone(),
+                        );
+                        idx += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option for add: {other}"));
+                    }
+                    positional => {
+                        if source.is_some() {
+                            return Err(format!("Unexpected argument: {positional}"));
+                        }
+                        source = Some(positional.to_owned());
+                        idx += 1;
+                    }
                 }
             }
             Commands::Add {
-                source: source
-                    .ok_or("Usage: pockets add <OWNER/REPO | https://github.com/OWNER/REPO>")?,
+                source: source.ok_or(
+                    "Usage: pockets add <OWNER/REPO[@BRANCH] | https://github.com/OWNER/REPO> [--branch BRANCH]",
+                )?,
+                branch,
             }
         }
         "start" => {
@@ -659,7 +677,7 @@ async fn async_main() {
         }) => run_new(ctx, name, parent, folder).await,
         Some(Commands::Link { path, id }) => run_link(ctx, path, id).await,
         Some(Commands::Init { path, name, id }) => run_init(ctx, path, name, id).await,
-        Some(Commands::Add { source }) => run_add(ctx, source).await,
+        Some(Commands::Add { source, branch }) => run_add(ctx, source, branch).await,
         Some(Commands::Start { id }) => run_start(ctx, id).await,
         Some(Commands::Stop { id }) => run_stop(ctx, id).await,
         Some(Commands::Status { id, json }) => run_status(ctx, id, json).await,
@@ -1606,6 +1624,9 @@ async fn run_init(
     if !inspection.blockers.is_empty() {
         return Err(inspection.blockers.join("\n"));
     }
+    if let Some(in_place_blocker) = inspection.in_place_blocker {
+        return Err(in_place_blocker);
+    }
     let resolved_name = name
         .clone()
         .unwrap_or_else(|| inspection.suggested_name.clone());
@@ -1640,8 +1661,8 @@ async fn run_init(
     Ok(())
 }
 
-async fn run_add(ctx: AppContext, source: String) -> Result<(), String> {
-    let project = github_install::add_github_pocket(&ctx, &source, None).await?;
+async fn run_add(ctx: AppContext, source: String, branch: Option<String>) -> Result<(), String> {
+    let project = github_install::add_github_pocket(&ctx, &source, branch.as_deref(), None).await?;
     println!(
         "Added Pocket '{}' (id: {}). Open Pockets to review, configure variables, and click Build & start.",
         project.manifest.metadata.name, project.id

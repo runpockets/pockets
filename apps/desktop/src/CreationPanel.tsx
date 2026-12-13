@@ -8,7 +8,7 @@ import {
 import { invoke, listen } from "./api";
 import { createPortal } from "react-dom";
 import RevisionHistory from "./RevisionHistory";
-import UpstreamUpdates from "./UpstreamUpdates";
+import UpstreamUpdates, { type UpstreamStatus } from "./UpstreamUpdates";
 import Versions from "./Versions";
 import {
   formatBytes,
@@ -52,6 +52,7 @@ export interface RuntimeVariable {
   kind: "plain" | "secret";
   purpose: string;
   required?: boolean;
+  autoGenerate?: boolean;
 }
 
 /** Manifest embedded in a persisted project record. */
@@ -596,6 +597,9 @@ export interface CreationPanelProps {
   runtimeOverview?: MemoryRuntimeOverview | null;
   /** Called after the user resizes Podman VM memory from a pre-start warning. */
   onRuntimeOverviewUpdated?: (overview?: MemoryRuntimeOverview) => void;
+  /** Called whenever a Pocket's UpstreamUpdates panel resolves a fresh status,
+   *  keeping sidebar update cues immediately in sync. */
+  onUpstreamStatusChange?: (projectId: string, status: UpstreamStatus) => void;
   workspace?: { project: Project; host: HTMLElement };
 }
 
@@ -632,6 +636,7 @@ export default function CreationPanel({
   cpuCores,
   runtimeOverview,
   onRuntimeOverviewUpdated,
+  onUpstreamStatusChange,
   workspace,
 }: CreationPanelProps) {
   const { setOverlay } = useOverlay();
@@ -709,6 +714,8 @@ export default function CreationPanel({
     actionLabel: "start" | "build & start";
     proceed: () => void;
   } | null>(null);
+  const [stoppingAllIds, setStoppingAllIds] = useState<string[]>([]);
+  const [stopAllError, setStopAllError] = useState<string | null>(null);
   // The confirmation's strength follows the record's persisted phase: only
   // an installed pocket pays the typed-name gate; a draft's confirmation is
   // satisfied by the Delete Pocket button alone. Read by the confirm guard
@@ -735,7 +742,8 @@ export default function CreationPanel({
   const statusSeqRef = useRef(0);
 
   const buildRunning = activeBuild?.running === true;
-  const lifecycleRunning = lifecycle !== null;
+  const stoppingAll = stoppingAllIds.length > 0;
+  const lifecycleRunning = lifecycle !== null || stoppingAll;
   const busy =
     listing ||
     buildRunning ||
@@ -1712,6 +1720,13 @@ export default function CreationPanel({
     (project) => project.phase === "draft",
   );
   const pageProjects = page === "live" ? installedProjects : draftProjects;
+  const stoppableProjects = installedProjects.filter((project) => {
+    const entry = statuses[project.id];
+    return (
+      entry?.status === "ready" &&
+      (entry.value.state === "running" || entry.value.state === "degraded")
+    );
+  });
   // The one operation this page has to narrate in its own voice: a lifecycle
   // op on a record it does not render as a card. That is the normal shape of
   // a fresh draft's Build and start — the build promotes the record, its card
@@ -2016,11 +2031,65 @@ export default function CreationPanel({
     }
   }, [refresh, refreshStatuses, runtimeReady, builtKey]);
 
+  const handleStopAll = useCallback(async () => {
+    if (stoppableProjects.length === 0 || stoppingAll) return;
+    const targets = stoppableProjects;
+    setStoppingAllIds(targets.map((project) => project.id));
+    setStopAllError(null);
+    setLifecycleError(null);
+    try {
+      const failures: string[] = [];
+      await Promise.allSettled(
+        targets.map(async (project) => {
+          try {
+            const value = await invoke<PocketStatus>("stop_project", {
+              id: project.id,
+            });
+            applyStatus(project.id, { status: "ready", value });
+          } catch (err) {
+            failures.push(
+              `${project.manifest.metadata.name}: ${errorMessage(err)}`,
+            );
+            await loadStatus(project.id);
+          } finally {
+            setStoppingAllIds((current) =>
+              current.filter((id) => id !== project.id),
+            );
+          }
+        }),
+      );
+      if (failures.length > 0) {
+        setStopAllError(`Could not stop all Pockets. ${failures.join(" · ")}`);
+      }
+    } finally {
+      setStoppingAllIds([]);
+    }
+  }, [applyStatus, loadStatus, stoppableProjects, stoppingAll]);
+
+  // On the Live pockets page, running pockets always sort to the top while
+  // preserving catalog order within the running and non-running groups.
+  const orderedPageProjects =
+    page === "live"
+      ? [...pageProjects].sort((a, b) => {
+          const aEntry = statuses[a.id];
+          const bEntry = statuses[b.id];
+          const aRunning =
+            aEntry?.status === "ready" && aEntry.value.state === "running"
+              ? 0
+              : 1;
+          const bRunning =
+            bEntry?.status === "ready" && bEntry.value.state === "running"
+              ? 0
+              : 1;
+          return aRunning - bRunning;
+        })
+      : pageProjects;
+
   const normalizedFilter = filterQuery.trim().toLowerCase();
   const visiblePageProjects =
     normalizedFilter === ""
-      ? pageProjects
-      : pageProjects.filter((project) => {
+      ? orderedPageProjects
+      : orderedPageProjects.filter((project) => {
           const name = project.manifest.metadata.name.toLowerCase();
           const desc = project.manifest.metadata.description.toLowerCase();
           return (
@@ -2061,7 +2130,11 @@ export default function CreationPanel({
       runtimeOverview={runtimeOverview}
       cpuCores={cpuCores ?? null}
       operation={
-        lifecycle && lifecycle.id === project.id ? lifecycle.operation : null
+        lifecycle && lifecycle.id === project.id
+          ? lifecycle.operation
+          : stoppingAllIds.includes(project.id)
+            ? "stopping"
+            : null
       }
       startingOnly={
         lifecycle !== null &&
@@ -2121,6 +2194,7 @@ export default function CreationPanel({
       // dialogs survive) and the card's Update affordance reappears from the
       // fresh data.
       onRestored={handleRefreshAll}
+      onUpstreamStatusChange={onUpstreamStatusChange}
       onSnapshotRestored={(projectId, result) => {
         applyStatus(projectId, { status: "ready", value: result.status });
         setDataFeedback({
@@ -2158,18 +2232,40 @@ export default function CreationPanel({
           {subtitle !== null && <p className="creation-subtitle">{subtitle}</p>}
         </div>
         {(pageProjects.length > 0 || filterQuery !== "") && (
-          <input
-            type="search"
-            className="creation-search"
-            aria-label={
-              page === "live" ? "Filter live pockets" : "Filter drafts"
-            }
-            placeholder={
-              page === "live" ? "Filter live pockets…" : "Filter drafts…"
-            }
-            value={filterQuery}
-            onChange={(event) => setFilterQuery(event.currentTarget.value)}
-          />
+          <div className="creation-header-controls">
+            <input
+              type="search"
+              className="creation-search"
+              aria-label={
+                page === "live" ? "Filter live pockets" : "Filter drafts"
+              }
+              placeholder={
+                page === "live" ? "Filter live pockets…" : "Filter drafts…"
+              }
+              value={filterQuery}
+              onChange={(event) => setFilterQuery(event.currentTarget.value)}
+            />
+            {page === "live" && pageProjects.length > 0 && (
+              <button
+                type="button"
+                className="creation-stop-all"
+                disabled={
+                  busy || !runtimeReady || stoppableProjects.length === 0
+                }
+                title={
+                  stoppableProjects.length === 0
+                    ? "No running Pockets to stop"
+                    : `Stop all ${stoppableProjects.length} running Pocket${
+                        stoppableProjects.length === 1 ? "" : "s"
+                      }`
+                }
+                onClick={() => void handleStopAll()}
+              >
+                <span className="creation-stop-icon" aria-hidden="true" />
+                {stoppingAll ? "Stopping all…" : "Stop all pockets"}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -2201,6 +2297,18 @@ export default function CreationPanel({
             {namedLifecycle(panelLifecycle.operation, panelLifecycle.name)}
             {panelLifecycle.operation === "starting" && STARTING_NOTE}
           </p>
+        )}
+        {stopAllError !== null && (
+          <div className="error-row">
+            <p className="error">{stopAllError}</p>
+            <button
+              type="button"
+              className="error-dismiss"
+              onClick={() => setStopAllError(null)}
+            >
+              Dismiss
+            </button>
+          </div>
         )}
         {panelLifecycleError !== null && (
           <>
@@ -2591,6 +2699,7 @@ function ProjectCard({
   onShowTailscaleQr,
   onSelectProject,
   onRestored,
+  onUpstreamStatusChange,
   onSnapshotRestored,
 }: {
   project: Project;
@@ -2660,6 +2769,7 @@ function ProjectCard({
   onShowTailscaleQr: (project: Project, url: string) => void;
   onSelectProject?: (id: string) => void;
   onRestored: () => void;
+  onUpstreamStatusChange?: (projectId: string, status: UpstreamStatus) => void;
   onSnapshotRestored: (
     projectId: string,
     result: RestoreSnapshotResult,
@@ -3222,30 +3332,6 @@ function ProjectCard({
 
         <div className="creation-card-actions">
           <div className="creation-card-buttons">
-            {canBuild && buildPrimary && (
-              <button
-                type="button"
-                className="creation-build button-primary"
-                disabled={
-                  busy ||
-                  !runtimeReady ||
-                  (!built && project.readyToBuild === false)
-                }
-                onClick={() => onBuild(project, !built)}
-              >
-                {build?.running
-                  ? build.status?.state === "running"
-                    ? "Building…"
-                    : "Packaging…"
-                  : failed
-                    ? built
-                      ? "Retry update"
-                      : "Retry build"
-                    : built
-                      ? "Update"
-                      : "Build and start"}
-              </button>
-            )}
             {built && (
               <button
                 type="button"
@@ -3265,21 +3351,37 @@ function ProjectCard({
                 <IconExternalLink />
               </button>
             )}
-            {canBuild && !buildPrimary && (
+            {canBuild && (
               <button
                 type="button"
-                className="creation-build"
-                disabled={busy || !runtimeReady || !hasChanges}
-                title={!hasChanges ? "No source changes to update" : undefined}
-                onClick={() => onBuild(project, false)}
+                className={
+                  buildPrimary
+                    ? "creation-build button-primary"
+                    : "creation-build"
+                }
+                disabled={
+                  busy ||
+                  !runtimeReady ||
+                  (built ? !hasChanges : project.readyToBuild === false)
+                }
+                title={
+                  built && !hasChanges
+                    ? "No source changes to update"
+                    : undefined
+                }
+                onClick={() => onBuild(project, !built)}
               >
                 {build?.running
                   ? build.status?.state === "running"
                     ? "Building…"
                     : "Packaging…"
                   : failed
-                    ? "Retry update"
-                    : "Update"}
+                    ? built
+                      ? "Retry update"
+                      : "Retry build"
+                    : built
+                      ? "Update"
+                      : "Build and start"}
               </button>
             )}
             {onSelectProject && (
@@ -3737,6 +3839,11 @@ function ProjectCard({
                 workingDigest={project.sourceDigest}
                 disabled={busy}
                 onPulled={onRestored}
+                onStatusChange={
+                  onUpstreamStatusChange
+                    ? (status) => onUpstreamStatusChange(project.id, status)
+                    : undefined
+                }
               />
             )}
 

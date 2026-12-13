@@ -40,12 +40,22 @@ export interface UpstreamPullResult {
   updated: boolean;
 }
 
+export interface UpstreamSummary {
+  state: UpstreamState;
+  mode?: UpstreamMode | null;
+  currentVersion?: string | null;
+  upstreamVersion?: string | null;
+  latestRef?: string | null;
+  behind: number;
+}
+
 export interface UpstreamUpdatesProps {
   projectId: string;
   built: boolean;
   workingDigest: string;
   disabled?: boolean;
   onPulled?: () => void;
+  onStatusChange?: (status: UpstreamStatus) => void;
 }
 
 function errorMessage(err: unknown): string {
@@ -140,6 +150,7 @@ export default function UpstreamUpdates({
   workingDigest,
   disabled = false,
   onPulled,
+  onStatusChange,
 }: UpstreamUpdatesProps) {
   const [status, setStatus] = useState<UpstreamStatus | null>(null);
   const [open, setOpen] = useState(false);
@@ -158,9 +169,16 @@ export default function UpstreamUpdates({
   const autoOpenedProject = useRef<string | null>(null);
   const copiedTimer = useRef<number | null>(null);
   const onPulledRef = useRef(onPulled);
+  const onStatusChangeRef = useRef(onStatusChange);
   useEffect(() => {
     onPulledRef.current = onPulled;
+    onStatusChangeRef.current = onStatusChange;
   });
+
+  const applyStatus = useCallback((next: UpstreamStatus) => {
+    setStatus(next);
+    onStatusChangeRef.current?.(next);
+  }, []);
 
   useEffect(() => {
     setStatus(null);
@@ -202,7 +220,7 @@ export default function UpstreamUpdates({
           force,
         });
         if (seq !== seqRef.current) return;
-        setStatus(next);
+        applyStatus(next);
         if (
           (next.state === "updateAvailable" || next.state === "diverged") &&
           autoOpenedProject.current !== projectId
@@ -221,7 +239,7 @@ export default function UpstreamUpdates({
         }
       }
     },
-    [projectId],
+    [projectId, applyStatus],
   );
 
   useEffect(() => {
@@ -262,7 +280,7 @@ export default function UpstreamUpdates({
         force: false,
       }).catch(() => null);
       if (seq === seqRef.current && refreshed) {
-        setStatus(refreshed);
+        applyStatus(refreshed);
       }
     } catch (err) {
       if (seq !== seqRef.current) return;
@@ -305,7 +323,7 @@ export default function UpstreamUpdates({
         source: trimmed,
       });
       if (seq !== seqRef.current) return;
-      setStatus(next);
+      applyStatus(next);
       setWatchInput("");
       setOpen(true);
       setOutcome({
@@ -331,7 +349,7 @@ export default function UpstreamUpdates({
         { id: projectId },
       );
       if (seq !== seqRef.current) return;
-      setStatus(next);
+      applyStatus(next);
       setOutcome({
         tone: "ok",
         message: "Marked current upstream release as applied.",
@@ -352,7 +370,7 @@ export default function UpstreamUpdates({
     try {
       await invoke("unwatch_project_upstream", { id: projectId });
       if (seq !== seqRef.current) return;
-      setStatus({
+      applyStatus({
         state: "noRemote",
         ahead: 0,
         behind: 0,
@@ -382,6 +400,7 @@ export default function UpstreamUpdates({
   const notes = status.notes ?? [];
   const busy = disabled || pulling || checking || watchBusy;
 
+  const isUpToDate = !isNoRemote && !hasUpdate;
   let summaryMeta: string;
   if (isNoRemote) {
     summaryMeta = "Watch upstream";
@@ -392,8 +411,16 @@ export default function UpstreamUpdates({
   } else if (status.ahead > 0) {
     summaryMeta = `Up to date · ${status.ahead} local`;
   } else {
-    summaryMeta = `${sourceLabel} · Up to date`;
+    summaryMeta = "Up to date";
   }
+  const summaryTitle = isNoRemote
+    ? summaryMeta
+    : `${sourceLabel} · ${summaryMeta}`;
+  const badgeToneClass = hasUpdate
+    ? "upstream-badge-update"
+    : isUpToDate
+      ? "upstream-badge-ok"
+      : "";
 
   let divergedSummary = "";
   if (status.state === "diverged") {
@@ -415,9 +442,16 @@ export default function UpstreamUpdates({
     >
       <summary className="section-disclosure">
         Updates
-        <span className="creation-disclosure-meta upstream-disclosure-meta">
+        <span
+          className={
+            badgeToneClass
+              ? `upstream-badge ${badgeToneClass}`
+              : "upstream-badge"
+          }
+          title={summaryTitle}
+        >
           {hasUpdate && <span className="upstream-pip" aria-hidden="true" />}
-          {summaryMeta}
+          <span className="upstream-badge-text">{summaryMeta}</span>
         </span>
       </summary>
       {open && (

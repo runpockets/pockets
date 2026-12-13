@@ -248,3 +248,47 @@ compose:
     assert.equal(badRes.ok, false, `expected rejection for:\n${bad}`);
   }
 });
+
+test("autoGenerate secrets and snapshot.include enforce security constraints", async (t) => {
+  const base = `apiVersion: pockets.dev/v1alpha1
+kind: Pocket
+metadata:
+  id: stateful-game
+  name: Stateful Game
+  version: "0.1.0"
+  description: Game pocket with auto secrets and hidden assets.
+runtime:
+  image: localhost/pockets-stateful-game:0.1.0
+  architectures: [arm64, amd64]
+web:
+  port: 8080
+  healthcheck: /health
+storage:
+  name: data
+  path: /data
+`;
+
+  const valid = `${base}runtimeVariables:
+  - name: SESSION_SECRET
+    kind: secret
+    autoGenerate: true
+    purpose: Signs session cookies.
+snapshot:
+  include:
+    - .github/assets/**
+`;
+  const validPath = await makeTempFile(t, "valid-auto-snap.yaml", valid);
+  const validRes = await validateManifestFile(validPath);
+  assert.equal(validRes.ok, true, JSON.stringify(validRes.errors));
+
+  for (const bad of [
+    `${base}runtimeVariables:\n  - name: PLAIN_AUTO\n    kind: plain\n    autoGenerate: true\n    purpose: Invalid.\n`,
+    `${base}snapshot:\n  include:\n    - .git\n`,
+    `${base}snapshot:\n  include:\n    - .env.local\n`,
+    `${base}snapshot:\n  include:\n    - .github/secret.key\n`,
+  ]) {
+    const p = await makeTempFile(t, "bad-auto-snap.yaml", bad);
+    const r = await validateManifestFile(p);
+    assert.equal(r.ok, false, `expected rejection for:\n${bad}`);
+  }
+});

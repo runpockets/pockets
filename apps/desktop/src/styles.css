@@ -175,7 +175,7 @@ samp {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: 248px 1px minmax(0, 1fr);
 }
 
 .shell[data-sidebar-collapsed="true"] {
@@ -261,7 +261,6 @@ samp {
   overflow-y: auto;
   overflow-x: hidden;
   background: var(--chrome);
-  border-right: 1px solid var(--border);
 }
 
 /* The All-pockets management page (App keeps it mounted, hidden off-route;
@@ -738,6 +737,11 @@ summary:hover,
 .section-disclosure {
   border: 0;
   padding: calc(var(--space-6) + 1px) 0;
+  /* Inherited `overflow-wrap: anywhere` makes a bare heading text node's
+     min-content width 1 character, so a long right-aligned meta label in the
+     flex row would shrink and split the heading word ("Update" / "s"). */
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 button.section-disclosure,

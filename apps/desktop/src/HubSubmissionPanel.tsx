@@ -17,6 +17,8 @@ export interface HubSubmissionReport {
   pocketName: string;
   detectedRepo?: string | null;
   resolvedRepo?: string | null;
+  detectedBranch?: string | null;
+  resolvedBranch?: string | null;
   nestedInParentPrefix?: string | null;
   parentRepo?: string | null;
   alreadyInHub: boolean;
@@ -48,8 +50,11 @@ export default function HubSubmissionPanel({
   const [expanded, setExpanded] = useState(false);
   const [repoInput, setRepoInput] = useState("");
   const [repoDirty, setRepoDirty] = useState(false);
+  const [branchInput, setBranchInput] = useState("");
+  const [branchDirty, setBranchDirty] = useState(false);
   const [report, setReport] = useState<HubSubmissionReport | null>(null);
   const [checkedInput, setCheckedInput] = useState<string | null>(null);
+  const [checkedBranch, setCheckedBranch] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,7 +67,10 @@ export default function HubSubmissionPanel({
     setExpanded(false);
     setRepoInput("");
     setRepoDirty(false);
+    setBranchInput("");
+    setBranchDirty(false);
     setCheckedInput(null);
+    setCheckedBranch(null);
     setReport(null);
     setLoading(false);
     setVerifying(false);
@@ -77,24 +85,44 @@ export default function HubSubmissionPanel({
   }, [projectId]);
 
   const runCheck = useCallback(
-    async (repoOverride: string | undefined, verifyRemote: boolean) => {
+    async (
+      repoOverride: string | undefined,
+      branchOverride: string | undefined,
+      verifyRemote: boolean,
+    ) => {
       const current = ++epoch.current;
       setCheckedInput(null);
+      setCheckedBranch(null);
       setCopied(false);
       if (verifyRemote) setVerifying(true);
       else setLoading(true);
       setError(null);
       try {
-        const next = await invoke<HubSubmissionReport>("check_hub_submission", {
+        const payload: Record<string, unknown> = {
           id: projectId,
           repo: repoOverride?.trim() || undefined,
           verifyRemote,
-        });
+        };
+        if (branchOverride !== undefined) {
+          payload.branch = branchOverride.trim();
+        }
+        const next = await invoke<HubSubmissionReport>(
+          "check_hub_submission",
+          payload,
+        );
         if (epoch.current !== current) return;
         setReport(next);
         setCheckedInput(repoOverride?.trim() || next.detectedRepo || "");
+        const resolvedBranchVal =
+          branchOverride !== undefined
+            ? branchOverride.trim()
+            : (next.resolvedBranch ?? next.detectedBranch ?? "");
+        setCheckedBranch(resolvedBranchVal);
         if (!repoOverride && next.detectedRepo) {
           setRepoInput((prev) => (prev === "" ? next.detectedRepo! : prev));
+        }
+        if (branchOverride === undefined && next.detectedBranch) {
+          setBranchInput((prev) => (prev === "" ? next.detectedBranch! : prev));
         }
       } catch (failure) {
         if (epoch.current === current) {
@@ -114,7 +142,11 @@ export default function HubSubmissionPanel({
 
   useEffect(() => {
     if (!expanded) return;
-    void runCheck(repoDirty ? repoInput : undefined, false);
+    void runCheck(
+      repoDirty ? repoInput : undefined,
+      branchDirty ? branchInput : undefined,
+      false,
+    );
     // Run local check once on expand; manual verify runs via button.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded, projectId]);
@@ -141,7 +173,8 @@ export default function HubSubmissionPanel({
     window.open(url.trim(), "_blank", "noopener,noreferrer");
   }
 
-  const reportMatchesInput = checkedInput === repoInput.trim();
+  const reportMatchesInput =
+    checkedInput === repoInput.trim() && checkedBranch === branchInput.trim();
   const canOpenPr =
     reportMatchesInput && report?.readyToSubmit && report.remoteVerified;
 
@@ -208,7 +241,11 @@ export default function HubSubmissionPanel({
                 className="hub-submission-repo-form"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  void runCheck(repoInput, true);
+                  const effectiveBranch =
+                    branchDirty || branchInput.trim() !== ""
+                      ? branchInput
+                      : undefined;
+                  void runCheck(repoInput, effectiveBranch, true);
                 }}
               >
                 <div className="hub-submission-label">
@@ -236,6 +273,25 @@ export default function HubSubmissionPanel({
                       {verifying ? "Verifying…" : "Verify GitHub repo"}
                     </button>
                   </div>
+                </div>
+                <div className="hub-submission-label">
+                  <label htmlFor={`hub-branch-input-${projectId}`}>
+                    Branch{" "}
+                    <span className="hub-submission-optional">(optional)</span>
+                  </label>
+                  <input
+                    id={`hub-branch-input-${projectId}`}
+                    type="text"
+                    value={branchInput}
+                    disabled={loading || verifying}
+                    placeholder="Default branch (leave blank for main/master)"
+                    onChange={(event) => {
+                      setBranchDirty(true);
+                      setBranchInput(event.target.value);
+                      setCopied(false);
+                      setError(null);
+                    }}
+                  />
                 </div>
               </form>
 

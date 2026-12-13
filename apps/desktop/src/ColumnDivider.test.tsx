@@ -235,4 +235,35 @@ describe("ColumnDivider pointer drag", () => {
     fireEvent.pointerUp(el, { pointerId: 1 });
     expect(props.onCommit).not.toHaveBeenCalled();
   });
+
+  it("grows a left-side column when dragging right or pressing ArrowRight", () => {
+    const { props } = renderDivider({
+      side: "left",
+      ariaLabel: "Resize sidebar",
+      width: 248,
+      min: 248,
+      max: 380,
+    });
+    const el = divider();
+    expect(el.getAttribute("aria-label")).toBe("Resize sidebar");
+    stubCapture(el);
+
+    fireEvent.pointerDown(el, { pointerId: 1, clientX: 248, button: 0 });
+    fireEvent.pointerMove(el, { pointerId: 1, clientX: 300 }); // +52 -> 300
+    expect(props.onResize).toHaveBeenLastCalledWith(300);
+    fireEvent.pointerMove(el, { pointerId: 1, clientX: 600 }); // clamped to 380
+    expect(props.onResize).toHaveBeenLastCalledWith(380);
+    fireEvent.pointerMove(el, { pointerId: 1, clientX: 100 }); // clamped to 248
+    expect(props.onResize).toHaveBeenLastCalledWith(248);
+    fireEvent.pointerUp(el, { pointerId: 1 });
+    expect(props.onCommit).toHaveBeenCalledWith(248);
+
+    expect(pressKey(el, "ArrowRight")).toBe(true);
+    expect(props.onResize).toHaveBeenLastCalledWith(264);
+    expect(props.onCommit).toHaveBeenLastCalledWith(264);
+
+    expect(pressKey(el, "ArrowLeft")).toBe(true);
+    expect(props.onResize).toHaveBeenLastCalledWith(248);
+    expect(props.onCommit).toHaveBeenLastCalledWith(248);
+  });
 });

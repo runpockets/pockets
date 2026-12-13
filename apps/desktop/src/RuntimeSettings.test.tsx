@@ -441,3 +441,39 @@ it("follows defaultEnvironment updates while closed and hides the cross-env chec
   fireEvent.click(screen.getByRole("button", { name: "+ Add a variable" }));
   expect(screen.queryByLabelText(/Also save to/)).toBeNull();
 });
+
+it("displays autoGenerate secrets as auto-generated without flagging them as missing required", async () => {
+  invokeMock.mockResolvedValue({
+    variables: [],
+    declared: [
+      {
+        name: "SESSION_SECRET",
+        kind: "secret",
+        purpose: "Signs session cookies.",
+        required: true,
+        autoGenerate: true,
+      },
+      {
+        name: "EXTERNAL_API_KEY",
+        kind: "secret",
+        purpose: "Third-party API token.",
+        required: true,
+      },
+    ],
+  });
+
+  render(
+    <RuntimeSettings
+      projectId="game-pocket"
+      disabled={false}
+      defaultEnvironment="installed"
+      showPreview={false}
+    />,
+  );
+  openSection();
+
+  expect(await screen.findByText("Auto-generated on start")).toBeTruthy();
+  expect(screen.getByText("auto")).toBeTruthy();
+  // Only EXTERNAL_API_KEY counts as missing required, not SESSION_SECRET.
+  expect(screen.getByText("1 required")).toBeTruthy();
+});

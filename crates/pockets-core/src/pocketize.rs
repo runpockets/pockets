@@ -27,8 +27,10 @@ const AGENTS_APPEND_SECTION: &str = "## Working on this Pocket\n\
 Read `POCKETS.md` for the Pockets runtime requirements and verification steps.\n\
 Work in this folder and preserve `metadata.id` in `pocket.yaml`.\n\
 \n\
-When writing or updating `README.md`, link back to [Pockets](https://github.com/runpockets/pockets)\n\
-and include instructions for installing this Pocket (via **New pocket → GitHub**,\n\
+When documenting this Pocket, write `POCKETS_README.md` (preferred for forks of\n\
+upstream repos so `README.md` stays merge-conflict-free) or update `README.md`,\n\
+linking back to [Pockets](https://github.com/runpockets/pockets) and including\n\
+instructions for installing this Pocket (via **New pocket → GitHub**,\n\
 `pockets add <owner/repo>`, or `pockets link .`) so visitors know how to run it.\n\
 \n\
 When you finish a change, add one line to the end of `POCKETS_CHANGES.md`\n\
@@ -85,6 +87,15 @@ pub struct PocketizeInspection {
     pub has_containerfile: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compose_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    pub git_is_root: bool,
+    pub git_is_non_default_branch: bool,
+    /// Set when the folder cannot be adapted in place (for example, it exceeds
+    /// Pockets' 2,000-file / 50 MiB snapshot limits or contains symlinks), while
+    /// creating a separate Pocket folder remains possible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_place_blocker: Option<String>,
     pub files_to_add: Vec<String>,
     pub files_to_update: Vec<String>,
     pub existing_files_kept: Vec<String>,
@@ -637,6 +648,13 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
         }
     }
 
+    let (git_branch, git_is_root, git_is_non_default_branch) = inspect_folder_git(&effective_dir);
+    let in_place_blocker = if !already_pocket && blockers.is_empty() {
+        source::source_signature(&canonical).err()
+    } else {
+        None
+    };
+
     Ok(PocketizeInspection {
         folder_name,
         folder_path,
@@ -651,12 +669,48 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
         has_dockerfile,
         has_containerfile,
         compose_file,
+        git_branch,
+        git_is_root,
+        git_is_non_default_branch,
+        in_place_blocker,
         files_to_add,
         files_to_update,
         existing_files_kept,
         warnings,
         blockers,
     })
+}
+
+fn inspect_folder_git(folder: &Path) -> (Option<String>, bool, bool) {
+    let Some(git_bin) = crate::git::find_git() else {
+        return (None, false, false);
+    };
+    let is_root = match crate::git::work_tree_location(&git_bin, folder) {
+        crate::git::WorkTreeLocation::Root => true,
+        crate::git::WorkTreeLocation::Nested { .. } | crate::git::WorkTreeLocation::NotGit => {
+            return (None, false, false);
+        }
+    };
+    let local_branch =
+        crate::git::run_text(&git_bin, folder, &["symbolic-ref", "--short", "-q", "HEAD"])
+            .ok()
+            .filter(|b| !b.is_empty());
+    let remote_default = crate::git::run_text(
+        &git_bin,
+        folder,
+        &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+    )
+    .ok()
+    .and_then(|s| s.strip_prefix("origin/").map(str::to_owned))
+    .filter(|b| !b.is_empty());
+    let is_non_default =
+        local_branch
+            .as_deref()
+            .is_some_and(|branch| match remote_default.as_deref() {
+                Some(default_branch) => branch != default_branch,
+                None => !matches!(branch, "main" | "master"),
+            });
+    (local_branch, is_root, is_non_default)
 }
 
 fn write_new_file(path: &Path, bytes: &[u8], created: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -870,12 +924,20 @@ pub fn pocketize(
         }
     };
 
-    let ai_prompt = build_ai_prompt(
+    let (_, _, git_is_non_default_branch) = inspect_folder_git(&canonical);
+    let mut ai_prompt = build_ai_prompt(
         name.trim(),
         has_dockerfile,
         has_containerfile,
         detected_stack,
     );
+    if git_is_non_default_branch {
+        ai_prompt.push_str(
+            " Since this is on a dedicated branch, keep edits to existing upstream files minimal \
+             (prefer Containerfile, pocket.yaml, and env/config) so future upstream merges stay clean — \
+             or advise if heavier customization makes more sense as an independent fork.",
+        );
+    }
 
     Ok(PocketizeResult {
         project,
@@ -1130,5 +1192,52 @@ mod tests {
         // Resulting folder must also pass validate_path cleanly.
         let report = crate::validate::validate_path(&repo);
         assert!(report.ok, "validate_path errors: {:?}", report.errors);
+    }
+
+    #[test]
+    fn inspect_reports_git_root_and_non_default_branch_for_forks() {
+        let Some(git_bin) = crate::git::find_git() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let fork = temp.path().join("my-fork");
+        std::fs::create_dir(&fork).unwrap();
+        std::fs::write(fork.join("package.json"), "{}\n").unwrap();
+
+        crate::git::run(&git_bin, &fork, &["init", "-q", "-b", "master"]).unwrap();
+        let on_master = inspect(&store, &fork).unwrap();
+        assert!(on_master.git_is_root);
+        assert_eq!(on_master.git_branch.as_deref(), Some("master"));
+        assert!(!on_master.git_is_non_default_branch);
+
+        crate::git::run(&git_bin, &fork, &["checkout", "-q", "-b", "pockets"]).unwrap();
+        let on_pockets = inspect(&store, &fork).unwrap();
+        assert!(on_pockets.git_is_root);
+        assert_eq!(on_pockets.git_branch.as_deref(), Some("pockets"));
+        assert!(on_pockets.git_is_non_default_branch);
+        assert_eq!(on_pockets.in_place_blocker, None);
+    }
+
+    #[test]
+    fn inspect_reports_in_place_blocker_when_folder_exceeds_snapshot_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let large = temp.path().join("huge-game");
+        std::fs::create_dir(&large).unwrap();
+        // Exceed the 5 MiB per-file snapshot limit without creating 2,000 files.
+        std::fs::write(large.join("assets.bin"), vec![0u8; 6 * 1024 * 1024]).unwrap();
+
+        let report = inspect(&store, &large).unwrap();
+        assert!(!report.already_pocket);
+        assert!(report.blockers.is_empty());
+        assert!(
+            report
+                .in_place_blocker
+                .as_deref()
+                .is_some_and(|msg| msg.contains("5 MiB")),
+            "expected in_place_blocker for oversized file, got {:?}",
+            report.in_place_blocker
+        );
     }
 }

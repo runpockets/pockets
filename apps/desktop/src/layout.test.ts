@@ -48,13 +48,20 @@ describe("stored layout", () => {
 
   it("reads back every combination it can write", () => {
     for (const sidebarCollapsed of [false, true]) {
-      for (const previewCollapsed of [false, true]) {
-        for (const previewWidth of [null, 720]) {
-          const { data, store } = fakeStore();
-          const state = { sidebarCollapsed, previewCollapsed, previewWidth };
-          saveLayout(state, store);
-          expect(JSON.parse(data.get(KEY) as string)).toEqual(state);
-          expect(loadLayout(store)).toEqual(state);
+      for (const sidebarWidth of [null, 320]) {
+        for (const previewCollapsed of [false, true]) {
+          for (const previewWidth of [null, 720]) {
+            const { data, store } = fakeStore();
+            const state = {
+              sidebarCollapsed,
+              sidebarWidth,
+              previewCollapsed,
+              previewWidth,
+            };
+            saveLayout(state, store);
+            expect(JSON.parse(data.get(KEY) as string)).toEqual(state);
+            expect(loadLayout(store)).toEqual(state);
+          }
         }
       }
     }
@@ -67,6 +74,7 @@ describe("stored layout", () => {
       ),
     ).toEqual({
       sidebarCollapsed: false,
+      sidebarWidth: null,
       previewCollapsed: true,
       previewWidth: null,
     });
@@ -81,7 +89,12 @@ describe("stored layout", () => {
     const { store } = fakeStore({}, true);
     expect(() =>
       saveLayout(
-        { sidebarCollapsed: true, previewCollapsed: true, previewWidth: 720 },
+        {
+          sidebarCollapsed: true,
+          sidebarWidth: 320,
+          previewCollapsed: true,
+          previewWidth: 720,
+        },
         store,
       ),
     ).not.toThrow();
@@ -99,6 +112,7 @@ describe("stored preview width", () => {
       ),
     ).toEqual({
       sidebarCollapsed: true,
+      sidebarWidth: null,
       previewCollapsed: false,
       previewWidth: null,
     });
@@ -107,16 +121,30 @@ describe("stored preview width", () => {
   it("round-trips a valid px width through save and load", () => {
     const { data, store } = fakeStore();
     saveLayout(
-      { sidebarCollapsed: false, previewCollapsed: false, previewWidth: 720 },
+      {
+        sidebarCollapsed: false,
+        sidebarWidth: 320,
+        previewCollapsed: false,
+        previewWidth: 720,
+      },
       store,
     );
+    expect(JSON.parse(data.get(KEY) as string).sidebarWidth).toBe(320);
+    expect(loadLayout(store).sidebarWidth).toBe(320);
     expect(JSON.parse(data.get(KEY) as string).previewWidth).toBe(720);
     expect(loadLayout(store).previewWidth).toBe(720);
     // An explicit reset to the ratio persists as null and loads back null.
     saveLayout(
-      { sidebarCollapsed: false, previewCollapsed: false, previewWidth: null },
+      {
+        sidebarCollapsed: false,
+        sidebarWidth: null,
+        previewCollapsed: false,
+        previewWidth: null,
+      },
       store,
     );
+    expect(JSON.parse(data.get(KEY) as string).sidebarWidth).toBeNull();
+    expect(loadLayout(store).sidebarWidth).toBeNull();
     expect(JSON.parse(data.get(KEY) as string).previewWidth).toBeNull();
     expect(loadLayout(store).previewWidth).toBeNull();
   });
@@ -132,14 +160,24 @@ describe("stored preview width", () => {
       loadLayout(fakeStore({ [KEY]: '{"previewWidth":640.6}' }).store)
         .previewWidth,
     ).toBe(641);
+    expect(
+      loadLayout(fakeStore({ [KEY]: '{"sidebarWidth":310.6}' }).store)
+        .sidebarWidth,
+    ).toBe(311);
     // save() itself does not round: the persisted text keeps the fraction.
     const { data, store } = fakeStore();
     saveLayout(
-      { sidebarCollapsed: false, previewCollapsed: false, previewWidth: 640.6 },
+      {
+        sidebarCollapsed: false,
+        sidebarWidth: 310.6,
+        previewCollapsed: false,
+        previewWidth: 640.6,
+      },
       store,
     );
     expect(JSON.parse(data.get(KEY) as string).previewWidth).toBe(640.6);
     expect(loadLayout(store).previewWidth).toBe(641);
+    expect(loadLayout(store).sidebarWidth).toBe(311);
   });
 
   it("falls back to the built-in ratio on anything not a finite positive number", () => {
@@ -160,6 +198,11 @@ describe("stored preview width", () => {
           .previewWidth,
         junk,
       ).toBeNull();
+      expect(
+        loadLayout(fakeStore({ [KEY]: `{"sidebarWidth":${junk}}` }).store)
+          .sidebarWidth,
+        junk,
+      ).toBeNull();
     }
     // NaN never survives JSON: JSON.stringify writes null for it, so a save
     // carrying NaN is stored as null and loads back as the ratio.
@@ -167,11 +210,14 @@ describe("stored preview width", () => {
     saveLayout(
       {
         sidebarCollapsed: false,
+        sidebarWidth: Number.NaN,
         previewCollapsed: false,
         previewWidth: Number.NaN,
       },
       store,
     );
+    expect(JSON.parse(data.get(KEY) as string).sidebarWidth).toBeNull();
+    expect(loadLayout(store).sidebarWidth).toBeNull();
     expect(JSON.parse(data.get(KEY) as string).previewWidth).toBeNull();
     expect(loadLayout(store).previewWidth).toBeNull();
   });

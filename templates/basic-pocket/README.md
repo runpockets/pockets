@@ -45,9 +45,10 @@ copied or changed, and external source edits never deploy an update by themselve
 The server binds `0.0.0.0:8080` (override with `HOST`/`PORT`) and uses `/data`
 (override with `DATA_DIR`) for persistent storage. In the container it runs
 as the non-root `node` user; `/data` is prepared in the image so a fresh named
-volume is writable. For API-backed apps, `lib/cache.js` provides an optional
-dependency-free memory + disk JSON cache under `DATA_DIR/cache` (see
-`POCKETS.md`).
+volume is writable. Optional dependency-free helpers live in `lib/cache.js`
+(two-tier memory + disk JSON cache under `DATA_DIR/cache`) and `lib/http.js`
+(Brotli/gzip compression, dynamic `X-Forwarded-*` origin detection, safe
+static/SPA serving, and same-origin CSRF checks — see `POCKETS.md`).
 
 ## Optional local development (no container needed)
 

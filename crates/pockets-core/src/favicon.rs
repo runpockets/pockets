@@ -958,7 +958,12 @@ async fn resolve_github_repo_favicon_from_base(
     raw_base: &str,
     repo: &GitHubRepo,
 ) -> Option<FaviconAsset> {
-    let repo_prefix = format!("{raw_base}/{}/{}/HEAD", repo.owner, repo.repo);
+    let repo_prefix = format!(
+        "{raw_base}/{}/{}/{}",
+        repo.owner,
+        repo.repo,
+        repo.raw_ref_path()
+    );
 
     // 1. Check common static favicon paths concurrently and keep highest priority.
     let mut static_set = tokio::task::JoinSet::new();
@@ -1032,9 +1037,14 @@ async fn resolve_github_repo_favicon_from_base(
 
 /// Resolves a public GitHub Pocket repository's favicon from raw GitHub files,
 /// caching both hits and misses in memory.
-pub async fn resolve_github_repo_favicon(raw_repo: &str) -> Option<FaviconAsset> {
-    let repo = parse_github_repo(raw_repo).ok()?;
-    let cache_key = repo.display_slug().to_ascii_lowercase();
+pub async fn resolve_github_repo_favicon(
+    raw_repo: &str,
+    branch: Option<&str>,
+) -> Option<FaviconAsset> {
+    let repo = parse_github_repo(raw_repo)
+        .and_then(|r| r.with_branch(branch))
+        .ok()?;
+    let cache_key = repo.source_spec().to_ascii_lowercase();
 
     {
         let guard = remote_favicon_cache().lock().await;
@@ -1195,10 +1205,34 @@ mod tests {
         let repo = GitHubRepo {
             owner: "runpockets".to_owned(),
             repo: "coinkiwi".to_owned(),
+            branch: None,
         };
         let asset = resolve_github_repo_favicon_from_base(&client, &base, &repo)
             .await
             .expect("should resolve public/favicon.svg");
+        assert_eq!(asset.content_type, "image/svg+xml");
+        assert_eq!(asset.bytes, svg);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn resolves_remote_github_favicon_from_explicit_branch() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#.to_vec();
+        let (base, handle) = spawn_mock_raw_server(vec![(
+            "/alice/fork-app/refs/heads/pockets/favicon.svg".to_owned(),
+            "image/svg+xml",
+            svg.clone(),
+        )])
+        .await;
+        let client = http_client(Duration::from_secs(2)).unwrap();
+        let repo = GitHubRepo {
+            owner: "alice".to_owned(),
+            repo: "fork-app".to_owned(),
+            branch: Some("pockets".to_owned()),
+        };
+        let asset = resolve_github_repo_favicon_from_base(&client, &base, &repo)
+            .await
+            .expect("should resolve branch favicon");
         assert_eq!(asset.content_type, "image/svg+xml");
         assert_eq!(asset.bytes, svg);
         handle.abort();
@@ -1217,6 +1251,7 @@ mod tests {
         let repo = GitHubRepo {
             owner: "runpockets".to_owned(),
             repo: "coinkiwi".to_owned(),
+            branch: None,
         };
         let asset = resolve_github_repo_favicon_from_base(&client, &base, &repo)
             .await
@@ -1226,6 +1261,7 @@ mod tests {
         let empty_repo = GitHubRepo {
             owner: "runpockets".to_owned(),
             repo: "no-icon".to_owned(),
+            branch: None,
         };
         assert!(
             resolve_github_repo_favicon_from_base(&client, &base, &empty_repo)

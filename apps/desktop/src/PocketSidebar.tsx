@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "./api";
 import type { AppUpdateStatus } from "./AppUpdateModal";
 import type { PocketCatalog } from "./CreationPanel";
+import type { UpstreamSummary } from "./UpstreamUpdates";
+import { formatVersionTag } from "./formatVersion";
 import {
   formatBytes,
   formatCoreUsage,
@@ -82,6 +84,9 @@ export interface PocketSidebarProps {
    *  sidebar footer so users see available updates and can open the modal. */
   appUpdate?: AppUpdateStatus | null;
   onOpenAppUpdate?: () => void;
+  /** Optional background upstream update summaries keyed by project ID so
+   *  Pockets with available upstream updates surface a quiet cue. */
+  upstreamByProject?: Record<string, UpstreamSummary>;
 }
 
 /** Per-Pocket usage record returned by `resource_snapshot`. */
@@ -273,6 +278,7 @@ export default function PocketSidebar({
   onResourceSnapshot,
   appUpdate,
   onOpenAppUpdate,
+  upstreamByProject,
 }: PocketSidebarProps) {
   const [totals, setTotals] = useState<ResourceTotals | null>(null);
   const onSnapshotRef = useRef(onResourceSnapshot);
@@ -364,8 +370,18 @@ export default function PocketSidebar({
 
   // Lineage grouping from persisted `editedFrom` only (see
   // projectLineage.ts): an installed parent carries its imported drafts as
-  // children; everything else renders exactly as a flat row.
-  const groups = groupByLineage(projects);
+  // children; everything else renders exactly as a flat row. Running pockets
+  // always sort to the top while preserving catalog order within each group.
+  const isRunningProject = (project: Project): boolean => {
+    if (project.phase !== "installed") return false;
+    const entry = catalog.statuses[project.id];
+    return entry?.status === "ready" && entry.value.state === "running";
+  };
+  const groups = groupByLineage(projects).sort((a, b) => {
+    const aRunning = isRunningProject(a.project) ? 0 : 1;
+    const bRunning = isRunningProject(b.project) ? 0 : 1;
+    return aRunning - bRunning;
+  });
 
   // Which parents have their drafts shown. Unset means "follow the
   // selection": a group opens by itself while one of its drafts is the
@@ -392,6 +408,18 @@ export default function PocketSidebar({
       runtimeReady,
     );
     const name = project.manifest.metadata.name.trim();
+    const upstream = upstreamByProject?.[project.id];
+    const hasUpstreamUpdate =
+      upstream?.state === "updateAvailable" || upstream?.state === "diverged";
+    const upstreamTitle = hasUpstreamUpdate
+      ? upstream.upstreamVersion
+        ? `Upstream update available (${formatVersionTag(upstream.upstreamVersion)})`
+        : upstream.state === "diverged"
+          ? "Upstream update available (local changes)"
+          : upstream.behind > 0
+            ? `Upstream update available (${upstream.behind} new ${upstream.behind === 1 ? "commit" : "commits"})`
+            : "Upstream update available"
+      : undefined;
     return (
       <button
         type="button"
@@ -406,6 +434,11 @@ export default function PocketSidebar({
           <StatusPip tone={view.tone} word={view.word} />
           {view.detail !== null && (
             <span className="pocket-sidebar-detail">{`· ${view.detail}`}</span>
+          )}
+          {hasUpstreamUpdate && (
+            <span className="pocket-sidebar-update" title={upstreamTitle}>
+              {"· update"}
+            </span>
           )}
           {options.draftCount !== undefined && (
             <span className="pocket-sidebar-detail">

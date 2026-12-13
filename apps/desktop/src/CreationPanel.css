@@ -96,11 +96,31 @@
   margin: var(--space-12) 0 0;
 }
 
+.creation-header-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
 .creation-search {
-  flex: 1 1 12rem;
+  flex: 1 1 10rem;
+  min-width: 0;
   max-width: 22rem;
   height: 34px;
   padding: 0 var(--space-10);
+}
+
+.creation-stop-all {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  white-space: nowrap;
 }
 
 .creation-filter-empty {
@@ -732,7 +752,7 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
   gap: 7px;
 }
 
-/* A crowded row (Update + Visit + Manage + Stop + ⋯) doesn't fit at normal
+/* A crowded row (Visit + Update + Manage + Stop + ⋯) doesn't fit at normal
    card widths: Stop/Start become square icon buttons whose label stays in
    the accessibility tree, and the row tightens its padding. */
 @container (max-width: 460px) {

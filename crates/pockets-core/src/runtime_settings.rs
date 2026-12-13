@@ -423,6 +423,60 @@ pub(crate) async fn forget_project(
         .map_err(|_| "Removing runtime settings was interrupted.".to_owned())?
 }
 
+/// Generates a 256-bit cryptographically random URL-safe secret (43 chars)
+/// using OS CSPRNG entropy mixed through SHA-256.
+fn generate_secret_value() -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for _ in 0..4 {
+        hasher.update(uuid::Uuid::new_v4().as_bytes());
+    }
+    let digest = hasher.finalize();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn ensure_auto_generated(
+    credentials: &impl Credentials,
+    account: &str,
+    declared: &[crate::manifest::RuntimeVariable],
+) -> Result<Settings, String> {
+    let mut settings = load(credentials, account)?;
+    let mut mutated = false;
+    for var in declared {
+        if var.kind != VariableKind::Secret || !var.auto_generate {
+            continue;
+        }
+        if settings.variables.contains_key(&var.name) {
+            continue;
+        }
+        if settings.variables.len() >= MAX_VARIABLES {
+            break;
+        }
+        if validate_name(&var.name).is_err() {
+            continue;
+        }
+        settings.variables.insert(
+            var.name.clone(),
+            Variable {
+                kind: VariableKind::Secret,
+                value: generate_secret_value(),
+            },
+        );
+        mutated = true;
+    }
+    if mutated {
+        let bytes =
+            serde_json::to_vec(&settings).map_err(|_| "Could not encode runtime settings.")?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err("This environment’s runtime settings exceed 64 KiB.".into());
+        }
+        credentials.set(account, &bytes)?;
+    }
+    Ok(settings)
+}
+
 pub(crate) async fn launch_values(
     store: &crate::projects::Store,
     id: &str,
@@ -431,9 +485,11 @@ pub(crate) async fn launch_values(
     let store = store.clone();
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
-        store.load(&id)?;
+        let project = store.load(&id)?;
+        let linked_folder = crate::development::folder(&store, &id).ok();
+        let declared = declared_variables_for(&project, linked_folder.as_deref(), environment);
         let creds = PlatformCredentials::for_store(&store);
-        let settings = load(&creds, &environment.account(&id))?;
+        let settings = ensure_auto_generated(&creds, &environment.account(&id), &declared)?;
         Ok(settings
             .variables
             .into_iter()
@@ -1329,6 +1385,7 @@ mod tests {
             kind: VariableKind::Secret,
             purpose: "Declared key.".into(),
             required: true,
+            auto_generate: false,
         }];
         let detected = detect_source_variables(dir.path(), &declared);
         assert_eq!(detected, vec!["API_BASE_URL", "UNDOCUMENTED_KEY"]);
@@ -1368,5 +1425,92 @@ mod tests {
         let fallback = snapshot_for(&store, &project, Environment::Preview, Vec::new());
         assert!(fallback.declared.is_empty());
         assert_eq!(fallback.detected, vec!["CURRENCY", "PRICING_API_KEY"]);
+    }
+
+    #[test]
+    fn auto_generate_creates_persists_respects_overrides_and_rotates_on_clear() {
+        let creds = MemoryCredentials::default();
+        let preview_acct = Environment::Preview.account(&"a".repeat(32));
+        let installed_acct = Environment::Installed.account(&"a".repeat(32));
+        let declared = vec![
+            crate::manifest::RuntimeVariable {
+                name: "SESSION_SECRET".into(),
+                kind: VariableKind::Secret,
+                purpose: "Signs session cookies.".into(),
+                required: true,
+                auto_generate: true,
+            },
+            crate::manifest::RuntimeVariable {
+                name: "MANUAL_KEY".into(),
+                kind: VariableKind::Secret,
+                purpose: "User-provided external API key.".into(),
+                required: false,
+                auto_generate: false,
+            },
+        ];
+
+        let first = ensure_auto_generated(&creds, &installed_acct, &declared).unwrap();
+        let generated = first
+            .variables
+            .get("SESSION_SECRET")
+            .expect("auto generated");
+        assert_eq!(generated.kind, VariableKind::Secret);
+        assert_eq!(generated.value.len(), 43);
+        assert!(generated
+            .value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert!(!first.variables.contains_key("MANUAL_KEY"));
+
+        // Second call returns the exact same persisted secret.
+        let second = ensure_auto_generated(&creds, &installed_acct, &declared).unwrap();
+        assert_eq!(
+            second.variables.get("SESSION_SECRET").unwrap().value,
+            generated.value
+        );
+
+        // Preview gets its own independent secret.
+        let preview = ensure_auto_generated(&creds, &preview_acct, &declared).unwrap();
+        assert_ne!(
+            preview.variables.get("SESSION_SECRET").unwrap().value,
+            generated.value
+        );
+
+        // Manual override is preserved.
+        apply(
+            &creds,
+            &installed_acct,
+            set(
+                "SESSION_SECRET",
+                VariableKind::Secret,
+                "custom-override-value",
+                true,
+            ),
+        )
+        .unwrap();
+        let overridden = ensure_auto_generated(&creds, &installed_acct, &declared).unwrap();
+        assert_eq!(
+            overridden.variables.get("SESSION_SECRET").unwrap().value,
+            "custom-override-value"
+        );
+
+        // Clearing rotates to a fresh auto-generated secret on next launch.
+        apply(
+            &creds,
+            &installed_acct,
+            Change::Remove {
+                name: "SESSION_SECRET".into(),
+            },
+        )
+        .unwrap();
+        let rotated = ensure_auto_generated(&creds, &installed_acct, &declared).unwrap();
+        assert_ne!(
+            rotated.variables.get("SESSION_SECRET").unwrap().value,
+            "custom-override-value"
+        );
+        assert_eq!(
+            rotated.variables.get("SESSION_SECRET").unwrap().value.len(),
+            43
+        );
     }
 }

@@ -14,7 +14,8 @@ history, issues, and releases.
 those repositories:
 
 - **Live descriptions stay in sync:** When Pockets loads the Hub, it fetches
-  each listed repository's root `pocket.yaml` (`raw.githubusercontent.com/<owner>/<repo>/HEAD/pocket.yaml`)
+  each listed repository's root `pocket.yaml` (`raw.githubusercontent.com/<owner>/<repo>/HEAD/pocket.yaml`,
+  or `refs/heads/<branch>/pocket.yaml` when an entry specifies `branch`)
   and validates it with Pockets' canonical manifest parser. The card's title,
   version, and description come directly from `pocket.yaml`, the exact same
   metadata shown on the live Pocket card.
@@ -46,6 +47,10 @@ branch:
 Field notes:
 
 - `repo` _(required)_: Public GitHub repository slug (`owner/repo`).
+- `branch` _(optional)_: Specific Git branch containing the Pocket adaptation
+  (for example, `"pockets"` on an upstream fork whose `main`/`master` branch
+  stays clean to receive upstream changes). Omit to use the repository's
+  default branch.
 - `name`, `description` _(optional fallback)_: Used only when the repo is
   unreachable or offline; overridden automatically by `metadata.name` and
   `metadata.description` from the repository's `pocket.yaml`.

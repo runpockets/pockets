@@ -606,6 +606,16 @@ pub(crate) async fn build_candidate_image_with_runtime(
         .await
         .map_err(|_| blocking_failed("staging the build context"))??
     };
+    progress.append_line(&format!(
+        "[pockets] Build context ready: {} {} ({}).",
+        record.files.len(),
+        if record.files.len() == 1 {
+            "file"
+        } else {
+            "files"
+        },
+        format_context_bytes(record.total_bytes),
+    ));
 
     let build_started = std::time::Instant::now();
     let (image_id, service_images) = if record.manifest.is_v2() {
@@ -634,6 +644,10 @@ pub(crate) async fn build_candidate_image_with_runtime(
         let image_id =
             builder::build_image_with_runtime(rt, &context, &build_dir, &project_id, progress)
                 .await?;
+        progress.append_line(&format!(
+            "[pockets] Image built in {}.",
+            builder::format_elapsed(build_started.elapsed())
+        ));
         (image_id, std::collections::BTreeMap::new())
     };
 
@@ -643,6 +657,18 @@ pub(crate) async fn build_candidate_image_with_runtime(
         service_images,
         runtime_binding,
     })
+}
+
+fn format_context_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ pub const KIND: &str = "Pocket";
 pub(crate) const MAX_ID_LEN: usize = 63;
 pub(crate) const MAX_PREVIEW_APIS: usize = 16;
 pub(crate) const MAX_SERVICES: usize = 16;
+pub(crate) const MAX_SNAPSHOT_INCLUDES: usize = 32;
 
 /// Narrow Linux capability allowlist permitted for well-known official container
 /// entrypoints (e.g. Postgres/MariaDB/Paperless `gosu`/`su-exec` privilege drop).
@@ -58,7 +59,19 @@ pub struct Manifest {
     )]
     pub runtime_variables: Vec<RuntimeVariable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2: Option<ManifestV2>,
+}
+
+/// Optional snapshot capture overrides (for example, allowing safe hidden
+/// build asset directories such as `.github/assets` while still hard-blocking
+/// `.git`, `.env*`, and credential files).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
 }
 
 /// Strict `v1alpha1` wire representation enforcing `deny_unknown_fields`.
@@ -76,6 +89,8 @@ struct RawManifestV1 {
     preview_apis: Vec<PreviewApi>,
     #[serde(rename = "runtimeVariables", default)]
     runtime_variables: Vec<RuntimeVariable>,
+    #[serde(default)]
+    snapshot: Option<SnapshotConfig>,
 }
 
 /// Strict `v1alpha2` wire representation enforcing `deny_unknown_fields`.
@@ -103,6 +118,8 @@ struct RawManifestV2 {
     preview_apis: Vec<PreviewApi>,
     #[serde(rename = "runtimeVariables", default)]
     runtime_variables: Vec<RuntimeVariable>,
+    #[serde(default)]
+    snapshot: Option<SnapshotConfig>,
 }
 
 /// Full lossless `pockets.dev/v1alpha2` specification stored on [`Manifest::v2`].
@@ -393,13 +410,15 @@ pub struct ComposeExternalFolderBinding {
 /// Pocket. Values never appear in the manifest; Pockets stores them locally per
 /// environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RuntimeVariable {
     pub name: String,
     pub kind: crate::runtime_settings::VariableKind,
     pub purpose: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_generate: bool,
 }
 
 /// Source-controlled declaration. Desktop checks its separate per-folder
@@ -487,6 +506,105 @@ fn validate_runtime_variables(variables: &[RuntimeVariable]) -> Result<(), Strin
             return Err("Each runtimeVariables name must appear only once.".into());
         }
         validate_display_line("runtimeVariables.purpose", &variable.purpose, 240)?;
+        if variable.auto_generate && variable.kind != crate::runtime_settings::VariableKind::Secret
+        {
+            return Err("runtimeVariables.autoGenerate is only supported for kind: secret.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Sensitive directories, VCS metadata, and build/local data directories that
+/// may never be re-enabled via `snapshot.include`.
+pub(crate) const FORBIDDEN_SNAPSHOT_SEGMENTS: &[&str] = &[
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".venv",
+    "node_modules",
+    "venv",
+    "__pycache__",
+    "data",
+    "dist",
+    "target",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+
+pub(crate) fn is_forbidden_snapshot_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    if FORBIDDEN_SNAPSHOT_SEGMENTS.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower == ".env"
+        || (lower.starts_with(".env.") && lower != ".env.defaults" && lower != ".env.example")
+    {
+        return true;
+    }
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        if matches!(ext, "pem" | "key" | "p12" | "pfx") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates and normalizes one `snapshot.include` entry, stripping an optional
+/// trailing `/**` or `/` and rejecting traversal, wildcards, and sensitive paths.
+pub(crate) fn normalize_snapshot_include(raw: &str) -> Result<String, String> {
+    let stripped = raw.strip_suffix("/**").unwrap_or(raw).trim_end_matches('/');
+    if stripped.is_empty()
+        || stripped.len() > 240
+        || stripped.starts_with('/')
+        || stripped.contains('\\')
+        || stripped.contains(':')
+        || stripped.contains('*')
+        || stripped.contains('?')
+        || stripped
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "Invalid snapshot.include entry {raw:?}. Use a safe relative path (with optional trailing '/**')."
+        ));
+    }
+    for segment in stripped.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "Invalid snapshot.include entry {raw:?}: empty, '.', and '..' segments are not allowed."
+            ));
+        }
+        if is_forbidden_snapshot_segment(segment) {
+            return Err(format!(
+                "snapshot.include cannot allow sensitive or excluded path component {segment:?}."
+            ));
+        }
+    }
+    Ok(stripped.to_owned())
+}
+
+fn validate_snapshot_config(snapshot: &SnapshotConfig) -> Result<(), String> {
+    if snapshot.include.len() > MAX_SNAPSHOT_INCLUDES {
+        return Err(format!(
+            "snapshot.include supports up to {MAX_SNAPSHOT_INCLUDES} entries."
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for raw in &snapshot.include {
+        let normalized = normalize_snapshot_include(raw)?;
+        if !seen.insert(normalized) {
+            return Err(format!(
+                "Each snapshot.include path must appear only once (duplicate {raw:?})."
+            ));
+        }
     }
     Ok(())
 }
@@ -586,6 +704,7 @@ pub fn parse_manifest(yaml: &str) -> Result<Manifest, String> {
                 storage: raw.storage,
                 preview_apis: raw.preview_apis,
                 runtime_variables: raw.runtime_variables,
+                snapshot: raw.snapshot,
                 v2: None,
             }
         }
@@ -667,6 +786,7 @@ impl RawManifestV2 {
             storage: projected_storage,
             preview_apis: self.preview_apis,
             runtime_variables: self.runtime_variables,
+            snapshot: self.snapshot,
             v2: Some(ManifestV2 {
                 compatibility: self.compatibility,
                 entrypoint: self.entrypoint,
@@ -745,6 +865,9 @@ impl Manifest {
         validate_healthcheck("web.healthcheck", &self.web.healthcheck)?;
         validate_preview_apis(&self.preview_apis)?;
         validate_runtime_variables(&self.runtime_variables)?;
+        if let Some(snapshot) = &self.snapshot {
+            validate_snapshot_config(snapshot)?;
+        }
 
         if let Some(v2) = &self.v2 {
             if self.api_version != API_VERSION_V2 {

@@ -147,8 +147,9 @@ export function TailscaleStatusPanel({
             <p className="tailscale-launcher-title">Pocket launcher</p>
             <code className="tailscale-panel-host">{portalUrl}</code>
             <p className="hint">
-              One bookmark for all your shared Pockets (active while the Pockets
-              daemon is running).
+              One bookmark for all your shared Pockets over private HTTPS
+              (active while the Pockets daemon is running; enables browser
+              offline storage &amp; notifications on phones and tablets).
             </p>
             <div className="creation-tailscale-actions">
               <button

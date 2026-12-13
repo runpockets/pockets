@@ -658,6 +658,7 @@ describe("App shell in the browser (no Tauri runtime)", () => {
     );
     expect(JSON.parse(localStorage.getItem("pockets.layout") ?? "{}")).toEqual({
       sidebarCollapsed: true,
+      sidebarWidth: null,
       previewCollapsed: false,
       previewWidth: null,
     });
@@ -1084,6 +1085,7 @@ describe("App shell in the native workspace", () => {
     // The choices persist across a remount (a relaunch)…
     expect(JSON.parse(localStorage.getItem("pockets.layout") ?? "{}")).toEqual({
       sidebarCollapsed: true,
+      sidebarWidth: null,
       previewCollapsed: true,
       previewWidth: null,
     });
@@ -1113,9 +1115,53 @@ describe("App shell in the native workspace", () => {
     expect(screen.getByTestId("preview-panel")).toBeTruthy();
     expect(JSON.parse(localStorage.getItem("pockets.layout") ?? "{}")).toEqual({
       sidebarCollapsed: false,
+      sidebarWidth: null,
       previewCollapsed: false,
       previewWidth: null,
     });
+  });
+
+  it("resizes the left sidebar within its min/max bounds and persists the width", async () => {
+    const { container } = await renderNativeApp();
+    const shell = container.querySelector(".shell");
+    const sidebarDivider = screen.getByRole("separator", {
+      name: "Resize sidebar",
+    });
+    expect(sidebarDivider.getAttribute("aria-valuenow")).toBe("248");
+    expect(sidebarDivider.getAttribute("aria-valuemin")).toBe("248");
+    expect(
+      Number(sidebarDivider.getAttribute("aria-valuemax")),
+    ).toBeLessThanOrEqual(380);
+    expect(shell?.getAttribute("style")).toBeNull();
+
+    // Pressing ArrowRight widens by 16px and persists sidebarWidth.
+    fireEvent.keyDown(sidebarDivider, { key: "ArrowRight" });
+    expect(sidebarDivider.getAttribute("aria-valuenow")).toBe("264");
+    expect(shell?.getAttribute("style")).toBe(
+      "grid-template-columns: 264px 1px minmax(0px, 1fr);",
+    );
+    expect(
+      JSON.parse(localStorage.getItem("pockets.layout") ?? "{}").sidebarWidth,
+    ).toBe(264);
+
+    // Pressing End clamps to the maximum bound without letting the sidebar
+    // expand past its cap.
+    const maxAllowed = Number(sidebarDivider.getAttribute("aria-valuemax"));
+    fireEvent.keyDown(sidebarDivider, { key: "End" });
+    expect(sidebarDivider.getAttribute("aria-valuenow")).toBe(
+      String(maxAllowed),
+    );
+    expect(shell?.getAttribute("style")).toBe(
+      `grid-template-columns: ${maxAllowed}px 1px minmax(0px, 1fr);`,
+    );
+
+    // Double-clicking resets back to the built-in 248px default.
+    fireEvent.doubleClick(sidebarDivider);
+    expect(sidebarDivider.getAttribute("aria-valuenow")).toBe("248");
+    expect((shell as HTMLElement).style.gridTemplateColumns).toBe("");
+    expect(
+      JSON.parse(localStorage.getItem("pockets.layout") ?? "{}").sidebarWidth,
+    ).toBeNull();
   });
 
   it("mirrors the persisted preview width into the divider and the grid", async () => {

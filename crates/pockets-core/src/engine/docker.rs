@@ -140,7 +140,7 @@ impl DockerAdapter {
         builder::run_build_command(
             &self.bin,
             &args,
-            &[("BUILDKIT_PROGRESS", "plain")],
+            &[("DOCKER_BUILDKIT", "1"), ("BUILDKIT_PROGRESS", "plain")],
             &spec.iidfile,
             "Docker",
             progress,

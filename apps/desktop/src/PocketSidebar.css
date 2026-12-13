@@ -216,6 +216,13 @@
   text-overflow: ellipsis;
 }
 
+.pocket-sidebar-update {
+  flex: none;
+  color: var(--info);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
 /* Lineage drafts render as indented rows inside their installed parent's
    group `<li>` (see projectLineage.ts). The wrapper carries no chrome of
    its own; the nested list exists only to indent the recorded children —

@@ -227,6 +227,61 @@ export async function validateManifestFile(filePath) {
     result.errors.push("Each runtimeVariables name must appear only once.");
     return result;
   }
+  const forbiddenSnapshotSegments = new Set([
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".venv",
+    "node_modules",
+    "venv",
+    "__pycache__",
+    "data",
+    "dist",
+    "target",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+  ]);
+  const snapshotIncludes = value.snapshot?.include ?? [];
+  const normalizedIncludes = new Set();
+  for (const raw of snapshotIncludes) {
+    const normalized = raw.replace(/\/\*\*$/, "").replace(/\/+$/, "");
+    const segments = normalized.split("/");
+    for (const seg of segments) {
+      const lower = seg.toLowerCase();
+      const ext = path.extname(lower);
+      if (
+        seg === "" ||
+        seg === "." ||
+        seg === ".." ||
+        forbiddenSnapshotSegments.has(lower) ||
+        lower === ".env" ||
+        (lower.startsWith(".env.") &&
+          lower !== ".env.defaults" &&
+          lower !== ".env.example") ||
+        [".pem", ".key", ".p12", ".pfx"].includes(ext)
+      ) {
+        result.errors.push(
+          `snapshot.include cannot allow sensitive or excluded path component '${seg}'.`,
+        );
+        return result;
+      }
+    }
+    if (normalizedIncludes.has(normalized)) {
+      result.errors.push(
+        `Each snapshot.include path must appear only once (duplicate '${raw}').`,
+      );
+      return result;
+    }
+    normalizedIncludes.add(normalized);
+  }
 
   result.ok = true;
   result.data = value;

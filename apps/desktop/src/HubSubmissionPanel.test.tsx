@@ -154,4 +154,40 @@ describe("HubSubmissionPanel", () => {
       (screen.getByPlaceholderText("owner/repo") as HTMLInputElement).value,
     ).toBe("");
   });
+
+  it("auto-fills a detected non-default fork branch and passes it when verifying", async () => {
+    const forkReport: HubSubmissionReport = {
+      ...pendingReport,
+      detectedRepo: "alice/upstream-fork",
+      resolvedRepo: "alice/upstream-fork",
+      detectedBranch: "pockets",
+      resolvedBranch: "pockets",
+      catalogEntryJson:
+        '{\n  "repo": "alice/upstream-fork",\n  "branch": "pockets",\n  "verified": false\n}',
+    };
+    native.mockResolvedValueOnce(forkReport).mockResolvedValueOnce({
+      ...forkReport,
+      remoteVerified: true,
+    });
+
+    render(<HubSubmissionPanel projectId="p1" />);
+    fireEvent.click(screen.getByText("Submit to Pockets Hub"));
+
+    const branchField = (await screen.findByLabelText(
+      /Branch/i,
+    )) as HTMLInputElement;
+    expect(branchField.value).toBe("pockets");
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Verify GitHub repo" }),
+      );
+    });
+    expect(native).toHaveBeenLastCalledWith("check_hub_submission", {
+      id: "p1",
+      repo: "alice/upstream-fork",
+      branch: "pockets",
+      verifyRemote: true,
+    });
+  });
 });

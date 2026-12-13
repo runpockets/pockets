@@ -71,15 +71,24 @@ Pick the simplest shape that fits what the user wants to build:
 - Read app settings from environment variables and declare each accepted
   variable under `runtimeVariables` in `pocket.yaml` with `name`, `kind`
   (`secret` or `plain`), `purpose`, and optional `required: true` so Pockets
-  surfaces them automatically in **Runtime variables**. Ask the user to
-  configure their values in Pockets and start Preview there. Keep credentials
-  out of `pocket.yaml`, source, browser responses, and logs.
+  surfaces them automatically in **Runtime variables**. For internal signing
+  keys or tokens (`JWT_SECRET`, `SESSION_SECRET`, `API_TOKEN`) that shouldn't
+  require manual first-run setup, set `kind: secret` and `autoGenerate: true`:
+  Pockets automatically generates and persists a 256-bit URL-safe secret per
+  environment on first launch while still letting users override or clear/rotate
+  it in **Runtime variables**. Ask the user to configure any non-auto-generated
+  values in Pockets and start Preview there. Keep credentials out of
+  `pocket.yaml`, source, browser responses, and logs.
 - Source snapshots and Preview exclude secrets (`.env*`, `credentials.json`,
   `id_rsa`, `id_ed25519`, `id_ecdsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), Git
   metadata, local `data/`, `dist/`, `target/`, `node_modules`, `venv`,
   `__pycache__`, hidden entries (except root `.gitignore`, `.containerignore`,
   `.dockerignore`, `.env.defaults`, `.env.example`), symlinks, and hard links.
-  Do not depend on excluded paths in preview or installation.
+  If a repo needs a safe hidden directory or file during build (for example
+  `.github/assets/**`), opt it in explicitly via `snapshot.include` in
+  `pocket.yaml` (sensitive paths like `.git`, `.env*`, and keys remain strictly
+  blocked). `pockets validate` warns when `Containerfile` `COPY`/`ADD`
+  references a path excluded from the snapshot.
 
 ## Instant startup for API-backed Pockets (optional)
 
@@ -106,6 +115,60 @@ Pick the simplest shape that fits what the user wants to build:
   mandatory platform contract (unlike `/health`), and `POCKETS_HTTPS_GATEWAY`
   does not cache responses blindly. Local-only or strict-freshness Pockets can
   ignore them.
+
+## Remote access, compression & static hosting (optional)
+
+- **Dynamic origin (skip static `PUBLIC_BASE_URL`):** A Pocket is routinely
+  reached via `localhost:<port>`, Preview, and Tailscale HTTPS (`https://<node>.<tailnet>.ts.net:<port>`).
+  Derive absolute URLs and CSRF origin checks dynamically from
+  `X-Forwarded-Proto` + `X-Forwarded-Host` (falling back to `Host`) instead of
+  asking users to set a static `PUBLIC_BASE_URL`. Both Preview's proxy and
+  Tailscale Serve forward these headers automatically.
+- **Compression for snappy Tailscale/remote loads:** Because installed Pockets
+  are served directly (and via Tailscale Serve) without a Pockets proxy in the
+  data path, compress text/JS/CSS/JSON/SVG/WASM responses (Brotli/gzip) inside
+  the app when serving non-trivial bundles or API payloads, while skipping
+  `text/event-stream`, already-compressed formats (PNG/WebP/WOFF2), and
+  responses with `Cache-Control: no-transform`.
+- **Starter HTTP helper (`lib/http.js`):** New Pockets scaffolded from the
+  basic starter include a dependency-free `lib/http.js` module with:
+  - `getRequestOrigin(req)` — resolves `http(s)://host` from `X-Forwarded-*` / `Host`.
+  - `sendCompressed(req, res, body, opts)` — automatic Brotli/gzip negotiation
+    with `Vary: Accept-Encoding`, skipping SSE and binary formats.
+  - `serveStatic(req, res, { rootDir, spaFallback, immutablePrefix })` — safe
+    static/SPA serving with traversal protection, `ETag`/`304`, `immutable`
+    caching only under hashed prefixes (e.g. `/assets/`), and `no-cache` for
+    HTML/unhashed files.
+  - `isSameOriginWrite(req)` — `Sec-Fetch-Site` + `Origin` CSRF guard.
+- **SSE & Secure Contexts:** Both Preview and Tailscale Serve stream
+  `text/event-stream` without response buffering; send
+  `Cache-Control: no-cache, no-transform` and periodic `: keepalive` comments
+  (every 15–25 s) so proxies and browsers detect dead connections cleanly.
+  Browser APIs requiring a Secure Context (`window.isSecureContext`: OPFS,
+  Service Workers, Cache Storage, Notifications) work on `localhost` and
+  Tailscale HTTPS (`*.ts.net`), but not plain `http://<lan-ip>`.
+
+## Lifecycle, builds & stateful app safety
+
+- **Shutdown grace (`SIGTERM`):** On **Stop** and **Update**, Pockets sends
+  `SIGTERM` with a **5-second** grace timeout for `v1alpha1` containers (or the
+  configured `stopGracePeriod` for `v1alpha2` services) before `SIGKILL`.
+  Checkpoint SQLite WAL files and flush open writes on `SIGTERM`. Preview Stop
+  uses a 0-second timeout because preview data is disposable.
+- **Automatic pre-update backups:** Before replacing an installed Pocket on
+  **Update**, Pockets automatically snapshots its managed `/data` volume (up to
+  500 MiB, retaining the last 3 snapshots with one-click restore in the UI), so
+  apps don't need to build their own pre-update backup rotation.
+- **Host sleep/wake clock jumps:** Pockets often runs on laptops whose
+  container VM sleeps and wakes. For timers, schedulers, or countdowns, check
+  wall-clock deadlines (`Date.now()`) rather than relying solely on long
+  `setTimeout` durations.
+- **Fast cached `Containerfile` builds:** Prefer canonical slim base images
+  (such as `docker.io/library/node:24-alpine` or `docker.io/library/python:3.12-slim`)
+  so multiple Pockets share cached layers on the host. BuildKit cache mounts
+  (`RUN --mount=type=cache,target=/root/.npm ...`) are supported on both Docker
+  and Podman. Keep static assets lean (e.g. WebP instead of large PNGs); build
+  logs report snapshot file count and context size at the start of every build.
 
 ## Iterate and verify
 
@@ -162,12 +225,18 @@ configuration as a side effect of edits.
   with a `healthcheck:` and `depends_on: { <service>: { condition: service_healthy } }`
   so app servers wait for database initialization before connecting.
 
-## Documenting this Pocket (`README.md`)
+## Documenting this Pocket (`POCKETS_README.md` / `README.md`)
 
-When writing or updating `README.md` for this Pocket, make sure visitors who
-discover the repository on GitHub understand what Pockets is and how to install
-and run the app:
+When documenting this Pocket for visitors on GitHub or Pockets Hub:
 
+- **For new Pockets:** update `README.md`.
+- **For forks of an upstream repository:** keep upstream's `README.md` intact
+  (optionally adding a short Pockets link banner at the top) and put your
+  Pocket-specific documentation in `POCKETS_README.md`. Pockets Hub and GitHub
+  import recognize `POCKETS_README.md` automatically, avoiding recurring
+  `README.md` merge conflicts when merging upstream changes. Keeping Pocket
+  adapter files isolated in a `pocket/` subfolder also keeps upstream merges
+  clean.
 - Link back to the Pockets repository
   (`[Pockets](https://github.com/runpockets/pockets)`) in the intro or **Run in
   Pockets** / **Install** section so readers know how to install Pockets first.
@@ -193,15 +262,19 @@ If the user plans to publish this Pocket to GitHub and submit it to Pockets Hub:
   of the app (this text is shown on both Hub cards and Live Pocket cards).
 - Bumping `metadata.version` in `pocket.yaml` is optional during everyday
   development; Pockets tracks every Build/Update automatically in **Versions**
-  using `POCKETS_CHANGES.md`. Update `metadata.version` (for example `0.2.0` or
-  `1.0.0`) when you want to label a milestone or release for Hub users.
+  using `POCKETS_CHANGES.md`. Pockets only parses `- ` / `* ` bullet lines and
+  computes the delta against the previous installed build (capped at 30 notes
+  per version), so grouping older entries under version headings or archiving
+  old bullets is completely safe. Update `metadata.version` (for example `0.2.0`
+  or `1.0.0`) when you want to label a milestone or release for Hub users.
 - For pure dependency-free Node apps with no native binaries, declare
   `architectures: [arm64, amd64]` in `pocket.yaml` so both Apple Silicon and
   Linux/Intel users can pull and build it.
-- Replace the starter `README.md` with documentation for this app — keeping a
-  link back to `[Pockets](https://github.com/runpockets/pockets)` and install
-  instructions (`pockets add <owner/repo>` / **New pocket → GitHub**) — and
-  update (or replace) `LICENSE`.
+- Provide root documentation in `README.md` (or `POCKETS_README.md` for
+  upstream forks) — keeping a link back to
+  `[Pockets](https://github.com/runpockets/pockets)` and install instructions
+  (`pockets add <owner/repo>` / **New pocket → GitHub**) — and include a root
+  `LICENSE`.
 - Keep the final `USER` in `Containerfile` non-root (`USER node`), avoid
   `curl | sh` or hardcoded `ENV` secrets, and never commit `.env` or key files.
 - _Optional (suggested):_ add a browser-tab icon (`public/favicon.svg` or a

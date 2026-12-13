@@ -1025,3 +1025,68 @@ async fn forwarded_head_is_well_formed_for_a_strict_upstream() {
     );
     handle.stop();
 }
+
+#[tokio::test]
+async fn preview_proxy_sets_authoritative_forwarded_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let port = listener.local_addr().expect("addr").port();
+    let (sender, _rx) = broadcast::channel::<LiveSignal>(LIVE_CHANNEL_CAPACITY);
+    let handle = spawn(&format!("http://127.0.0.1:{port}"), sender)
+        .await
+        .expect("spawn proxy");
+    let local = handle.local_addr();
+
+    let client = tokio::spawn(async move {
+        proxy_raw(
+            local.port(),
+            b"GET /origin HTTP/1.1\r\nHost: my-pocket.localhost:18799\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: evil.example\r\nX-Forwarded-For: 203.0.113.5\r\n\r\n",
+        )
+        .await
+    });
+
+    let (mut up, _peer) = listener.accept().await.expect("upstream accept");
+    let mut raw: Vec<u8> = Vec::new();
+    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        if up.read(&mut byte).await.expect("read upstream") == 0 {
+            break;
+        }
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8(raw).expect("ascii head");
+    let lines: Vec<&str> = head.split("\r\n").collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("X-Forwarded-Proto: http")),
+        "must assert http proto: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("X-Forwarded-Host: my-pocket.localhost:18799")),
+        "must preserve client Host in X-Forwarded-Host: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("X-Forwarded-For: 127.0.0.1")),
+        "must assert loopback X-Forwarded-For: {lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("evil.example") || l.contains("203.0.113.5")),
+        "spoofed forwarded headers must be stripped: {lines:?}"
+    );
+
+    up.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        .await
+        .expect("reply");
+    up.flush().await.expect("flush");
+    let response = client.await.expect("client");
+    assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    handle.stop();
+}

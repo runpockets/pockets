@@ -20,7 +20,7 @@ use crate::git;
 use crate::github_install::{
     fetch_validated_manifest_and_containerfile, fetch_validated_remote_pocket,
     fetch_validated_remote_pocket_from_bases, find_existing_project_for_repo, http_client,
-    parse_github_repo, read_response_bounded, GitHubRepo,
+    parse_github_repo, read_response_bounded, valid_branch_ref, GitHubRepo,
 };
 use crate::manifest::{Architecture, PreviewApi, RuntimeVariable};
 use crate::AppContext;
@@ -47,6 +47,8 @@ struct RawHubCatalog {
 struct RawHubEntry {
     repo: String,
     #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     description: Option<String>,
@@ -68,6 +70,8 @@ struct RawHubEntry {
 pub struct HubPocket {
     pub repo: String,
     pub repo_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,
@@ -182,6 +186,7 @@ fn fallback_pocket(repo: &GitHubRepo, entry: &RawHubEntry) -> HubPocket {
     HubPocket {
         repo: repo.display_slug(),
         repo_url: repo.html_url(),
+        branch: repo.branch.clone(),
         id: None,
         name: entry
             .name
@@ -222,7 +227,9 @@ async fn enrich_entry(
     entry: RawHubEntry,
     custom_bases: Option<(&str, &str)>,
 ) -> Option<HubPocket> {
-    let repo = parse_github_repo(&entry.repo).ok()?;
+    let repo = parse_github_repo(&entry.repo)
+        .and_then(|r| r.with_branch(entry.branch.as_deref()))
+        .ok()?;
     let assets_result = match custom_bases {
         Some((raw_base, api_base)) => {
             fetch_validated_remote_pocket_from_bases(client, raw_base, api_base, &repo).await
@@ -238,6 +245,7 @@ async fn enrich_entry(
             Some(HubPocket {
                 repo: repo.display_slug(),
                 repo_url: repo.html_url(),
+                branch: repo.branch.clone(),
                 id: Some(manifest.metadata.id),
                 name: manifest.metadata.name,
                 description: manifest.metadata.description,
@@ -308,7 +316,9 @@ async fn build_hub_response(
 
 fn annotate_existing(ctx: &AppContext, mut response: HubCatalogResponse) -> HubCatalogResponse {
     for pocket in &mut response.pockets {
-        if let Ok(repo) = parse_github_repo(&pocket.repo) {
+        if let Ok(repo) =
+            parse_github_repo(&pocket.repo).and_then(|r| r.with_branch(pocket.branch.as_deref()))
+        {
             pocket.existing_project_id = find_existing_project_for_repo(
                 ctx,
                 &repo,
@@ -378,6 +388,10 @@ pub struct HubSubmissionReport {
     pub detected_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_branch: Option<String>,
     /// Non-empty when the linked Pocket sits inside a subfolder (e.g. `"pocket"`)
     /// of a parent Git repository rather than being its own Git repository root.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,21 +444,23 @@ pub(crate) fn parse_git_remote_github_repo(remote: &str) -> Option<GitHubRepo> {
         return None;
     }
     if let Ok(repo) = parse_github_repo(trimmed) {
-        return Some(repo);
+        if repo.branch.is_none() {
+            return Some(repo);
+        }
     }
     // ssh://git@github.com/owner/repo[.git]
     if let Some(rest) = trimmed
         .strip_prefix("ssh://git@github.com/")
         .or_else(|| trimmed.strip_prefix("ssh://github.com/"))
     {
-        return parse_github_repo(rest).ok();
+        return parse_github_repo(rest).ok().filter(|r| r.branch.is_none());
     }
     // git@github.com:owner/repo[.git] or git@github-<alias>:owner/repo[.git]
     if let Some(after_at) = trimmed.strip_prefix("git@") {
         if let Some((host, path)) = after_at.split_once(':') {
             let host_lower = host.to_ascii_lowercase();
             if host_lower == "github.com" || host_lower.starts_with("github-") {
-                return parse_github_repo(path).ok();
+                return parse_github_repo(path).ok().filter(|r| r.branch.is_none());
             }
         }
     }
@@ -455,6 +471,9 @@ pub(crate) fn parse_git_remote_github_repo(remote: &str) -> Option<GitHubRepo> {
 struct LocalGitInfo {
     /// GitHub `owner/repo` detected when the linked folder is its own Git root.
     standalone_repo: Option<String>,
+    /// Non-default local branch detected for standalone Git roots (e.g. `"pockets"`
+    /// on a fork whose `origin/HEAD` points to `master`).
+    detected_branch: Option<String>,
     /// Subfolder prefix (e.g. `"pocket"`) when nested inside a parent Git repo.
     nested_in_parent_prefix: Option<String>,
     /// Parent repo's GitHub `owner/repo`, if any (never auto-filled for Hub).
@@ -470,13 +489,33 @@ fn inspect_local_git(folder: &Path) -> LocalGitInfo {
         .and_then(|url| parse_git_remote_github_repo(&url))
         .map(|r| r.display_slug());
     match git::work_tree_location(&git_bin, folder) {
-        git::WorkTreeLocation::Root => LocalGitInfo {
-            standalone_repo: remote,
-            nested_in_parent_prefix: None,
-            parent_repo: None,
-        },
+        git::WorkTreeLocation::Root => {
+            let local_branch =
+                git::run_text(&git_bin, folder, &["symbolic-ref", "--short", "-q", "HEAD"])
+                    .ok()
+                    .filter(|b| valid_branch_ref(b));
+            let remote_default = git::run_text(
+                &git_bin,
+                folder,
+                &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+            )
+            .ok()
+            .and_then(|s| s.strip_prefix("origin/").map(str::to_owned))
+            .filter(|b| valid_branch_ref(b));
+            let detected_branch = local_branch.filter(|branch| match remote_default.as_deref() {
+                Some(default_branch) => branch != default_branch,
+                None => !matches!(branch.as_str(), "main" | "master"),
+            });
+            LocalGitInfo {
+                standalone_repo: remote,
+                detected_branch,
+                nested_in_parent_prefix: None,
+                parent_repo: None,
+            }
+        }
         git::WorkTreeLocation::Nested { prefix } => LocalGitInfo {
             standalone_repo: None,
+            detected_branch: None,
             nested_in_parent_prefix: Some(prefix),
             parent_repo: remote,
         },
@@ -686,7 +725,7 @@ fn audit_directory_hygiene(root: &Path) -> Vec<String> {
                 continue;
             }
             if depth == 0 {
-                if lower == "readme.md" || lower == "readme" {
+                if lower == "pockets_readme.md" || lower == "readme.md" || lower == "readme" {
                     has_readme = true;
                 }
                 if lower == "license" || lower == "license.md" || lower == "license.txt" {
@@ -713,7 +752,7 @@ fn audit_directory_hygiene(root: &Path) -> Vec<String> {
     }
 
     if !has_readme {
-        issues.push("Add a root README.md explaining your Pocket.".into());
+        issues.push("Add a root POCKETS_README.md or README.md explaining your Pocket.".into());
     }
     if !has_license {
         issues.push("Add a root LICENSE file (e.g. MIT or Apache-2.0).".into());
@@ -796,6 +835,7 @@ pub async fn check_hub_submission(
     ctx: &AppContext,
     project_id: &str,
     repo_override: Option<String>,
+    branch_override: Option<String>,
     verify_remote: bool,
 ) -> Result<HubSubmissionReport, String> {
     let store = ctx.store();
@@ -824,6 +864,7 @@ pub async fn check_hub_submission(
     };
 
     let detected_repo = git_info.standalone_repo;
+    let detected_branch = git_info.detected_branch;
     let nested_in_parent_prefix = git_info.nested_in_parent_prefix;
     let parent_repo = git_info.parent_repo;
 
@@ -834,7 +875,16 @@ pub async fn check_hub_submission(
         .map(str::to_owned)
         .or_else(|| detected_repo.clone());
 
-    let parsed_repo = raw_repo.as_deref().map(parse_github_repo);
+    let parsed_repo = raw_repo.as_deref().map(|raw| {
+        let base = parse_github_repo(raw)?;
+        match branch_override.as_deref() {
+            // Caller explicitly passed a branch value (blank means default branch).
+            Some(explicit) => base.with_branch(Some(explicit)),
+            // No override passed: inherit detected non-default branch unless repo input already included one.
+            None if base.branch.is_none() => base.with_branch(detected_branch.as_deref()),
+            None => Ok(base),
+        }
+    });
 
     let mut checks = Vec::new();
 
@@ -1034,6 +1084,7 @@ pub async fn check_hub_submission(
 
     // 3. GitHub repo & optional live remote verification
     let mut resolved_repo: Option<String> = None;
+    let mut resolved_branch: Option<String> = None;
     let mut remote_verified = false;
     let mut submitted_parent_repo = false;
     match parsed_repo {
@@ -1062,6 +1113,11 @@ pub async fn check_hub_submission(
         }
         Some(Ok(repo)) => {
             let slug = repo.display_slug();
+            let branch_label = repo
+                .branch
+                .as_deref()
+                .map(|b| format!(" (branch '{b}')"))
+                .unwrap_or_default();
             let matches_parent = nested_in_parent_prefix.is_some()
                 && parent_repo
                     .as_deref()
@@ -1079,6 +1135,7 @@ pub async fn check_hub_submission(
                 });
             } else {
                 resolved_repo = Some(slug.clone());
+                resolved_branch = repo.branch.clone();
                 if verify_remote {
                     let client = http_client(HUB_FETCH_TIMEOUT)?;
                     match fetch_validated_manifest_and_containerfile(&client, &repo).await {
@@ -1093,7 +1150,7 @@ pub async fn check_hub_submission(
                                     label: "Public GitHub repository".into(),
                                     status: "fail".into(),
                                     detail: format!(
-                                        "Remote {slug} has metadata.id '{}' which differs from local '{}'.",
+                                        "Remote {slug}{branch_label} has metadata.id '{}' which differs from local '{}'.",
                                         remote_manifest.metadata.id, project.manifest.metadata.id
                                     ),
                                 });
@@ -1103,7 +1160,7 @@ pub async fn check_hub_submission(
                                     label: "Public GitHub repository".into(),
                                     status: "fail".into(),
                                     detail: format!(
-                                        "Remote {slug} Containerfile failed security checks (push your latest fixes): {}",
+                                        "Remote {slug}{branch_label} Containerfile failed security checks (push your latest fixes): {}",
                                         remote_cf_issues.join(" ")
                                     ),
                                 });
@@ -1136,7 +1193,7 @@ pub async fn check_hub_submission(
                                     label: "Public GitHub repository".into(),
                                     status: "pass".into(),
                                     detail: format!(
-                                        "Verified public repo {slug} ({asset_summary})."
+                                        "Verified public repo {slug}{branch_label} ({asset_summary})."
                                     ),
                                 });
                             }
@@ -1156,7 +1213,7 @@ pub async fn check_hub_submission(
                         label: "Public GitHub repository".into(),
                         status: "pending".into(),
                         detail: format!(
-                            "Using {slug}. Click Verify GitHub repo to check the pushed repository before opening a PR."
+                            "Using {slug}{branch_label}. Click Verify GitHub repo to check the pushed repository before opening a PR."
                         ),
                     });
                 }
@@ -1167,9 +1224,15 @@ pub async fn check_hub_submission(
     // 4. Check whether already listed in Pockets Hub
     let already_in_hub = if let Ok(hub_resp) = list_hub_pockets(ctx, false).await {
         hub_resp.pockets.iter().any(|entry| {
-            resolved_repo
+            let same_repo_and_branch = resolved_repo
                 .as_deref()
                 .is_some_and(|slug| entry.repo.eq_ignore_ascii_case(slug))
+                && match (entry.branch.as_deref(), resolved_branch.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+            same_repo_and_branch
                 || entry
                     .id
                     .as_deref()
@@ -1191,6 +1254,8 @@ pub async fn check_hub_submission(
     struct CatalogEntrySnippet<'a> {
         repo: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
@@ -1208,6 +1273,7 @@ pub async fn check_hub_submission(
     let catalog_entry_json = resolved_repo.as_deref().map(|slug| {
         let snippet = CatalogEntrySnippet {
             repo: slug,
+            branch: resolved_branch.as_deref(),
             name: clean_catalog_line(&project.manifest.metadata.name, 80),
             description: clean_catalog_line(&project.manifest.metadata.description, 240),
             verified: false,
@@ -1223,6 +1289,8 @@ pub async fn check_hub_submission(
         pocket_name: project.manifest.metadata.name,
         detected_repo,
         resolved_repo,
+        detected_branch,
+        resolved_branch,
         nested_in_parent_prefix,
         parent_repo,
         already_in_hub,
@@ -1513,7 +1581,7 @@ storage:
         let project = development::link(&ctx.store(), None, &pocket_dir).expect("link nested");
 
         // Without repo override: does NOT auto-fill the parent repo, includes concise guidance on github check without a duplicate standalone check.
-        let initial = check_hub_submission(&ctx, &project.id, None, false)
+        let initial = check_hub_submission(&ctx, &project.id, None, None, false)
             .await
             .expect("check");
         assert_eq!(initial.detected_repo, None);
@@ -1531,10 +1599,15 @@ storage:
         assert!(initial_gh.detail.contains("pocket/"));
 
         // Manually entering the parent repo is explicitly rejected and emits no catalog snippet.
-        let parent_attempt =
-            check_hub_submission(&ctx, &project.id, Some("alice/existing-app".into()), false)
-                .await
-                .expect("check parent attempt");
+        let parent_attempt = check_hub_submission(
+            &ctx,
+            &project.id,
+            Some("alice/existing-app".into()),
+            None,
+            false,
+        )
+        .await
+        .expect("check parent attempt");
         assert!(!parent_attempt.ready_to_submit);
         assert_eq!(parent_attempt.catalog_entry_json, None);
         let gh_check = parent_attempt
@@ -1626,6 +1699,7 @@ storage:
             &ctx,
             &project.id,
             Some("alice/jellyfin-pocket".into()),
+            None,
             false,
         )
         .await
@@ -1667,6 +1741,7 @@ storage:
             &ctx,
             &project.id,
             Some("alice/jellyfin-pocket".into()),
+            None,
             false,
         )
         .await
@@ -1728,5 +1803,116 @@ compose:
             "got {}",
             check.detail
         );
+    }
+
+    #[tokio::test]
+    async fn enriches_hub_entry_from_explicit_branch() {
+        const BRANCH_CATALOG: &str = r#"{
+          "version": 1,
+          "pockets": [
+            {
+              "repo": "alice/upstream-fork",
+              "branch": "pockets",
+              "name": "Fallback Fork",
+              "description": "Fallback description",
+              "verified": false
+            }
+          ]
+        }"#;
+
+        let base = spawn_mock_http(vec![
+            ("/catalog.json", 200, BRANCH_CATALOG),
+            (
+                "/alice/upstream-fork/refs/heads/pockets/pocket.yaml",
+                200,
+                COINKIWI_MANIFEST,
+            ),
+            (
+                "/alice/upstream-fork/refs/heads/pockets/Containerfile",
+                200,
+                "FROM node:22-alpine\nUSER node\n",
+            ),
+        ])
+        .await;
+
+        let client = http_client(Duration::from_secs(5)).unwrap();
+        let hub_url = format!("{base}/catalog.json");
+        let resp = build_hub_response(&client, &hub_url, Some((base.clone(), base.clone()))).await;
+
+        assert_eq!(resp.source, "remote");
+        assert_eq!(resp.pockets.len(), 1);
+        let entry = &resp.pockets[0];
+        assert_eq!(entry.repo, "alice/upstream-fork");
+        assert_eq!(entry.branch.as_deref(), Some("pockets"));
+        assert_eq!(
+            entry.repo_url,
+            "https://github.com/alice/upstream-fork/tree/pockets"
+        );
+        assert_eq!(entry.metadata_source, "repo");
+        assert_eq!(entry.name, "CoinKiwi");
+    }
+
+    #[tokio::test]
+    async fn check_hub_submission_detects_non_default_fork_branch_and_emits_branch_in_snippet() {
+        let Some(git_bin) = git::find_git() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let fork_dir = tmp.path().join("my-fork");
+        let data_dir = tmp.path().join("pockets-data");
+        std::fs::create_dir_all(&fork_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        git::run(&git_bin, &fork_dir, &["init", "-q", "-b", "pockets"]).unwrap();
+        git::run(
+            &git_bin,
+            &fork_dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/alice/upstream-fork.git",
+            ],
+        )
+        .unwrap();
+
+        std::fs::write(
+            fork_dir.join("pocket.yaml"),
+            COINKIWI_MANIFEST
+                .replace("coinkiwi", "upstream-fork-test")
+                .replace("CoinKiwi", "Upstream Fork Test"),
+        )
+        .unwrap();
+        std::fs::write(
+            fork_dir.join("Containerfile"),
+            "FROM node:22-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nCMD [\"node\", \"server.js\"]\n",
+        )
+        .unwrap();
+        std::fs::write(fork_dir.join("README.md"), "# Upstream Fork\n").unwrap();
+        std::fs::write(fork_dir.join("LICENSE"), "MIT\n").unwrap();
+
+        let ctx = AppContext::new(data_dir);
+        let project = development::link(&ctx.store(), None, &fork_dir).expect("link fork");
+
+        // Auto-detects non-default branch `pockets` and includes it in the catalog snippet.
+        let auto = check_hub_submission(&ctx, &project.id, None, None, false)
+            .await
+            .expect("check auto branch");
+        assert_eq!(auto.detected_repo.as_deref(), Some("alice/upstream-fork"));
+        assert_eq!(auto.detected_branch.as_deref(), Some("pockets"));
+        assert_eq!(auto.resolved_branch.as_deref(), Some("pockets"));
+        let snippet: serde_json::Value =
+            serde_json::from_str(auto.catalog_entry_json.as_deref().unwrap()).unwrap();
+        assert_eq!(snippet["repo"], "alice/upstream-fork");
+        assert_eq!(snippet["branch"], "pockets");
+
+        // Explicitly clearing branch (`Some("")`) omits `"branch"` from the snippet.
+        let cleared = check_hub_submission(&ctx, &project.id, None, Some(String::new()), false)
+            .await
+            .expect("check cleared branch");
+        assert_eq!(cleared.resolved_branch, None);
+        let cleared_snippet: serde_json::Value =
+            serde_json::from_str(cleared.catalog_entry_json.as_deref().unwrap()).unwrap();
+        assert!(cleared_snippet.get("branch").is_none());
     }
 }

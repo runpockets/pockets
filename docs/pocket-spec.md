@@ -33,9 +33,19 @@ The optional `runtimeVariables` array declares up to 32 distinct environment
 variables accepted by the Pocket. Each entry has a `name` (up to 128 ASCII
 letters, digits, or underscores starting with a letter or underscore, excluding
 `HOST`, `PORT`, `DATA_DIR`, and `POCKETS_*`), a `kind` (`secret` or `plain`), a
-single-line `purpose` up to 240 characters, and an optional boolean `required`
-flag (default `false`). Declarations carry no values; Pockets stores Preview and
-Installed values separately in its local host vault.
+single-line `purpose` up to 240 characters, an optional boolean `required`
+flag (default `false`), and an optional boolean `autoGenerate` flag (allowed
+only when `kind: secret`; when `true`, Pockets generates and persists a 256-bit
+random URL-safe secret per environment on first launch if unset). Declarations
+carry no values; Pockets stores Preview and Installed values separately in its
+local host vault.
+
+The optional `snapshot.include` array (up to 32 unique relative paths, with
+optional trailing `/**`) lets a Pocket explicitly opt safe hidden directories or
+files (such as `.github/assets/**`) into source snapshots and previews.
+Sensitive paths (`.git`, `.env*`, `.ssh`, `.aws`, `credentials.json`, private
+keys/certs) and build/local data directories (`node_modules`, `dist`, `target`,
+`data`) remain strictly blocked and cannot be included.
 
 Health checks are absolute HTTP paths, beginning with a single `/`, with no whitespace, fragments, or query strings. Storage paths are absolute container paths composed of ordinary alphanumeric, underscore, dot, or hyphen segments; `.` and `..` segments are prohibited. The bundled example remains fixed; locally imported source projects use this same manifest subset plus a reviewed, filtered build context. A manifest never supplies a host port, host mount, executable, arbitrary command, environment secret value, or privilege flag.
 

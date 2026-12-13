@@ -31,7 +31,13 @@
 
 .hub-submission-repo-form {
   display: grid;
-  gap: var(--space-6);
+  gap: var(--space-8);
+}
+
+.hub-submission-optional {
+  color: var(--text-dim);
+  opacity: 0.75;
+  font-weight: 400;
 }
 
 .hub-submission-label {

@@ -253,14 +253,15 @@ describe("CreationPanel import flow", () => {
       screen.getByRole("region", { name: "Development controls" }),
     );
     const update = await workspace.findByRole("button", { name: "Update" });
-    await waitFor(() =>
-      expect(workspace.getByRole("button", { name: "Visit" })).toBeTruthy(),
-    );
+    const visit = await workspace.findByRole("button", { name: "Visit" });
     expect(update.hasAttribute("disabled")).toBe(true);
     expect(update.className).not.toContain("button-primary");
+    expect(
+      visit.compareDocumentPosition(update) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     // Once the linked folder has unsynced edits, Update becomes enabled and
-    // triggers build_project.
+    // triggers build_project without swapping positions with Visit.
     const editedLinked: Project = {
       ...installedLinked,
       unsyncedChanges: true,
@@ -268,10 +269,15 @@ describe("CreationPanel import flow", () => {
     currentProject = editedLinked;
     rerender(<AppFixture project={editedLinked} />);
     const enabledUpdate = workspace.getByRole("button", { name: "Update" });
+    const updatedVisit = workspace.getByRole("button", { name: "Visit" });
     await waitFor(() =>
       expect(enabledUpdate.hasAttribute("disabled")).toBe(false),
     );
     expect(enabledUpdate.className).toContain("button-primary");
+    expect(
+      updatedVisit.compareDocumentPosition(enabledUpdate) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     fireEvent.click(enabledUpdate);
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("build_project", {
@@ -312,8 +318,12 @@ describe("CreationPanel import flow", () => {
         /Your linked folder has changes not yet in the installed app/,
       ),
     ).toBeTruthy();
+    const visit = await within(card).findByRole("button", { name: "Visit" });
     const update = within(card).getByRole("button", { name: "Update" });
     expect(update.className).toContain("button-primary");
+    expect(
+      visit.compareDocumentPosition(update) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("keeps the catalog header minimal without redundant toolbar buttons", async () => {
@@ -1766,6 +1776,197 @@ describe("CreationPanel page modes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
     expect(screen.getByRole("article", { name: "Timer Pocket" })).toBeTruthy();
     expect(screen.getByRole("article", { name: "Habit Tracker" })).toBeTruthy();
+  });
+
+  it("places running pockets at the top of the Live pockets grid while preserving catalog order within each group", async () => {
+    const makeInstalled = (id: string, name: string): Project => ({
+      ...INSTALLED,
+      phase: "installed",
+      id,
+      manifest: {
+        ...INSTALLED.manifest,
+        metadata: {
+          ...INSTALLED.manifest.metadata,
+          id,
+          name,
+        },
+      },
+    });
+    const stoppedFirst = makeInstalled("p-stopped-1", "Alpha Stopped");
+    const runningSecond = makeInstalled("p-running-1", "Beta Running");
+    const stoppedThird = makeInstalled("p-stopped-2", "Gamma Stopped");
+    const runningFourth = makeInstalled("p-running-2", "Delta Running");
+
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_projects") {
+        return [stoppedFirst, runningSecond, stoppedThird, runningFourth];
+      }
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        const id = (args as { id: string }).id;
+        const isRunning = id === "p-running-1" || id === "p-running-2";
+        return {
+          state: isRunning ? "running" : "stopped",
+          ready: isRunning,
+          url: `http://${id}.localhost:18789`,
+          message: isRunning ? "running" : "stopped",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const { container } = render(
+      <CreationPanel runtimeReady={true} page="live" />,
+    );
+    await screen.findByText("4 pockets, 2 running");
+
+    const grid = container.querySelector(".creation-grid")!;
+    expect(
+      gridCards(grid).map((card) => card.getAttribute("aria-labelledby")),
+    ).toEqual([
+      "creation-name-p-running-1",
+      "creation-name-p-running-2",
+      "creation-name-p-stopped-1",
+      "creation-name-p-stopped-2",
+    ]);
+  });
+
+  it("offers a Stop all pockets button on Live pockets that stops every running pocket", async () => {
+    const makeInstalled = (id: string, name: string): Project => ({
+      ...INSTALLED,
+      phase: "installed",
+      id,
+      manifest: {
+        ...INSTALLED.manifest,
+        metadata: {
+          ...INSTALLED.manifest.metadata,
+          id,
+          name,
+        },
+      },
+    });
+    const runningA = makeInstalled("p-run-a", "Running A");
+    const stoppedB = makeInstalled("p-stop-b", "Stopped B");
+    const runningC = makeInstalled("p-run-c", "Running C");
+    const stateById: Record<string, "running" | "stopped"> = {
+      "p-run-a": "running",
+      "p-stop-b": "stopped",
+      "p-run-c": "running",
+    };
+    const stoppedCalls: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_projects") return [runningA, stoppedB, runningC];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        const id = (args as { id: string }).id;
+        const running = stateById[id] === "running";
+        return {
+          state: stateById[id],
+          ready: running,
+          url: `http://${id}.localhost:18789`,
+          message: stateById[id],
+        };
+      }
+      if (cmd === "stop_project") {
+        const id = (args as { id: string }).id;
+        stoppedCalls.push(id);
+        stateById[id] = "stopped";
+        return {
+          state: "stopped",
+          ready: false,
+          url: `http://${id}.localhost:18789`,
+          message: "stopped",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const { rerender } = render(
+      <CreationPanel runtimeReady={true} page="live" />,
+    );
+    await screen.findByText("3 pockets, 2 running");
+
+    const stopAll = screen.getByRole("button", { name: "Stop all pockets" });
+    expect(stopAll.hasAttribute("disabled")).toBe(false);
+
+    fireEvent.click(stopAll);
+
+    await waitFor(() =>
+      expect(screen.getByText("3 pockets, 0 running")).toBeTruthy(),
+    );
+    expect(stoppedCalls.sort()).toEqual(["p-run-a", "p-run-c"]);
+    expect(
+      screen
+        .getByRole("button", { name: "Stop all pockets" })
+        .hasAttribute("disabled"),
+    ).toBe(true);
+
+    // Drafts page never renders Stop all pockets.
+    rerender(<CreationPanel runtimeReady={true} page="drafts" />);
+    expect(
+      screen.queryByRole("button", { name: "Stop all pockets" }),
+    ).toBeNull();
+  });
+
+  it("surfaces a dismissible error when Stop all pockets partially fails", async () => {
+    const makeInstalled = (id: string, name: string): Project => ({
+      ...INSTALLED,
+      phase: "installed",
+      id,
+      manifest: {
+        ...INSTALLED.manifest,
+        metadata: {
+          ...INSTALLED.manifest.metadata,
+          id,
+          name,
+        },
+      },
+    });
+    const okPocket = makeInstalled("p-ok", "Good Pocket");
+    const badPocket = makeInstalled("p-bad", "Stubborn Pocket");
+
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_projects") return [okPocket, badPocket];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        const id = (args as { id: string }).id;
+        return {
+          state: "running",
+          ready: true,
+          url: `http://${id}.localhost:18789`,
+          message: "running",
+        };
+      }
+      if (cmd === "stop_project") {
+        const id = (args as { id: string }).id;
+        if (id === "p-bad") {
+          throw new Error("container busy");
+        }
+        return {
+          state: "stopped",
+          ready: false,
+          url: `http://${id}.localhost:18789`,
+          message: "stopped",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    await screen.findByText("2 pockets, 2 running");
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop all pockets" }));
+
+    expect(
+      await screen.findByText(
+        /Could not stop all Pockets\. Stubborn Pocket: container busy/,
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("2 pockets, 1 running")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(/Could not stop all Pockets/)).toBeNull();
   });
 
   it("calls out high CPU in amber next to the status", async () => {
