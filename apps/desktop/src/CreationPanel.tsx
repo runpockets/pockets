@@ -3244,6 +3244,11 @@ function ProjectCard({
     </figure>
   );
   const metadata = project.manifest.metadata;
+  const description = (
+    <p className="creation-description" title={metadata.description}>
+      {metadata.description}
+    </p>
+  );
 
   return (
     <article className="creation-card" aria-labelledby={nameId}>
@@ -3278,14 +3283,7 @@ function ProjectCard({
                   <span id={nameId}>{metadata.name}</span>
                 )}
               </h3>
-              {live && (
-                <p
-                  className="creation-description"
-                  title={metadata.description}
-                >
-                  {metadata.description}
-                </p>
-              )}
+              {compact && description}
             </div>
             {live && !compact && (
               <>
@@ -3295,6 +3293,7 @@ function ProjectCard({
             )}
           </div>
         )}
+        {live && !compact && description}
         <div className={inWorkspace ? undefined : "creation-card-status-row"}>
           {/* Usage rides on the status instead of its own line: memory in
               grey while things are calm, CPU in amber once it passes
@@ -3382,11 +3381,7 @@ function ProjectCard({
       {!inWorkspace && editedFromName !== undefined && (
         <p className="creation-edited-from">Edited from {editedFromName}</p>
       )}
-      {!inWorkspace && !live && (
-        <p className="creation-description">
-          {project.manifest.metadata.description}
-        </p>
-      )}
+      {!inWorkspace && !live && description}
       {compact && !showUpdateBanner && typeof builtAt === "number" && (
         <time
           className="live-built"

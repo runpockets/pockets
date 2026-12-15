@@ -3138,14 +3138,20 @@ describe("pocket card layout", () => {
   });
 
   it("fits live cards to the available space and keeps stopped rows full width", () => {
-    const grid = soleRuleBody(
-      liveCss,
-      '.creation-panel[data-page="live"] .creation-grid',
-    );
-    expect(grid).toContain("repeat(auto-fill, minmax(min(100%, 326px), 1fr))");
+    const grid = soleRuleBody(creationCss, ".creation-grid");
+    expect(grid).toContain("repeat(auto-fill, minmax(min(100%, 380px), 1fr))");
     expect(
       soleRuleBody(liveCss, '.creation-grid > [data-live-group="stopped"]'),
     ).toContain("grid-column: 1/-1;");
+  });
+
+  it("allows up to five lines of description on library cards", () => {
+    const description = soleRuleBody(creationCss, ".creation-description");
+    expect(description).toContain("-webkit-line-clamp: 5;");
+    expect(description).toContain("overflow-wrap: anywhere;");
+    expect(
+      soleRuleBody(liveCss, "[data-live-group] .creation-description"),
+    ).not.toContain("white-space: nowrap;");
   });
 
   it("stretches draft cards to the same size across rows", () => {

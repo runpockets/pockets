@@ -62,8 +62,6 @@
 }
 .creation-panel[data-page="live"] .creation-grid {
   margin: 0;
-  /* Keep the two-card minimum (2 × 326px + 14px) and fit a third at 1006px. */
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 326px), 1fr));
   grid-auto-rows: auto;
   gap: 0 14px;
 }
@@ -138,10 +136,13 @@
 }
 [data-live-group] .creation-card-top-stacked {
   gap: 0;
+  flex: 1;
+}
+[data-live-group] .creation-card-status-row {
+  margin-top: auto;
 }
 [data-live-group] .creation-card-title-group {
   gap: 12px;
-  min-height: 44px;
 }
 [data-live-group] .creation-identity {
   flex: 1;
@@ -160,13 +161,9 @@ button.live-manage:hover {
   text-underline-offset: 3px;
 }
 [data-live-group] .creation-description {
-  display: block;
   min-height: 0;
-  margin-top: 3px;
   color: var(--text-dim);
   line-height: 1.4;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 .creation-state-label {
   display: inline-flex;
@@ -343,7 +340,7 @@ button.live-manage:hover {
   min-width: 0;
 }
 [data-live-group="stopped"] .creation-card-title-group {
-  min-height: 0;
+  align-items: flex-start;
 }
 [data-live-group="stopped"] .pocket-logo {
   width: 33px;
@@ -353,6 +350,7 @@ button.live-manage:hover {
   font-size: 14px;
 }
 [data-live-group="stopped"] .creation-description {
+  margin-top: 3px;
   font-size: 12px;
 }
 .live-built {

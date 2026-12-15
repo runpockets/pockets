@@ -244,7 +244,7 @@ samp {
 }
 
 .pockets-page {
-  max-width: 1240px;
+  max-width: 1360px;
   margin: 0 auto;
   padding: 22px clamp(14px, 2.5vw, 26px) 48px;
   display: flex;
