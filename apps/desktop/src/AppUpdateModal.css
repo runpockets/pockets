@@ -64,14 +64,11 @@
 }
 
 .app-update-badge {
-  border-radius: var(--radius-icon);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 56px;
   height: 56px;
-  background: var(--chrome);
-  border: 1px solid var(--border);
   margin-bottom: var(--space-4);
 }
 

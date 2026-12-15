@@ -5,11 +5,7 @@
   flex: none;
   width: 36px;
   height: 36px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-icon);
-  background: var(--selected);
   color: var(--text-2);
-  overflow: hidden;
 }
 .pocket-logo-letter {
   font: 600 16px/1 var(--font-sans);
@@ -20,7 +16,7 @@
   width: 100%;
   height: 100%;
   object-fit: contain;
-  padding: 3px;
+  padding: 2px;
   opacity: 0;
 }
 .pocket-logo-img[data-loaded="true"] {

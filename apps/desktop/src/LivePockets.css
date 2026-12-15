@@ -62,7 +62,8 @@
 }
 .creation-panel[data-page="live"] .creation-grid {
   margin: 0;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* Keep the two-card minimum (2 × 326px + 14px) and fit a third at 1006px. */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 326px), 1fr));
   grid-auto-rows: auto;
   gap: 0 14px;
 }
@@ -84,6 +85,10 @@
   gap: 9px;
 }
 .live-heading h3 {
+  /* Let the memory total wrap separately, never split the label and count. */
+  flex: none;
+  white-space: nowrap;
+  overflow-wrap: normal;
   font-size: var(--font-size-section);
   letter-spacing: -0.4px;
 }
@@ -343,7 +348,6 @@ button.live-manage:hover {
 [data-live-group="stopped"] .pocket-logo {
   width: 33px;
   height: 33px;
-  border-radius: var(--radius-inset);
 }
 [data-live-group="stopped"] .creation-name {
   font-size: 14px;
@@ -376,7 +380,16 @@ button.live-manage:hover {
 [data-live-group="stopped"] .creation-lifecycle:not(:empty) {
   margin-top: 10px;
 }
-/* Measure each card in either grid layout. Leave room for the Tailscale
+/* Let long upstream notices ellipsize before pushing Stop and Visit down. */
+@container live-card (width > 410px) {
+  [data-live-group="running"] .creation-command-row:has(.creation-card-banner) {
+    flex-wrap: nowrap;
+    & .creation-card-actions {
+      flex: none;
+    }
+  }
+}
+/* Measure each card at any column count. Leave room for the Tailscale
    shortcut before Stop and Visit wrap. Keep the reason accessible. */
 @container live-card (max-width: 470px) {
   .creation-address-tailscale
@@ -396,7 +409,7 @@ button.live-manage:hover {
     height: 1px;
   }
 }
-/* The smallest two-column cards still need room for all four controls. */
+/* The smallest cards still need room for all four controls. */
 @container live-card (max-width: 360px) {
   .creation-command-row:has(
     .creation-address-tailscale + .creation-card-banner
@@ -416,9 +429,6 @@ button.live-manage:hover {
   }
 }
 @container library (max-width:665px) {
-  .creation-panel[data-page="live"] .creation-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .live-built {
     display: none;
   }

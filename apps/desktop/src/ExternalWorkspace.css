@@ -32,8 +32,6 @@
   position: static;
   width: 26px;
   padding: 2px;
-  border-radius: var(--radius-input);
-  background: var(--selected);
   height: 26px;
   flex: none;
   object-fit: contain;

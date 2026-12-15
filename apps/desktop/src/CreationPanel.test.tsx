@@ -18,6 +18,7 @@ import CreationPanel, {
   type Project,
 } from "./CreationPanel";
 import creationCss from "./CreationPanel.css?raw";
+import liveCss from "./LivePockets.css?raw";
 import { invoke, listen } from "./api";
 
 // The panel only ever talks to the native backend through `invoke` and
@@ -3124,6 +3125,29 @@ describe("formatCapturedAt", () => {
 });
 
 describe("pocket card layout", () => {
+  it("keeps live section labels and counts together when the total wraps", () => {
+    expect(soleRuleBody(liveCss, ".live-heading")).toContain(
+      "flex-wrap: wrap;",
+    );
+    const heading = topLevelRules(liveCss).find(
+      ({ selectors }) =>
+        selectors.length === 1 && selectors[0] === ".live-heading h3",
+    )!.body;
+    expect(heading).toContain("white-space: nowrap;");
+    expect(heading).toContain("flex: none;");
+  });
+
+  it("fits live cards to the available space and keeps stopped rows full width", () => {
+    const grid = soleRuleBody(
+      liveCss,
+      '.creation-panel[data-page="live"] .creation-grid',
+    );
+    expect(grid).toContain("repeat(auto-fill, minmax(min(100%, 326px), 1fr))");
+    expect(
+      soleRuleBody(liveCss, '.creation-grid > [data-live-group="stopped"]'),
+    ).toContain("grid-column: 1/-1;");
+  });
+
   it("stretches draft cards to the same size across rows", () => {
     const grid = soleRuleBody(creationCss, ".creation-grid");
     expect(grid).toContain("grid-auto-rows: 1fr;");
