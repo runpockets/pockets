@@ -1,8 +1,7 @@
 /* Styles for ResourceMonitor. New selectors are namespaced `resource-*` and
    extend the shared primitives in styles.css (.card, .card-title, .badge,
    buttons) without redefining them. Every color resolves through the semantic
-   tokens in tokens.css. Flat by contract: no radius, no gradients, sizes
-   inherit the base 13px. */
+   tokens in tokens.css. */
 
 .resource-body {
   display: grid;
@@ -15,6 +14,7 @@
 
 /* Calm warn note for the native snapshot's warnings. */
 .resource-warnings {
+  border-radius: var(--radius-inset);
   padding: 0.65rem 1rem;
   border-left: 3px solid var(--warn);
   background: var(--surface);
@@ -24,8 +24,8 @@
 .resource-warnings-title {
   margin: 0;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
+  font-size: var(--font-size-card-title);
+  letter-spacing: -0.24px;
 }
 
 .resource-warnings ul {
@@ -47,6 +47,7 @@
 /* Nested inside the shared .card, so the surface reads as a bordered block,
    like .creation-card. */
 .resource-scope {
+  border-radius: var(--radius-card);
   background: var(--surface);
   border: 1px solid var(--border);
   padding: 0.9rem 1rem;
@@ -55,9 +56,9 @@
 .resource-scope-title {
   margin: 0;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-dim);
+  font-size: var(--font-size-card-title);
+  letter-spacing: -0.24px;
+  color: var(--text);
 }
 
 .resource-scope-subtitle {
@@ -77,6 +78,7 @@
 }
 
 .resource-facts dd {
+  font: 12px/1.5 var(--font-mono);
   margin: 0;
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
@@ -110,8 +112,8 @@
 }
 
 .resource-table thead th {
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text-dim);
 }
 
@@ -123,6 +125,7 @@
 /* Right alignment wins over the left-aligned base above via an extra class,
    so no !important is needed. */
 .resource-table .resource-col-num {
+  white-space: nowrap;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -145,6 +148,7 @@
 /* Pill matching the shared .badge vocabulary for "data may be stale"
    (warn: the numbers may not reflect the current moment). */
 .resource-stale {
+  border-radius: var(--radius-small);
   display: inline-block;
   padding: 0.05rem 0.6rem;
   font-weight: 600;
@@ -180,4 +184,9 @@
   .resource-table td {
     padding: 0.4rem 0.45rem;
   }
+}
+
+.resource-table td.resource-col-num {
+  font-family: var(--font-mono);
+  font-size: 12px;
 }

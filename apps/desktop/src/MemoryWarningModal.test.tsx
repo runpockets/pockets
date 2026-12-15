@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CreationPanel, { type Project } from "./CreationPanel";
@@ -87,6 +88,13 @@ const smallPodmanOverview: MemoryRuntimeOverview = {
   ],
 };
 
+async function startImmich() {
+  const card = await screen.findByRole("article", { name: "Immich" });
+  await within(card).findByText("Stopped");
+  fireEvent.click(within(card).getByRole("button", { name: "More actions" }));
+  fireEvent.click(within(card).getByRole("menuitem", { name: "Start" }));
+}
+
 describe("Pre-start memory warning", () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -147,8 +155,7 @@ describe("Pre-start memory warning", () => {
       />,
     );
 
-    const startButton = await screen.findByRole("button", { name: "Start" });
-    fireEvent.click(startButton);
+    await startImmich();
 
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("Not enough Podman memory");
@@ -207,8 +214,7 @@ describe("Pre-start memory warning", () => {
       />,
     );
 
-    const startButton = await screen.findByRole("button", { name: "Start" });
-    fireEvent.click(startButton);
+    await startImmich();
     await screen.findByRole("dialog");
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -217,7 +223,7 @@ describe("Pre-start memory warning", () => {
       id: project.id,
     });
 
-    fireEvent.click(startButton);
+    await startImmich();
     await screen.findByRole("dialog");
     fireEvent.click(screen.getByRole("button", { name: "Start anyway" }));
 
@@ -320,8 +326,7 @@ describe("Pre-start memory warning", () => {
       />,
     );
 
-    const startButton = await screen.findByRole("button", { name: "Start" });
-    fireEvent.click(startButton);
+    await startImmich();
 
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("1 other running Pocket");

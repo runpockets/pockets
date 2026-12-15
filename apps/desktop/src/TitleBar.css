@@ -3,8 +3,7 @@
    here so every column's border lands on the same y and reads as one
    continuous line. Slots: `leading` controls, a truncating `title`,
    `trailing` controls pinned right. The row itself drags the window
-   (useTitlebarDrag) and its text is chrome, never content. Flat by
-   contract: square corners, no shadows, every color a token. */
+   (useTitlebarDrag) and its text is chrome, never content. */
 
 .titlebar {
   display: flex;
@@ -16,7 +15,7 @@
   padding: 0 var(--space-12);
   overflow: hidden;
   user-select: none;
-  background: var(--bg);
+  background: var(--chrome);
   border-bottom: 1px solid var(--border);
   cursor: default;
 }
@@ -39,10 +38,9 @@
 
 /* The only truncating slot: a long pocket name or URL ellipsises instead of
    wrapping the row or pushing the trailing controls out. */
-/* Every column title reads the same: 13px, weight 500, --text — whether
-   the column passes plain text, an h1 or an h2. */
 .titlebar-title {
-  font-weight: 500;
+  font: 600 var(--font-size-wordmark)/1.3 var(--font-mono);
+  letter-spacing: -0.6px;
   color: var(--text);
   flex: 0 1 auto;
   min-width: 0;
@@ -74,7 +72,7 @@
 
 /* Title-row toggles carry their state in `aria-pressed` and in the layout
    itself (the column is visibly open), so the row draws no pressed fill:
-   a permanent grey square beside the traffic lights reads as a stuck
+   a permanent highlight beside the traffic lights reads as a stuck
    button. Hover still paints --selected. */
 .titlebar .icon-button[aria-pressed="true"] {
   background: transparent;

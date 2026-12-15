@@ -158,6 +158,10 @@ describe("title bar layout contract", () => {
     // the 1px border is what reads as one line across the window.
     const bar = soleRuleBody(titlebarCss, ".titlebar");
     expect(bar).toContain("height: var(--titlebar-h);");
+    expect(bar).toContain("background: var(--chrome);");
+    expect(soleRuleBody(titlebarCss, ".titlebar-title")).toContain(
+      "var(--font-mono)",
+    );
     expect(bar).toContain("border-bottom: 1px solid var(--border);");
     expect(bar).toContain("display: flex;");
     expect(bar).toContain("padding: 0 var(--space-12);");

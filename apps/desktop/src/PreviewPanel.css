@@ -2,8 +2,7 @@
    are namespaced `preview-*` and extend the primitives in styles.css
    (.card, .status-pip, .icon-button, buttons) plus the shared `.titlebar`
    row (TitleBar.css) without redefining them; every color resolves through
-   the semantic tokens in tokens.css. Flat by contract: radius 0, no
-   gradients, no shadows — the rounded shapes live only in the chat. */
+   the semantic tokens in tokens.css. */
 
 /* Full-screen workspace: the card fills the `.preview-rail` column of the
    app grid (styles.css) and stacks title bar, URL strip, status lane and
@@ -12,6 +11,7 @@
    anywhere below the title row. The management surface never carries the
    rail's border — this card is only ever the workspace pane. */
 .preview-rail .card {
+  border-radius: 0;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -44,8 +44,11 @@
 }
 
 /* Segmented toggle between isolated Live Preview and the running Installed
-   Pocket when both are available (flat v3 contract: no radius or wrapping). */
+   Pocket when both are available. */
 .preview-mode-switch {
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-inset);
   display: inline-flex;
   align-items: center;
   flex: none;
@@ -60,7 +63,7 @@
   border: 0;
   background: transparent;
   color: var(--text-2);
-  font-size: 0.85em;
+  font-size: 12px;
 }
 
 .preview-mode-btn[aria-pressed="true"] {
@@ -85,6 +88,7 @@
 }
 
 .preview-url {
+  font: 12px var(--font-mono);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -171,16 +175,19 @@
 }
 
 .preview-empty-guide {
+  border-radius: var(--radius-card);
   display: flex;
   flex-direction: column;
   gap: var(--space-12);
   padding: var(--space-24);
-  max-width: 46ch;
+  width: min(360px, calc(100% - 32px));
   border: 1px solid var(--border);
-  background: var(--card);
+  background: var(--surface);
 }
 
 .preview-empty-title {
+  font-size: var(--font-size-card-title);
+  letter-spacing: -0.24px;
   margin: 0;
   font-weight: 600;
   color: var(--text);

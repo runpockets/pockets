@@ -76,6 +76,43 @@ export function IconReload(props: IconProps) {
   );
 }
 
+export function IconArrowUpRight(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M5 19 19 5M6 5h13v13" />
+    </svg>
+  );
+}
+
+export function IconMemory(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="2" y="6" width="20" height="10" rx="2" />
+      <path d="M6 10v2m4-2v2m4-2v2m4-2v2M5 16v3m5-3v3m4-3v3m5-3v3" />
+    </svg>
+  );
+}
+
+export function IconSearch(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="10.5" cy="10.5" r="7" />
+      <path d="m16 16 5 5" />
+    </svg>
+  );
+}
+
+export function IconNetwork(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="9" y="2" width="6" height="6" rx="1" />
+      <rect x="2" y="16" width="6" height="6" rx="1" />
+      <rect x="16" y="16" width="6" height="6" rx="1" />
+      <path d="M12 8v4M5 16v-4h14v4" />
+    </svg>
+  );
+}
+
 export function IconExternalLink(props: IconProps) {
   return (
     <svg {...svgProps(props)}>

@@ -23,6 +23,7 @@ import {
   IconSun,
 } from "./Icons";
 import { IconButton, Spinner, StatusPip, type PipTone } from "./Status";
+import { ProjectLogo } from "./PocketLogo";
 import { TitleBar } from "./TitleBar";
 import "./PocketSidebar.css";
 
@@ -118,7 +119,7 @@ export interface ResourceSnapshot {
 /** Same cadence as the ResourceMonitor's poll. */
 const REFRESH_MS = 5000;
 
-/** Row status: a square pip + capitalized word (v2 §4) plus any honest
+/** Row status: a dot + capitalized word (v2 §4) plus any honest
     extra detail the status record itself carried. */
 interface StatusView {
   tone: PipTone;
@@ -401,9 +402,10 @@ export default function PocketSidebar({
     options: { label?: string; draftCount?: number } = {},
   ) => {
     const selected = project.id === selectedProjectId;
+    const entry = catalog.statuses[project.id];
     const view = statusView(
       project,
-      catalog.statuses[project.id],
+      entry,
       catalog.buildingProjectId === project.id,
       runtimeReady,
     );
@@ -427,6 +429,10 @@ export default function PocketSidebar({
         aria-current={selected ? "true" : undefined}
         onClick={() => onSelectProject(project.id)}
       >
+        <ProjectLogo
+          project={project}
+          running={entry?.status === "ready" && entry.value.state === "running"}
+        />
         <span className="pocket-sidebar-name">
           {options.label ?? (name === "" ? project.id : name)}
         </span>

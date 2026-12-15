@@ -188,7 +188,7 @@ describe("PocketSidebar list", () => {
       screen.getByRole("button", { name: "recipe-box Stopped" }),
     ).toBeTruthy();
 
-    // The shared 7×7 square pip travels with the word (v2 §4).
+    // The shared round status dot travels with the word (v2 §4).
     const [rowA, rowB] = rows(container);
     expect(rowA.querySelector(".status-pip")?.getAttribute("data-tone")).toBe(
       "ok",
@@ -1287,12 +1287,24 @@ describe("pocket sidebar layout contract", () => {
     expect(footer).toContain("font-size: 12px;");
   });
 
-  it("keeps the title row on the column's own chrome background", () => {
-    // TitleBar's default is `--bg`; the sidebar column has always been
-    // `--chrome` (v3 §1.4), so the override must out-specify it.
-    expect(soleRuleBody(sidebarCss, ".pocket-sidebar .titlebar")).toContain(
-      "background: var(--chrome);",
+  it("pairs the name with a decorative Pocket logo and keeps the initial if loading fails", () => {
+    const project = makeProject("glance", "installed");
+    const { container } = renderSidebar(
+      makeCatalog({
+        projects: [project],
+        statuses: { glance: readyStatus("running", true) },
+      }),
     );
+    const row = rows(container)[0];
+    const logo = row.querySelector(".pocket-logo")!;
+    expect(logo.getAttribute("aria-hidden")).toBe("true");
+    const icon = logo.querySelector("img")!;
+    expect(icon.getAttribute("src")).toContain(
+      "/api/projects/glance/favicon?v=",
+    );
+    fireEvent.error(icon);
+    expect(logo.textContent).toBe("G");
+    expect(nameOf(row)).toBe("glance");
   });
 
   it("draws the section rows as compact single-line navigation rows", () => {
@@ -1338,7 +1350,8 @@ describe("pocket sidebar layout contract", () => {
     );
     expect(item).toContain("min-height: 44px;");
     expect(item).toContain("padding: var(--space-8) var(--space-10);");
-    expect(item).toContain("gap: 1px;");
+    expect(item).toContain("gap: 1px var(--space-10);");
+    expect(item).toContain("grid-template-columns: 30px minmax(0, 1fr);");
     expect(
       soleRuleBody(sidebarCss, '.pocket-sidebar-item[aria-current="true"]'),
     ).toContain("background: var(--selected);");
@@ -1376,16 +1389,22 @@ describe("pocket sidebar layout contract", () => {
     );
   });
 
-  it("stays flat, token-only, square and free of stacked layouts", () => {
+  it("shares type and corner tokens without stacking the desktop shell", () => {
     // The shell is columns only at every width (the header toggles collapse
     // the side columns): this stylesheet must not carry a responsive block.
     expect(sidebarCss).not.toMatch(/@media/);
     // Flat, token-only contract: no raw hex colors, no shadows.
     expect(sidebarCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(sidebarCss).not.toMatch(/box-shadow/);
-    // v2 §4 shape rule: radius 0 everywhere except the conversation.
-    expect(sidebarCss).not.toMatch(/border-radius: [1-9]/);
-    expect(sidebarCss).not.toMatch(/var\(--radius\)/);
+    expect(soleRuleBody(sidebarCss, ".pocket-sidebar-body button")).toContain(
+      "border-radius: var(--radius-input);",
+    );
+    expect(soleRuleBody(sidebarCss, ".pocket-sidebar")).toContain(
+      "font-family: var(--font-sans);",
+    );
+    expect(soleRuleBody(sidebarCss, ".pocket-sidebar-meter-value")).toContain(
+      "font-family: var(--font-mono);",
+    );
   });
 
   it("shows 'Runtime not ready' instead of 'Checking' when runtimeReady is false", () => {

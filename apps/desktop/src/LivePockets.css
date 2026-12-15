@@ -1,0 +1,452 @@
+/* Controls shared by both catalog pages. */
+.catalog-toolbar {
+  min-width: 0;
+  flex-shrink: 1;
+}
+@media (max-width: 360px) {
+  .catalog-titlebar .titlebar-trailing {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+}
+.catalog-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.catalog-tools .creation-search-field {
+  position: relative;
+  width: clamp(115px, 20vw, 210px);
+  min-width: 0;
+  color: var(--text-dim);
+}
+.catalog-tools .creation-search-field svg {
+  position: absolute;
+  left: 9px;
+  top: 8px;
+  pointer-events: none;
+}
+.catalog-tools .creation-search {
+  padding: 0 10px 0 31px;
+  width: 100%;
+  height: var(--control-height);
+  background: var(--bg);
+  border-radius: var(--radius-input);
+}
+.catalog-tools .creation-stop-all {
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-button);
+  height: var(--control-height);
+  padding: 0 8px;
+}
+.catalog-tools .creation-stop-all:disabled {
+  color: var(--text-dim);
+}
+.catalog-tools button.creation-stop-all .creation-stop-icon,
+[data-live-group]
+  .creation-card-buttons
+  .creation-stop:not(:disabled)
+  .creation-stop-icon {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+}
+
+.creation-panel[data-page="live"] {
+  container: library / inline-size;
+}
+.creation-panel[data-page="live"] .creation-grid {
+  margin: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: auto;
+  gap: 0 14px;
+}
+.live-heading {
+  grid-column: 1/-1;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.live-heading:not(:first-child) {
+  margin-top: 10px;
+}
+.live-heading h3,
+.live-total {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.live-heading h3 {
+  font-size: var(--font-size-section);
+  letter-spacing: -0.4px;
+}
+.live-heading h3::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-dim);
+}
+.live-heading[data-section="running"] h3::before {
+  background: var(--ok);
+  border-color: var(--ok);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 12%, transparent);
+}
+.live-heading[data-section="other"] h3::before {
+  border-color: var(--warn);
+}
+.live-count {
+  padding: 3px 6px;
+  border-radius: var(--radius-small);
+  font: 12px var(--font-mono);
+  color: var(--text-dim);
+  background: var(--selected);
+}
+.live-total,
+.live-built {
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.live-total span,
+:where([data-live-group]) .creation-card-status-figure,
+[data-live-group] .creation-address,
+[data-live-group] .creation-usage {
+  font: 12px/1.5 var(--font-mono);
+  letter-spacing: -0.3px;
+  color: var(--text-2);
+}
+
+.creation-grid > [data-live-group] {
+  container: live-card / inline-size;
+  min-width: 0;
+}
+[data-live-group] .creation-card {
+  margin-bottom: 14px;
+}
+[data-live-group] .creation-card-top-stacked {
+  gap: 0;
+}
+[data-live-group] .creation-card-title-group {
+  gap: 12px;
+  min-height: 44px;
+}
+[data-live-group] .creation-identity {
+  flex: 1;
+}
+button.live-manage,
+button.live-manage:hover:not(:disabled) {
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+  letter-spacing: inherit;
+  overflow-wrap: anywhere;
+}
+button.live-manage:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+[data-live-group] .creation-description {
+  display: block;
+  min-height: 0;
+  margin-top: 3px;
+  color: var(--text-dim);
+  line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.creation-state-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+[data-live-group] .creation-card-status {
+  width: 100%;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+[data-live-group]
+  .creation-card-status:has(
+    .creation-card-status-figure,
+    .creation-state-label
+  ) {
+  margin-top: 17px;
+}
+[data-live-group] .creation-state-label {
+  color: var(--warn);
+}
+.live-meter {
+  flex: 1;
+  height: 5px;
+  background: var(--border-strong);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.live-meter span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+  border-radius: inherit;
+}
+[data-live-group] .creation-card-footer {
+  padding-top: 8px;
+  gap: 10px;
+}
+[data-live-group] .creation-command-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-top: 1px solid var(--border-strong);
+  padding-top: 13px;
+}
+[data-live-group] .creation-card-actions {
+  container-type: normal;
+  margin-left: auto;
+}
+[data-live-group] .creation-card-buttons > button {
+  flex: none;
+  padding: 0 11px;
+  height: var(--control-height);
+  border-radius: var(--radius-button);
+  border-color: var(--border-input);
+  font-weight: 500;
+}
+[data-live-group] .creation-card-buttons > button.creation-visit {
+  order: 1;
+}
+[data-live-group] .creation-visit.button-primary:not(:disabled) {
+  border-color: transparent;
+}
+[data-live-group] .creation-card-actions .creation-card-buttons {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+[data-live-group] .creation-card-buttons > button.creation-visit svg {
+  display: block;
+}
+[data-live-group] .creation-card-buttons > button.creation-stop:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border-input);
+}
+[data-live-group] .creation-address-tailscale {
+  font: 12px var(--font-sans);
+  border: none;
+  padding: 0;
+  gap: 6px;
+  border-radius: var(--radius-small);
+}
+[data-live-group] .creation-card-banner {
+  color: var(--warn);
+  gap: 10px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+[data-live-group] .creation-card-banner-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  font-weight: 500;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--warn) 11%, var(--surface));
+}
+[data-live-group] .creation-menu-button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  padding: 0;
+  color: var(--text-2);
+  border-radius: var(--radius-button);
+  background: transparent;
+}
+[data-live-group] .creation-menu-item {
+  text-align: left;
+  border: 0;
+  border-radius: var(--radius-small);
+}
+[data-live-group] .creation-menu-danger:not(:disabled) {
+  color: var(--danger);
+}
+
+/* Captures remain accessible without pushing the app's controls down. */
+[data-live-group] .creation-thumb {
+  flex: none;
+  width: 46px;
+  position: relative;
+  margin: 0;
+}
+[data-live-group] .creation-thumb-image {
+  border-radius: 4px;
+}
+[data-live-group] .creation-thumb-caption {
+  display: none;
+  position: absolute;
+  top: 100%;
+  right: 0;
+  background: var(--surface);
+  color: var(--text-2);
+  padding: 5px 8px;
+  border-radius: var(--radius-button);
+  border: 1px solid var(--border-input);
+  z-index: 10;
+  white-space: nowrap;
+}
+[data-live-group]
+  .creation-thumb:is(:hover, :focus-within)
+  .creation-thumb-caption {
+  display: block;
+}
+
+/* Stopped rows reserve the first column for the name and summary. Failures
+   and progress always get their own line, even in the compact layout. */
+.live-heading[data-section="stopped"] {
+  margin-bottom: 6px;
+}
+.creation-grid > [data-live-group="stopped"] {
+  grid-column: 1/-1;
+}
+[data-live-group="stopped"] + [data-live-group="stopped"] {
+  border-top: 1px solid var(--border);
+}
+[data-live-group="stopped"] .creation-card {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0 15px;
+  padding: 13px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  margin: 0;
+}
+[data-live-group="stopped"] .creation-card-top {
+  grid-area: 1/1;
+  min-width: 0;
+}
+[data-live-group="stopped"] .creation-card-title-group {
+  min-height: 0;
+}
+[data-live-group="stopped"] .pocket-logo {
+  width: 33px;
+  height: 33px;
+  border-radius: var(--radius-inset);
+}
+[data-live-group="stopped"] .creation-name {
+  font-size: 14px;
+}
+[data-live-group="stopped"] .creation-description {
+  font-size: 12px;
+}
+.live-built {
+  grid-area: 1/2;
+  margin-right: 15px;
+}
+[data-live-group="stopped"] .creation-card-footer {
+  display: contents;
+}
+[data-live-group="stopped"] .creation-command-row {
+  grid-area: 1/3;
+  padding: 0;
+  border: 0;
+  gap: 14px;
+}
+[data-live-group="stopped"] .creation-visit {
+  background: transparent;
+}
+[data-live-group="stopped"] .creation-card-banner {
+  max-width: 32cqi;
+}
+[data-live-group="stopped"] :is(.creation-lifecycle, .creation-build-section) {
+  grid-column: 1/-1;
+}
+[data-live-group="stopped"] .creation-lifecycle:not(:empty) {
+  margin-top: 10px;
+}
+/* Measure each card in either grid layout. Leave room for the Tailscale
+   shortcut before Stop and Visit wrap. Keep the reason accessible. */
+@container live-card (max-width: 470px) {
+  .creation-address-tailscale
+    + .creation-card-banner
+    .creation-card-banner-text {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+  }
+}
+@container live-card (max-width: 410px) {
+  [data-live-group] .creation-card-banner-text {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+  }
+}
+/* The smallest two-column cards still need room for all four controls. */
+@container live-card (max-width: 360px) {
+  .creation-command-row:has(
+    .creation-address-tailscale + .creation-card-banner
+  ) {
+    gap: 6px;
+    & button:not(.creation-address-tailscale) {
+      padding-inline: 6px;
+    }
+  }
+}
+@media (max-width: 480px) {
+  .catalog-tools .creation-stop-all span:last-child {
+    display: none;
+  }
+  .catalog-tools {
+    gap: 4px;
+  }
+}
+@container library (max-width:665px) {
+  .creation-panel[data-page="live"] .creation-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .live-built {
+    display: none;
+  }
+  [data-live-group="stopped"] .creation-card {
+    column-gap: 6px;
+  }
+  [data-live-group="stopped"] .creation-command-row {
+    gap: 6px;
+  }
+}
+@container library (max-width:480px) {
+  [data-live-group="stopped"]
+    .creation-card:has(.creation-card-banner)
+    .creation-command-row {
+    grid-area: 2/1/3/-1;
+    margin-top: 10px;
+  }
+  [data-live-group="stopped"] .creation-card-banner {
+    max-width: 45%;
+  }
+  [data-live-group] .creation-card-title-group {
+    gap: 8px;
+  }
+  [data-live-group="running"] .creation-card,
+  [data-live-group="other"] .creation-card {
+    padding: 13px;
+  }
+  .live-total {
+    gap: 5px;
+  }
+}

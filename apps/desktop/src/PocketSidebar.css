@@ -9,11 +9,7 @@
    is the column's top edge and the horizontal inset belongs to the body and
    footer, so every column's header border lands on the same y (§1).
    Selectors are namespaced `pocket-sidebar-*` so they never collide with
-   the shell rules in styles.css. Flat by contract: square corners (radius 0
-   everywhere outside the conversation, v2 §4), no shadows, no gradients;
-   every color resolves through a token in tokens.css. The 13px monospace
-   stack is set on the component itself so the sidebar reads correctly
-   wherever it is mounted. */
+   the shell rules in styles.css. */
 
 .pocket-sidebar {
   width: 100%;
@@ -23,17 +19,10 @@
   display: flex;
   flex-direction: column;
   background: var(--chrome);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: var(--font-size-base);
   line-height: var(--line-height-base);
   color: var(--text);
-}
-
-/* TitleBar's default background is `--bg` — the content columns'. This
-   column is `--chrome` and the row must read as part of it (§1.4: "the
-   column backgrounds stay the same"). Two classes outrank TitleBar's one. */
-.pocket-sidebar .titlebar {
-  background: var(--chrome);
 }
 
 .pocket-sidebar-brand {
@@ -42,9 +31,10 @@
   gap: var(--space-8);
   padding-left: var(--space-8);
   color: var(--text);
-  font-size: 14px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-wordmark);
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.6px;
   line-height: 1;
 }
 
@@ -62,7 +52,7 @@
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-input);
   background: none;
   font: inherit;
   color: inherit;
@@ -119,6 +109,7 @@
 }
 
 .pocket-sidebar-section-label {
+  font-weight: 500;
   min-width: 0;
   color: var(--text-2);
   white-space: nowrap;
@@ -134,6 +125,7 @@
 /* The count is a plain tally of the catalog phases, pinned right in
    `--text-dim`; zero is an honest count and renders like any other. */
 .pocket-sidebar-section-count {
+  font-family: var(--font-mono);
   margin-left: auto;
   padding-left: var(--space-8);
   color: var(--text-dim);
@@ -165,12 +157,26 @@
    screen-reader signal. */
 /* Two classes so the row's own padding outranks the button reset above. */
 .pocket-sidebar-body .pocket-sidebar-item {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  align-items: center;
+  gap: 1px var(--space-10);
   width: 100%;
   min-height: 44px;
   padding: var(--space-8) var(--space-10);
+}
+
+.pocket-sidebar-item .pocket-logo {
+  grid-area: 1/1/3/2;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-inset);
+}
+.pocket-sidebar-item .status-line-item:has([data-tone="ok"]) {
+  color: var(--ok);
+}
+.pocket-sidebar-item .status-line-item:has([data-tone="warn"]) {
+  color: var(--warn);
 }
 
 .pocket-sidebar-item:hover:not(:disabled) {
@@ -186,6 +192,8 @@
 }
 
 .pocket-sidebar-name {
+  grid-column: 2;
+  font-weight: 500;
   min-width: 0;
   color: var(--text-2);
   white-space: nowrap;
@@ -201,6 +209,7 @@
 /* Line 2: 12px `--text-dim` — the shared StatusPip (styles.css) plus any
    honest detail the status record carried, ellipsised when long. */
 .pocket-sidebar-state {
+  grid-column: 2;
   display: flex;
   align-items: center;
   gap: var(--space-6);
@@ -318,6 +327,7 @@
 }
 
 .pocket-sidebar-host-label {
+  font-family: var(--font-mono);
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -330,7 +340,7 @@
   margin-inline: auto;
 }
 
-/* Runtime check in progress: a dim square pulsing where the status pip will
+/* Runtime check in progress: a dim indicator pulsing where the status pip will
    land, plus one short word — no amber spinner, no wrapping. */
 .pocket-sidebar-host-loading {
   display: inline-flex;
@@ -346,6 +356,7 @@
    cohesive inset block so the CPU track reads as part of the meter rather
    than a stray divider. */
 .pocket-sidebar-meters {
+  border-radius: var(--radius-card);
   display: flex;
   flex-direction: column;
   gap: var(--space-10);
@@ -380,6 +391,7 @@
 }
 
 .pocket-sidebar-meter-value {
+  font-family: var(--font-mono);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -390,6 +402,7 @@
 
 /* Byte counts behind the memory percent, right-aligned under the bar. */
 .pocket-sidebar-meter-detail {
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.3;
   text-align: right;
@@ -401,12 +414,14 @@
 }
 
 .pocket-sidebar-meter-bar {
+  border-radius: var(--radius-small);
   height: 4px;
   background: var(--selected);
   overflow: hidden;
 }
 
 .pocket-sidebar-meter-fill {
+  border-radius: var(--radius-small);
   display: block;
   height: 100%;
   background: var(--text-dim);
@@ -425,6 +440,7 @@
 }
 
 .pocket-sidebar-tooltip {
+  border-radius: var(--radius-input);
   position: absolute;
   z-index: 15;
   left: 0;
@@ -440,7 +456,6 @@
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-size-adjust: 0.55;
   line-height: 1.45;
   pointer-events: none;
 }
@@ -507,6 +522,7 @@
 }
 
 .pocket-sidebar-version-value {
+  font-family: var(--font-mono);
   display: inline-flex;
   align-items: baseline;
   gap: var(--space-4);

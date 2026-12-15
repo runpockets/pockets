@@ -34,6 +34,13 @@ function deleteMenuItem(scope: HTMLElement): HTMLElement {
   return within(scope).getByRole("menuitem", { name: "Delete pocket…" });
 }
 
+function startMenuItem(card: HTMLElement) {
+  fireEvent.click(within(card).getByRole("button", { name: "More actions" }));
+  return within(card).getByRole<HTMLButtonElement>("menuitem", {
+    name: "Start",
+  });
+}
+
 // The source-history widget is the sibling module's contract; mock the whole
 // module so these tests stay about the catalog and a restore can be triggered
 // deterministically without opening real revision lists. The stub records the
@@ -314,15 +321,23 @@ describe("CreationPanel import flow", () => {
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
     expect(within(card).getByText("Unsynced changes")).toBeTruthy();
     expect(
-      within(card).getByText(
+      within(card).queryByText(
         /Your linked folder has changes not yet in the installed app/,
       ),
+    ).toBeNull();
+    const banner = card.querySelector(".creation-card-banner");
+    expect(banner).toBeTruthy();
+    expect(
+      within(banner as HTMLElement).getByText("Unsynced changes"),
     ).toBeTruthy();
     const visit = await within(card).findByRole("button", { name: "Visit" });
+    expect(visit.className).toContain("button-primary");
+    // The one Update lives in the banner before Visit.
     const update = within(card).getByRole("button", { name: "Update" });
-    expect(update.className).toContain("button-primary");
+    expect(update.closest(".creation-card-banner")).toBe(banner);
+    expect(update.className).not.toContain("button-primary");
     expect(
-      visit.compareDocumentPosition(update) & Node.DOCUMENT_POSITION_FOLLOWING,
+      update.compareDocumentPosition(visit) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 
@@ -1360,7 +1375,9 @@ describe("CreationPanel chat action", () => {
       />,
     );
     const built = await screen.findByRole("article", { name: "Timer Pocket" });
-    fireEvent.click(within(built).getByRole("button", { name: "Manage" }));
+    fireEvent.click(
+      within(built).getByRole("button", { name: "Manage Timer Pocket" }),
+    );
     expect(onSelectProject).toHaveBeenCalledTimes(2);
     expect(onSelectProject).toHaveBeenLastCalledWith("p-2");
   });
@@ -1746,6 +1763,24 @@ describe("CreationPanel page modes", () => {
     expect(screen.queryByText(/No live Pockets yet/)).toBeNull();
   });
 
+  it("filters drafts from the title bar without showing live controls", async () => {
+    mockProjects(DRAFT, INSTALLED);
+    const toolbarHost = document.createElement("div");
+    render(
+      <CreationPanel runtimeReady page="drafts" toolbarHost={toolbarHost} />,
+    );
+    await screen.findByRole("article", { name: "Notes Pocket" });
+    const toolbar = within(toolbarHost);
+    const search = toolbar.getByRole("searchbox", { name: "Filter drafts" });
+    expect(
+      toolbar.queryByRole("button", { name: "Stop all pockets" }),
+    ).toBeNull();
+    fireEvent.change(search, { target: { value: "Timer" } });
+    expect(screen.queryByRole("article")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(screen.getByRole("article", { name: "Notes Pocket" })).toBeTruthy();
+  });
+
   it("filters catalog cards by name or description and clears cleanly", async () => {
     const second = {
       ...INSTALLED,
@@ -1815,10 +1850,46 @@ describe("CreationPanel page modes", () => {
       throw new Error(`Unexpected command: ${cmd}`);
     });
 
-    const { container } = render(
-      <CreationPanel runtimeReady={true} page="live" />,
+    const sample = {
+      name: "Beta Running",
+      id: runningSecond.id,
+      state: "running" as const,
+      memoryBytes: 12 * 1024 * 1024,
+      cpuPercent: 1,
+    };
+    const toolbarHost = document.createElement("div");
+    const { container, rerender } = render(
+      <CreationPanel
+        runtimeReady
+        page="live"
+        toolbarHost={toolbarHost}
+        usageByProject={{ [runningSecond.id]: sample }}
+      />,
     );
     await screen.findByText("4 pockets, 2 running");
+    expect(screen.getByRole("heading", { name: "Running 2" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Stopped 2" })).toBeTruthy();
+    // A missing sample must not make a partial sum look like a total.
+    expect(container.querySelector(".live-total")).toBeNull();
+    rerender(
+      <CreationPanel
+        runtimeReady
+        page="live"
+        toolbarHost={toolbarHost}
+        usageByProject={{
+          [runningSecond.id]: sample,
+          [runningFourth.id]: {
+            ...sample,
+            id: runningFourth.id,
+            name: "Delta Running",
+            memoryBytes: 8 * 1024 * 1024,
+          },
+        }}
+      />,
+    );
+    expect(container.querySelector(".live-total")?.textContent).toContain(
+      "20.0 MiB in use",
+    );
 
     const grid = container.querySelector(".creation-grid")!;
     expect(
@@ -1829,6 +1900,15 @@ describe("CreationPanel page modes", () => {
       "creation-name-p-stopped-1",
       "creation-name-p-stopped-2",
     ]);
+    const filter = within(toolbarHost).getByRole("searchbox");
+    fireEvent.change(filter, { target: { value: "Beta" } });
+    expect(screen.getByRole("heading", { name: "Running 1" })).toBeTruthy();
+    expect(
+      screen.queryByRole("heading", { name: /^Stopped [0-9]+$/ }),
+    ).toBeNull();
+    expect(container.querySelector(".live-total")?.textContent).toContain(
+      "12.0 MiB in use",
+    );
   });
 
   it("offers a Stop all pockets button on Live pockets that stops every running pocket", async () => {
@@ -1895,6 +1975,10 @@ describe("CreationPanel page modes", () => {
     await waitFor(() =>
       expect(screen.getByText("3 pockets, 0 running")).toBeTruthy(),
     );
+    expect(
+      screen.queryByRole("heading", { name: /^Running [0-9]+$/ }),
+    ).toBeNull();
+    expect(screen.getByRole("heading", { name: "Stopped 3" })).toBeTruthy();
     expect(stoppedCalls.sort()).toEqual(["p-run-a", "p-run-c"]);
     expect(
       screen
@@ -1969,6 +2053,117 @@ describe("CreationPanel page modes", () => {
     expect(screen.queryByText(/Could not stop all Pockets/)).toBeNull();
   });
 
+  it("shows an update icon on cards with an upstream or local waiting update and omits it when up to date", async () => {
+    const upToDate: Project = {
+      ...INSTALLED,
+      phase: "installed",
+      id: "p-current",
+      manifest: {
+        ...INSTALLED.manifest,
+        metadata: {
+          ...INSTALLED.manifest.metadata,
+          id: "p-current",
+          name: "Current Pocket",
+        },
+      },
+      installed: {
+        imageId: INSTALLED.builtImageId!,
+        manifest: INSTALLED.manifest,
+        sourceDigest: INSTALLED.sourceDigest,
+      },
+    };
+    const withUpstream: Project = {
+      ...upToDate,
+      id: "p-upstream",
+      manifest: {
+        ...upToDate.manifest,
+        metadata: {
+          ...upToDate.manifest.metadata,
+          id: "p-upstream",
+          name: "Upstream Pocket",
+        },
+      },
+    };
+    const withLocal: Project = {
+      ...upToDate,
+      id: "p-local",
+      unsyncedChanges: true,
+      manifest: {
+        ...upToDate.manifest,
+        metadata: {
+          ...upToDate.manifest.metadata,
+          id: "p-local",
+          name: "Local Edit Pocket",
+        },
+      },
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_projects") return [upToDate, withUpstream, withLocal];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        const id = (args as { id: string }).id;
+        return {
+          state: "stopped",
+          ready: false,
+          url: `http://${id}.localhost:18789`,
+          message: "stopped",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const onSelectProject = vi.fn();
+    render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        onSelectProject={onSelectProject}
+        upstreamByProject={{
+          "p-current": { state: "upToDate", behind: 0 },
+          "p-upstream": {
+            state: "updateAvailable",
+            upstreamVersion: "1.4.0",
+            behind: 2,
+          },
+        }}
+      />,
+    );
+
+    const currentCard = await screen.findByRole("article", {
+      name: "Current Pocket",
+    });
+    expect(currentCard.querySelector(".creation-card-banner")).toBeNull();
+
+    const upstreamCard = screen.getByRole("article", {
+      name: "Upstream Pocket",
+    });
+    const upstreamBanner = upstreamCard.querySelector(".creation-card-banner");
+    expect(upstreamBanner?.textContent).toContain(
+      "Upstream update available (v1.4.0)",
+    );
+    fireEvent.click(
+      within(upstreamBanner as HTMLElement).getByRole("button", {
+        name: "Review",
+      }),
+    );
+    expect(onSelectProject).toHaveBeenCalledWith("p-upstream");
+
+    const localCard = screen.getByRole("article", {
+      name: "Local Edit Pocket",
+    });
+    const localBanner = localCard.querySelector(".creation-card-banner");
+    expect(localBanner?.getAttribute("title")).toBe(
+      "Unsynced folder changes waiting on update",
+    );
+    expect(
+      within(localBanner as HTMLElement).getByRole("button", {
+        name: "Update",
+      }),
+    ).toBeTruthy();
+    expect(localCard.querySelector(".creation-update-notice")).toBeNull();
+  });
+
   it("calls out high CPU in amber next to the status", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "list_projects") return [INSTALLED];
@@ -1999,10 +2194,10 @@ describe("CreationPanel page modes", () => {
       />,
     );
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
-    const figure = await within(card).findByText(/^· CPU /);
+    const figure = await within(card).findByText(/^CPU /);
     expect(figure.getAttribute("data-tone")).toBe("warn");
     // Memory moves into the tooltip only; it is not repeated beside CPU.
-    expect(within(card).queryByText("· 64.0 MiB")).toBeNull();
+    expect(card.querySelector(".live-meter")).toBeNull();
     expect(
       within(within(card).getByRole("tooltip", { hidden: true })).getByText(
         "64.0 MiB",
@@ -2041,7 +2236,17 @@ describe("CreationPanel page modes", () => {
       />,
     );
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
-    expect(await within(card).findByText("· 64.0 MiB / 2 GiB")).toBeTruthy();
+    expect(
+      await within(card).findByText("64.0 MiB / 2 GiB", {
+        selector: ".creation-card-status-figure",
+      }),
+    ).toBeTruthy();
+    expect(
+      card.querySelector<HTMLElement>(".live-meter > span")?.style.width,
+    ).toBe("3.125%");
+    expect(
+      screen.getByText("64.0 MiB", { selector: ".live-total span" }),
+    ).toBeTruthy();
     expect(
       within(within(card).getByRole("tooltip", { hidden: true })).getByText(
         "64.0 MiB / 2 GiB",
@@ -2105,13 +2310,16 @@ describe("CreationPanel page modes", () => {
       name: "Timer Pocket",
     });
     expect(await within(runningCard).findByText("2.4%")).toBeTruthy();
-    expect(within(runningCard).getByText("64.0 MiB")).toBeTruthy();
+    expect(runningCard.querySelector(".live-meter")).toBeNull();
     // Calm usage: memory rides on the status in grey; the exact figures sit
     // in a tooltip the status opens on hover or keyboard focus.
-    const figure = within(runningCard).getByText("· 64.0 MiB");
+    const figure = within(runningCard).getByText("64.0 MiB", {
+      selector: ".creation-card-status-figure",
+    });
     expect(figure.getAttribute("data-tone")).toBeNull();
     const tooltip = within(runningCard).getByRole("tooltip", { hidden: true });
     expect(within(tooltip).getByText("2.4%")).toBeTruthy();
+    expect(within(tooltip).getByText("64.0 MiB")).toBeTruthy();
     const status = runningCard.querySelector(".creation-card-status")!;
     expect(status.getAttribute("tabindex")).toBe("0");
     expect(status.getAttribute("aria-describedby")).toBe(tooltip.id);
@@ -2916,7 +3124,7 @@ describe("formatCapturedAt", () => {
 });
 
 describe("pocket card layout", () => {
-  it("stretches all pocket cards to the same size across rows", () => {
+  it("stretches draft cards to the same size across rows", () => {
     const grid = soleRuleBody(creationCss, ".creation-grid");
     expect(grid).toContain("grid-auto-rows: 1fr;");
     expect(grid).toContain("align-items: stretch;");
@@ -2954,11 +3162,12 @@ describe("pocket card layout", () => {
     );
   });
 
-  it("keeps the description and address in mono", () => {
-    // Reading copy (hints, notes) switches to the system sans in styles.css;
-    // the card's description and its address are identity and data.
-    expect(soleRuleBody(creationCss, ".creation-description")).not.toContain(
-      "--font-sans",
+  it("pairs system text and rounded cards with monospaced addresses", () => {
+    expect(soleRuleBody(creationCss, ".creation-card")).toContain(
+      "border-radius: var(--radius-card);",
+    );
+    expect(soleRuleBody(creationCss, ".creation-description")).toContain(
+      "font-family: var(--font-sans);",
     );
     expect(soleRuleBody(creationCss, ".creation-address")).toContain(
       "font-family: var(--font-mono);",
@@ -3036,13 +3245,11 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     expect(stopButton.disabled).toBe(false);
     expect(within(card).queryByRole("button", { name: "Start" })).toBeNull();
 
-    // Pressing Stop replaces Stop with an enabled Start button.
+    // Pressing Stop moves the Pocket to a row with Start in its menu.
     fireEvent.click(stopButton);
     await within(card).findByText("Stopped");
     expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
-    const startButton = within(card).getByRole<HTMLButtonElement>("button", {
-      name: "Start",
-    });
+    const startButton = startMenuItem(card);
     expect(startButton.disabled).toBe(false);
 
     // Pressing Start invokes start_project only — never open_project — and
@@ -3135,7 +3342,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     const card = await screen.findByRole("article", { name: "Jellyfin" });
     await within(card).findByText("Stopped");
 
-    fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+    fireEvent.click(startMenuItem(card));
     await within(card).findByText(/The operation failed\./);
 
     // Health polling ticks after 2s and sees the Pocket become ready; the stale
@@ -3220,7 +3427,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     const card = await screen.findByRole("article", { name: "Jellyfin" });
     await within(card).findByText("Running");
-    expect(within(card).queryByText(/^· CPU /)).toBeNull();
+    expect(within(card).queryByText(/^CPU /)).toBeNull();
     expect(within(card).getByText("7.2%")).toBeTruthy();
 
     // 480% raw on an 8-core machine is 60% of total CPU (>= 50%) — calls out amber CPU.
@@ -3240,8 +3447,8 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
         }}
       />,
     );
-    const figure = await within(card).findByText(/^· CPU /);
-    expect(figure.textContent).toBe("· CPU 60%");
+    const figure = await within(card).findByText(/^CPU /);
+    expect(figure.textContent).toBe("CPU 60%");
     expect(figure.getAttribute("data-tone")).toBe("warn");
   });
 
@@ -3306,7 +3513,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
-      fireEvent.click(within(card).getByRole("button", { name: "Start" }));
+      fireEvent.click(startMenuItem(card));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
       });
@@ -3392,7 +3599,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Update" }));
 
     await within(card).findByText("Stopped");
-    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(startMenuItem(card)).toBeTruthy();
     expect(within(card).getByRole("button", { name: "Open" })).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
   });
@@ -3434,7 +3641,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     fireEvent(window, new Event("focus"));
 
     await within(card).findByText("Stopped");
-    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(startMenuItem(card)).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
@@ -3504,7 +3711,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     );
 
     await within(card).findByText("Stopped");
-    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(startMenuItem(card)).toBeTruthy();
   });
 
   it("shows Degraded header and keeps Stop enabled when a Pocket is degraded", async () => {
@@ -3530,6 +3737,12 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     render(<CreationPanel runtimeReady={true} page="live" />);
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
     await within(card).findByText("Degraded");
+    expect(
+      card.closest("[data-live-group]")?.getAttribute("data-live-group"),
+    ).toBe("other");
+    expect(
+      screen.queryByRole("heading", { name: /^Stopped [0-9]+$/ }),
+    ).toBeNull();
     const stopButton = within(card).getByRole<HTMLButtonElement>("button", {
       name: "Stop",
     });

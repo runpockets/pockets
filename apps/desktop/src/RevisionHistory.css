@@ -15,6 +15,7 @@
 }
 
 .revision-notice {
+  border-radius: var(--radius-inset);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   padding: var(--space-8) var(--space-10);
@@ -86,6 +87,7 @@
 }
 
 .revision-confirm {
+  border-radius: var(--radius-inset);
   margin-top: var(--space-8);
   border: 1px solid var(--border-strong);
   background: var(--surface);

@@ -17,11 +17,11 @@
   flex-direction: column;
   gap: var(--space-14);
   padding: var(--space-24);
-  border-radius: 0;
+  border-radius: var(--radius-dialog);
   background: var(--card);
   color: var(--text);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 20px 50px color-mix(in srgb, var(--chrome) 65%, transparent);
+  box-shadow: var(--dialog-shadow);
 }
 
 .folder-picker-header {
@@ -113,7 +113,7 @@ button.folder-picker-close:hover:not(:disabled) {
   overflow-y: auto;
   background: var(--chrome);
   border: 1px solid var(--border);
-  border-radius: 0;
+  border-radius: var(--radius-inset);
   padding: var(--space-4);
   display: flex;
   flex-direction: column;
@@ -129,7 +129,7 @@ button.folder-picker-row {
   gap: var(--space-10);
   padding: var(--space-8) var(--space-10);
   border: 1px solid transparent;
-  border-radius: 0;
+  border-radius: var(--radius-button);
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -171,11 +171,11 @@ button.folder-picker-row:hover:not(:disabled) .folder-picker-icon-pocket {
 }
 
 .folder-picker-badge {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 11px;
   line-height: 1.3;
   padding: 2px var(--space-8);
-  border-radius: 0;
+  border-radius: var(--radius-small);
   border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent);
   background: color-mix(in srgb, var(--ok) 14%, transparent);
   color: var(--ok);
@@ -188,6 +188,7 @@ button.folder-picker-row:hover:not(:disabled) .folder-picker-icon-pocket {
 }
 
 .folder-picker-destination {
+  border-radius: var(--radius-inset);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);

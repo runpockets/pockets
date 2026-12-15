@@ -13,19 +13,19 @@
      uses exactly this height so the bottom borders form one continuous line. */
   --titlebar-h: 52px;
 
-  /* Typography. Mono for identity, data and controls; 600 is SemiBold. */
-  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
-  /* Reading text (help, hints, notes, errors) uses the system sans so it
-     reads faster; names, data, controls and card descriptions stay mono.
-     On a Mac this is SF Pro. */
+  /* System text for the interface, platform mono for measurements and
+     paths, and bundled JetBrains Mono for editable code and logs. */
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --font-code: "JetBrains Mono", var(--font-mono);
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   --font-size-base: 13px;
-  --line-height-base: 1.6; /* v2: was 1.55 */
+  --line-height-base: 1.45;
   --font-size-chat: 14px; /* chat message text */
   --line-height-chat: 1.65;
-  --font-size-wordmark: 14px; /* 600 */
+  --font-size-wordmark: 15px; /* 600 */
   --font-size-page-title: 24px; /* 600 (v2: was 28/700) */
+  --font-size-section: 17px;
   --font-size-card-title: 15px; /* 600 */
 
   /* Spacing scale (px). */
@@ -41,8 +41,17 @@
   --space-32: 32px;
   --space-40: 40px;
 
-  /* Shape rule (v2 §4): radius 0 everywhere except the conversation —
-     the user bubble, the composer box and its two buttons. */
+  --radius-small: 5px;
+  --radius-button: 6px;
+  --radius-input: 7px;
+  --radius-inset: 9px;
+  --radius-icon: 10px;
+  --radius-card: 11px;
+  --radius-dialog: 14px;
+  --card-padding: 17px;
+  --control-height: 31px;
+  --dialog-shadow: 0 16px 48px
+    color-mix(in srgb, var(--chrome) 36%, transparent);
   --radius-bubble: 14px 14px 3px 14px;
   --radius-composer: 16px;
   --radius-composer-button: 10px;

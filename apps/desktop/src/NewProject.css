@@ -6,6 +6,7 @@
 }
 
 .new-project-content {
+  container: project / inline-size;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -67,7 +68,8 @@
 }
 
 .new-project-subheading {
-  font-size: 13px;
+  font-size: var(--font-size-section);
+  letter-spacing: -0.4px;
   font-weight: 600;
   color: var(--text);
 }
@@ -78,13 +80,12 @@
   margin: 0;
 }
 
-/* Hub cards reuse the flat bordered aesthetic of live Pocket cards and expand
-   into multiple columns as the pane widens. */
+/* Match the installed library while allowing a narrow preview split. */
 .new-project-hub-grid {
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
-  grid-auto-rows: 1fr;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
+
   align-items: stretch;
   gap: var(--space-14);
   margin: 0;
@@ -92,10 +93,11 @@
 }
 
 .new-project-hub-card {
+  border-radius: var(--radius-card);
   display: flex;
   flex-direction: column;
-  background: var(--card);
-  border: 1px solid var(--border);
+  background: var(--surface);
+  border: 1px solid var(--border-input);
   min-width: 0;
 }
 
@@ -103,7 +105,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-10);
-  padding: var(--space-16);
+  padding: var(--card-padding);
   flex: 1;
   min-width: 0;
 }
@@ -116,31 +118,15 @@
 }
 
 .new-project-hub-identity {
+  gap: var(--space-12);
   display: inline-flex;
   align-items: center;
   min-width: 0;
 }
 
-.new-project-hub-favicon {
-  position: absolute;
-  width: 0;
-  height: 0;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.new-project-hub-favicon[data-loaded="true"] {
-  position: static;
-  width: 18px;
-  height: 18px;
-  flex: none;
-  object-fit: contain;
-  margin-right: var(--space-8);
-  opacity: 1;
-}
-
 .new-project-hub-name {
-  font-family: var(--font-mono);
+  letter-spacing: -0.24px;
+  font-family: var(--font-sans);
   font-size: var(--font-size-card-title);
   font-weight: 600;
   line-height: 1.2;
@@ -158,7 +144,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   line-height: 1.2;
   color: var(--text-2);
@@ -170,7 +156,8 @@
 }
 
 .new-project-tag {
-  font-family: var(--font-mono);
+  border-radius: var(--radius-small);
+  font-family: var(--font-sans);
   font-size: 11px;
   line-height: 1.3;
   color: var(--text-dim);
@@ -179,14 +166,15 @@
 }
 
 .new-project-hub-description {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: var(--font-size-base);
   line-height: var(--line-height-base);
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
 
-.new-project-hub-facts {
+.new-project-hub-body .new-project-hub-facts {
+  margin-top: auto;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
@@ -227,13 +215,14 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-10);
-  padding: var(--space-12) var(--space-16);
-  border-top: 1px solid var(--border);
+  margin: 0 var(--card-padding);
+  padding: var(--space-12) 0;
+  border-top: 1px solid var(--border-strong);
 }
 
 .new-project-hub-action {
   margin-left: auto;
-  padding: 6px 14px;
+  min-height: var(--control-height);
 }
 
 .new-project-hub-foot-hint {
@@ -301,6 +290,7 @@
 }
 
 .new-project-choice {
+  border-radius: var(--radius-card);
   position: relative;
   display: grid;
   grid-template-columns: auto 1fr;
@@ -386,7 +376,7 @@
 }
 
 .new-project-choice-title {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 600;
   line-height: 1.3;
@@ -394,7 +384,8 @@
 }
 
 .new-project-choice-recommended {
-  font-family: var(--font-mono);
+  border-radius: var(--radius-small);
+  font-family: var(--font-sans);
   font-size: 10px;
   font-weight: 500;
   line-height: 1.3;
@@ -421,6 +412,7 @@
 }
 
 .new-project-watch-option {
+  border-radius: var(--radius-card);
   display: grid;
   grid-template-columns: auto 1fr;
   align-items: start;
@@ -449,7 +441,7 @@
 }
 
 .new-project-watch-title {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
@@ -467,7 +459,7 @@
 }
 
 .new-project-hub-added {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-2);
 }
@@ -497,6 +489,7 @@
 /* Repo preview card: header strip (status + slug), body, footer strip
    (actions) — mirrors the Hub card's sectioned layout. */
 .new-project-repo-preview {
+  border-radius: var(--radius-card);
   --repo-pad-x: var(--space-20);
   --repo-pad-y: var(--space-16);
   display: grid;
@@ -508,6 +501,7 @@
 }
 
 .new-project-repo-status {
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
   display: flex;
   align-items: center;
   gap: var(--space-8);
@@ -517,7 +511,7 @@
   padding: var(--space-10) var(--repo-pad-x);
   border-bottom: 1px solid var(--border);
   background: var(--chrome);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-2);
 }
@@ -561,7 +555,7 @@
   width: 100%;
   box-sizing: border-box;
   padding: var(--space-10) var(--space-12);
-  font-family: var(--font-mono);
+  font-family: var(--font-code);
   font-size: 12px;
   line-height: 1.5;
   color: var(--text);
@@ -652,7 +646,6 @@
 
 .new-project-folder-prefix {
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   color: var(--text-dim);
 }
 
@@ -678,7 +671,6 @@
   background: transparent;
   color: var(--text-dim);
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   text-decoration: underline;
   text-decoration-color: var(--text-faint);
@@ -734,43 +726,41 @@
 
 .new-project-tabs {
   display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  border-bottom: 1px solid var(--border);
-  max-width: 42rem;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  justify-self: start;
+  width: fit-content;
+  max-width: 100%;
+  border-radius: var(--radius-inset);
+  background: var(--surface);
+  border: 1px solid var(--border);
 }
-
-.new-project-tabs::-webkit-scrollbar {
-  display: none;
-}
-
 .new-project-tab {
-  margin: 0 0 -1px;
-  padding: var(--space-8) var(--space-10);
-  border: 0;
-  border-bottom: 2px solid transparent;
+  flex: 1 0 auto;
+  padding: 6px 10px;
+  border: none;
   background: transparent;
   color: var(--text-dim);
-  font-family: var(--font-mono);
-  font-size: var(--font-size-base);
   white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
 }
-
 .new-project-tab:hover:not(:disabled) {
-  background: transparent;
   color: var(--text);
 }
-
 .new-project-tab[aria-selected="true"] {
   color: var(--text);
-  font-weight: 600;
-  border-bottom-color: var(--text);
+  background: var(--segment-active);
 }
-
+.new-project-existing-section {
+  container: imports / inline-size;
+}
+@container imports (max-width:385px) {
+  .new-project-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+}
 .new-project-tabpanel {
   display: grid;
   gap: var(--space-14);
@@ -795,6 +785,7 @@
 }
 
 .new-project-folder-picked {
+  border-radius: var(--radius-card);
   display: flex;
   align-items: center;
   gap: var(--space-12);
@@ -824,7 +815,7 @@
 }
 
 .new-project-folder-picked-name {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
@@ -834,13 +825,13 @@
 
 .new-project-folder-picked-stack {
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   color: var(--text-dim);
   flex: none;
 }
 
 .new-project-folder-picked-branch {
+  border-radius: var(--radius-small);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-dim);
@@ -874,7 +865,6 @@
 
 .new-project-field-note {
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   color: var(--text-dim);
 }
@@ -900,13 +890,13 @@
 .new-project-already-pocket-note {
   margin: 0;
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--text-dim);
 }
 
 .new-project-pocketize-destination {
+  border-radius: var(--radius-inset);
   display: grid;
   gap: var(--space-8);
   padding: var(--space-10) var(--space-12);
@@ -936,7 +926,6 @@
   display: grid;
   gap: var(--space-4);
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-dim);
@@ -966,4 +955,17 @@
 
 .new-project input[aria-invalid="true"] {
   border-color: var(--danger);
+}
+
+.new-project-folder-label input {
+  font-family: var(--font-mono);
+}
+@container project (max-width:410px) {
+  .new-project-submit-row,
+  .new-project-heading-row {
+    gap: var(--space-8);
+  }
+  .new-project-submit-hint {
+    min-width: 100%;
+  }
 }

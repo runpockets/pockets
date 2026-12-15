@@ -666,7 +666,7 @@ describe("New project", () => {
 
     const hubPanel = screen.getByRole("tabpanel", { name: "Pockets Hub" });
     expect(await within(hubPanel).findByText("In your Pockets")).toBeTruthy();
-    const favicon = hubPanel.querySelector("img.new-project-hub-favicon");
+    const favicon = hubPanel.querySelector("img.pocket-logo-img");
     expect(favicon?.getAttribute("src")).toBe(
       "/api/projects/existing-coinkiwi/favicon",
     );
@@ -677,13 +677,13 @@ describe("New project", () => {
     expect(onSelectProject).toHaveBeenCalledWith("existing-coinkiwi");
   });
 
-  it("shows a Hub Pocket's site favicon once loaded and renders nothing when missing", async () => {
+  it("shows a Hub Pocket's site favicon once loaded and its initial when missing", async () => {
     renderForm();
 
     const hubPanel = screen.getByRole("tabpanel", { name: "Pockets Hub" });
     await within(hubPanel).findByText("CoinKiwi");
 
-    const img = hubPanel.querySelector("img.new-project-hub-favicon")!;
+    const img = hubPanel.querySelector("img.pocket-logo-img")!;
     expect(img).toBeTruthy();
     expect(img.getAttribute("src")).toBe(
       "/api/hub/favicon?repo=runpockets%2Fcoinkiwi",
@@ -694,7 +694,10 @@ describe("New project", () => {
     expect(img.getAttribute("data-loaded")).toBe("true");
 
     fireEvent.error(img);
-    expect(hubPanel.querySelector("img.new-project-hub-favicon")).toBeNull();
+    expect(hubPanel.querySelector("img.pocket-logo-img")).toBeNull();
+    expect(hubPanel.querySelector(".pocket-logo-letter")?.textContent).toBe(
+      "C",
+    );
   });
 
   it("validates a GitHub repository on the GitHub tab before pulling and shows its manifest preview", async () => {
@@ -1257,7 +1260,7 @@ describe("New project", () => {
     );
     expect(link?.textContent).toContain("alice/upstream-fork@pockets");
 
-    const img = card.querySelector("img.new-project-hub-favicon");
+    const img = card.querySelector("img.pocket-logo-img");
     expect(img?.getAttribute("src")).toBe(
       "/api/hub/favicon?repo=alice%2Fupstream-fork&branch=pockets",
     );

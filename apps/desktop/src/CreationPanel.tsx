@@ -8,8 +8,12 @@ import {
 import { invoke, listen } from "./api";
 import { createPortal } from "react-dom";
 import RevisionHistory from "./RevisionHistory";
-import UpstreamUpdates, { type UpstreamStatus } from "./UpstreamUpdates";
+import UpstreamUpdates, {
+  type UpstreamStatus,
+  type UpstreamSummary,
+} from "./UpstreamUpdates";
 import Versions from "./Versions";
+import { formatVersionTag } from "./formatVersion";
 import {
   formatBytes,
   formatCoreUsage,
@@ -20,7 +24,16 @@ import {
 import { useOverlay } from "./OverlayContext";
 import type { PocketUsage } from "./PocketSidebar";
 import { type PipTone } from "./Status";
-import { IconExternalLink, IconPlus } from "./Icons";
+import {
+  IconArrowUpRight,
+  IconExternalLink,
+  IconMemory,
+  IconNetwork,
+  IconPlus,
+  IconReload,
+  IconSearch,
+} from "./Icons";
+import { ProjectLogo } from "./PocketLogo";
 import { FileIcon } from "./FileIcon";
 import { InstalledRuntimeControls } from "./InstalledRuntimeControls";
 import {
@@ -39,6 +52,7 @@ import {
   type TailscaleShare,
 } from "./TailscaleShare";
 import "./CreationPanel.css";
+import "./LivePockets.css";
 
 /** Source-controlled preview API declaration from `pocket.yaml`. */
 export interface PreviewApi {
@@ -153,66 +167,6 @@ export interface Project {
   defaultTotalMemoryLimitBytes?: number | null;
   serviceCount?: number | null;
   serviceDefaultMemoryLimits?: Record<string, number>;
-}
-
-function pocketLogoInitial(name: string): string {
-  const trimmed = name.trim();
-  const alnum = /[A-Za-z0-9]/.exec(trimmed);
-  if (alnum) return alnum[0].toUpperCase();
-  const first = Array.from(trimmed)[0];
-  return first ? first.toUpperCase() : "P";
-}
-
-function PocketCardLogo({
-  projectId,
-  name,
-  cacheKey,
-}: {
-  projectId: string;
-  name: string;
-  cacheKey: string;
-}) {
-  const src = `/api/projects/${encodeURIComponent(projectId)}/favicon?v=${encodeURIComponent(cacheKey)}`;
-  const [loadState, setLoadState] = useState<{
-    src: string;
-    status: "loaded" | "missing";
-  } | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-
-  const state = loadState?.src === src ? loadState.status : "loading";
-
-  useEffect(() => {
-    const img = imgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      setLoadState({ src, status: "loaded" });
-    }
-  }, [src]);
-
-  return (
-    <span
-      className="creation-card-logo"
-      data-loaded={state === "loaded" ? "true" : undefined}
-      aria-hidden="true"
-    >
-      {state !== "loaded" && (
-        <span className="creation-card-logo-letter">
-          {pocketLogoInitial(name)}
-        </span>
-      )}
-      {state !== "missing" && (
-        <img
-          key={src}
-          ref={imgRef}
-          className="creation-card-logo-img"
-          src={src}
-          alt=""
-          data-loaded={state === "loaded" ? "true" : undefined}
-          onLoad={() => setLoadState({ src, status: "loaded" })}
-          onError={() => setLoadState({ src, status: "missing" })}
-        />
-      )}
-    </span>
-  );
 }
 
 /** True when a record has an installed runtime: the new `installed` pin or
@@ -546,7 +500,32 @@ function isThumbInfo(value: unknown): value is ThumbInfo {
   );
 }
 
+function measuredMemory(usage?: PocketUsage | null) {
+  const bytes = usage?.memoryBytes;
+  return usage?.state === "running" &&
+    typeof bytes === "number" &&
+    Number.isFinite(bytes) &&
+    bytes >= 0
+    ? bytes
+    : null;
+}
+
+type LiveGroup = "running" | "other" | "stopped";
+
+function liveGroup(
+  entry: LoadState<PocketStatus> | undefined,
+  runtimeReady: boolean,
+): LiveGroup {
+  if (!runtimeReady || entry?.status !== "ready") return "other";
+  if (entry.value.state === "stopped") return "stopped";
+  return entry.value.state === "running" && entry.value.ready
+    ? "running"
+    : "other";
+}
+
 export interface CreationPanelProps {
+  /** Catalog search and bulk actions share the shell's title bar. */
+  toolbarHost?: HTMLDivElement | null;
   runtimeReady: boolean;
   /**
    * Which management page this panel is: "live" lists the installed
@@ -597,8 +576,11 @@ export interface CreationPanelProps {
   runtimeOverview?: MemoryRuntimeOverview | null;
   /** Called after the user resizes Podman VM memory from a pre-start warning. */
   onRuntimeOverviewUpdated?: (overview?: MemoryRuntimeOverview) => void;
+  /** Background upstream update summaries keyed by project id so Pocket cards
+   *  can surface an update icon when an upstream release or commit is waiting. */
+  upstreamByProject?: Record<string, UpstreamSummary>;
   /** Called whenever a Pocket's UpstreamUpdates panel resolves a fresh status,
-   *  keeping sidebar update cues immediately in sync. */
+   *  keeping sidebar and card update cues immediately in sync. */
   onUpstreamStatusChange?: (projectId: string, status: UpstreamStatus) => void;
   workspace?: { project: Project; host: HTMLElement };
 }
@@ -626,6 +608,7 @@ export interface CreationPanelProps {
  * `onCatalogChange` for the pocket-selection sidebar to read.
  */
 export default function CreationPanel({
+  toolbarHost,
   runtimeReady,
   page,
   onCatalogChange,
@@ -636,6 +619,7 @@ export default function CreationPanel({
   cpuCores,
   runtimeOverview,
   onRuntimeOverviewUpdated,
+  upstreamByProject,
   onUpstreamStatusChange,
   workspace,
 }: CreationPanelProps) {
@@ -1709,10 +1693,8 @@ export default function CreationPanel({
 
   const allProjects = projects.status === "ready" ? projects.value : [];
   // The two pages split the catalog on the persisted phase, the only
-  // lifecycle axis known for every record, drafts included. Each page keeps
-  // the list's own order — nothing is re-sorted, and the same record can
-  // only ever appear on one page because `phase` is a single persisted
-  // value.
+  // lifecycle axis known for every record. Keep catalog order within
+  // each live status group and throughout Drafts.
   const installedProjects = allProjects.filter(
     (project) => project.phase === "installed",
   );
@@ -2066,36 +2048,34 @@ export default function CreationPanel({
     }
   }, [applyStatus, loadStatus, stoppableProjects, stoppingAll]);
 
-  // On the Live pockets page, running pockets always sort to the top while
-  // preserving catalog order within the running and non-running groups.
-  const orderedPageProjects =
-    page === "live"
-      ? [...pageProjects].sort((a, b) => {
-          const aEntry = statuses[a.id];
-          const bEntry = statuses[b.id];
-          const aRunning =
-            aEntry?.status === "ready" && aEntry.value.state === "running"
-              ? 0
-              : 1;
-          const bRunning =
-            bEntry?.status === "ready" && bEntry.value.state === "running"
-              ? 0
-              : 1;
-          return aRunning - bRunning;
-        })
-      : pageProjects;
-
   const normalizedFilter = filterQuery.trim().toLowerCase();
   const visiblePageProjects =
     normalizedFilter === ""
-      ? orderedPageProjects
-      : orderedPageProjects.filter((project) => {
+      ? pageProjects
+      : pageProjects.filter((project) => {
           const name = project.manifest.metadata.name.toLowerCase();
           const desc = project.manifest.metadata.description.toLowerCase();
           return (
             name.includes(normalizedFilter) || desc.includes(normalizedFilter)
           );
         });
+
+  // Keep the cards in one keyed list so moving between sections preserves
+  // focus, local state and in-flight work. Never count an unknown status as stopped.
+  const groups: Record<LiveGroup, Project[]> = {
+    running: [],
+    other: [],
+    stopped: [],
+  };
+  if (page === "live") {
+    for (const project of visiblePageProjects) {
+      groups[liveGroup(statuses[project.id], runtimeReady)].push(project);
+    }
+  }
+  const memoryTotal = groups.running.reduce<number | null>((sum, project) => {
+    const bytes = measuredMemory(usageByProject?.[project.id]);
+    return sum === null || bytes === null ? null : sum + bytes;
+  }, 0);
 
   // The one card renderer, used on both catalog pages and in the workspace
   // portal. In the workspace it focuses on Installed app lifecycle, history,
@@ -2194,6 +2174,7 @@ export default function CreationPanel({
       // dialogs survive) and the card's Update affordance reappears from the
       // fresh data.
       onRestored={handleRefreshAll}
+      upstream={upstreamByProject?.[project.id] ?? null}
       onUpstreamStatusChange={onUpstreamStatusChange}
       onSnapshotRestored={(projectId, result) => {
         applyStatus(projectId, { status: "ready", value: result.status });
@@ -2206,8 +2187,44 @@ export default function CreationPanel({
     />
   );
 
+  const controls = (pageProjects.length > 0 || filterQuery !== "") && (
+    <div className="catalog-tools">
+      <label className="creation-search-field">
+        <IconSearch size={15} />
+        <input
+          type="search"
+          className="creation-search"
+          aria-label={page === "live" ? "Filter live pockets" : "Filter drafts"}
+          placeholder="Search"
+          value={filterQuery}
+          onChange={(event) => setFilterQuery(event.currentTarget.value)}
+        />
+      </label>
+      {page === "live" && pageProjects.length > 0 && (
+        <button
+          type="button"
+          className="creation-stop-all"
+          aria-label={stoppingAll ? "Stopping all…" : "Stop all pockets"}
+          disabled={busy || !runtimeReady || stoppableProjects.length === 0}
+          title={
+            stoppableProjects.length === 0
+              ? "No running Pockets to stop"
+              : `Stop all ${stoppableProjects.length} running Pocket${
+                  stoppableProjects.length === 1 ? "" : "s"
+                }`
+          }
+          onClick={() => void handleStopAll()}
+        >
+          <span className="creation-stop-icon" aria-hidden="true" />
+          <span>{stoppingAll ? "Stopping all…" : "Stop all"}</span>
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <section
+      data-page={page}
       className="card creation-panel"
       aria-labelledby="creation-heading"
       aria-busy={busy}
@@ -2219,7 +2236,13 @@ export default function CreationPanel({
           workspace.project.id,
         )}
       <div className="creation-header">
-        <div className="creation-heading-block">
+        <div
+          className={
+            page === "live"
+              ? "creation-heading-block visually-hidden"
+              : "creation-heading-block"
+          }
+        >
           {/* v3 §5: the page name leads the shell's title row (App renders
               it), so this is the page's only visible text now — the h1
               stays, hidden, because the delete dialog and the grid are
@@ -2231,51 +2254,15 @@ export default function CreationPanel({
           </h2>
           {subtitle !== null && <p className="creation-subtitle">{subtitle}</p>}
         </div>
-        {(pageProjects.length > 0 || filterQuery !== "") && (
-          <div className="creation-header-controls">
-            <input
-              type="search"
-              className="creation-search"
-              aria-label={
-                page === "live" ? "Filter live pockets" : "Filter drafts"
-              }
-              placeholder={
-                page === "live" ? "Filter live pockets…" : "Filter drafts…"
-              }
-              value={filterQuery}
-              onChange={(event) => setFilterQuery(event.currentTarget.value)}
-            />
-            {page === "live" && pageProjects.length > 0 && (
-              <button
-                type="button"
-                className="creation-stop-all"
-                disabled={
-                  busy || !runtimeReady || stoppableProjects.length === 0
-                }
-                title={
-                  stoppableProjects.length === 0
-                    ? "No running Pockets to stop"
-                    : `Stop all ${stoppableProjects.length} running Pocket${
-                        stoppableProjects.length === 1 ? "" : "s"
-                      }`
-                }
-                onClick={() => void handleStopAll()}
-              >
-                <span className="creation-stop-icon" aria-hidden="true" />
-                {stoppingAll ? "Stopping all…" : "Stop all pockets"}
-              </button>
-            )}
-          </div>
-        )}
+        {toolbarHost ? createPortal(controls, toolbarHost) : controls}
       </div>
 
       {/* Page-level build note stated once for the drafts page instead of
           repeated on every unbuilt card. */}
       {page === "drafts" && pageProjects.some((p) => !isBuilt(p)) && (
         <p className="hint creation-page-note">
-          Build and start packages the draft into a local container — it may
-          download dependencies — and then starts it, in one step. Your original
-          project files are never changed.
+          Build and start runs your draft in a local container. It may download
+          dependencies and leaves your original files unchanged.
         </p>
       )}
 
@@ -2365,9 +2352,43 @@ export default function CreationPanel({
           normalizedFilter === "" &&
           onNewPocket !== undefined)) && (
         <ul className="creation-grid" aria-labelledby="creation-heading">
-          {visiblePageProjects.map((project) => (
-            <li key={project.id}>{card(project)}</li>
-          ))}
+          {page === "live"
+            ? (["running", "other", "stopped"] as const).flatMap((group) => {
+                const items = groups[group];
+                if (!items.length) return [];
+                const label =
+                  group === "running"
+                    ? "Running"
+                    : group === "stopped"
+                      ? "Stopped"
+                      : "Other statuses";
+                return [
+                  <li
+                    role="presentation"
+                    key={`section-${group}`}
+                    className="live-heading"
+                    data-section={group}
+                  >
+                    <h3>
+                      {label} <span className="live-count">{items.length}</span>
+                    </h3>
+                    {group === "running" && memoryTotal !== null && (
+                      <span className="live-total">
+                        <IconMemory />
+                        <span>{formatBytes(memoryTotal)}</span> in use
+                      </span>
+                    )}
+                  </li>,
+                  ...items.map((project) => (
+                    <li key={`pocket-${project.id}`} data-live-group={group}>
+                      {card(project)}
+                    </li>
+                  )),
+                ];
+              })
+            : visiblePageProjects.map((project) => (
+                <li key={project.id}>{card(project)}</li>
+              ))}
           {page === "drafts" &&
             normalizedFilter === "" &&
             onNewPocket !== undefined && (
@@ -2699,6 +2720,7 @@ function ProjectCard({
   onShowTailscaleQr,
   onSelectProject,
   onRestored,
+  upstream,
   onUpstreamStatusChange,
   onSnapshotRestored,
 }: {
@@ -2769,6 +2791,7 @@ function ProjectCard({
   onShowTailscaleQr: (project: Project, url: string) => void;
   onSelectProject?: (id: string) => void;
   onRestored: () => void;
+  upstream: UpstreamSummary | null;
   onUpstreamStatusChange?: (projectId: string, status: UpstreamStatus) => void;
   onSnapshotRestored: (
     projectId: string,
@@ -2790,7 +2813,12 @@ function ProjectCard({
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+        menuRef.current
+          ?.querySelector<HTMLButtonElement>(".creation-menu-button")
+          ?.focus();
+      }
     };
     document.addEventListener("mousedown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -2862,6 +2890,8 @@ function ProjectCard({
   // and Update when the installed pin trails the working source; an up-to-date
   // build shows neither — the code is already applied.
   const built = isBuilt(project);
+  const live = !inWorkspace && project.phase === "installed";
+  const compact = live && liveGroup(status, runtimeReady) === "stopped";
   const pending = hasPendingChanges(project);
   const unsynced = project.unsyncedChanges === true;
   const hasChanges = pending || unsynced;
@@ -2923,12 +2953,17 @@ function ProjectCard({
   // counts, no storage figure — the catalog reports none of those.
   const meta: string[] = [];
   const builtAt = project.installed?.builtAtSeconds;
-  if (built && typeof builtAt === "number") {
-    meta.push(`Built ${formatBuiltDate(builtAt)}`);
+  const builtDate =
+    built && typeof builtAt === "number" ? formatBuiltDate(builtAt) : null;
+  if (builtDate !== null) {
+    meta.push(`Built ${builtDate}`);
   }
-  if (unsynced) {
+  // Installed cards show changes in the action row. The workspace
+  // keeps this context next to the full build timestamp.
+  const updateInBanner = !inWorkspace && built;
+  if (unsynced && !updateInBanner) {
     meta.push("Unsynced changes");
-  } else if (built && pending) {
+  } else if (built && pending && !updateInBanner) {
     meta.push("Waiting on update");
   }
   // `Visit` opens an already-ready Pocket directly (`open_project`, falling
@@ -2954,13 +2989,7 @@ function ProjectCard({
     rawUsageCpu !== null
       ? normalizeCpuPercent(rawUsageCpu, usableCpuCores)
       : null;
-  const usageMemory =
-    usageRunning &&
-    typeof usage.memoryBytes === "number" &&
-    Number.isFinite(usage.memoryBytes) &&
-    usage.memoryBytes >= 0
-      ? usage.memoryBytes
-      : null;
+  const usageMemory = running ? measuredMemory(usage) : null;
   const usageMemoryLimit =
     usageRunning &&
     typeof usage.memoryLimitBytes === "number" &&
@@ -2975,6 +3004,7 @@ function ProjectCard({
         : formatBytes(usageMemory)
       : null;
 
+  const highCpu = usageCpu !== null && usageCpu >= HIGH_CPU_PERCENT;
   const hasUsage = usageCpu !== null || usageMemory !== null;
   const usageId = `creation-usage-${id}`;
   const tailscale = statusValue?.tailscale ?? null;
@@ -3004,114 +3034,346 @@ function ProjectCard({
   const tailscaleReady =
     tailscaleReport.status !== "ready" ||
     tailscaleReport.value.state === "ready";
+  const hasUpstreamUpdate =
+    upstream?.state === "updateAvailable" || upstream?.state === "diverged";
+  const hasLocalUpdate = built && hasChanges;
+  const hasWaitingUpdate =
+    !inWorkspace && (hasUpstreamUpdate || hasLocalUpdate);
+  const upstreamUpdateDetail = hasUpstreamUpdate
+    ? upstream.upstreamVersion
+      ? `Upstream update available (${formatVersionTag(upstream.upstreamVersion)})`
+      : upstream.state === "diverged"
+        ? "Upstream update available (local changes)"
+        : upstream.behind > 0
+          ? `Upstream update available (${upstream.behind} new ${
+              upstream.behind === 1 ? "commit" : "commits"
+            })`
+          : "Upstream update available"
+    : null;
+  const localUpdateDetail = hasLocalUpdate
+    ? unsynced
+      ? "Unsynced folder changes waiting on update"
+      : "Saved source changes waiting on update"
+    : null;
+  const waitingUpdateTooltip = [upstreamUpdateDetail, localUpdateDetail]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
+  // Grid cards gather a waiting update into one banner beside the actions:
+  // what is waiting, plus the button that applies it. A local change is
+  // applied by the card's own Update; an upstream-only update is reviewed
+  // under Manage.
+  const showUpdateBanner = hasWaitingUpdate;
+  const bannerHostsBuild = showUpdateBanner && hasLocalUpdate && canBuild;
+  const updateBannerText = [
+    hasLocalUpdate
+      ? unsynced
+        ? "Unsynced changes"
+        : "Changes waiting on update"
+      : null,
+    upstreamUpdateDetail,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
+  const renderBuildButton = (className: string) => (
+    <button
+      type="button"
+      className={className}
+      disabled={
+        busy ||
+        !runtimeReady ||
+        (built ? !hasChanges : project.readyToBuild === false)
+      }
+      title={built && !hasChanges ? "No source changes to update" : undefined}
+      onClick={() => onBuild(project, !built)}
+    >
+      {live && <IconReload size={14} />}
+      {build?.running
+        ? build.status?.state === "running"
+          ? "Building…"
+          : "Packaging…"
+        : failed
+          ? built
+            ? "Retry update"
+            : "Retry build"
+          : built
+            ? "Update"
+            : "Build and start"}
+    </button>
+  );
+
+  const shareShortcut = tailscaleQrUrl && (
+    <button
+      type="button"
+      className="creation-address-tailscale"
+      aria-label={`Show Tailscale QR code for ${project.manifest.metadata.name}`}
+      title="Shared on Tailscale — show QR code"
+      onClick={() => onShowTailscaleQr(project, tailscaleQrUrl)}
+    >
+      {live ? (
+        <IconNetwork size={14} />
+      ) : (
+        <span className="status-pip" data-tone="ok" aria-hidden="true" />
+      )}
+      Tailscale
+    </button>
+  );
+  const menu = (live || onAskDelete || (running && statusValue?.url)) && (
+    <div className="creation-menu" ref={menuRef}>
+      <button
+        type="button"
+        className="creation-menu-button"
+        aria-label="More actions"
+        title="More actions"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={() => setMenuOpen((open) => !open)}
+      >
+        <IconMore />
+      </button>
+      {menuOpen && (
+        <div className="creation-menu-list" role="menu">
+          {live && onSelectProject && (
+            <button
+              type="button"
+              className="creation-menu-item"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onSelectProject(project.id);
+              }}
+            >
+              Manage
+            </button>
+          )}
+          {compact && (
+            <button
+              type="button"
+              className="creation-menu-item"
+              role="menuitem"
+              disabled={!canStart}
+              onClick={() => {
+                setMenuOpen(false);
+                onStart(project);
+              }}
+            >
+              Start
+            </button>
+          )}
+          {running && statusValue?.url && (
+            <button
+              type="button"
+              role="menuitem"
+              className="creation-menu-item"
+              onClick={() => {
+                setMenuOpen(false);
+                copyAddress(statusValue.url!);
+              }}
+            >
+              Copy address
+            </button>
+          )}
+          {tailscaleUrl && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="creation-menu-item"
+                onClick={() => {
+                  setMenuOpen(false);
+                  copyTailscaleUrl(tailscaleUrl);
+                }}
+              >
+                Copy Tailscale URL
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="creation-menu-item"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onShowTailscaleQr(project, tailscaleQrUrl!);
+                }}
+              >
+                Show Tailscale QR code…
+              </button>
+            </>
+          )}
+          {onAskDelete && (
+            <>
+              {(live || (running && statusValue?.url)) && (
+                <div className="creation-menu-divider" role="separator" />
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                className="creation-menu-item creation-menu-danger"
+                disabled={busy}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onAskDelete(project);
+                }}
+              >
+                Delete pocket…
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+  const capture = thumb !== null && (
+    <figure className="creation-thumb">
+      {/* Enlarge the exact stored capture, preserving its original timestamp. */}
+      <button
+        type="button"
+        className="creation-thumb-button"
+        title={formatCapturedFull(thumb.capturedAt)}
+        aria-label={`Enlarge the captured view of ${project.manifest.metadata.name}, ${formatCapturedAt(thumb.capturedAt)}`}
+        onClick={onEnlargeThumb}
+      >
+        <img className="creation-thumb-image" src={thumb.dataUrl} alt="" />
+      </button>
+      <figcaption
+        className="creation-thumb-caption"
+        title={formatCapturedFull(thumb.capturedAt)}
+      >
+        <time dateTime={new Date(thumb.capturedAt).toISOString()}>
+          {formatCapturedAt(thumb.capturedAt)}
+        </time>
+      </figcaption>
+    </figure>
+  );
+  const metadata = project.manifest.metadata;
 
   return (
     <article className="creation-card" aria-labelledby={nameId}>
-      {/* The last real capture of this Pocket's UI, taken natively at an
-          honest moment: a preview refresh, a Start that proved the Pocket
-          running, a Visit, or the first look at a Pocket already running
-          (which the panel asks native to capture, re-checked natively
-          first). The caption is the load-bearing part: it names when the
-          picture is *from*, so an image that predates the newest change
-          says so instead of pretending to be now. No capture yet means no
-          figure at all — never a placeholder, never invented art, and the
-          image is decoration under the caption that states its age. */}
-      {thumb !== null && (
-        <figure className="creation-thumb">
-          {/* The capture is the card's densest evidence, and at card width
-              small UI text is unreadable. The whole image is a real button
-              that hands the *same stored bytes* to the enlarge overlay —
-              the overlay only displays bigger, it claims nothing new. */}
-          <button
-            type="button"
-            className="creation-thumb-button"
-            aria-label={`Enlarge the captured view of ${project.manifest.metadata.name}`}
-            onClick={onEnlargeThumb}
-          >
-            <img className="creation-thumb-image" src={thumb.dataUrl} alt="" />
-          </button>
-          <figcaption
-            className="creation-thumb-caption"
-            title={formatCapturedFull(thumb.capturedAt)}
-          >
-            <time dateTime={new Date(thumb.capturedAt).toISOString()}>
-              {formatCapturedAt(thumb.capturedAt)}
-            </time>
-          </figcaption>
-        </figure>
-      )}
-      <div className="creation-card-top">
+      {!live && capture}
+      <div
+        className={
+          inWorkspace
+            ? "creation-card-top"
+            : "creation-card-top creation-card-top-stacked"
+        }
+      >
         {inWorkspace ? (
           <h3 id={nameId} className="creation-name">
             Installed app
           </h3>
         ) : (
           <div className="creation-card-title-group">
-            <PocketCardLogo
-              projectId={project.id}
-              name={project.manifest.metadata.name}
-              cacheKey={`${project.sourceDigest.slice(0, 12)}-${running ? "1" : "0"}`}
-            />
-            <h3 id={nameId} className="creation-name">
-              {project.manifest.metadata.name}
-            </h3>
+            <ProjectLogo project={project} running={running} />
+            <div className="creation-identity">
+              <h3 className="creation-name" aria-labelledby={nameId}>
+                {live && onSelectProject ? (
+                  <button
+                    type="button"
+                    className="live-manage"
+                    onClick={() => onSelectProject(project.id)}
+                    title={`Manage ${metadata.name}`}
+                    aria-label={`Manage ${metadata.name}`}
+                  >
+                    <span id={nameId}>{metadata.name}</span>
+                  </button>
+                ) : (
+                  <span id={nameId}>{metadata.name}</span>
+                )}
+              </h3>
+              {live && (
+                <p
+                  className="creation-description"
+                  title={metadata.description}
+                >
+                  {metadata.description}
+                </p>
+              )}
+            </div>
+            {live && !compact && (
+              <>
+                {capture}
+                {menu}
+              </>
+            )}
           </div>
         )}
-        {/* Usage rides on the status instead of its own line: memory in
-            grey while things are calm, CPU in amber once it passes
-            HIGH_CPU_PERCENT, and both exact figures in a panel on hover or
-            keyboard focus. A stopped Pocket shows no figures at all. */}
-        <span
-          className="creation-card-status"
-          tabIndex={hasUsage ? 0 : undefined}
-          aria-describedby={hasUsage ? usageId : undefined}
-        >
-          {/* Pip, word and figure are direct siblings on one line box, so
-              the figure sits on the same baseline as the word. */}
+        <div className={inWorkspace ? undefined : "creation-card-status-row"}>
+          {/* Usage rides on the status instead of its own line: memory in
+              grey while things are calm, CPU in amber once it passes
+              HIGH_CPU_PERCENT, and both exact figures in a panel on hover or
+              keyboard focus. A stopped Pocket shows no figures at all. */}
           <span
-            className="status-pip"
-            data-tone={header.tone}
-            aria-hidden="true"
-          />
-          <span className="creation-card-status-word">{header.word}</span>
-          {usageCpu !== null && usageCpu >= HIGH_CPU_PERCENT ? (
-            <span className="creation-card-status-figure" data-tone="warn">
-              {`· CPU ${formatPercent(usageCpu)}`}
-            </span>
-          ) : memoryFigure !== null ? (
-            <span className="creation-card-status-figure">
-              {`· ${memoryFigure}`}
-            </span>
-          ) : null}
-          {hasUsage && (
-            <dl
-              id={usageId}
-              role="tooltip"
-              className="creation-usage"
-              aria-label="Resource usage"
+            className="creation-card-status"
+            tabIndex={hasUsage ? 0 : undefined}
+            aria-describedby={hasUsage ? usageId : undefined}
+          >
+            <span
+              className={
+                live && header.tone !== "warn"
+                  ? "visually-hidden"
+                  : "creation-state-label"
+              }
             >
-              {usageCpu !== null && rawUsageCpu !== null && (
-                <div
-                  className="creation-usage-item"
-                  title={
-                    usableCpuCores !== null
-                      ? `${formatPercent(usageCpu)} of ${usableCpuCores} ${usableCpuCores === 1 ? "core" : "cores"} (${formatCoreUsage(rawUsageCpu)} / ${usableCpuCores} cores)`
-                      : "Container CPU (100% = one core)"
-                  }
-                >
-                  <dt>CPU</dt>
-                  <dd>{formatPercent(usageCpu)}</dd>
-                </div>
+              <span
+                className="status-pip"
+                data-tone={header.tone}
+                aria-hidden="true"
+              />
+              <span className="creation-card-status-word">{header.word}</span>
+            </span>
+            {live &&
+              usageMemory !== null &&
+              usageMemoryLimit !== null &&
+              !highCpu && (
+                <span className="live-meter" aria-hidden="true">
+                  <span
+                    style={{
+                      width: `${Math.min(100, (usageMemory / usageMemoryLimit) * 100)}%`,
+                    }}
+                  />
+                </span>
               )}
-              {memoryFigure !== null && (
-                <div className="creation-usage-item">
-                  <dt>Memory</dt>
-                  <dd>{memoryFigure}</dd>
-                </div>
-              )}
-            </dl>
-          )}
-        </span>
+            {usageCpu !== null &&
+            (highCpu || (live && memoryFigure === null)) ? (
+              <span
+                className="creation-card-status-figure"
+                data-tone={highCpu ? "warn" : undefined}
+              >
+                {`${live ? "" : "· "}CPU ${formatPercent(usageCpu)}`}
+              </span>
+            ) : memoryFigure !== null ? (
+              <span className="creation-card-status-figure">
+                {live ? memoryFigure : `· ${memoryFigure}`}
+              </span>
+            ) : null}
+            {hasUsage && (
+              <dl
+                id={usageId}
+                role="tooltip"
+                className="creation-usage"
+                aria-label="Resource usage"
+              >
+                {usageCpu !== null && rawUsageCpu !== null && (
+                  <div
+                    className="creation-usage-item"
+                    title={
+                      usableCpuCores !== null
+                        ? `${formatPercent(usageCpu)} of ${usableCpuCores} ${usableCpuCores === 1 ? "core" : "cores"} (${formatCoreUsage(rawUsageCpu)} / ${usableCpuCores} cores)`
+                        : "Container CPU (100% = one core)"
+                    }
+                  >
+                    <dt>CPU</dt>
+                    <dd>{formatPercent(usageCpu)}</dd>
+                  </div>
+                )}
+                {memoryFigure !== null && (
+                  <div className="creation-usage-item">
+                    <dt>Memory</dt>
+                    <dd>{memoryFigure}</dd>
+                  </div>
+                )}
+              </dl>
+            )}
+          </span>
+        </div>
       </div>
       {/* The one visible trace of lineage on this card: the panel resolved
           this draft's persisted `editedFrom` to an installed record in the
@@ -3120,12 +3382,26 @@ function ProjectCard({
       {!inWorkspace && editedFromName !== undefined && (
         <p className="creation-edited-from">Edited from {editedFromName}</p>
       )}
-      {!inWorkspace && (
+      {!inWorkspace && !live && (
         <p className="creation-description">
           {project.manifest.metadata.description}
         </p>
       )}
-      {meta.length > 0 && (
+      {compact && !showUpdateBanner && typeof builtAt === "number" && (
+        <time
+          className="live-built"
+          title={builtDate ?? undefined}
+          dateTime={new Date(builtAt * 1000).toISOString()}
+        >
+          Built{" "}
+          {new Date(builtAt * 1000).toLocaleDateString(undefined, {
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+          })}
+        </time>
+      )}
+      {!live && meta.length > 0 && (
         <p className="creation-card-meta">
           {meta.map((item) => (
             <span key={item} className="creation-card-meta-item">
@@ -3135,7 +3411,7 @@ function ProjectCard({
         </p>
       )}
 
-      {((hasChanges && built) ||
+      {((inWorkspace && hasChanges && built) ||
         build !== null ||
         (canBuild && !runtimeReady)) && (
         <section
@@ -3143,12 +3419,12 @@ function ProjectCard({
           aria-live="polite"
           aria-busy={build?.running === true}
         >
-          {built && unsynced ? (
+          {inWorkspace && built && unsynced ? (
             <p className="hint creation-update-notice">
               Your linked folder has changes not yet in the installed app.
               Update syncs and installs them while keeping saved data.
             </p>
-          ) : built && pending ? (
+          ) : inWorkspace && built && pending ? (
             <p className="hint creation-update-notice">
               The saved source has changes ready to install. Update replaces the
               installed version and keeps its saved data.
@@ -3227,7 +3503,7 @@ function ProjectCard({
                 Status and Pocket controls return once the container runtime is
                 ready.
               </p>
-            ) : statusValue ? (
+            ) : compact ? null : statusValue ? (
               <p>
                 {/* Friendly copy only: the raw native message can carry the
                     container's internal id and stays under Technical details. */}
@@ -3235,39 +3511,29 @@ function ProjectCard({
                   statusValue.ready ? (
                     statusValue.url ? (
                       <span className="creation-address">
-                        <span
-                          className="creation-address-text"
-                          title={statusValue.url}
-                        >
-                          {displayAddress(statusValue.url)}
-                        </span>
-                        <button
-                          type="button"
-                          className="creation-address-copy"
-                          aria-label="Copy address"
-                          title={copied ? "Copied" : "Copy address"}
-                          onClick={() => copyAddress(statusValue.url!)}
-                        >
-                          {copied ? <IconCheckSmall /> : <IconCopy />}
-                        </button>
-                        {tailscaleQrUrl && (
+                        {/* Address and copy are one field that never wraps
+                            apart; only the Tailscale badge may drop below. */}
+                        <span className="creation-address-field">
                           <button
                             type="button"
-                            className="creation-address-tailscale"
-                            aria-label={`Show Tailscale QR code for ${project.manifest.metadata.name}`}
-                            title="Shared on Tailscale — show QR code"
-                            onClick={() =>
-                              onShowTailscaleQr(project, tailscaleQrUrl)
-                            }
+                            className="creation-address-text"
+                            title={`Open ${statusValue.url}`}
+                            onClick={() => onOpen(project)}
+                            disabled={!canOpen}
                           >
-                            <span
-                              className="status-pip"
-                              data-tone="ok"
-                              aria-hidden="true"
-                            />
-                            Tailscale
+                            {displayAddress(statusValue.url)}
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            className="creation-address-copy"
+                            aria-label="Copy address"
+                            title={copied ? "Copied" : "Copy address"}
+                            onClick={() => copyAddress(statusValue.url!)}
+                          >
+                            {copied ? <IconCheckSmall /> : <IconCopy />}
+                          </button>
+                        </span>
+                        {!live && shareShortcut}
                       </span>
                     ) : (
                       "Your Pocket is ready."
@@ -3330,191 +3596,136 @@ function ProjectCard({
           </div>
         )}
 
-        <div className="creation-card-actions">
-          <div className="creation-card-buttons">
-            {built && (
-              <button
-                type="button"
-                className={
-                  buildPrimary
-                    ? "creation-visit"
-                    : "creation-visit button-primary"
-                }
-                onClick={() => onOpen(project)}
-                disabled={!canOpen}
-              >
-                {visitBusy
-                  ? operation === "opening"
-                    ? LIFECYCLE_LABELS.opening
-                    : LIFECYCLE_LABELS.starting
-                  : visitWord}
-                <IconExternalLink />
-              </button>
-            )}
-            {canBuild && (
-              <button
-                type="button"
-                className={
+        <div className="creation-command-row">
+          {live &&
+            runtimeReady &&
+            running &&
+            statusValue?.ready &&
+            shareShortcut}
+          {showUpdateBanner && (
+            <div
+              className="creation-card-banner"
+              role="status"
+              title={
+                builtDate !== null
+                  ? `${waitingUpdateTooltip} · Built ${builtDate}`
+                  : waitingUpdateTooltip
+              }
+            >
+              {!live && (
+                <span
+                  className="status-pip"
+                  data-tone="warn"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="creation-card-banner-text">
+                {updateBannerText}
+              </span>
+              {bannerHostsBuild
+                ? renderBuildButton(
+                    "creation-build creation-card-banner-action",
+                  )
+                : onSelectProject && (
+                    <button
+                      type="button"
+                      className="creation-card-banner-action"
+                      onClick={() => onSelectProject(project.id)}
+                    >
+                      Review
+                    </button>
+                  )}
+            </div>
+          )}
+
+          <div className="creation-card-actions">
+            <div className="creation-card-buttons">
+              {built && (
+                <button
+                  type="button"
+                  className={
+                    compact || (buildPrimary && !bannerHostsBuild)
+                      ? "creation-visit"
+                      : "creation-visit button-primary"
+                  }
+                  onClick={() => onOpen(project)}
+                  disabled={!canOpen}
+                >
+                  {visitBusy
+                    ? operation === "opening"
+                      ? LIFECYCLE_LABELS.opening
+                      : LIFECYCLE_LABELS.starting
+                    : visitWord}
+                  {live ? <IconArrowUpRight size={14} /> : <IconExternalLink />}
+                </button>
+              )}
+              {canBuild &&
+                !bannerHostsBuild &&
+                renderBuildButton(
                   buildPrimary
                     ? "creation-build button-primary"
-                    : "creation-build"
-                }
-                disabled={
-                  busy ||
-                  !runtimeReady ||
-                  (built ? !hasChanges : project.readyToBuild === false)
-                }
-                title={
-                  built && !hasChanges
-                    ? "No source changes to update"
-                    : undefined
-                }
-                onClick={() => onBuild(project, !built)}
-              >
-                {build?.running
-                  ? build.status?.state === "running"
-                    ? "Building…"
-                    : "Packaging…"
-                  : failed
-                    ? built
-                      ? "Retry update"
-                      : "Retry build"
-                    : built
-                      ? "Update"
-                      : "Build and start"}
-              </button>
-            )}
-            {onSelectProject && (
-              <button
-                type="button"
-                className="creation-chat"
-                onClick={() => onSelectProject(project.id)}
-              >
-                Manage
-              </button>
-            )}
-            {built &&
-              (showStart ? (
-                <button
-                  type="button"
-                  className="creation-start"
-                  aria-label={inWorkspace ? "Start installed app" : undefined}
-                  title={startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
-                  onClick={() => onStart(project)}
-                  disabled={!canStart}
-                >
-                  <span className="creation-start-icon" aria-hidden="true" />
-                  <span className="creation-lifecycle-label">
-                    {startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="creation-stop"
-                  aria-label={inWorkspace ? "Stop installed app" : undefined}
-                  title={
-                    operation === "stopping"
-                      ? LIFECYCLE_LABELS.stopping
-                      : "Stop"
-                  }
-                  onClick={() => onStop(project)}
-                  disabled={!canStop}
-                >
-                  <span className="creation-stop-icon" aria-hidden="true" />
-                  <span className="creation-lifecycle-label">
-                    {operation === "stopping"
-                      ? LIFECYCLE_LABELS.stopping
-                      : "Stop"}
-                  </span>
-                </button>
-              ))}
-            {(onAskDelete || (running && statusValue?.url)) && (
-              <div className="creation-menu" ref={menuRef}>
-                <button
-                  type="button"
-                  className="creation-menu-button"
-                  aria-label="More actions"
-                  title="More actions"
-                  aria-haspopup="menu"
-                  aria-expanded={menuOpen}
-                  onClick={() => setMenuOpen((open) => !open)}
-                >
-                  <IconMore />
-                </button>
-                {menuOpen && (
-                  <div className="creation-menu-list" role="menu">
-                    {running && statusValue?.url && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="creation-menu-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          copyAddress(statusValue.url!);
-                        }}
-                      >
-                        Copy address
-                      </button>
-                    )}
-                    {tailscaleUrl && (
-                      <>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="creation-menu-item"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            copyTailscaleUrl(tailscaleUrl);
-                          }}
-                        >
-                          Copy Tailscale URL
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="creation-menu-item"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onShowTailscaleQr(project, tailscaleQrUrl!);
-                          }}
-                        >
-                          Show Tailscale QR code…
-                        </button>
-                      </>
-                    )}
-                    {onAskDelete && (
-                      <>
-                        {running && statusValue?.url && (
-                          <div
-                            className="creation-menu-divider"
-                            role="separator"
-                          />
-                        )}
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="creation-menu-item creation-menu-danger"
-                          disabled={busy}
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onAskDelete(project);
-                          }}
-                        >
-                          Delete pocket…
-                        </button>
-                      </>
-                    )}
-                  </div>
+                    : "creation-build",
                 )}
-              </div>
-            )}
+              {!live && onSelectProject && (
+                <button
+                  type="button"
+                  className="creation-chat"
+                  onClick={() => onSelectProject(project.id)}
+                >
+                  Manage
+                </button>
+              )}
+              {built &&
+                !compact &&
+                (showStart ? (
+                  <button
+                    type="button"
+                    className="creation-start"
+                    aria-label={inWorkspace ? "Start installed app" : undefined}
+                    title={startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
+                    onClick={() => onStart(project)}
+                    disabled={!canStart}
+                  >
+                    <span className="creation-start-icon" aria-hidden="true" />
+                    <span className="creation-lifecycle-label">
+                      {startingOnly ? LIFECYCLE_LABELS.starting : "Start"}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="creation-stop"
+                    aria-label={inWorkspace ? "Stop installed app" : undefined}
+                    title={
+                      operation === "stopping"
+                        ? LIFECYCLE_LABELS.stopping
+                        : "Stop"
+                    }
+                    onClick={() => onStop(project)}
+                    disabled={!canStop}
+                  >
+                    <span className="creation-stop-icon" aria-hidden="true" />
+                    <span className="creation-lifecycle-label">
+                      {operation === "stopping"
+                        ? LIFECYCLE_LABELS.stopping
+                        : "Stop"}
+                    </span>
+                  </button>
+                ))}
+              {!live && menu}
+            </div>
           </div>
+          {compact && (
+            <>
+              {capture}
+              {menu}
+            </>
+          )}
         </div>
 
         {/* Secondary controls (Tailscale, Data, Source history, Technical
             details) live only on the Manage view's card. A grid card is a
-            glance — status, address, Visit/Manage/Stop — and Manage is the
+            glance. The Pocket name opens Manage, which is the
             one place to change settings or run backups and resets. */}
         {inWorkspace && (
           <div className="creation-card-disclosures">

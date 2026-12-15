@@ -6,6 +6,8 @@
 }
 
 .external-workspace-title {
+  font-family: var(--font-sans);
+  letter-spacing: -0.24px;
   display: flex;
   align-items: center;
   min-width: 0;
@@ -28,8 +30,11 @@
 
 .external-workspace-favicon[data-loaded="true"] {
   position: static;
-  width: 18px;
-  height: 18px;
+  width: 26px;
+  padding: 2px;
+  border-radius: var(--radius-input);
+  background: var(--selected);
+  height: 26px;
   flex: none;
   object-fit: contain;
   margin-right: var(--space-8);
@@ -53,6 +58,7 @@
 }
 
 .external-workspace-pocketize {
+  border-radius: var(--radius-card);
   display: grid;
   gap: var(--space-10);
   padding: var(--space-16);
@@ -75,7 +81,6 @@
   display: grid;
   gap: var(--space-6);
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 13px;
   line-height: 1.5;
   color: var(--text-2);
@@ -120,6 +125,7 @@
 }
 
 .external-workspace-pocketize-prompt {
+  border-radius: var(--radius-inset);
   margin: 0;
   padding: var(--space-10) var(--space-12);
   background: var(--chrome);
@@ -141,15 +147,13 @@
   display: none;
 }
 
+.external-workspace-section > h2,
 .external-workspace-subheading {
   margin: 0;
-  font-size: 12px;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text);
+  font-size: var(--font-size-section);
+  letter-spacing: -0.4px;
+  line-height: 1.35;
 }
-
 .external-workspace-content h2,
 .external-workspace-content p {
   margin: 0;
@@ -166,6 +170,7 @@
 }
 
 .preview-network {
+  border-radius: var(--radius-card);
   border: 1px solid var(--border);
   background: var(--surface);
 }
@@ -173,10 +178,14 @@
 /* Same header as the Preview logs / Runtime variables sections beside it
    (.pane-details): padding only — chevron, weight and colour are shared. */
 .preview-network > summary {
+  border-radius: inherit;
+  font-weight: 500;
   padding: 9px 16px;
 }
 
 .preview-network[open] > summary {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
   border-bottom: 1px solid var(--border);
 }
 
@@ -273,6 +282,7 @@
    name, its hostname and (when declared) its purpose, with no fixed height,
    so nothing clips at narrow widths; a small × at the top right removes it. */
 .preview-network-hosts {
+  border-radius: var(--radius-inset);
   display: grid;
   margin: 0;
   padding: 0;
@@ -305,6 +315,7 @@
 }
 
 .preview-network-host-name {
+  font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -328,7 +339,6 @@
   overflow: hidden;
   margin: var(--space-4) 0 0;
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   line-height: 1.45;
   color: var(--text-dim);
@@ -369,6 +379,7 @@
 }
 
 .preview-network-manual input {
+  font-family: var(--font-mono);
   flex: 1;
   min-width: 0;
   height: 32px;
@@ -407,6 +418,7 @@
 }
 
 .runtime-settings-status {
+  border-radius: var(--radius-small);
   margin: 0;
   padding: var(--space-8) var(--space-10);
   border: 1px solid var(--border-strong);
@@ -508,7 +520,6 @@
 .runtime-variable-purpose {
   margin: 0;
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   line-height: 1.45;
   color: var(--text-dim);
@@ -584,6 +595,7 @@
 }
 
 .runtime-detected-chip {
+  border-radius: var(--radius-small);
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -635,6 +647,7 @@
 }
 
 .runtime-variable-inputs input {
+  font-family: var(--font-mono);
   min-width: 0;
   width: 100%;
   box-sizing: border-box;
@@ -692,13 +705,13 @@
   margin: 0;
   padding-top: var(--space-4);
   font-family: var(--font-sans);
-  font-size-adjust: 0.55;
   font-size: 12px;
   line-height: 1.45;
   color: var(--text-dim);
 }
 
 .runtime-restart-banner {
+  border-radius: var(--radius-inset);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -721,6 +734,7 @@
 }
 
 .runtime-restart-pip {
+  border-radius: 50%;
   width: 6px;
   height: 6px;
   flex: none;

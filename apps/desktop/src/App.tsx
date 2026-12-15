@@ -64,9 +64,11 @@ import { usePocketRoute } from "./usePocketRoute";
 import { IconButton, Segmented, StatusPip } from "./Status";
 import {
   IconAlertTriangle,
+  IconMoon,
   IconPanelLeft,
   IconPanelRight,
   IconReload,
+  IconSun,
 } from "./Icons";
 import { TitleBar } from "./TitleBar";
 import { ColumnDivider } from "./ColumnDivider";
@@ -495,6 +497,9 @@ export default function App() {
 
   const [workspaceControls, setWorkspaceControls] =
     useState<HTMLDivElement | null>(null);
+  const [catalogToolbar, setCatalogToolbar] = useState<HTMLDivElement | null>(
+    null,
+  );
   const [resourceMonitorOpen, setResourceMonitorOpen] = useState(false);
   const [tailscaleReport, setTailscaleReport] = useState<
     | { status: "idle" }
@@ -1335,6 +1340,31 @@ export default function App() {
                 {isCatalogPage && (
                   <TitleBar
                     ariaLabel="Management"
+                    className="catalog-titlebar"
+                    trailing={
+                      <>
+                        <div
+                          ref={setCatalogToolbar}
+                          className="catalog-toolbar"
+                        />
+                        {layout.sidebarCollapsed && (
+                          <IconButton
+                            label={
+                              resolvedTheme === "light"
+                                ? "Switch to dark mode"
+                                : "Switch to light mode"
+                            }
+                            onClick={toggleTheme}
+                          >
+                            {resolvedTheme === "light" ? (
+                              <IconMoon />
+                            ) : (
+                              <IconSun />
+                            )}
+                          </IconButton>
+                        )}
+                      </>
+                    }
                     reserveTrafficLights={layout.sidebarCollapsed}
                     leading={
                       layout.sidebarCollapsed ? (
@@ -1599,6 +1629,7 @@ export default function App() {
                     <div className="pockets-primary">
                       {inTauri ? (
                         <CreationPanel
+                          toolbarHost={catalogToolbar}
                           runtimeReady={runtimeReady}
                           page={route.page === "drafts" ? "drafts" : "live"}
                           onCatalogChange={handleCatalogChange}
@@ -1607,6 +1638,7 @@ export default function App() {
                           refreshKey={refreshKey}
                           usageByProject={usageByProject}
                           cpuCores={sidebarCapacity.cpuCores}
+                          upstreamByProject={upstreamByProject}
                           onUpstreamStatusChange={handleUpstreamStatusChange}
                           runtimeOverview={runtimeOverview}
                           onRuntimeOverviewUpdated={(updated) => {

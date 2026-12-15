@@ -10,6 +10,7 @@
 }
 
 .hub-submission-nested-note {
+  border-radius: var(--radius-inset);
   padding: var(--space-8) var(--space-10);
   border: 1px solid var(--border);
   border-left: 2px solid var(--warn, var(--accent));
@@ -64,6 +65,7 @@
 }
 
 .hub-submission-checks {
+  border-radius: var(--radius-inset);
   list-style: none;
   display: grid;
   margin: 0;
@@ -90,7 +92,7 @@
 }
 
 .hub-submission-check-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
@@ -110,6 +112,7 @@
 }
 
 .hub-submission-snippet {
+  border-radius: var(--radius-inset);
   display: grid;
   border: 1px solid var(--border);
   background: var(--bg);

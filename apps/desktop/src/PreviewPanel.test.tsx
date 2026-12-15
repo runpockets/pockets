@@ -1316,8 +1316,13 @@ describe("preview layout contract", () => {
     expect(soleRuleBody(previewCss, ".preview-overlay-snapshot")).toContain(
       "object-fit: cover;",
     );
-    // Flat by contract (v2 §4): nothing in this pane is rounded.
-    expect(previewCss).not.toMatch(/border-radius/);
+    expect(soleRuleBody(previewCss, ".preview-empty-guide")).toContain(
+      "border-radius: var(--radius-card);",
+    );
+    expect(soleRuleBody(previewCss, ".preview-url")).toContain(
+      "var(--font-mono)",
+    );
+    expect(viewport).not.toContain("border-radius");
   });
 
   it("prefers remoteUrl over loopback url for the embedded iframe and address strip", async () => {

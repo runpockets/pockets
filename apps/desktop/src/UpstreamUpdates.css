@@ -4,6 +4,7 @@
 }
 
 .upstream-badge {
+  border-radius: var(--radius-small);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -37,6 +38,7 @@
 }
 
 .upstream-pip {
+  border-radius: 50%;
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -50,6 +52,7 @@
 }
 
 .upstream-source {
+  font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-dim);
 }
@@ -130,6 +133,7 @@
 }
 
 .upstream-confirm {
+  border-radius: var(--radius-inset);
   display: grid;
   gap: var(--space-10);
   padding: var(--space-10) var(--space-12);

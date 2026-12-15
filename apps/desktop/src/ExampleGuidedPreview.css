@@ -20,6 +20,7 @@
 }
 
 .guided-waiting-card {
+  border-radius: var(--radius-card);
   display: grid;
   gap: var(--space-10);
   max-width: 42ch;

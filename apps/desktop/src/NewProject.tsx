@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { PocketLogo } from "./PocketLogo";
 import { invoke } from "./api";
 import type {
   PreviewApi,
@@ -210,10 +211,12 @@ function formatRepoSpec(repo: string, branch?: string | null): string {
 }
 
 function HubPocketFavicon({
+  name,
   repo,
   branch,
   existingProjectId,
 }: {
+  name: string;
   repo: string;
   branch?: string | null;
   existingProjectId?: string | null;
@@ -225,38 +228,7 @@ function HubPocketFavicon({
   const src = existingProjectId
     ? `/api/projects/${encodeURIComponent(existingProjectId)}/favicon`
     : `/api/hub/favicon?${faviconQuery}`;
-  const [loadState, setLoadState] = useState<{
-    src: string;
-    status: "loaded" | "missing";
-  } | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-
-  const status = loadState?.src === src ? loadState.status : "loading";
-
-  useEffect(() => {
-    const img = imgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      setLoadState({ src, status: "loaded" });
-    }
-  }, [src]);
-
-  if (status === "missing") {
-    return null;
-  }
-
-  return (
-    <img
-      key={src}
-      ref={imgRef}
-      className="new-project-hub-favicon"
-      src={src}
-      alt=""
-      aria-hidden="true"
-      data-loaded={status === "loaded" ? "true" : undefined}
-      onLoad={() => setLoadState({ src, status: "loaded" })}
-      onError={() => setLoadState({ src, status: "missing" })}
-    />
-  );
+  return <PocketLogo name={name} src={src} />;
 }
 
 function formatHubRamFact(
@@ -360,6 +332,7 @@ function HubPocketCard({
         <div className="new-project-hub-title-row">
           <div className="new-project-hub-identity">
             <HubPocketFavicon
+              name={pocket.name}
               repo={pocket.repo}
               branch={pocket.branch}
               existingProjectId={pocket.existingProjectId}

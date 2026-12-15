@@ -108,6 +108,7 @@ button.versions-row .versions-subject {
 }
 
 .versions-live-pip {
+  border-radius: 50%;
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -178,6 +179,7 @@ button.versions-row .versions-subject {
 }
 
 .versions-pending-pip {
+  border-radius: 50%;
   width: 7px;
   height: 7px;
   margin-top: 0.55em;
@@ -193,6 +195,7 @@ button.versions-row .versions-subject {
 /* The git note closes the section as a full-bleed footer, like the mock:
    it cancels the body's padding (see CreationPanel.css). */
 .versions-git {
+  border-radius: var(--radius-inset);
   display: flex;
   gap: var(--space-12);
   align-items: flex-start;
@@ -233,6 +236,7 @@ button.versions-row .versions-subject {
 }
 
 .versions-confirm {
+  border-radius: var(--radius-inset);
   display: grid;
   gap: var(--space-10);
   margin: 0 0 var(--space-10);

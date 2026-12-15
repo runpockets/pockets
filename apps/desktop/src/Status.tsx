@@ -1,17 +1,11 @@
-/**
- * Shared status primitives (pockets-design-update-v2.md §4): the 7×7px
- * square pip that always carries a capitalized word next to it, the two
- * allowed animations (spinner, "working" dots) and the segmented control
- * that replaces v1's `[bracketed]` tabs. All square geometry; all styling
- * lives in styles.css against the token set.
- */
+/** Shared status indicators, activity feedback, and controls. */
 
 import type { ReactNode } from "react";
 
 /* ------------------------------------------------------------------ pip */
 
 /** Running fills `--ok`; Building and Failed fill `--warn`; Stopped is a
-    1px `--text-faint` outline with no fill. Never color alone: the word
+    `--text-dim` outline with no fill. Never color alone: the word
     travels with the pip. */
 export type PipTone = "ok" | "warn" | "stopped";
 
@@ -26,7 +20,7 @@ export function StatusPip({ tone, word }: { tone: PipTone; word: string }) {
 
 /* ----------------------------------------------------------- animations */
 
-/** 10px square, 2px `--warn` border with the right side transparent,
+/** 10px ring, 2px `--warn` border with the right side transparent,
     1.2s linear rotation; static under prefers-reduced-motion (CSS). */
 export function Spinner({ className }: { className?: string }) {
   return (
@@ -37,7 +31,7 @@ export function Spinner({ className }: { className?: string }) {
   );
 }
 
-/** Three 6px `--text-dim` squares, opacity pulse 0.25→1, 1.2s, staggered
+/** Three 6px `--text-dim` dots, opacity pulse 0.25→1, 1.2s, staggered
     0.2s; static under prefers-reduced-motion (CSS). */
 export function WorkingDots({ label = "Working" }: { label?: string }) {
   return (
