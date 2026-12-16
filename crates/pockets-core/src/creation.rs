@@ -376,6 +376,8 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
                 &progress,
             ))
             .await?;
+            progress.mark_running();
+            progress.set_step("Applying update");
             let values = crate::runtime_settings::launch_values(
                 &store,
                 &project.id,
@@ -384,12 +386,13 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
             .await?;
             let staging_dir = ctx.staging_dir()?;
             let _lifecycle = ctx.controller.lifecycle_guard().await;
-            let committed = Box::pin(crate::project_updates::apply_candidate_with_runtime(
+            let committed = Box::pin(crate::project_updates::apply_candidate_with_progress(
                 &store,
                 &rt,
                 candidate,
                 &values,
                 &staging_dir,
+                Some(&progress),
             ))
             .await?;
             Ok(committed)

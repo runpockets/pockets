@@ -16,7 +16,7 @@
 .resource-warnings {
   border-radius: var(--radius-inset);
   padding: 0.65rem 1rem;
-  border-left: 3px solid var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
   background: var(--surface);
   color: var(--warn);
 }

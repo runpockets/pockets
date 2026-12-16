@@ -52,6 +52,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +130,22 @@ pub const DEFAULT_LOG_TAIL: u32 = 200;
 
 /// Maximum number of log lines allowed per installed Pocket log request.
 pub const MAX_LOG_TAIL: u32 = 1000;
+
+/// Inspect the container every N health polls (~2s at 500ms interval) so a
+/// crashed or crash-looping single-container Pocket fails fast instead of
+/// waiting out the entire 30-second health window.
+const READY_INSPECT_EVERY_POLLS: u32 = 4;
+
+/// Restart count at which a restarting container is treated as crash-looping.
+const CRASH_LOOP_RESTART_THRESHOLD: u32 = 2;
+
+/// Number of recent container log lines captured on startup/health failure
+/// before rollback removes the container.
+const STARTUP_FAILURE_LOG_TAIL: u32 = 40;
+
+/// Maximum bytes of collapsed container logs quoted inline in a concise error
+/// summary; the full sanitized tail is appended to the build/update output log.
+const STARTUP_FAILURE_SUMMARY_BYTES: usize = 1024;
 
 /// A fully validated lifecycle target: everything the lifecycle
 /// functions may vary — exact container name, ownership label value,
@@ -464,6 +481,7 @@ impl Target {
                     .as_deref()
                     .is_some_and(|status| status.eq_ignore_ascii_case("restarting"))
         });
+        let exit_code = entry.state.as_ref().and_then(|state| state.exit_code);
         let port = loopback_port(
             entry
                 .network_settings
@@ -488,6 +506,8 @@ impl Target {
             id: entry.id.clone(),
             running,
             restarting,
+            restart_count: entry.restart_count,
+            exit_code,
             url,
             runtime_bindings: entry
                 .config
@@ -533,11 +553,241 @@ pub(crate) struct OwnedContainer {
     pub(crate) running: bool,
     /// Whether Podman reports the container as in restart backoff.
     pub(crate) restarting: bool,
+    /// Number of restarts reported by the engine for this container.
+    pub(crate) restart_count: u32,
+    /// Last exit code reported by the engine, when available.
+    pub(crate) exit_code: Option<i64>,
     /// Validated loopback URL when a safe mapping is reported; `None`
     /// for a stopped container (its mapping may be absent) or when the
     /// lookup did not require a mapping, as for `stop`.
     pub(crate) url: Option<String>,
     runtime_bindings: Option<String>,
+}
+
+/// Structured failure captured when a single-container Pocket crashes,
+/// crash-loops, or times out before passing its HTTP readiness probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetReadinessFailure {
+    /// Human-readable one-sentence summary of what went wrong.
+    pub(crate) headline: String,
+    /// Trimmed, sanitized recent container stdout/stderr logs, captured before
+    /// any rollback tears the container down.
+    pub(crate) logs: Option<String>,
+}
+
+impl TargetReadinessFailure {
+    /// Concise single-paragraph error string suitable for inline UI banners,
+    /// combining the headline with a bounded tail excerpt of the container logs.
+    pub(crate) fn format_concise(&self) -> String {
+        let Some(logs) = self.logs.as_deref() else {
+            return self.headline.clone();
+        };
+        let excerpt = collapse_startup_log_tail(logs);
+        if excerpt.is_empty() {
+            self.headline.clone()
+        } else {
+            format!("{} Container output: {excerpt}", self.headline)
+        }
+    }
+
+    /// Multi-line error string including the full captured log tail, matching
+    /// multi-service startup diagnostics.
+    pub(crate) fn format_with_logs(&self) -> String {
+        match self.logs.as_deref() {
+            Some(logs) if !logs.is_empty() => format!("{}\nRecent logs:\n{logs}", self.headline),
+            _ => self.headline.clone(),
+        }
+    }
+
+    /// Appends the failure summary and full captured container logs into the
+    /// build/update progress log so they are preserved under Technical details
+    /// even after rollback removes the failed container.
+    pub(crate) fn record_to_progress(&self, progress: &crate::builder::BuildProgressHandle) {
+        progress.append_line(&format!(
+            "[pockets] Startup/health check failed: {}",
+            self.headline
+        ));
+        if let Some(logs) = self.logs.as_deref() {
+            if !logs.is_empty() {
+                progress.append_line("[pockets] Container logs (captured before rollback):");
+                for line in logs.lines() {
+                    progress.append_line(line);
+                }
+            }
+        }
+    }
+}
+
+fn is_container_crash_looping(container: &OwnedContainer) -> bool {
+    (container.restarting && container.restart_count >= CRASH_LOOP_RESTART_THRESHOLD)
+        || container.restart_count > CRASH_LOOP_RESTART_THRESHOLD
+}
+
+fn container_failure_headline(container: &OwnedContainer) -> Option<String> {
+    if is_container_crash_looping(container) {
+        return Some(match container.exit_code {
+            Some(code) => format!(
+                "The Pocket container is crash-looping during startup (exit code {code}, {} restarts).",
+                container.restart_count
+            ),
+            None => format!(
+                "The Pocket container is crash-looping during startup ({} restarts).",
+                container.restart_count
+            ),
+        });
+    }
+    if !container.running && !container.restarting {
+        return Some(match container.exit_code {
+            Some(code) => {
+                format!("The Pocket container exited during startup (exit code {code}).")
+            }
+            None => "The Pocket container exited during startup.".to_owned(),
+        });
+    }
+    None
+}
+
+async fn fetch_trimmed_container_logs(rt: &ContainerRuntime, container_id: &str) -> Option<String> {
+    let raw = rt
+        .container_logs(container_id, STARTUP_FAILURE_LOG_TAIL)
+        .await
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn collapse_startup_log_tail(logs: &str) -> String {
+    let collapsed = logs.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= STARTUP_FAILURE_SUMMARY_BYTES {
+        return collapsed;
+    }
+    let mut start = collapsed.len() - (STARTUP_FAILURE_SUMMARY_BYTES - 3);
+    while start < collapsed.len() && !collapsed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...{}", &collapsed[start..])
+}
+
+/// Inspects `target` after a failed start or readiness timeout and captures
+/// its exit/crash-loop reason along with its recent container logs before any
+/// caller removes the container.
+pub(crate) async fn diagnose_target_failure_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    fallback_headline: String,
+) -> TargetReadinessFailure {
+    match lookup_owned(rt, target, false).await {
+        Ok(Some(container)) => {
+            let headline = container_failure_headline(&container).unwrap_or(fallback_headline);
+            let logs = fetch_trimmed_container_logs(rt, &container.id).await;
+            TargetReadinessFailure { headline, logs }
+        }
+        Ok(None) | Err(_) => TargetReadinessFailure {
+            headline: fallback_headline,
+            logs: None,
+        },
+    }
+}
+
+/// Polls the single-container Pocket's loopback health endpoint until it
+/// responds 2xx or the readiness timeout expires, while inspecting the owned
+/// container periodically so a crashed or crash-looping container fails fast
+/// with its startup logs before rollback removes it.
+pub(crate) async fn wait_target_ready_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+    base_url: &str,
+    health_path: &str,
+) -> Result<(), TargetReadinessFailure> {
+    wait_target_ready_with_config(
+        rt,
+        target,
+        base_url,
+        health_path,
+        crate::health::TOTAL_TIMEOUT,
+        crate::health::POLL_INTERVAL,
+        READY_INSPECT_EVERY_POLLS,
+    )
+    .await
+}
+
+pub(crate) async fn wait_target_ready_with_config(
+    rt: &ContainerRuntime,
+    target: &Target,
+    base_url: &str,
+    health_path: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    inspect_every_polls: u32,
+) -> Result<(), TargetReadinessFailure> {
+    let url = crate::health::validated_url(base_url, health_path).map_err(|headline| {
+        TargetReadinessFailure {
+            headline,
+            logs: None,
+        }
+    })?;
+
+    let timeout_headline = || {
+        format!(
+            "The Pocket was not reachable at {url} after {} seconds. \
+             Make sure the Pocket container is running and its web server \
+             has started, then try again.",
+            timeout.as_secs(),
+        )
+    };
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut poll_count: u32 = 0;
+
+    loop {
+        match tokio::time::timeout_at(deadline, crate::health::is_ready(base_url, health_path))
+            .await
+        {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => {}
+            Ok(Err(headline)) => {
+                return Err(TargetReadinessFailure {
+                    headline,
+                    logs: None,
+                });
+            }
+            Err(_elapsed) => {
+                return Err(
+                    diagnose_target_failure_with_runtime(rt, target, timeout_headline()).await,
+                );
+            }
+        }
+
+        poll_count = poll_count.saturating_add(1);
+        if inspect_every_polls > 0 && poll_count.is_multiple_of(inspect_every_polls) {
+            match lookup_owned(rt, target, false).await {
+                Ok(Some(container)) => {
+                    if let Some(headline) = container_failure_headline(&container) {
+                        let logs = fetch_trimmed_container_logs(rt, &container.id).await;
+                        return Err(TargetReadinessFailure { headline, logs });
+                    }
+                }
+                Ok(None) => {
+                    return Err(TargetReadinessFailure {
+                        headline: "The Pocket container stopped unexpectedly during startup."
+                            .to_owned(),
+                        logs: None,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(diagnose_target_failure_with_runtime(rt, target, timeout_headline()).await);
+        }
+        tokio::time::sleep((deadline - now).min(poll_interval)).await;
+    }
 }
 
 /// Reports the target's state from the container runtime without modifying anything.
@@ -1093,17 +1343,20 @@ where
         next,
         &Default::default(),
         Path::new("/tmp"),
+        None,
         on_quiesced,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn replace_target_with_runtime<F, Fut>(
     rt: &ContainerRuntime,
     previous: &Target,
     next: &Target,
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
+    progress: Option<&crate::builder::BuildProgressHandle>,
     on_quiesced: F,
 ) -> Result<ReplacementReceipt, String>
 where
@@ -1166,7 +1419,17 @@ where
 
     on_quiesced().await;
 
-    match start_candidate(rt, next, host_port, &bindings, values, staging_dir).await {
+    match start_candidate(
+        rt,
+        next,
+        host_port,
+        &bindings,
+        values,
+        staging_dir,
+        progress,
+    )
+    .await
+    {
         Ok(status) => Ok(ReplacementReceipt {
             status,
             was_running: true,
@@ -1298,7 +1561,18 @@ async fn inspect_pinned(
     target: &Target,
     port: u16,
 ) -> Result<PocketStatus, String> {
-    let status = inspect_target_with_runtime(rt, target).await?;
+    let (status, _) = inspect_pinned_with_container(rt, target, port).await?;
+    Ok(status)
+}
+
+async fn inspect_pinned_with_container(
+    rt: &ContainerRuntime,
+    target: &Target,
+    port: u16,
+) -> Result<(PocketStatus, Option<OwnedContainer>), String> {
+    let name = target.name();
+    let container = lookup_owned(rt, target, true).await?;
+    let status = status_for(container.clone(), &name);
     if status.state == PocketState::Running
         && status.url.as_deref().and_then(loopback_url_port) != Some(port)
     {
@@ -1307,9 +1581,10 @@ async fn inspect_pinned(
             rt.kind().display_name()
         ));
     }
-    Ok(status)
+    Ok((status, container))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_candidate(
     rt: &ContainerRuntime,
     target: &Target,
@@ -1317,17 +1592,34 @@ async fn start_candidate(
     bindings: &crate::runtime_env::Bindings,
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
+    progress: Option<&crate::builder::BuildProgressHandle>,
 ) -> Result<PocketStatus, String> {
     match rt.kind() {
         EngineKind::Podman => run_pinned_podman(rt.binary(), target, host_port, bindings).await?,
         EngineKind::Docker => run_pinned_docker(rt, target, host_port, values, staging_dir).await?,
     }
-    let status = inspect_pinned(rt, target, host_port).await?;
+    let (status, container) = inspect_pinned_with_container(rt, target, host_port).await?;
     if status.state != PocketState::Running {
-        return Err(format!(
-            "the replacement container is not running: {}",
+        let fallback = format!(
+            "The replacement container is not running: {}",
             status.message
-        ));
+        );
+        let failure = match container {
+            Some(c) => {
+                let headline = container_failure_headline(&c).unwrap_or(fallback);
+                let logs = fetch_trimmed_container_logs(rt, &c.id).await;
+                TargetReadinessFailure { headline, logs }
+            }
+            None => TargetReadinessFailure {
+                headline: fallback,
+                logs: None,
+            },
+        };
+        if let Some(p) = progress {
+            failure.record_to_progress(p);
+            p.append_line("[pockets] Restoring previous version...");
+        }
+        return Err(failure.format_concise());
     }
     Ok(status)
 }
@@ -1730,6 +2022,8 @@ struct InspectEntry {
     id: String,
     #[serde(rename = "Name")]
     name: String,
+    #[serde(rename = "RestartCount", default)]
+    restart_count: u32,
     #[serde(rename = "State")]
     state: Option<InspectState>,
     #[serde(rename = "Config")]
@@ -1744,6 +2038,8 @@ struct InspectState {
     running: bool,
     #[serde(rename = "Restarting", default)]
     restarting: bool,
+    #[serde(rename = "ExitCode", default)]
+    exit_code: Option<i64>,
     #[serde(rename = "Status", default)]
     status: Option<String>,
 }
@@ -3268,7 +3564,10 @@ exit 0
         )
         .await
         .expect_err("a candidate that exits immediately must fail the replacement");
-        assert!(err.contains("is not running"), "original failure: {err}");
+        assert!(
+            err.contains("exited during startup"),
+            "original failure: {err}"
+        );
         assert!(
             err.contains(&format!("restored and is running on port {HOST_PORT}")),
             "the rollback outcome must be stated: {err}"
@@ -3292,10 +3591,12 @@ exit 0
                 lookup.clone(),
                 inspected.clone(),
                 format!("rm -f {ID}"),
-                // The candidate runs but is not up when reconciled.
+                // The candidate runs, is not up when reconciled, and has its
+                // recent logs captured before rollback removes it.
                 pinned_run_line(NEW_IMAGE, HOST_PORT),
                 lookup.clone(),
                 inspected.clone(),
+                format!("logs --tail {STARTUP_FAILURE_LOG_TAIL} {ID}"),
                 // Rollback removes the candidate container, then puts
                 // the previous one back pinned to the same port.
                 lookup.clone(),
@@ -3706,5 +4007,184 @@ exit 0
         assert_eq!(status.state, PocketState::Running);
         assert_eq!(status.url.as_deref(), Some("http://127.0.0.1:18799"));
         assert!(has_owned_volume_with_runtime(&rt, &target).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wait_target_ready_fails_fast_with_logs_when_container_exits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("{MANAGED_NAME_PREFIX}{MANAGED_ID}");
+        let owner = format!("{MANAGED_OWNERSHIP_PREFIX}{MANAGED_ID}");
+        let script = format!(
+            r#"
+            if [ "$1" = "ps" ]; then
+                printf '[{{"Id":"{ID}","Names":["{name}"]}}]'
+                exit 0
+            fi
+            if [ "$1" = "inspect" ]; then
+                printf '[{{"Id":"{ID}","Name":"{name}","RestartCount":0,"State":{{"Running":false,"Restarting":false,"ExitCode":1,"Status":"exited"}},"Config":{{"Labels":{{"{OWNERSHIP_LABEL}":"{owner}"}}}}}}]'
+                exit 0
+            fi
+            if [ "$1" = "logs" ]; then
+                printf 'Error [ERR_MODULE_NOT_FOUND]: Cannot find module /app/pocket/village-layout.ts\n'
+                exit 0
+            fi
+            exit 1
+            "#
+        );
+        let (bin, _) = fake_podman(dir.path(), &script);
+        let rt = ContainerRuntime::podman(&bin);
+        let target = managed_target();
+        let unused_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+        let failure = wait_target_ready_with_config(
+            &rt,
+            &target,
+            &format!("http://127.0.0.1:{unused_port}"),
+            "/health",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            1,
+        )
+        .await
+        .expect_err("exited container must fail readiness immediately");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "expected fast failure instead of full timeout, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            failure
+                .headline
+                .contains("exited during startup (exit code 1)"),
+            "unexpected headline: {}",
+            failure.headline
+        );
+        assert!(
+            failure
+                .logs
+                .as_deref()
+                .is_some_and(|l| l.contains("ERR_MODULE_NOT_FOUND")),
+            "expected container logs to be captured: {:?}",
+            failure.logs
+        );
+        assert!(failure.format_concise().contains("ERR_MODULE_NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn wait_target_ready_fails_fast_with_logs_when_container_crash_loops() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("{MANAGED_NAME_PREFIX}{MANAGED_ID}");
+        let owner = format!("{MANAGED_OWNERSHIP_PREFIX}{MANAGED_ID}");
+        let script = format!(
+            r#"
+            if [ "$1" = "ps" ]; then
+                printf '[{{"Id":"{ID}","Names":["{name}"]}}]'
+                exit 0
+            fi
+            if [ "$1" = "inspect" ]; then
+                printf '[{{"Id":"{ID}","Name":"{name}","RestartCount":2,"State":{{"Running":false,"Restarting":true,"ExitCode":1,"Status":"restarting"}},"Config":{{"Labels":{{"{OWNERSHIP_LABEL}":"{owner}"}}}}}}]'
+                exit 0
+            fi
+            if [ "$1" = "logs" ]; then
+                printf 'FATAL: missing config file\n'
+                exit 0
+            fi
+            exit 1
+            "#
+        );
+        let (bin, _) = fake_podman(dir.path(), &script);
+        let rt = ContainerRuntime::podman(&bin);
+        let target = managed_target();
+        let unused_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let failure = wait_target_ready_with_config(
+            &rt,
+            &target,
+            &format!("http://127.0.0.1:{unused_port}"),
+            "/health",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            1,
+        )
+        .await
+        .expect_err("crash-looping container must fail readiness");
+
+        assert!(
+            failure
+                .headline
+                .contains("crash-looping during startup (exit code 1, 2 restarts)"),
+            "unexpected headline: {}",
+            failure.headline
+        );
+        assert!(
+            failure
+                .logs
+                .as_deref()
+                .is_some_and(|l| l.contains("FATAL: missing config file")),
+            "expected crash-loop logs: {:?}",
+            failure.logs
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_target_ready_timeout_captures_running_container_logs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("{MANAGED_NAME_PREFIX}{MANAGED_ID}");
+        let owner = format!("{MANAGED_OWNERSHIP_PREFIX}{MANAGED_ID}");
+        let script = format!(
+            r#"
+            if [ "$1" = "ps" ]; then
+                printf '[{{"Id":"{ID}","Names":["{name}"]}}]'
+                exit 0
+            fi
+            if [ "$1" = "inspect" ]; then
+                printf '[{{"Id":"{ID}","Name":"{name}","RestartCount":0,"State":{{"Running":true,"Restarting":false,"ExitCode":0,"Status":"running"}},"Config":{{"Labels":{{"{OWNERSHIP_LABEL}":"{owner}"}}}}}}]'
+                exit 0
+            fi
+            if [ "$1" = "logs" ]; then
+                printf 'Listening on wrong port 3000\n'
+                exit 0
+            fi
+            exit 1
+            "#
+        );
+        let (bin, _) = fake_podman(dir.path(), &script);
+        let rt = ContainerRuntime::podman(&bin);
+        let target = managed_target();
+        let unused_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let failure = wait_target_ready_with_config(
+            &rt,
+            &target,
+            &format!("http://127.0.0.1:{unused_port}"),
+            "/health",
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            2,
+        )
+        .await
+        .expect_err("unreachable endpoint must time out");
+
+        assert!(
+            failure.headline.contains("was not reachable at"),
+            "unexpected headline: {}",
+            failure.headline
+        );
+        assert!(
+            failure
+                .logs
+                .as_deref()
+                .is_some_and(|l| l.contains("Listening on wrong port 3000")),
+            "expected timeout logs: {:?}",
+            failure.logs
+        );
     }
 }

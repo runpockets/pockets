@@ -272,8 +272,12 @@
   cursor: pointer;
 }
 
+/* Restate the fill: the global `button:hover` rule would otherwise swap in
+   the dark selected surface under the dark on-accent label. */
 .app-update-primary:hover:not(:disabled) {
-  opacity: 0.9;
+  border-color: color-mix(in srgb, var(--accent) 85%, var(--bg));
+  background: color-mix(in srgb, var(--accent) 85%, var(--bg));
+  color: var(--on-accent);
 }
 
 .app-update-primary:disabled {

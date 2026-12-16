@@ -23,7 +23,7 @@ import {
 } from "./formatBytes";
 import { useOverlay } from "./OverlayContext";
 import type { PocketUsage } from "./PocketSidebar";
-import { type PipTone } from "./Status";
+import { Spinner, type PipTone } from "./Status";
 import {
   IconArrowUpRight,
   IconExternalLink,
@@ -244,6 +244,37 @@ interface ActiveBuild {
   running: boolean;
   status: BuildStatus | null;
   error: string | null;
+}
+
+function LiveUpdateProgress({ status }: { status: BuildStatus | null }) {
+  const active = status?.state === "running";
+  const pull = active ? status.pull : null;
+  const phase =
+    !status || status.state === "idle"
+      ? "Preparing update…"
+      : active
+        ? "Updating…"
+        : "Finishing update…";
+  const detail = pull ? formatPullSummary(pull) : active && status.step;
+  return (
+    <div className="live-update-progress">
+      <Spinner />
+      <span role="status">{phase}</span>
+      {typeof status?.elapsedSecs === "number" && (
+        <span className="live-update-elapsed">
+          {formatElapsedSecs(status.elapsedSecs)}
+        </span>
+      )}
+      {detail && (
+        <span
+          className="live-update-detail"
+          title={pull ? `${pull.image} · ${detail}` : detail}
+        >
+          {detail}
+        </span>
+      )}
+    </div>
+  );
 }
 
 export interface ServiceStatusView {
@@ -2891,6 +2922,7 @@ function ProjectCard({
   // build shows neither — the code is already applied.
   const built = isBuilt(project);
   const live = !inWorkspace && project.phase === "installed";
+  const liveUpdate = live && build?.running ? build : null;
   const compact = live && liveGroup(status, runtimeReady) === "stopped";
   const pending = hasPendingChanges(project);
   const unsynced = project.unsyncedChanges === true;
@@ -2929,10 +2961,10 @@ function ProjectCard({
     !busy &&
     runtimeReady &&
     (running === true || degraded === true || status?.status === "error");
-  // The card's one status word (v2 §8), aligned with PocketSidebar's honest
-  // status mapping: Building/Checking/Starting/Unavailable use `warn`,
-  // running-and-ready uses `ok`, and Draft/Stopped use `stopped`.
-  const header: { word: string; tone: PipTone } = build?.running
+  // Live cards show update progress in the footer. The header still
+  // describes the installed container while the replacement builds.
+  const building = build?.running && !live;
+  const header: { word: string; tone: PipTone } = building
     ? { word: "Building", tone: "warn" }
     : !built
       ? { word: "Draft", tone: "stopped" }
@@ -3062,14 +3094,16 @@ function ProjectCard({
   // what is waiting, plus the button that applies it. A local change is
   // applied by the card's own Update; an upstream-only update is reviewed
   // under Manage.
-  const showUpdateBanner = hasWaitingUpdate;
+  const showUpdateBanner = hasWaitingUpdate && !liveUpdate;
+  const showInstalledActions = built && !liveUpdate;
+  const showBuildSection =
+    !liveUpdate &&
+    ((inWorkspace && hasChanges && built) ||
+      build !== null ||
+      (canBuild && !runtimeReady));
   const bannerHostsBuild = showUpdateBanner && hasLocalUpdate && canBuild;
   const updateBannerText = [
-    hasLocalUpdate
-      ? unsynced
-        ? "Unsynced changes"
-        : "Changes waiting on update"
-      : null,
+    hasLocalUpdate ? (unsynced ? "Unsynced changes" : "Local changes") : null,
     upstreamUpdateDetail,
   ]
     .filter((part): part is string => part !== null)
@@ -3382,20 +3416,23 @@ function ProjectCard({
         <p className="creation-edited-from">Edited from {editedFromName}</p>
       )}
       {!inWorkspace && !live && description}
-      {compact && !showUpdateBanner && typeof builtAt === "number" && (
-        <time
-          className="live-built"
-          title={builtDate ?? undefined}
-          dateTime={new Date(builtAt * 1000).toISOString()}
-        >
-          Built{" "}
-          {new Date(builtAt * 1000).toLocaleDateString(undefined, {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          })}
-        </time>
-      )}
+      {compact &&
+        !showUpdateBanner &&
+        !liveUpdate &&
+        typeof builtAt === "number" && (
+          <time
+            className="live-built"
+            title={builtDate ?? undefined}
+            dateTime={new Date(builtAt * 1000).toISOString()}
+          >
+            Built{" "}
+            {new Date(builtAt * 1000).toLocaleDateString(undefined, {
+              day: "numeric",
+              month: "short",
+              year: "numeric",
+            })}
+          </time>
+        )}
       {!live && meta.length > 0 && (
         <p className="creation-card-meta">
           {meta.map((item) => (
@@ -3406,9 +3443,7 @@ function ProjectCard({
         </p>
       )}
 
-      {((inWorkspace && hasChanges && built) ||
-        build !== null ||
-        (canBuild && !runtimeReady)) && (
+      {showBuildSection && (
         <section
           className="creation-build-section"
           aria-live="polite"
@@ -3453,7 +3488,7 @@ function ProjectCard({
 
           {failed && (
             <p className="error">
-              The build failed.{" "}
+              {built ? "The update failed." : "The build failed."}{" "}
               {/* The current invocation's rejection first: a rejected
                   request (busy guard, runtime unavailable, pre-build
                   failure) leaves a previous run's `failed` status
@@ -3592,6 +3627,7 @@ function ProjectCard({
         )}
 
         <div className="creation-command-row">
+          {liveUpdate && <LiveUpdateProgress status={liveUpdate.status} />}
           {live &&
             runtimeReady &&
             running &&
@@ -3635,7 +3671,7 @@ function ProjectCard({
 
           <div className="creation-card-actions">
             <div className="creation-card-buttons">
-              {built && (
+              {showInstalledActions && (
                 <button
                   type="button"
                   className={
@@ -3655,22 +3691,26 @@ function ProjectCard({
                 </button>
               )}
               {canBuild &&
+                !liveUpdate &&
                 !bannerHostsBuild &&
                 renderBuildButton(
                   buildPrimary
                     ? "creation-build button-primary"
                     : "creation-build",
                 )}
-              {!live && onSelectProject && (
+              {(!live || liveUpdate) && onSelectProject && (
                 <button
                   type="button"
                   className="creation-chat"
+                  title={
+                    liveUpdate ? "Open Manage for build output" : undefined
+                  }
                   onClick={() => onSelectProject(project.id)}
                 >
                   Manage
                 </button>
               )}
-              {built &&
+              {showInstalledActions &&
                 !compact &&
                 (showStart ? (
                   <button

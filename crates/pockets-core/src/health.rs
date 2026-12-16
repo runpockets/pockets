@@ -26,10 +26,10 @@ const LOOPBACK_HOST: &str = "127.0.0.1";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Total time [`wait_ready`] spends probing before giving up.
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Pause between probes while waiting for readiness.
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Probe `base_url` + `path` once.
 ///
@@ -96,7 +96,7 @@ fn probe_client() -> Result<reqwest::Client, String> {
 }
 
 /// Validate `base_url` + `path` and combine them into the probe URL.
-fn validated_url(base_url: &str, path: &str) -> Result<Url, String> {
+pub(crate) fn validated_url(base_url: &str, path: &str) -> Result<Url, String> {
     validate_health_path(path)?;
 
     let mut url =

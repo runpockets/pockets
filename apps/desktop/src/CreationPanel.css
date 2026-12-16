@@ -570,7 +570,6 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
   margin: 0;
   padding: var(--space-8) var(--space-10);
   border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
-  border-left: 3px solid var(--warn);
   background: color-mix(in srgb, var(--warn) 10%, var(--card));
   color: var(--text);
   font-size: 12px;
@@ -1744,11 +1743,6 @@ button.creation-lightbox-close {
   padding: var(--space-10) var(--space-12);
   background: var(--bg);
   border: 1px solid var(--border);
-  border-left: 2px solid var(--warn);
-}
-
-.external-drives-panel[data-state="enabled"] {
-  border-left-color: var(--ok);
 }
 
 .external-drives-head {

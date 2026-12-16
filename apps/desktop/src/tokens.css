@@ -57,28 +57,28 @@
 }
 
 :root[data-theme="dark"] {
-  --bg: #161616; /* app background, chat and preview panes */
-  --chrome: #111111; /* header and sidebar background */
-  --surface: #1e1e1e; /* inputs, composer, URL bar, buttons */
-  --card: #1a1a1a; /* activity cards, pocket cards */
-  --selected: #262626; /* selected item, user bubble, bar track */
-  --segment-active: #2e2e2e; /* active segment in segmented controls */
-  --border: #2c2c2c; /* all dividers and 1px outlines */
-  --border-strong: #333333; /* bubble outline, New pocket outline */
-  --border-input: #3a3a3a; /* composer outline, dashed "new" card */
-  --preview-frame: #2c2c2c; /* border around the preview viewport */
-  --text: #ececec; /* primary text */
-  --text-2: #c4c4c4; /* unselected names, descriptions, URL host */
-  --text-dim: #9b9b9b; /* labels, metadata, placeholders, bar fill */
-  --text-faint: #6e6e6e; /* decorative: hint borders, stopped-pip outline */
-  --separator: #5a5a5a; /* decorative: breadcrumb "/" */
-  --ok: #6bcb8b; /* running pip, success check, +N lines */
+  --bg: #0c0e11; /* app background, chat and preview panes */
+  --chrome: #12161a; /* header and sidebar background */
+  --surface: #1a1f24; /* inputs, composer, URL bar, buttons */
+  --card: #161a1e; /* activity cards, pocket cards */
+  --selected: #242930; /* selected item, user bubble, bar track */
+  --segment-active: #2c323b; /* active segment in segmented controls */
+  --border: #262b31; /* all dividers and 1px outlines */
+  --border-strong: #31373e; /* bubble outline, New pocket outline */
+  --border-input: #394048; /* composer outline, dashed "new" card */
+  --preview-frame: #262b31; /* border around the preview viewport */
+  --text: #ebeff2; /* primary text */
+  --text-2: #b8c0c8; /* unselected names, descriptions, URL host */
+  --text-dim: #969fa8; /* labels, metadata, placeholders, bar fill */
+  --text-faint: #656d76; /* decorative: hint borders, stopped-pip outline */
+  --separator: #4f5760; /* decorative: breadcrumb "/" */
+  --ok: #97c076; /* running pip, success check, +N lines */
   --info: #7ab3ff; /* update available indicator */
   --warn: #e0b45c; /* building pip, spinner, progress, −N lines */
   --danger: #e57373; /* errors, irreversible destructive actions */
-  --accent: #ececec; /* send fill, primary button, logo inner block */
-  --on-accent: #161616; /* icon/text on accent fills */
-  --button-neutral: #222222; /* "Open chat"-style action fill (v2 §8) */
+  --accent: #97c076; /* send fill, primary button, logo inner block */
+  --on-accent: #0c0e11; /* icon/text on accent fills */
+  --button-neutral: #20242a; /* "Open chat"-style action fill (v2 §8) */
 }
 
 :root[data-theme="light"] {

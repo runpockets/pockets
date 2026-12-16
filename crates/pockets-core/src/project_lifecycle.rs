@@ -201,12 +201,13 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
                     )
                     .await?;
                     let _rebuild_lock = ctx.controller.lifecycle_guard().await;
-                    crate::project_updates::apply_candidate_with_runtime(
+                    crate::project_updates::apply_candidate_with_progress(
                         &store,
                         &rt,
                         candidate,
                         &values_for_rebuild,
                         &staging_dir,
+                        Some(&progress),
                     )
                     .await
                 }
@@ -1734,11 +1735,24 @@ async fn finish_start_with_runtime(
     let url = match &status.url {
         Some(url) if status.state == PocketState::Running => url.clone(),
         _ => {
-            return Err(format!("The Pocket did not start. {}", status.message));
+            let failure = pocket::diagnose_target_failure_with_runtime(
+                rt,
+                target,
+                format!("The Pocket did not start. {}", status.message),
+            )
+            .await;
+            return Err(failure.format_with_logs());
         }
     };
 
-    health::wait_ready(&url, &project.installed_manifest().web.healthcheck).await?;
+    pocket::wait_target_ready_with_runtime(
+        rt,
+        target,
+        &url,
+        &project.installed_manifest().web.healthcheck,
+    )
+    .await
+    .map_err(|failure| failure.format_with_logs())?;
     view_with_runtime(rt, target, project).await
 }
 

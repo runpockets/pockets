@@ -450,6 +450,116 @@ describe("CreationPanel build retry", () => {
     return { promise, resolve, reject };
   }
 
+  it("replaces pending changes and disabled actions with live update progress until failure", async () => {
+    const pending = deferred();
+    const firstPoll = deferred();
+    const project = {
+      ...INSTALLED,
+      installed: {
+        imageId: INSTALLED.builtImageId,
+        manifest: INSTALLED.manifest,
+        sourceDigest: "previous",
+      },
+    };
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === "list_projects") return [project];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status")
+        return {
+          state: "running",
+          ready: true,
+          url: "http://timer.localhost/",
+        };
+      if (cmd === "build_project") return pending.promise;
+      if (cmd === "project_build_status") return firstPoll.promise;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const select = vi.fn();
+    render(<CreationPanel runtimeReady page="live" onSelectProject={select} />);
+    const card = within(
+      await screen.findByRole("article", { name: "Timer Pocket" }),
+    );
+    await card.findByRole("button", { name: "Visit" });
+    expect(card.getByText("Local changes")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "Update" }));
+    expect(card.getByText("Preparing update…")).toBeTruthy();
+    expect(card.queryByText("Local changes")).toBeNull();
+    expect(
+      card.queryByRole("button", {
+        name: /^(Visit|Stop|Update|Building…|Packaging…)$/,
+      }),
+    ).toBeNull();
+    await act(async () =>
+      firstPoll.resolve({
+        state: "running",
+        elapsedSecs: 65,
+        step: "Installing dependencies",
+      }),
+    );
+    expect(card.getByRole("status").textContent).toBe("Updating…");
+    expect(card.getByText("1m 5s")).toBeTruthy();
+    expect(card.getByText("Installing dependencies")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "Manage" }));
+    expect(select).toHaveBeenCalledWith(project.id);
+    await act(async () => pending.reject(new Error("Build interrupted")));
+    expect(card.queryByText("Updating…")).toBeNull();
+    expect(card.getByRole("button", { name: "Retry update" })).toBeTruthy();
+    expect(card.getByRole("button", { name: "Visit" })).toBeTruthy();
+    expect(card.getByRole("button", { name: "Stop" })).toBeTruthy();
+  });
+
+  it("labels a failed update on an installed Pocket as an update failure rather than a build failure", async () => {
+    const pending = deferred();
+    const project = {
+      ...INSTALLED,
+      installed: {
+        imageId: INSTALLED.builtImageId,
+        manifest: INSTALLED.manifest,
+        sourceDigest: "previous",
+      },
+    };
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === "list_projects") return [project];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status")
+        return {
+          state: "running",
+          ready: true,
+          url: "http://timer.localhost/",
+        };
+      if (cmd === "build_project") return pending.promise;
+      if (cmd === "project_build_status")
+        return {
+          state: "failed",
+          log: "[pockets] Container logs (captured before rollback):\nError [ERR_MODULE_NOT_FOUND]",
+          truncated: false,
+          error:
+            "The update did not become healthy: The Pocket container exited during startup (exit code 1).",
+        };
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const host = manageHost();
+    render(
+      <CreationPanel
+        runtimeReady
+        page="live"
+        workspace={{ project: project as Project, host }}
+      />,
+    );
+    const manage = within(host);
+    fireEvent.click(await manage.findByRole("button", { name: "Update" }));
+    await act(async () =>
+      pending.reject(
+        new Error(
+          "The update did not become healthy: The Pocket container exited during startup (exit code 1).",
+        ),
+      ),
+    );
+    expect(await manage.findByText(/The update failed\./)).toBeTruthy();
+    expect(manage.queryByText(/The build failed\./)).toBeNull();
+  });
+
   it("surfaces new running progress after retrying a failed build", async () => {
     // Only the 1s build-log interval is virtual; findBy*/waitFor* keep real
     // timeouts, and the test advances ticks explicitly inside act().

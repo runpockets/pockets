@@ -335,6 +335,16 @@ async fn restore_v2_after_failure(
     }
 }
 
+fn format_unhealthy_cause(detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') {
+        format!("The update did not become healthy: {trimmed}")
+    } else {
+        format!("The update did not become healthy: {trimmed}.")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_v2_candidate_with_runtime(
     store: &Store,
     rt: &crate::engine::ContainerRuntime,
@@ -342,6 +352,7 @@ async fn apply_v2_candidate_with_runtime(
     next: Project,
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
+    progress: Option<&crate::builder::BuildProgressHandle>,
 ) -> Result<Project, String> {
     let installed = previous
         .installed
@@ -415,8 +426,13 @@ async fn apply_v2_candidate_with_runtime(
     };
 
     if was_running {
+        if let Some(p) = progress {
+            p.mark_running();
+            p.set_step("Starting updated Pocket and checking health");
+            p.append_line("[pockets] Starting updated Pocket and checking health...");
+        }
         let start_result: Result<(), String> = if replacement.manifest.is_v2() {
-            crate::project_lifecycle::start_v2_project_with_runtime(
+            let v2_res = crate::project_lifecycle::start_v2_project_with_runtime(
                 store,
                 rt,
                 &next,
@@ -429,15 +445,25 @@ async fn apply_v2_candidate_with_runtime(
                 if view.status.state == PocketState::Running {
                     Ok(())
                 } else {
-                    Err("the updated services did not reach a running state".to_owned())
+                    Err("The updated services did not reach a running state.".to_owned())
                 }
-            })
+            });
+            if let Err(err) = &v2_res {
+                if let Some(p) = progress {
+                    p.append_line("[pockets] Startup/health check failed:");
+                    for line in err.lines() {
+                        p.append_line(line);
+                    }
+                    p.append_line("[pockets] Restoring previous version...");
+                }
+            }
+            v2_res
         } else {
             let next_target =
                 Target::managed(&replacement.manifest, &next.id, &replacement.image_id)?
                     .with_network_mode(next.network_mode)
                     .with_memory_limit_bytes(next.memory_limit_bytes);
-            match pocket::start_target_with_runtime(
+            let v1_res = match pocket::start_target_with_runtime(
                 rt,
                 &next_target,
                 values,
@@ -449,12 +475,33 @@ async fn apply_v2_candidate_with_runtime(
             {
                 Ok(status) => match &status.url {
                     Some(url) if status.state == PocketState::Running => {
-                        crate::health::wait_ready(url, &replacement.manifest.web.healthcheck).await
+                        pocket::wait_target_ready_with_runtime(
+                            rt,
+                            &next_target,
+                            url,
+                            &replacement.manifest.web.healthcheck,
+                        )
+                        .await
                     }
-                    _ => Err("the updated container did not reach a running state".to_owned()),
+                    _ => Err(pocket::diagnose_target_failure_with_runtime(
+                        rt,
+                        &next_target,
+                        "The updated container did not reach a running state.".to_owned(),
+                    )
+                    .await),
                 },
-                Err(err) => Err(err),
-            }
+                Err(err) => Err(pocket::TargetReadinessFailure {
+                    headline: err,
+                    logs: None,
+                }),
+            };
+            v1_res.map_err(|failure| {
+                if let Some(p) = progress {
+                    failure.record_to_progress(p);
+                    p.append_line("[pockets] Restoring previous version...");
+                }
+                failure.format_concise()
+            })
         };
         if let Err(error) = start_result {
             return Err(restore_v2_after_failure(
@@ -467,14 +514,22 @@ async fn apply_v2_candidate_with_runtime(
                 was_running,
                 values,
                 staging_dir,
-                format!("The update did not become healthy: {error}."),
+                format_unhealthy_cause(&error),
             )
             .await);
         }
     }
 
     match save_installation(store, &previous, next.clone()).await {
-        Ok(project) => Ok(project),
+        Ok(project) => {
+            if let Some(p) = progress {
+                if was_running {
+                    p.append_line("[pockets] Update applied and verified healthy.");
+                }
+                p.mark_succeeded();
+            }
+            Ok(project)
+        }
         Err(error) => Err(restore_v2_after_failure(
             store,
             rt,
@@ -501,6 +556,20 @@ pub(crate) async fn apply_candidate_with_runtime(
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
 ) -> Result<Project, String> {
+    apply_candidate_with_progress(store, rt, candidate, values, staging_dir, None).await
+}
+
+/// Same as [`apply_candidate_with_runtime`], streaming startup/health progress
+/// and any pre-rollback container logs into `progress` so they remain visible
+/// under Technical details.
+pub(crate) async fn apply_candidate_with_progress(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    candidate: BuiltCandidate,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+    progress: Option<&crate::builder::BuildProgressHandle>,
+) -> Result<Project, String> {
     let root = store.root().to_path_buf();
     let (previous, next) =
         tokio::task::spawn_blocking(move || prepare_installation(&Store::new(root), &candidate))
@@ -508,7 +577,11 @@ pub(crate) async fn apply_candidate_with_runtime(
             .map_err(|_| "preparing the installed revision was interrupted".to_owned())??;
 
     let Some(installed) = previous.installed.as_ref() else {
-        return save_installation(store, &previous, next).await;
+        let saved = save_installation(store, &previous, next).await?;
+        if let Some(p) = progress {
+            p.mark_succeeded();
+        }
+        return Ok(saved);
     };
     let replacement = next.installed.as_ref().ok_or("the update has no image")?;
     if installed.manifest.is_v2() || replacement.manifest.is_v2() {
@@ -519,6 +592,7 @@ pub(crate) async fn apply_candidate_with_runtime(
             next,
             values,
             staging_dir,
+            progress,
         ))
         .await;
     }
@@ -532,6 +606,11 @@ pub(crate) async fn apply_candidate_with_runtime(
     if current.state == PocketState::Running {
         crate::local_sites::Site::Managed(&previous)
             .running_address(store, current.url.as_deref())?;
+        if let Some(p) = progress {
+            p.mark_running();
+            p.set_step("Starting updated Pocket and checking health");
+            p.append_line("[pockets] Starting updated Pocket and checking health...");
+        }
     }
     let receipt = pocket::replace_target_with_runtime(
         rt,
@@ -539,6 +618,7 @@ pub(crate) async fn apply_candidate_with_runtime(
         &next_target,
         values,
         staging_dir,
+        progress,
         || async {
             if let Err(err) = crate::data_snapshots::capture_pre_update_with_runtime(
                 store,
@@ -559,14 +639,29 @@ pub(crate) async fn apply_candidate_with_runtime(
     let readiness = if receipt.was_running {
         match &receipt.status.url {
             Some(url) if receipt.status.state == PocketState::Running => {
-                crate::health::wait_ready(url, &replacement.manifest.web.healthcheck).await
+                pocket::wait_target_ready_with_runtime(
+                    rt,
+                    &next_target,
+                    url,
+                    &replacement.manifest.web.healthcheck,
+                )
+                .await
             }
-            _ => Err("the updated container did not reach a running state".to_owned()),
+            _ => Err(pocket::diagnose_target_failure_with_runtime(
+                rt,
+                &next_target,
+                "The updated container did not reach a running state.".to_owned(),
+            )
+            .await),
         }
     } else {
         Ok(())
     };
-    if let Err(error) = readiness {
+    if let Err(failure) = readiness {
+        if let Some(p) = progress {
+            failure.record_to_progress(p);
+            p.append_line("[pockets] Restoring previous version...");
+        }
         return Err(restore_after_failure(
             rt,
             &next_target,
@@ -575,12 +670,20 @@ pub(crate) async fn apply_candidate_with_runtime(
             &installed.manifest.web.healthcheck,
             values,
             staging_dir,
-            format!("The update did not become healthy: {error}."),
+            format_unhealthy_cause(&failure.format_concise()),
         )
         .await);
     }
     match save_installation(store, &previous, next).await {
-        Ok(project) => Ok(project),
+        Ok(project) => {
+            if let Some(p) = progress {
+                if receipt.was_running {
+                    p.append_line("[pockets] Update applied and verified healthy.");
+                }
+                p.mark_succeeded();
+            }
+            Ok(project)
+        }
         Err(error) => Err(restore_after_failure(
             rt,
             &next_target,
@@ -960,6 +1063,221 @@ exit 0
         assert!(
             !log.lines().any(|l| l.starts_with("run ")),
             "stopped v2 pocket must stay stopped after update; got:\n{log}"
+        );
+    }
+
+    #[test]
+    fn format_unhealthy_cause_avoids_double_period() {
+        assert_eq!(
+            format_unhealthy_cause("The Pocket container exited during startup (exit code 1)."),
+            "The update did not become healthy: The Pocket container exited during startup (exit code 1)."
+        );
+        assert_eq!(
+            format_unhealthy_cause("missing module"),
+            "The update did not become healthy: missing module."
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_running_update_captures_container_logs_into_progress_and_error_before_rollback() {
+        let (temp, store, project) = fixture();
+        let installed = apply_candidate(
+            &store,
+            Path::new("/missing-podman"),
+            candidate(project, 'a'),
+        )
+        .await
+        .unwrap();
+
+        let old_digest = format!("sha256:{}", "a".repeat(64));
+        let new_digest = format!("sha256:{}", "b".repeat(64));
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let cname = format!("{}{}", pocket::MANAGED_NAME_PREFIX, installed.id);
+        let ownership = format!("{}{}", pocket::MANAGED_OWNERSHIP_PREFIX, installed.id);
+        let vol = format!("{}{}-data", pocket::MANAGED_NAME_PREFIX, installed.id);
+        let cid_old = "1111111111111111111111111111111111111111111111111111111111111111";
+        let cid_new = "2222222222222222222222222222222222222222222222222222222222222222";
+        let state_file = temp.path().join("phase.state");
+        let inspect_count_file = temp.path().join("new_inspect.count");
+        let restored_marker = temp.path().join("restored.marker");
+        let record = temp.path().join("podman.log");
+        std::fs::write(&state_file, "old_running").unwrap();
+
+        // Fake podman script:
+        // - Initially serves the old container as running on `port`.
+        // - When `run` is called with `new_digest`, reports the new container as
+        //   running on the first inspect (right after `run`), then exited (code 1)
+        //   on subsequent inspects so `wait_target_ready_with_runtime` catches it
+        //   and grabs its logs before rollback removes it.
+        // - When `run` is called with `old_digest` (rollback), marks `restored_marker`
+        //   so the background health server answers 200 OK for recovery.
+        let script = format!(
+            r#"#!/bin/sh
+{{ printf '%s ' "$@"; printf '\n'; }} >> '{record}'
+state=$(cat '{state}' 2>/dev/null || printf 'none')
+case "$1" in
+  ps)
+    case "$state" in
+      old_running|restored_running)
+        printf '[{{"Id":"{cid_old}","Names":["{cname}"]}}]\n'
+        ;;
+      new_running|new_exited)
+        printf '[{{"Id":"{cid_new}","Names":["{cname}"]}}]\n'
+        ;;
+      *)
+        printf '[]\n'
+        ;;
+    esac
+    ;;
+  inspect)
+    case "$state" in
+      old_running|restored_running)
+        printf '[{{"Id":"{cid_old}","Name":"{cname}","RestartCount":0,"State":{{"Status":"running","Running":true,"Restarting":false,"ExitCode":0}},"Config":{{"Labels":{{"{label}":"{ownership}"}}}},"NetworkSettings":{{"Ports":{{"8080/tcp":[{{"HostIp":"127.0.0.1","HostPort":"{port}"}}]}}}}}}]\n'
+        ;;
+      new_running)
+        count=$(cat '{inspect_count}' 2>/dev/null || printf '0')
+        count=$((count + 1))
+        printf '%s' "$count" > '{inspect_count}'
+        if [ "$count" -eq 1 ]; then
+          printf '[{{"Id":"{cid_new}","Name":"{cname}","RestartCount":0,"State":{{"Status":"running","Running":true,"Restarting":false,"ExitCode":0}},"Config":{{"Labels":{{"{label}":"{ownership}"}}}},"NetworkSettings":{{"Ports":{{"8080/tcp":[{{"HostIp":"127.0.0.1","HostPort":"{port}"}}]}}}}}}]\n'
+        else
+          printf 'new_exited' > '{state}'
+          printf '[{{"Id":"{cid_new}","Name":"{cname}","RestartCount":0,"State":{{"Status":"exited","Running":false,"Restarting":false,"ExitCode":1}},"Config":{{"Labels":{{"{label}":"{ownership}"}}}}}}]\n'
+        fi
+        ;;
+      new_exited)
+        printf '[{{"Id":"{cid_new}","Name":"{cname}","RestartCount":0,"State":{{"Status":"exited","Running":false,"Restarting":false,"ExitCode":1}},"Config":{{"Labels":{{"{label}":"{ownership}"}}}}}}]\n'
+        ;;
+    esac
+    ;;
+  logs)
+    printf 'Error [ERR_MODULE_NOT_FOUND]: Cannot find module /app/pocket/village-layout.ts\n'
+    ;;
+  image)
+    exit 0
+    ;;
+  volume)
+    case "$2" in
+      ls)
+        printf '[{{"Name":"{vol}"}}]\n'
+        ;;
+      inspect)
+        printf '[{{"Name":"{vol}","Labels":{{"{label}":"{ownership}"}}}}]\n'
+        ;;
+      export)
+        exit 1
+        ;;
+    esac
+    ;;
+  stop|rm)
+    printf 'none' > '{state}'
+    ;;
+  run)
+    case "$*" in
+      *"{new_digest}"*)
+        printf 'new_running' > '{state}'
+        printf '%s\n' '{cid_new}'
+        ;;
+      *"{old_digest}"*)
+        printf 'restored_running' > '{state}'
+        printf '1' > '{restored}'
+        printf '%s\n' '{cid_old}'
+        ;;
+    esac
+    ;;
+  secret)
+    printf '[]\n'
+    ;;
+esac
+exit 0
+"#,
+            record = record.display(),
+            state = state_file.display(),
+            inspect_count = inspect_count_file.display(),
+            restored = restored_marker.display(),
+            label = pocket::OWNERSHIP_LABEL,
+        );
+        let bin = temp.path().join("fake-v1-podman");
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let health_server = spawn_health_server_on_marker(port, restored_marker);
+
+        let source = temp.path().join("source");
+        std::fs::write(source.join("index.html"), "<h1>broken update</h1>").unwrap();
+        let working =
+            crate::revisions::publish_working(&store, &installed.id, &source, "Broken edit")
+                .unwrap();
+
+        let progress = crate::builder::BuildProgressHandle::new();
+        let rt = crate::engine::ContainerRuntime::podman(&bin);
+        let started = std::time::Instant::now();
+        let err = apply_candidate_with_progress(
+            &store,
+            &rt,
+            candidate(working, 'b'),
+            &Default::default(),
+            temp.path(),
+            Some(&progress),
+        )
+        .await
+        .expect_err("crashed replacement must fail update and roll back");
+        health_server.abort();
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "expected fast crash detection well under 30s, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("exited during startup (exit code 1)"),
+            "expected exit code in error: {err}"
+        );
+        assert!(
+            err.contains("ERR_MODULE_NOT_FOUND"),
+            "expected container log excerpt in error: {err}"
+        );
+        assert!(
+            err.contains("The previous installed version was restored."),
+            "expected rollback confirmation in error: {err}"
+        );
+        assert!(
+            !err.contains(".."),
+            "error message should not contain double periods: {err}"
+        );
+
+        let snap = progress.snapshot();
+        assert!(
+            snap.log
+                .contains("Container logs (captured before rollback):"),
+            "expected container log section in Technical details log:\n{}",
+            snap.log
+        );
+        assert!(
+            snap.log.contains("ERR_MODULE_NOT_FOUND"),
+            "expected captured container log lines in Technical details log:\n{}",
+            snap.log
+        );
+
+        // Verify `logs` was called before `rm` removed the failed new container.
+        let invocations = std::fs::read_to_string(&record).unwrap();
+        let logs_pos = invocations
+            .find(&format!("logs --tail 40 {cid_new}"))
+            .expect("expected podman logs on new container");
+        let rm_pos = invocations
+            .find(&format!("rm -f {cid_new}"))
+            .expect("expected rollback rm on new container");
+        assert!(
+            logs_pos < rm_pos,
+            "logs must be captured before rollback removes the container:\n{invocations}"
         );
     }
 }
