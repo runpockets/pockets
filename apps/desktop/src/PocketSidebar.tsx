@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "./api";
 import type { AppUpdateStatus } from "./AppUpdateModal";
-import type { PocketCatalog } from "./CreationPanel";
+import { hasLocalUpdate, type PocketCatalog } from "./CreationPanel";
 import type { UpstreamSummary } from "./UpstreamUpdates";
 import { formatVersionTag } from "./formatVersion";
 import {
@@ -403,16 +403,13 @@ export default function PocketSidebar({
   ) => {
     const selected = project.id === selectedProjectId;
     const entry = catalog.statuses[project.id];
-    const view = statusView(
-      project,
-      entry,
-      catalog.buildingProjectId === project.id,
-      runtimeReady,
-    );
+    const isBuilding = catalog.buildingProjectId === project.id;
+    const view = statusView(project, entry, isBuilding, runtimeReady);
     const name = project.manifest.metadata.name.trim();
     const upstream = upstreamByProject?.[project.id];
     const hasUpstreamUpdate =
       upstream?.state === "updateAvailable" || upstream?.state === "diverged";
+    const showLocalUpdate = !isBuilding && hasLocalUpdate(project);
     const upstreamTitle = hasUpstreamUpdate
       ? upstream.upstreamVersion
         ? `Upstream update available (${formatVersionTag(upstream.upstreamVersion)})`
@@ -422,6 +419,33 @@ export default function PocketSidebar({
             ? `Upstream update available (${upstream.behind} new ${upstream.behind === 1 ? "commit" : "commits"})`
             : "Upstream update available"
       : undefined;
+    const localTitle = showLocalUpdate
+      ? project.unsyncedChanges === true
+        ? "Local update ready (unsynced folder changes)"
+        : project.imageUpdatePending === true
+          ? "Local update ready (image version changed)"
+          : "Local update ready (saved source changes)"
+      : undefined;
+    const updateCue =
+      showLocalUpdate && hasUpstreamUpdate
+        ? {
+            label: "· local & upstream",
+            toneClass: "pocket-sidebar-update--local",
+            title: `${localTitle} · ${upstreamTitle}`,
+          }
+        : showLocalUpdate
+          ? {
+              label: "· local update",
+              toneClass: "pocket-sidebar-update--local",
+              title: localTitle,
+            }
+          : hasUpstreamUpdate
+            ? {
+                label: "· upstream update",
+                toneClass: "pocket-sidebar-update--upstream",
+                title: upstreamTitle,
+              }
+            : null;
     return (
       <button
         type="button"
@@ -441,9 +465,12 @@ export default function PocketSidebar({
           {view.detail !== null && (
             <span className="pocket-sidebar-detail">{`· ${view.detail}`}</span>
           )}
-          {hasUpstreamUpdate && (
-            <span className="pocket-sidebar-update" title={upstreamTitle}>
-              {"· update"}
+          {updateCue !== null && (
+            <span
+              className={`pocket-sidebar-update ${updateCue.toneClass}`}
+              title={updateCue.title}
+            >
+              {updateCue.label}
             </span>
           )}
           {options.draftCount !== undefined && (

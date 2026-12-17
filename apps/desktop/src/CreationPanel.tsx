@@ -128,6 +128,9 @@ export interface Project {
   /** True when the Pocket passes local validation and has no unadapted
    *  placeholder files blocking Build & start. */
   readyToBuild?: boolean;
+  /** True when the live Containerfile (linked folder when available, else
+   *  stored snapshot) still contains Pockets' unadapted placeholder header. */
+  placeholderContainerfile?: boolean;
   /** Validation errors blocking Build & start when `readyToBuild` is false. */
   buildBlockers?: string[];
   /** Non-null when Live Preview is unsupported for this Pocket (e.g. Compose /
@@ -186,6 +189,20 @@ function isBuilt(project: Project): boolean {
 function hasPendingChanges(project: Project): boolean {
   if (!isBuilt(project) || project.installed == null) return false;
   return project.installed.sourceDigest !== project.sourceDigest;
+}
+
+/**
+ * True when an installed Pocket has local changes waiting to be applied via
+ * Update: saved source edits since the last build, unsynced linked-folder
+ * edits, or an image tag change in runtime settings.
+ */
+export function hasLocalUpdate(project: Project): boolean {
+  if (!isBuilt(project)) return false;
+  return (
+    hasPendingChanges(project) ||
+    project.unsyncedChanges === true ||
+    project.imageUpdatePending === true
+  );
 }
 
 /** The image the Pocket currently runs from: the pin first, legacy mirror

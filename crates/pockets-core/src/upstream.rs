@@ -1,27 +1,37 @@
 //! Upstream update checking for linked Pockets.
 //!
-//! Supports two modes:
+//! Supports two modes, evaluated in precedence order:
 //!
-//! 1. **Git-tracked Pocket repositories** (`mode: Git`): any linked Pocket whose
-//!    folder is a standalone Git repository with an `origin` remote (including
-//!    every Pocket pulled from Pockets Hub or `pockets add`) can check for
-//!    upstream updates and pull them safely:
-//!    - **Unmodified clone** (`behind > 0`, `ahead == 0`, clean working tree):
-//!      fast-forwards cleanly with `git merge --ff-only`, validates the incoming
-//!      `pocket.yaml`, `Containerfile`, storage mount path, and full snapshot,
-//!      and syncs Pockets' working source without touching the running container.
-//!    - **Customized / remixed clone** (`ahead > 0` or uncommitted local edits):
-//!      never silently overwrites local work. Reports `UpstreamState::Diverged`
-//!      so the user can either merge `origin/<branch>` in their coding tool or
-//!      explicitly choose `PullMode::ReplaceWithUpstream` (which requires a clean
-//!      working tree and saves a `pockets-backup-<sha>` branch before resetting).
-//!
-//! 2. **Watched upstream GitHub repositories** (`mode: Watch`): for wrapped or
+//! 1. **Watched upstream GitHub repositories** (`mode: Watch`): for wrapped or
 //!    pocketized non-Pocket apps (such as a Jellyfin Compose wrapper), Pockets
 //!    watches a public `owner/repo` on GitHub for new releases, tags, or commits
-//!    via the public GitHub API. Because the Pocket is an adapted wrapper rather
-//!    than a direct Git clone of a Pocket repo, Pockets never auto-pulls it —
-//!    upgrading requires the user's coding tool (AI) to review and apply changes.
+//!    via the public GitHub API. An explicit watch takes precedence over a Git
+//!    `origin` remote so pushing a wrapper Pocket to your own GitHub repo (for
+//!    example to submit it to Pockets Hub) never disables upstream alerts.
+//!    Because the Pocket is an adapted wrapper rather than a direct Git clone of
+//!    a Pocket repo, Pockets never auto-pulls it — upgrading requires the user's
+//!    coding tool (AI) to review and apply changes.
+//!
+//! 2. **Git-tracked Pocket repositories** (`mode: Git`): any linked Pocket whose
+//!    folder is a standalone Git repository with an `upstream` or `origin`
+//!    remote (including every Pocket pulled from Pockets Hub or `pockets add`,
+//!    as well as upstream forks configured with `git remote add upstream ...`):
+//!    - When a remote named `upstream` exists, Pockets tracks it ahead of
+//!      `origin` so fork maintainers (with `origin` pointing at their fork and
+//!      `upstream` pointing at the original project) get in-app alerts when
+//!      upstream changes.
+//!    - **Unmodified Pocket clone** (`behind > 0`, `ahead == 0`, clean working
+//!      tree, and upstream contains a valid `pocket.yaml`): fast-forwards
+//!      cleanly with `git merge --ff-only`, validates the incoming `pocket.yaml`,
+//!      `Containerfile`, storage mount path, and full snapshot, and syncs
+//!      Pockets' working source without touching the running container.
+//!    - **Customized / remixed clone or non-Pocket upstream fork** (`ahead > 0`,
+//!      uncommitted local edits, or an `upstream` remote without `pocket.yaml`):
+//!      never silently overwrites local work. Reports `UpstreamState::Diverged`
+//!      so the user can merge the upstream ref in their coding tool (or, for
+//!      Pocket remotes, explicitly choose `PullMode::ReplaceWithUpstream`, which
+//!      requires a clean working tree and saves a `pockets-backup-<sha>` branch
+//!      before resetting).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -58,7 +68,7 @@ const GITHUB_API_BASE: &str = "https://api.github.com";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpstreamMode {
-    /// Linked standalone Git repository with an `origin` remote.
+    /// Linked standalone Git repository with an `upstream` or `origin` remote.
     Git,
     /// Watched public GitHub repository (wrapped / adapted non-Pocket app).
     Watch,
@@ -263,29 +273,35 @@ pub struct UpstreamPullResult {
     pub updated: bool,
 }
 
-static FETCH_COOLDOWNS: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+static FETCH_COOLDOWNS: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Instant>>> =
+    OnceLock::new();
 
-fn cooldowns() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+fn cooldowns() -> &'static Mutex<HashMap<(PathBuf, &'static str), Instant>> {
     FETCH_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn should_fetch_with_cooldown(folder: &Path, force: bool, cooldown: Duration) -> bool {
+fn should_fetch_with_cooldown(
+    folder: &Path,
+    remote: &'static str,
+    force: bool,
+    cooldown: Duration,
+) -> bool {
     if force {
         return true;
     }
     let guard = cooldowns().lock().unwrap_or_else(|e| e.into_inner());
-    match guard.get(folder) {
+    match guard.get(&(folder.to_path_buf(), remote)) {
         Some(at) => at.elapsed() >= cooldown,
         None => true,
     }
 }
 
-fn mark_fetched(folder: &Path) {
+fn mark_fetched(folder: &Path, remote: &'static str) {
     let mut guard = cooldowns().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(folder.to_path_buf(), Instant::now());
+    guard.insert((folder.to_path_buf(), remote), Instant::now());
 }
 
-async fn run_git_fetch(git_bin: &Path, folder: &Path) -> Result<(), String> {
+async fn run_git_fetch(git_bin: &Path, folder: &Path, remote: &str) -> Result<(), String> {
     let mut cmd = Command::new(git_bin);
     cmd.arg("-C")
         .arg(folder)
@@ -305,7 +321,7 @@ async fn run_git_fetch(git_bin: &Path, folder: &Path) -> Result<(), String> {
             "fetch",
             "--no-tags",
             "--quiet",
-            "origin",
+            remote,
         ])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -359,64 +375,139 @@ fn is_safe_git_ref(reference: &str) -> bool {
             .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
-fn resolve_upstream_ref(git_bin: &Path, folder: &Path, branch: Option<&str>) -> Option<String> {
-    if let Ok(upstream) = git::run_text(
-        git_bin,
-        folder,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    ) {
-        if is_safe_git_ref(&upstream) {
-            let full_ref = format!("refs/remotes/{upstream}");
-            if git::run(
-                git_bin,
-                folder,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    "--end-of-options",
-                    &full_ref,
-                ],
-            )
-            .is_ok()
-            {
-                return Some(upstream);
+fn select_git_remote(git_bin: &Path, folder: &Path) -> Option<(&'static str, String)> {
+    if !is_standalone_git_root(git_bin, folder) {
+        return None;
+    }
+    for remote in ["upstream", "origin"] {
+        if let Ok(url) = git::run_text(git_bin, folder, &["remote", "get-url", remote]) {
+            if !url.is_empty() {
+                return Some((remote, url));
             }
         }
     }
-    if let Some(branch) = branch {
-        if is_safe_git_ref(branch) {
-            let candidate = format!("refs/remotes/origin/{branch}");
-            if git::run(
-                git_bin,
-                folder,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    "--end-of-options",
-                    &candidate,
-                ],
-            )
-            .is_ok()
-            {
-                return Some(format!("origin/{branch}"));
-            }
-        }
-    }
-    if git::run(
+    None
+}
+
+fn git_ref_exists(git_bin: &Path, folder: &Path, full_ref: &str) -> bool {
+    git::run(
         git_bin,
         folder,
         &[
             "rev-parse",
             "--verify",
             "--quiet",
-            "refs/remotes/origin/HEAD",
+            "--end-of-options",
+            full_ref,
         ],
     )
     .is_ok()
-    {
-        return Some("origin/HEAD".to_owned());
+}
+
+fn resolve_remote_head_ref(git_bin: &Path, folder: &Path, remote: &str) -> Option<String> {
+    let head_ref = format!("refs/remotes/{remote}/HEAD");
+    if let Ok(sym) = git::run_text(
+        git_bin,
+        folder,
+        &["symbolic-ref", "--short", "-q", &head_ref],
+    ) {
+        if is_safe_git_ref(&sym) && git_ref_exists(git_bin, folder, &format!("refs/remotes/{sym}"))
+        {
+            return Some(sym);
+        }
+    }
+    if git_ref_exists(git_bin, folder, &head_ref) {
+        return Some(format!("{remote}/HEAD"));
+    }
+    None
+}
+
+fn resolve_upstream_ref(
+    git_bin: &Path,
+    folder: &Path,
+    remote: &str,
+    branch: Option<&str>,
+) -> Option<String> {
+    if let Ok(upstream) = git::run_text(
+        git_bin,
+        folder,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    ) {
+        let matches_remote = remote == "origin" || upstream.starts_with(&format!("{remote}/"));
+        if matches_remote && is_safe_git_ref(&upstream) {
+            let full_ref = format!("refs/remotes/{upstream}");
+            if git_ref_exists(git_bin, folder, &full_ref) {
+                return Some(upstream);
+            }
+        }
+    }
+
+    if remote == "origin" {
+        if let Some(branch) = branch {
+            if is_safe_git_ref(branch) {
+                let candidate = format!("refs/remotes/origin/{branch}");
+                if git_ref_exists(git_bin, folder, &candidate) {
+                    return Some(format!("origin/{branch}"));
+                }
+            }
+        }
+        return resolve_remote_head_ref(git_bin, folder, "origin");
+    }
+
+    // For a secondary `upstream` remote (standard fork workflow), `git remote add`
+    // does not create `refs/remotes/upstream/HEAD` automatically. Check `HEAD` if
+    // set, then a matching branch, then `origin`'s default branch name, then
+    // common defaults (`main`, `master`), and finally a single-branch fallback.
+    if let Some(head) = resolve_remote_head_ref(git_bin, folder, remote) {
+        return Some(head);
+    }
+    if let Some(branch) = branch {
+        if is_safe_git_ref(branch) {
+            let candidate = format!("refs/remotes/{remote}/{branch}");
+            if git_ref_exists(git_bin, folder, &candidate) {
+                return Some(format!("{remote}/{branch}"));
+            }
+        }
+    }
+    if let Ok(origin_head) = git::run_text(
+        git_bin,
+        folder,
+        &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+    ) {
+        if let Some(default_branch) = origin_head.strip_prefix("origin/") {
+            if is_safe_git_ref(default_branch) {
+                let candidate = format!("refs/remotes/{remote}/{default_branch}");
+                if git_ref_exists(git_bin, folder, &candidate) {
+                    return Some(format!("{remote}/{default_branch}"));
+                }
+            }
+        }
+    }
+    for default_branch in ["main", "master"] {
+        let candidate = format!("refs/remotes/{remote}/{default_branch}");
+        if git_ref_exists(git_bin, folder, &candidate) {
+            return Some(format!("{remote}/{default_branch}"));
+        }
+    }
+    if let Ok(raw) = git::run(
+        git_bin,
+        folder,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            &format!("refs/remotes/{remote}"),
+        ],
+    ) {
+        let head_short = format!("{remote}/HEAD");
+        let branches: Vec<String> = String::from_utf8_lossy(&raw)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && *line != head_short && is_safe_git_ref(line))
+            .map(str::to_owned)
+            .collect();
+        if branches.len() == 1 {
+            return branches.into_iter().next();
+        }
     }
     None
 }
@@ -515,12 +606,108 @@ fn parse_bullet_notes(text: &str) -> Vec<String> {
 }
 
 fn truncate_note(text: &str) -> String {
-    if text.chars().count() > MAX_NOTE_CHARS {
-        let cut: String = text.chars().take(MAX_NOTE_CHARS - 1).collect();
-        format!("{cut}…")
-    } else {
-        text.to_owned()
+    let Some((limit_byte, next_ch)) = text.char_indices().nth(MAX_NOTE_CHARS - 1) else {
+        return text.to_owned();
+    };
+    if text[limit_byte + next_ch.len_utf8()..].is_empty() {
+        return text.to_owned();
     }
+
+    let mut cut = &text[..limit_byte];
+
+    // Prefer a word boundary over slicing mid-word, unless the trailing
+    // stretch is a single unbroken token (e.g. a long URL or hash).
+    if !next_ch.is_whitespace() {
+        if let Some(ws) = cut.rfind(char::is_whitespace) {
+            if ws >= limit_byte / 3 {
+                cut = &cut[..ws];
+            }
+        }
+    }
+
+    // Avoid leaving an unclosed inline Markdown link, code span, or emphasis
+    // delimiter at the cut point.
+    cut = trim_unclosed_inline_markdown(cut);
+
+    let trimmed = cut.trim_end_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, ',' | ';' | ':' | '.' | '-' | '–' | '—' | '(')
+    });
+    let final_prefix = if trimmed.is_empty() {
+        cut.trim_end()
+    } else {
+        trimmed
+    };
+    format!("{final_prefix}…")
+}
+
+fn trim_unclosed_inline_markdown(mut s: &str) -> &str {
+    loop {
+        let before = s;
+
+        // Unclosed Markdown link `[label](https://...` without closing `)`.
+        if let Some(link_mid) = s.rfind("](") {
+            if !s[link_mid + 2..].contains(')') {
+                if let Some(open_bracket) = s[..link_mid].rfind('[') {
+                    let candidate = s[..open_bracket].trim_end();
+                    if !candidate.is_empty() {
+                        s = candidate;
+                    }
+                }
+            }
+        }
+
+        // Unclosed inline code span.
+        if s.bytes().filter(|&b| b == b'`').count() % 2 == 1 {
+            if let Some(last_tick) = s.rfind('`') {
+                let candidate = s[..last_tick].trim_end();
+                if !candidate.is_empty() {
+                    s = candidate;
+                }
+            }
+        }
+
+        // Unclosed `**` or `~~` outside inline code spans.
+        for marker in ["**", "~~"] {
+            if let Some(open_pos) = last_unclosed_double_marker(s, marker) {
+                let candidate = s[..open_pos].trim_end();
+                if !candidate.is_empty() {
+                    s = candidate;
+                }
+            }
+        }
+
+        if s.len() == before.len() {
+            break;
+        }
+    }
+    s
+}
+
+fn last_unclosed_double_marker(s: &str, marker: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let m = marker.as_bytes();
+    debug_assert_eq!(m.len(), 2);
+    let mut in_code = false;
+    let mut open_pos: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && i + 1 < bytes.len() && bytes[i] == m[0] && bytes[i + 1] == m[1] {
+            let prev_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+            let next_ws = i + 2 < bytes.len() && bytes[i + 2].is_ascii_whitespace();
+            if !(prev_ws && next_ws) {
+                open_pos = if open_pos.is_some() { None } else { Some(i) };
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    open_pos
 }
 
 fn incoming_notes(git_bin: &Path, folder: &Path, upstream_ref: &str) -> Vec<String> {
@@ -578,15 +765,9 @@ fn inspect_local_upstream(
     project: &Project,
     fetch_error: Option<String>,
 ) -> Result<UpstreamStatus, String> {
-    if !is_standalone_git_root(git_bin, folder) {
-        return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
-    }
-    let Ok(remote_url) = git::run_text(git_bin, folder, &["remote", "get-url", "origin"]) else {
+    let Some((remote_name, remote_url)) = select_git_remote(git_bin, folder) else {
         return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
     };
-    if remote_url.is_empty() {
-        return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
-    }
 
     let gh = parse_git_remote_github_repo(&remote_url);
     let repo = gh.as_ref().map(|r| r.display_slug());
@@ -595,7 +776,8 @@ fn inspect_local_upstream(
     let branch = git::run_text(git_bin, folder, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .filter(|b| !b.is_empty());
-    let Some(upstream_ref) = resolve_upstream_ref(git_bin, folder, branch.as_deref()) else {
+    let Some(upstream_ref) = resolve_upstream_ref(git_bin, folder, remote_name, branch.as_deref())
+    else {
         return Ok(UpstreamStatus {
             state: UpstreamState::NoRemote,
             repo,
@@ -617,9 +799,14 @@ fn inspect_local_upstream(
         .and_then(|yaml| manifest::parse_manifest(&yaml).ok())
         .map(|m| m.metadata.version);
 
+    // If tracking a fork's `upstream` remote that is not itself a Pocket repo
+    // (no `pocket.yaml`), always treat incoming commits as diverged so Pockets
+    // guides the maintainer to merge in their coding tool instead of offering a
+    // direct pull that would fail manifest validation.
+    let upstream_is_pocket = upstream_version.is_some();
     let state = if behind == 0 {
         UpstreamState::UpToDate
-    } else if ahead == 0 && !local_dirty {
+    } else if ahead == 0 && !local_dirty && (remote_name != "upstream" || upstream_is_pocket) {
         UpstreamState::UpdateAvailable
     } else {
         UpstreamState::Diverged
@@ -1430,51 +1617,29 @@ async fn check_project_upstream_inner(
 ) -> Result<UpstreamStatus, String> {
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, folder, git_bin, has_origin, watched) = tokio::task::spawn_blocking(move || {
+    let (project, folder, git_bin, git_remote, watched) = tokio::task::spawn_blocking(move || {
         let project = store.load(&pid)?;
         let watched = read_watch(&store, &project.id)?;
         let Some(folder) = development::linked_folder(&store, &project.id)? else {
-            return Ok::<_, String>((project, None, None, false, watched));
+            return Ok::<_, String>((project, None, None, None, watched));
         };
         if !folder.is_dir() {
-            return Ok((project, None, None, false, watched));
+            return Ok((project, None, None, None, watched));
         }
         let Some(git_bin) = git::find_git() else {
-            return Ok((project, Some(folder), None, false, watched));
+            return Ok((project, Some(folder), None, None, watched));
         };
-        let has_origin = is_standalone_git_root(&git_bin, &folder)
-            && git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"])
-                .is_ok_and(|u| !u.is_empty());
-        Ok((project, Some(folder), Some(git_bin), has_origin, watched))
+        let git_remote = select_git_remote(&git_bin, &folder).map(|(name, _)| name);
+        Ok((project, Some(folder), Some(git_bin), git_remote, watched))
     })
     .await
     .map_err(|_| "Checking upstream updates was interrupted.".to_owned())??;
 
     let is_linked = folder.is_some();
 
-    if has_origin {
-        if let (Some(folder), Some(git_bin)) = (folder, git_bin) {
-            let fetch_error =
-                if allow_remote && should_fetch_with_cooldown(&folder, force, cooldown) {
-                    match run_git_fetch(&git_bin, &folder).await {
-                        Ok(()) => {
-                            mark_fetched(&folder);
-                            None
-                        }
-                        Err(err) => Some(err),
-                    }
-                } else {
-                    None
-                };
-
-            return tokio::task::spawn_blocking(move || {
-                inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
-            })
-            .await
-            .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
-        }
-    }
-
+    // Explicit watched upstream repo takes precedence over Git remotes so
+    // publishing a wrapper Pocket to your own GitHub repo (`origin`) never
+    // disables upstream release notifications.
     if let Some(watch) = watched {
         return check_watched_upstream_from_api_base(
             ctx,
@@ -1486,6 +1651,27 @@ async fn check_project_upstream_inner(
             api_base,
         )
         .await;
+    }
+
+    if let (Some(remote_name), Some(folder), Some(git_bin)) = (git_remote, folder, git_bin) {
+        let fetch_error =
+            if allow_remote && should_fetch_with_cooldown(&folder, remote_name, force, cooldown) {
+                match run_git_fetch(&git_bin, &folder, remote_name).await {
+                    Ok(()) => {
+                        mark_fetched(&folder, remote_name);
+                        None
+                    }
+                    Err(err) => Some(err),
+                }
+            } else {
+                None
+            };
+
+        return tokio::task::spawn_blocking(move || {
+            inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
+        })
+        .await
+        .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
     }
 
     if !is_linked {
@@ -1693,8 +1879,14 @@ pub async fn pull_project_upstream(
 
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, folder, git_bin) = tokio::task::spawn_blocking(move || {
+    let (project, folder, git_bin, remote_name) = tokio::task::spawn_blocking(move || {
         let project = store.load(&pid)?;
+        if read_watch(&store, &project.id)?.is_some() {
+            return Err(
+                "Watched upstream repositories cannot be pulled automatically. Upgrade this Pocket in your coding tool, then click Update."
+                    .into(),
+            );
+        }
         let folder = development::folder(&store, &project.id)?;
         let git_bin = git::find_git()
             .ok_or("Git was not found on this computer. Install Git, then try again.")?;
@@ -1706,34 +1898,26 @@ pub async fn pull_project_upstream(
                 ));
             }
             git::WorkTreeLocation::NotGit => {
-                if read_watch(&store, &project.id)?.is_some() {
-                    return Err(
-                        "Watched upstream repositories cannot be pulled automatically. Upgrade this Pocket in your coding tool, then click Update."
-                            .into(),
-                    );
-                }
                 return Err("This Pocket's folder is not a Git repository.".into());
             }
         }
-        let remote_url = git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"])
-            .map_err(|_| "This Pocket does not have an 'origin' Git remote.".to_owned())?;
-        if remote_url.is_empty() {
-            return Err("This Pocket does not have an 'origin' Git remote.".into());
-        }
-        Ok::<_, String>((project, folder, git_bin))
+        let Some((remote_name, _)) = select_git_remote(&git_bin, &folder) else {
+            return Err("This Pocket does not have an 'upstream' or 'origin' Git remote.".into());
+        };
+        Ok::<_, String>((project, folder, git_bin, remote_name))
     })
     .await
     .map_err(|_| "Preparing the upstream pull was interrupted.".to_owned())??;
 
-    run_git_fetch(&git_bin, &folder).await?;
-    mark_fetched(&folder);
+    run_git_fetch(&git_bin, &folder, remote_name).await?;
+    mark_fetched(&folder, remote_name);
 
     let store = ctx.store();
     tokio::task::spawn_blocking(move || {
         let branch = git::run_text(&git_bin, &folder, &["symbolic-ref", "--short", "-q", "HEAD"])
             .ok()
             .filter(|b| !b.is_empty());
-        let upstream_ref = resolve_upstream_ref(&git_bin, &folder, branch.as_deref())
+        let upstream_ref = resolve_upstream_ref(&git_bin, &folder, remote_name, branch.as_deref())
             .ok_or("Could not determine the upstream tracking branch for this Pocket.")?;
 
         let prev_full = git::run_text(&git_bin, &folder, &["rev-parse", "HEAD"])?;
@@ -2443,5 +2627,222 @@ mod tests {
         let summary = batch.get(&project.id).expect("watched project in summary");
         assert_eq!(summary.state, UpstreamState::UpdateAvailable);
         assert_eq!(summary.upstream_version.as_deref(), Some("v1.1.0"));
+    }
+
+    #[tokio::test]
+    async fn explicit_watch_takes_precedence_over_git_origin_and_unwatch_restores_git_tracking() {
+        let fx = setup_shallow_clone_fixture();
+
+        let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            "/repos/ethstaker/staker-console/releases/latest".to_owned(),
+            200,
+            r#"{"tag_name":"v2.0.0","name":"v2.0.0","html_url":"https://github.com/ethstaker/staker-console/releases/tag/v2.0.0","body":"- Initial release"}"#
+                .to_owned(),
+        )]));
+        let api_base = spawn_mock_github_api(routes.clone()).await;
+
+        // Even though the wrapper repo has a Git `origin` remote (for example,
+        // published to GitHub for Pockets Hub), explicitly watching an upstream
+        // GitHub repository stays active.
+        let watched = watch_project_upstream_from_api_base(
+            &fx.ctx,
+            &fx.project.id,
+            "ethstaker/staker-console",
+            false,
+            &api_base,
+        )
+        .await
+        .expect("watch over origin");
+        assert_eq!(watched.mode, Some(UpstreamMode::Watch));
+        assert_eq!(watched.state, UpstreamState::UpToDate);
+        assert_eq!(watched.repo.as_deref(), Some("ethstaker/staker-console"));
+
+        // When upstream ships a new release, check_project_upstream reports Watch update
+        // instead of being shadowed by the Git `origin` remote.
+        routes.lock().unwrap()[0].2 = r#"{"tag_name":"v2.1.0","name":"v2.1.0","html_url":"https://github.com/ethstaker/staker-console/releases/tag/v2.1.0","body":"- Support Pectra consolidation"}"#.to_owned();
+        let checked =
+            check_project_upstream_from_api_base(&fx.ctx, &fx.project.id, true, &api_base)
+                .await
+                .expect("check watched over origin");
+        assert_eq!(checked.mode, Some(UpstreamMode::Watch));
+        assert_eq!(checked.state, UpstreamState::UpdateAvailable);
+        assert_eq!(checked.repo.as_deref(), Some("ethstaker/staker-console"));
+        assert_eq!(checked.latest_ref.as_deref(), Some("v2.1.0"));
+
+        // Pull refuses cleanly while Watch mode is active, even in a Git repo.
+        let err = pull_project_upstream(&fx.ctx, &fx.project.id, PullMode::FastForward)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Watched upstream repositories"), "{err}");
+
+        // Stopping the watch returns seamlessly to tracking Git `origin`.
+        unwatch_project_upstream(&fx.ctx, &fx.project.id).expect("unwatch");
+        let after_unwatch = check_project_upstream(&fx.ctx, &fx.project.id, true)
+            .await
+            .expect("check git origin after unwatch");
+        assert_eq!(after_unwatch.mode, Some(UpstreamMode::Git));
+        assert_eq!(after_unwatch.state, UpstreamState::UpToDate);
+    }
+
+    #[tokio::test]
+    async fn fork_with_upstream_remote_and_pockets_branch_tracks_upstream_commits() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let upstream_bare = tmp.path().join("upstream.git");
+        let fork_bare = tmp.path().join("fork.git");
+        let upstream_author = tmp.path().join("upstream-author");
+        let local_fork = tmp.path().join("local-fork");
+        let data_dir = tmp.path().join("data");
+        for p in [&upstream_bare, &fork_bare, &upstream_author, &data_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        // Upstream is a non-Pocket app repo (no pocket.yaml) on `main`.
+        git_cmd(&upstream_bare, &["init", "-q", "--bare", "-b", "main"]);
+        git_cmd(&fork_bare, &["init", "-q", "--bare", "-b", "main"]);
+
+        git_cmd(&upstream_author, &["init", "-q", "-b", "main"]);
+        git_cmd(&upstream_author, &["config", "user.name", "Upstream"]);
+        git_cmd(
+            &upstream_author,
+            &["config", "user.email", "up@example.com"],
+        );
+        std::fs::write(upstream_author.join("app.js"), "console.log('v1');\n").unwrap();
+        git_cmd(&upstream_author, &["add", "-A"]);
+        git_cmd(&upstream_author, &["commit", "-q", "-m", "Initial app"]);
+        git_cmd(
+            &upstream_author,
+            &["remote", "add", "origin", upstream_bare.to_str().unwrap()],
+        );
+        git_cmd(&upstream_author, &["push", "-q", "origin", "main"]);
+        // Mirror initial `main` into the user's fork bare repo.
+        git_cmd(
+            &upstream_author,
+            &["push", "-q", fork_bare.to_str().unwrap(), "main"],
+        );
+
+        // Maintainer clones their fork (`origin`), adds `upstream`, and pocketizes on `pockets`.
+        git_cmd(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                fork_bare.to_str().unwrap(),
+                local_fork.to_str().unwrap(),
+            ],
+        );
+        git_cmd(&local_fork, &["config", "user.name", "Maintainer"]);
+        git_cmd(&local_fork, &["config", "user.email", "m@example.com"]);
+        git_cmd(
+            &local_fork,
+            &["remote", "add", "upstream", upstream_bare.to_str().unwrap()],
+        );
+        git_cmd(&local_fork, &["checkout", "-q", "-b", "pockets"]);
+        std::fs::write(
+            local_fork.join("pocket.yaml"),
+            manifest_yaml("0.1.0", "/data"),
+        )
+        .unwrap();
+        std::fs::write(local_fork.join("Containerfile"), "FROM scratch\n").unwrap();
+        git_cmd(&local_fork, &["add", "-A"]);
+        git_cmd(&local_fork, &["commit", "-q", "-m", "Pocketize app"]);
+        // Pushing `pockets` sets `@{u}` to `origin/pockets`; upstream tracking must still pick `upstream/main`.
+        git_cmd(&local_fork, &["push", "-q", "-u", "origin", "pockets"]);
+
+        let ctx = AppContext::new(data_dir);
+        let project = development::link(&ctx.store(), None, &local_fork).expect("link fork");
+
+        // Initially up to date with `upstream/main` (1 local pocket commit ahead, 0 behind).
+        let initial = check_project_upstream(&ctx, &project.id, true)
+            .await
+            .expect("initial fork check");
+        assert_eq!(initial.mode, Some(UpstreamMode::Git));
+        assert_eq!(initial.state, UpstreamState::UpToDate);
+        assert_eq!(initial.branch.as_deref(), Some("pockets"));
+        assert_eq!(initial.upstream_ref.as_deref(), Some("upstream/main"));
+        assert_eq!(initial.ahead, 1);
+        assert_eq!(initial.behind, 0);
+        assert_eq!(initial.upstream_version, None);
+
+        // Upstream ships a new commit on `main`.
+        std::fs::write(upstream_author.join("app.js"), "console.log('v2');\n").unwrap();
+        git_cmd(&upstream_author, &["add", "-A"]);
+        git_cmd(
+            &upstream_author,
+            &["commit", "-q", "-m", "Add batch consolidation"],
+        );
+        git_cmd(&upstream_author, &["push", "-q", "origin", "main"]);
+
+        // Pockets fetches `upstream` and reports Diverged with incoming commit notes.
+        let updated = check_project_upstream(&ctx, &project.id, true)
+            .await
+            .expect("check fork after upstream commit");
+        assert_eq!(updated.mode, Some(UpstreamMode::Git));
+        assert_eq!(updated.state, UpstreamState::Diverged);
+        assert_eq!(updated.upstream_ref.as_deref(), Some("upstream/main"));
+        assert_eq!(updated.ahead, 1);
+        assert_eq!(updated.behind, 1);
+        assert_eq!(updated.upstream_version, None);
+        assert_eq!(updated.notes, vec!["Add batch consolidation".to_owned()]);
+
+        // ReplaceWithUpstream refuses because upstream/main has no pocket.yaml.
+        let err = pull_project_upstream(&ctx, &project.id, PullMode::ReplaceWithUpstream)
+            .await
+            .unwrap_err();
+        assert!(err.contains("pocket.yaml"), "{err}");
+
+        // After maintainer merges `upstream/main` into `pockets`, status returns to UpToDate.
+        git_cmd(&local_fork, &["merge", "-q", "--no-edit", "upstream/main"]);
+        let merged = check_project_upstream(&ctx, &project.id, true)
+            .await
+            .expect("check fork after merge");
+        assert_eq!(merged.state, UpstreamState::UpToDate);
+        assert_eq!(merged.behind, 0);
+        assert!(merged.ahead >= 2);
+    }
+
+    #[test]
+    fn truncate_note_cuts_on_word_boundary_and_avoids_broken_markdown() {
+        // Short notes pass through unchanged.
+        let short = "**Saved artifacts.** Keep previews in `Library`.";
+        assert_eq!(truncate_note(short), short);
+
+        // Exact boundary (MAX_NOTE_CHARS) passes through unchanged.
+        let exact: String = "a".repeat(MAX_NOTE_CHARS);
+        assert_eq!(truncate_note(&exact), exact);
+
+        // Prose longer than MAX_NOTE_CHARS cuts at a word boundary without trailing punctuation noise.
+        let prose = "**Saved artifacts.** Ask the assistant to build an interactive page, or choose 'Save' on an HTML preview to keep it in Library > Artifacts. You can attach it to another chat or restore an earlier version later.";
+        let cut = truncate_note(prose);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(!cut.ends_with("ver…"), "should not slice mid-word: {cut}");
+        assert!(cut.ends_with("earlier…"), "expected clean word boundary: {cut}");
+        assert!(cut.chars().count() <= MAX_NOTE_CHARS);
+
+        // Unclosed inline code span at the cutoff is trimmed back cleanly.
+        let with_code = format!(
+            "**Config.** {} `VERY_LONG_ENVIRONMENT_VARIABLE_NAME` for extra control.",
+            "word ".repeat(35).trim_end()
+        );
+        let cut_code = truncate_note(&with_code);
+        assert_eq!(cut_code.matches('`').count() % 2, 0, "{cut_code}");
+        assert!(cut_code.ends_with('…'), "{cut_code}");
+
+        // Unclosed Markdown link at the cutoff is trimmed back cleanly.
+        let with_link = format!(
+            "**Docs.** {} [migration guide](https://example.com/very/long/migration/guide/path/that/exceeds/the/limit).",
+            "word ".repeat(34).trim_end()
+        );
+        let cut_link = truncate_note(&with_link);
+        assert!(!cut_link.contains("]("), "{cut_link}");
+        assert!(cut_link.ends_with('…'), "{cut_link}");
+
+        // Unclosed `**` at the cutoff is trimmed back cleanly.
+        let with_bold = format!(
+            "**Feature.** {} **Important breaking change that wraps past the character budget**.",
+            "word ".repeat(34).trim_end()
+        );
+        let cut_bold = truncate_note(&with_bold);
+        assert_eq!(cut_bold.matches("**").count() % 2, 0, "{cut_bold}");
+        assert!(cut_bold.ends_with('…'), "{cut_bold}");
     }
 }

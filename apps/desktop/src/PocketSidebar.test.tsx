@@ -1454,10 +1454,11 @@ describe("pocket sidebar layout contract", () => {
       },
     });
 
-    const cue = screen.getByText("· update");
+    const cue = screen.getByText("· upstream update");
     expect(cue.getAttribute("title")).toBe(
       "Upstream update available (v0.5.0)",
     );
+    expect(cue.className).toContain("pocket-sidebar-update--upstream");
     const coinButton = screen
       .getByText("coinkiwi")
       .closest("button") as HTMLButtonElement;
@@ -1466,5 +1467,116 @@ describe("pocket sidebar layout contract", () => {
       .closest("button") as HTMLButtonElement;
     expect(coinButton.contains(cue)).toBe(true);
     expect(notesButton.textContent).not.toContain("update");
+  });
+
+  it("shows a local update cue for installed Pockets with pending, unsynced, or image changes", () => {
+    const stakerBase = makeProject("staker", "installed");
+    const savedChanges: Project = {
+      ...stakerBase,
+      sourceDigest: `sha256:${"b".repeat(64)}`,
+      installed: {
+        imageId: "sha256:img-1",
+        manifest: stakerBase.manifest,
+        sourceDigest: `sha256:${"a".repeat(64)}`,
+        builtAtSeconds: 1_700_000_000,
+      },
+    };
+    const unsynced: Project = {
+      ...makeProject("wiki", "installed"),
+      unsyncedChanges: true,
+    };
+    const imageChanged: Project = {
+      ...makeProject("immich", "installed"),
+      imageUpdatePending: true,
+    };
+    const buildingNow: Project = {
+      ...makeProject("rebuilding", "installed"),
+      unsyncedChanges: true,
+    };
+    const draft: Project = {
+      ...makeProject("idea", "draft"),
+      unsyncedChanges: true,
+    };
+    const catalog = makeCatalog({
+      projects: [savedChanges, unsynced, imageChanged, buildingNow, draft],
+      buildingProjectId: "rebuilding",
+      statuses: {
+        staker: readyStatus("running", true),
+        wiki: readyStatus("running", true),
+        immich: readyStatus("stopped", false),
+        rebuilding: readyStatus("running", true),
+      },
+    });
+
+    renderSidebar(catalog);
+
+    const stakerBtn = screen
+      .getByText("staker")
+      .closest("button") as HTMLButtonElement;
+    const stakerCue = stakerBtn.querySelector(".pocket-sidebar-update");
+    expect(stakerCue?.textContent).toBe("· local update");
+    expect(stakerCue?.className).toContain("pocket-sidebar-update--local");
+    expect(stakerCue?.getAttribute("title")).toBe(
+      "Local update ready (saved source changes)",
+    );
+
+    const wikiBtn = screen
+      .getByText("wiki")
+      .closest("button") as HTMLButtonElement;
+    const wikiCue = wikiBtn.querySelector(".pocket-sidebar-update");
+    expect(wikiCue?.textContent).toBe("· local update");
+    expect(wikiCue?.getAttribute("title")).toBe(
+      "Local update ready (unsynced folder changes)",
+    );
+
+    const immichBtn = screen
+      .getByText("immich")
+      .closest("button") as HTMLButtonElement;
+    const immichCue = immichBtn.querySelector(".pocket-sidebar-update");
+    expect(immichCue?.textContent).toBe("· local update");
+    expect(immichCue?.getAttribute("title")).toBe(
+      "Local update ready (image version changed)",
+    );
+
+    const rebuildingBtn = screen
+      .getByText("rebuilding")
+      .closest("button") as HTMLButtonElement;
+    expect(rebuildingBtn.querySelector(".pocket-sidebar-update")).toBeNull();
+
+    const draftBtn = screen
+      .getByText("idea")
+      .closest("button") as HTMLButtonElement;
+    expect(draftBtn.querySelector(".pocket-sidebar-update")).toBeNull();
+  });
+
+  it("shows a combined cue when both local and upstream updates are available", () => {
+    const both: Project = {
+      ...makeProject("open-webui", "installed"),
+      unsyncedChanges: true,
+    };
+    const catalog = makeCatalog({
+      projects: [both],
+      statuses: {
+        "open-webui": readyStatus("running", true),
+      },
+    });
+
+    renderSidebar(catalog, {
+      upstreamByProject: {
+        "open-webui": {
+          state: "updateAvailable",
+          mode: "watch",
+          currentVersion: "0.13.5",
+          upstreamVersion: "0.14.1",
+          behind: 1,
+        },
+      },
+    });
+
+    const cue = screen.getByText("· local & upstream");
+    expect(cue.className).toContain("pocket-sidebar-update--local");
+    expect(cue.getAttribute("title")).toBe(
+      "Local update ready (unsynced folder changes) · Upstream update available (v0.14.1)",
+    );
   });
 });

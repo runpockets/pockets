@@ -153,9 +153,11 @@ export default function ExternalWorkspace({
   onRestartInstalled,
   onRestartPreview,
   readyToBuild,
+  placeholderContainerfile,
   containerfile,
   projectFiles,
   pocketizeSource,
+  setupPromptDismissed = false,
   onDismissPocketizeSource,
   onStarterPromptCopied,
   previewApiAccess,
@@ -180,9 +182,11 @@ export default function ExternalWorkspace({
   onRestartInstalled?: () => Promise<void>;
   onRestartPreview?: () => Promise<void>;
   readyToBuild?: boolean;
+  placeholderContainerfile?: boolean;
   containerfile?: string;
   projectFiles?: string[];
   pocketizeSource?: PocketizeSourceInfo;
+  setupPromptDismissed?: boolean;
   onDismissPocketizeSource?: () => void;
   onStarterPromptCopied?: () => void;
   previewApiAccess: PreviewApiAccess;
@@ -226,12 +230,19 @@ export default function ExternalWorkspace({
       pocketizeSource?.importMode === "compose_config" ||
       pocketizeSource?.detectedStack === "Compose" ||
       Boolean(pocketizeSource?.composeFile));
+  const hasPlaceholderContainerfile =
+    typeof placeholderContainerfile === "boolean"
+      ? placeholderContainerfile
+      : readyToBuild !== true &&
+        typeof containerfile === "string" &&
+        containerfile.includes(PLACEHOLDER_CONTAINERFILE_MARKER);
   const isInPlacePlaceholder =
     !isStarterHandoff &&
     !isCleanRoomPocketize &&
+    !setupPromptDismissed &&
+    !isV2 &&
     linked &&
-    typeof containerfile === "string" &&
-    containerfile.includes(PLACEHOLDER_CONTAINERFILE_MARKER);
+    hasPlaceholderContainerfile;
   const pocketizePrompt = isStarterHandoff
     ? buildStarterPrompt(projectName)
     : pocketizeSource?.aiPrompt
@@ -346,16 +357,15 @@ export default function ExternalWorkspace({
                   />
                 )
               )}
-              {(isStarterHandoff || isCleanRoomPocketize) &&
-                onDismissPocketizeSource && (
-                  <IconButton
-                    label="Dismiss setup prompt"
-                    className="external-workspace-pocketize-dismiss"
-                    onClick={onDismissPocketizeSource}
-                  >
-                    <IconClose size={14} />
-                  </IconButton>
-                )}
+              {onDismissPocketizeSource && (
+                <IconButton
+                  label="Dismiss setup prompt"
+                  className="external-workspace-pocketize-dismiss"
+                  onClick={onDismissPocketizeSource}
+                >
+                  <IconClose size={14} />
+                </IconButton>
+              )}
             </div>
             {isStarterHandoff ? (
               <>

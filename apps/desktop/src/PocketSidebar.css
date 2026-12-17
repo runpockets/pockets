@@ -225,10 +225,20 @@
 }
 
 .pocket-sidebar-update {
-  flex: none;
-  color: var(--info);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 500;
   white-space: nowrap;
+}
+
+.pocket-sidebar-update--upstream {
+  color: var(--info);
+}
+
+.pocket-sidebar-update--local {
+  color: var(--warn);
 }
 
 /* Lineage drafts render as indented rows inside their installed parent's

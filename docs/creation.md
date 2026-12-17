@@ -29,7 +29,8 @@ installation and updates without needing a model connection for this workflow.
    - **GitHub** lets you pull any public Pocket repository directly, or wrap/import any non-Pocket GitHub repository (`Create wrapper`, `Import Compose`, or `Download source`).
    - **Paste Compose** lets you paste any upstream Docker Compose snippet to scaffold a `pockets.dev/v1alpha2` Pocket directly.
    - **Guided Example** (`My todo list`) walks through editing and previewing a ready-to-run starter Pocket.
-   - When importing a non-Pocket repository, you can leave **Watch upstream repository for updates** checked (or add a watched GitHub repo later under **Updates → Watch upstream** on any linked Pocket without a Git `origin`).
+   - When importing a non-Pocket repository, you can leave **Watch upstream repository for updates** checked (or add a watched GitHub repo later under **Updates → Watch upstream** / **Watch upstream repo…** on any linked Pocket — an explicit watch takes precedence over a Git `origin` remote so publishing a wrapper to your own GitHub repo never disables upstream release alerts).
+   - For Git forks with a secondary `upstream` remote (`git remote add upstream ...`), Pockets automatically checks `upstream` ahead of `origin` so fork maintainers on a dedicated `pockets` branch receive upstream alerts and tailored merge prompts. See [Pockets Hub — Maintaining an upstream repository](pockets-hub.md#maintaining-an-upstream-repository-for-pockets-hub).
    - Watched repositories track new GitHub releases, tags, and commits. Because wrapped Pockets are adapted rather than direct Git clones of a Pocket repo, Pockets does not auto-pull them — when a new release appears, click **Copy AI upgrade prompt** to have your coding tool review and apply the upgrade, then click **Update** in Pockets.
 5. Choose **Start** in the preview pane. Saved source edits refresh automatically
    while you iterate in your coding tool. Preview data is separate and

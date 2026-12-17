@@ -72,6 +72,37 @@ pockets validate ./my-pocket
 node hub/scripts/validate-catalog.mjs --local ./my-pocket
 ```
 
+## Maintaining an upstream repository for Pockets Hub
+
+When adapting an existing open-source project for Pockets Hub, keep `pocket.yaml` at the **repository root** (nested `pocket/` subfolders are not accepted by the Hub) and pick one of two standard layouts depending on how upstream ships:
+
+### Flow A: Fork + `pockets` branch (building from source)
+
+Use this when you build the app from source or adapt its files directly:
+
+1. **Fork** the upstream repository on GitHub, clone your fork (`origin`), add the original repo as `upstream`, and work on a dedicated `pockets` branch so `main`/`master` stays clean:
+
+   ```sh
+   git clone https://github.com/<you>/<repo>.git
+   cd <repo>
+   git remote add upstream https://github.com/<upstream-owner>/<repo>.git
+   git checkout -b pockets
+   ```
+
+2. **Pocketize in place** with `pockets init` (or **New pocket → Local folder → Pocketize in place**). Put Pocket-specific installation docs in `POCKETS_README.md` instead of editing `README.md` so upstream merges stay conflict-free, and preserve upstream's root `LICENSE`.
+3. **Validate locally** (`pockets validate .` and `node hub/scripts/validate-catalog.mjs --local .`), then push your branch (`git push -u origin pockets`).
+4. **Submit to Pockets Hub** from the dashboard — Pockets auto-detects your fork and non-default `pockets` branch and generates the `catalog.json` entry with `"branch": "pockets"`.
+5. **Follow upstream updates:** Because your fork has a Git remote named `upstream`, Pockets automatically checks `upstream` (instead of `origin`), flags incoming commits, and generates a merge prompt for syncing `upstream/<default>` into `pockets`. Keep `main` fast-forwarded (`git fetch upstream && git checkout main && git merge --ff-only upstream/main`), merge into `pockets`, bump `metadata.version` + `POCKETS_CHANGES.md`, and push `origin pockets` so Hub users receive a clean fast-forward update.
+
+### Flow B: Standalone wrapper repository (published container images)
+
+Use this when upstream publishes official container images or Compose files (or when the upstream source tree exceeds Pockets' 2,000-file / 50 MiB snapshot limits):
+
+1. Import the app via **New pocket → GitHub → Create wrapper** (or **Import Compose**) with **Watch upstream repository for updates** checked.
+2. Adapt `pocket.yaml` and `compose.yaml` to pin the upstream image tag, and include root `README.md` + `LICENSE`.
+3. Initialize Git and push the lightweight wrapper folder to its own GitHub repository (`origin`), then submit it via **Submit to Pockets Hub**.
+4. Your explicit **Watch upstream** configuration continues to take precedence over `origin` even after publishing (and can be configured or changed any time under **Updates → Watch upstream repo…**). When upstream ships a new release, upgrade your pinned tag, bump `metadata.version`, and push so Hub users get the update.
+
 ## Testing a custom catalog locally
 
 Point the Pockets daemon at any HTTPS or loopback `catalog.json` using

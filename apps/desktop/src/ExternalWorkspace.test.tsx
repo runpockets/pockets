@@ -455,6 +455,84 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     expect(screen.queryByRole("region", { name: "Finish setup" })).toBeNull();
   });
 
+  it("allows dismissing the in-place placeholder setup card and hides it when dismissed or already adapted on disk", () => {
+    const onDismiss = vi.fn();
+    const { rerender } = render(
+      <ExternalWorkspace
+        projectId="proj-init"
+        projectName="Staker Console"
+        linked
+        readyToBuild={false}
+        placeholderContainerfile
+        containerfile={`${PLACEHOLDER_CONTAINERFILE_MARKER}\nFROM node:24-alpine\n`}
+        projectFiles={["package.json", "Dockerfile", "pocket.yaml"]}
+        onDismissPocketizeSource={onDismiss}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("region", { name: "Finish setup" })).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss setup prompt" }),
+    );
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ExternalWorkspace
+        projectId="proj-init"
+        projectName="Staker Console"
+        linked
+        readyToBuild={false}
+        placeholderContainerfile
+        setupPromptDismissed
+        containerfile={`${PLACEHOLDER_CONTAINERFILE_MARKER}\nFROM node:24-alpine\n`}
+        projectFiles={["package.json", "Dockerfile", "pocket.yaml"]}
+        onDismissPocketizeSource={onDismiss}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("region", { name: "Finish setup" })).toBeNull();
+
+    // Even before dismissing, once the live linked Containerfile is adapted
+    // (placeholderContainerfile=false), the card disappears despite the stale snapshot.
+    rerender(
+      <ExternalWorkspace
+        projectId="proj-init"
+        projectName="Staker Console"
+        linked
+        readyToBuild
+        placeholderContainerfile={false}
+        setupPromptDismissed={false}
+        containerfile={`${PLACEHOLDER_CONTAINERFILE_MARKER}\nFROM node:24-alpine\n`}
+        projectFiles={["package.json", "Dockerfile", "pocket.yaml"]}
+        onDismissPocketizeSource={onDismiss}
+        previewApiAccess={idleApiAccess}
+        building={false}
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onSourceChanged={vi.fn()}
+        controlsRef={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("region", { name: "Finish setup" })).toBeNull();
+  });
+
   it("renders Compose v1alpha2 AI prompt handoff and hides preview-only settings for v1alpha2 Pockets", () => {
     mockedDevStatus = {
       linked: true,

@@ -138,6 +138,10 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     None
                 };
                 let stored_source = store.source_path(&project.id).ok();
+                let placeholder_containerfile = match linked_folder.as_deref() {
+                    Some(dir) if dir.is_dir() => dir_has_placeholder_containerfile(dir),
+                    _ => crate::pocketize::is_placeholder_containerfile(&project.containerfile),
+                };
                 let preview_unavailable_reason = crate::project_preview::unavailable_reason(
                     &project,
                     linked_folder.as_deref(),
@@ -233,6 +237,7 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     development_linked,
                     unsynced_changes,
                     ready_to_build,
+                    placeholder_containerfile,
                     build_blockers,
                     preview_unavailable_reason,
                     default_memory_limit_bytes,
@@ -259,6 +264,7 @@ pub struct ProjectView {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub image_update_pending: bool,
     pub ready_to_build: bool,
+    pub placeholder_containerfile: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_blockers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,6 +279,30 @@ pub struct ProjectView {
     pub service_count: Option<u32>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub service_default_memory_limits: std::collections::BTreeMap<String, u64>,
+}
+
+/// Returns `true` when `dir/Containerfile` is a regular, bounded file that
+/// still carries Pockets' unadapted placeholder header.
+fn dir_has_placeholder_containerfile(dir: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    const MAX_BYTES: u64 = 128 * 1024;
+    let path = dir.join("Containerfile");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_BYTES {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_BYTES {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    crate::pocketize::is_placeholder_containerfile(&text)
 }
 
 /// Imports one Pocket folder and returns the persisted record.
@@ -1303,6 +1333,60 @@ esac
             crate::runtime_settings::image_values(&store, &built.id, &built.manifest)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_projects_clears_placeholder_containerfile_when_linked_folder_is_adapted() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let ctx = AppContext::new(data_dir);
+        let store = ctx.store();
+
+        let root = temp.path().join("staker-console");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("pocket.yaml"),
+            "apiVersion: pockets.dev/v1alpha1\nkind: Pocket\nmetadata:\n  id: staker-console\n  name: Staker Console\n  version: 0.1.0\n  description: Placeholder test.\nweb:\n  port: 8080\n  healthcheck: /health\nstorage:\n  name: staker-data\n  path: /data\nruntime:\n  image: staker-console:local\n  architectures: [arm64, amd64]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Containerfile"),
+            format!(
+                "{}\nFROM node:24-alpine\nUSER node\n",
+                crate::pocketize::PLACEHOLDER_CONTAINERFILE_MARKER
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("server.js"), "console.log('hi');\n").unwrap();
+
+        let project = crate::source::import_project(&store, &root).unwrap();
+        crate::development::link(&store, Some(&project.id), &root).unwrap();
+
+        let before = list_projects(&ctx).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].placeholder_containerfile);
+        assert!(!before[0].ready_to_build);
+
+        // Adapting Containerfile in the linked folder clears the placeholder
+        // flag immediately on the next listing, even before syncing or building.
+        std::fs::write(
+            root.join("Containerfile"),
+            "FROM node:24-alpine\nWORKDIR /app\nCOPY . .\nRUN mkdir -p /data && chown node:node /data\nUSER node\nCMD [\"node\", \"server.js\"]\n",
+        )
+        .unwrap();
+
+        let after = list_projects(&ctx).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(
+            !after[0].placeholder_containerfile,
+            "adapted linked Containerfile must clear placeholder_containerfile"
+        );
+        assert!(after[0].ready_to_build);
+        assert!(
+            crate::pocketize::is_placeholder_containerfile(&after[0].project.containerfile),
+            "stored snapshot stays untouched until sync/build"
         );
     }
 }

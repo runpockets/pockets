@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import { formatVersionTag } from "./formatVersion";
+import { renderInlineMarkdown } from "./inlineMarkdown";
 import "./UpstreamUpdates.css";
 
 export type UpstreamMode = "git" | "watch";
@@ -119,6 +120,15 @@ function safeExternalUrl(raw?: string | null): string | null {
 
 export function buildAgentMergePrompt(status: UpstreamStatus): string {
   const target = status.upstreamRef ?? "origin/main";
+  const isNonPocketFork =
+    Boolean(status.upstreamRef?.startsWith("upstream/")) &&
+    !status.upstreamVersion;
+  if (isNonPocketFork) {
+    const branchClause = status.branch
+      ? ` into ${status.branch}`
+      : " into the current branch";
+    return `Sync upstream updates from ${target}${branchClause} while preserving my Pocket files (pocket.yaml, Containerfile, POCKETS_README.md, POCKETS_CHANGES.md) and local customizations: fetch upstream, merge ${target}${branchClause}, resolve any conflicts carefully, bump metadata.version in pocket.yaml if appropriate, run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md.`;
+  }
   return `Merge ${target} into the current branch while preserving my local customizations, resolve any conflicts carefully, and run the tests.`;
 }
 
@@ -158,6 +168,7 @@ export default function UpstreamUpdates({
   const [pulling, setPulling] = useState(false);
   const [watchBusy, setWatchBusy] = useState(false);
   const [watchInput, setWatchInput] = useState("");
+  const [showWatchForm, setShowWatchForm] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [outcome, setOutcome] = useState<{
@@ -187,6 +198,7 @@ export default function UpstreamUpdates({
     setPulling(false);
     setWatchBusy(false);
     setWatchInput("");
+    setShowWatchForm(false);
     setConfirmReplace(false);
     setCopiedPrompt(false);
     setOutcome(null);
@@ -325,6 +337,7 @@ export default function UpstreamUpdates({
       if (seq !== seqRef.current) return;
       applyStatus(next);
       setWatchInput("");
+      setShowWatchForm(false);
       setOpen(true);
       setOutcome({
         tone: "ok",
@@ -370,12 +383,19 @@ export default function UpstreamUpdates({
     try {
       await invoke("unwatch_project_upstream", { id: projectId });
       if (seq !== seqRef.current) return;
-      applyStatus({
-        state: "noRemote",
-        ahead: 0,
-        behind: 0,
-        localDirty: false,
-      });
+      const refreshed = await invoke<UpstreamStatus>("check_project_upstream", {
+        id: projectId,
+        force: false,
+      }).catch(() => null);
+      if (seq !== seqRef.current) return;
+      applyStatus(
+        refreshed ?? {
+          state: "noRemote",
+          ahead: 0,
+          behind: 0,
+          localDirty: false,
+        },
+      );
       setOutcome({
         tone: "ok",
         message: "Stopped watching upstream repository.",
@@ -394,6 +414,11 @@ export default function UpstreamUpdates({
 
   const isWatch = status.mode === "watch";
   const isNoRemote = status.state === "noRemote";
+  const isNonPocketFork =
+    !isWatch &&
+    Boolean(status.upstreamRef?.startsWith("upstream/")) &&
+    !status.upstreamVersion;
+  const canReplace = !status.localDirty && !isNonPocketFork;
   const hasUpdate =
     status.state === "updateAvailable" || status.state === "diverged";
   const sourceLabel = status.repo ?? status.upstreamRef ?? "origin";
@@ -571,7 +596,9 @@ export default function UpstreamUpdates({
               {notes.length > 0 && (
                 <ul className="upstream-notes" aria-label="Incoming changes">
                   {notes.map((note, index) => (
-                    <li key={`${index}-${note}`}>{note}</li>
+                    <li key={`${index}-${note}`}>
+                      {renderInlineMarkdown(note)}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -663,7 +690,9 @@ export default function UpstreamUpdates({
               {notes.length > 0 && (
                 <ul className="upstream-notes" aria-label="Incoming changes">
                   {notes.map((note, index) => (
-                    <li key={`${index}-${note}`}>{note}</li>
+                    <li key={`${index}-${note}`}>
+                      {renderInlineMarkdown(note)}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -693,7 +722,9 @@ export default function UpstreamUpdates({
               {notes.length > 0 && (
                 <ul className="upstream-notes" aria-label="Incoming changes">
                   {notes.map((note, index) => (
-                    <li key={`${index}-${note}`}>{note}</li>
+                    <li key={`${index}-${note}`}>
+                      {renderInlineMarkdown(note)}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -711,7 +742,7 @@ export default function UpstreamUpdates({
                 >
                   {copiedPrompt ? "Prompt copied" : "Copy merge prompt"}
                 </button>
-                {!status.localDirty && (
+                {canReplace && (
                   <button
                     type="button"
                     disabled={busy}
@@ -731,13 +762,13 @@ export default function UpstreamUpdates({
                   {checking ? "Checking…" : "Check again"}
                 </button>
               </div>
-              {status.localDirty && (
+              {status.localDirty && !isNonPocketFork && (
                 <p className="hint">
                   Commit or stash your uncommitted edits first if you want to
                   replace your folder with upstream.
                 </p>
               )}
-              {confirmReplace && !status.localDirty && (
+              {confirmReplace && canReplace && (
                 <div
                   className="upstream-confirm"
                   role="group"
@@ -789,7 +820,59 @@ export default function UpstreamUpdates({
                 >
                   {checking ? "Checking…" : "Check for updates"}
                 </button>
+                {!showWatchForm && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setOutcome(null);
+                      setShowWatchForm(true);
+                    }}
+                  >
+                    Watch upstream repo…
+                  </button>
+                )}
               </div>
+              {showWatchForm && (
+                <>
+                  <p className="hint">
+                    Watch a public GitHub repository for releases or commits
+                    instead of tracking{" "}
+                    <code>{status.upstreamRef ?? "origin"}</code> (useful for
+                    wrapper Pockets you publish to your own GitHub repo).
+                  </p>
+                  <form
+                    className="upstream-watch-form"
+                    onSubmit={(event) => void watchRepo(event)}
+                  >
+                    <input
+                      type="text"
+                      aria-label="Upstream GitHub repository"
+                      placeholder="owner/repo or https://github.com/owner/repo"
+                      value={watchInput}
+                      disabled={busy}
+                      onChange={(event) => setWatchInput(event.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="button-primary"
+                      disabled={busy || watchInput.trim() === ""}
+                    >
+                      {watchBusy ? "Saving…" : "Watch repo"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setShowWatchForm(false);
+                        setWatchInput("");
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                </>
+              )}
             </>
           )}
         </div>

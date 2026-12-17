@@ -24,6 +24,38 @@ const UPSTREAM_INITIAL_DELAY_MS = 5_000;
 const UPSTREAM_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
 const POCKETIZE_HANDOFF_STORAGE_KEY = "pockets:pocketize-handoff";
+const DISMISSED_SETUP_PROMPTS_STORAGE_KEY = "pockets:dismissed-setup-prompts";
+
+function loadDismissedSetupPrompts(): string[] {
+  try {
+    const raw = window.localStorage.getItem(
+      DISMISSED_SETUP_PROMPTS_STORAGE_KEY,
+    );
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string");
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  return [];
+}
+
+function saveDismissedSetupPrompts(ids: string[]): void {
+  try {
+    if (ids.length === 0) {
+      window.localStorage.removeItem(DISMISSED_SETUP_PROMPTS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(
+        DISMISSED_SETUP_PROMPTS_STORAGE_KEY,
+        JSON.stringify(ids),
+      );
+    }
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
+}
 
 function loadPocketizeSources(): Record<string, PocketizeSourceInfo> {
   try {
@@ -982,6 +1014,9 @@ export default function App() {
 
   const [pocketizeSources, setPocketizeSources] =
     useState<Record<string, PocketizeSourceInfo>>(loadPocketizeSources);
+  const [dismissedSetupPrompts, setDismissedSetupPrompts] = useState<string[]>(
+    loadDismissedSetupPrompts,
+  );
   const [guidedWalkthrough, setGuidedWalkthrough] = useState<{
     projectId: string;
     phase: GuidedPreviewPhase;
@@ -990,6 +1025,12 @@ export default function App() {
   const handleDevelopmentCreated = useCallback(
     (project: Project, pocketizeSource?: PocketizeSourceInfo) => {
       setDevelopmentHandoff(project);
+      setDismissedSetupPrompts((prev) => {
+        if (!prev.includes(project.id)) return prev;
+        const next = prev.filter((id) => id !== project.id);
+        saveDismissedSetupPrompts(next);
+        return next;
+      });
       if (pocketizeSource) {
         setPocketizeSources((prev) => {
           const next = { ...prev, [project.id]: pocketizeSource };
@@ -1487,14 +1528,28 @@ export default function App() {
                             });
                           }}
                           readyToBuild={selectedProject.readyToBuild}
+                          placeholderContainerfile={
+                            selectedProject.placeholderContainerfile
+                          }
                           containerfile={selectedProject.containerfile}
                           projectFiles={selectedProject.files}
                           pocketizeSource={pocketizeSources[selectedProject.id]}
+                          setupPromptDismissed={dismissedSetupPrompts.includes(
+                            selectedProject.id,
+                          )}
                           onDismissPocketizeSource={() => {
                             setPocketizeSources((prev) => {
+                              if (!(selectedProject.id in prev)) return prev;
                               const next = { ...prev };
                               delete next[selectedProject.id];
                               savePocketizeSources(next);
+                              return next;
+                            });
+                            setDismissedSetupPrompts((prev) => {
+                              if (prev.includes(selectedProject.id))
+                                return prev;
+                              const next = [...prev, selectedProject.id];
+                              saveDismissedSetupPrompts(next);
                               return next;
                             });
                             setGuidedWalkthrough((current) =>

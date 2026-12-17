@@ -91,13 +91,15 @@
 
 .external-workspace-pocketize-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-10);
 }
 
 .external-workspace-pocketize-title {
   margin: 0;
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
@@ -106,7 +108,7 @@
 
 .external-workspace-pocketize-dismiss {
   flex: none;
-  margin: -4px -4px 0 0;
+  margin: -7px -7px -7px 0;
 }
 
 .external-workspace-pocketize-actions {

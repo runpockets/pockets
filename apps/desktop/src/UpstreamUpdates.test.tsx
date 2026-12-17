@@ -428,4 +428,149 @@ describe("UpstreamUpdates", () => {
       /\.upstream-badge-text\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/,
     );
   });
+
+  it("tailors fork merge prompts and hides Replace with upstream for non-Pocket upstream remotes", async () => {
+    const forkDiverged: UpstreamStatus = {
+      state: "diverged",
+      mode: "git",
+      repo: "ethstaker/staker-console",
+      repoUrl: "https://github.com/ethstaker/staker-console",
+      branch: "pockets",
+      upstreamRef: "upstream/main",
+      localCommit: "aaa1111",
+      upstreamCommit: "bbb2222",
+      ahead: 2,
+      behind: 3,
+      localDirty: false,
+      currentVersion: "0.1.0",
+      upstreamVersion: null,
+      notes: ["Add batch consolidation"],
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    invokeMock.mockResolvedValue(forkDiverged);
+
+    render(<UpstreamUpdates projectId="p-1" built workingDigest="d-1" />);
+
+    const copyBtn = await screen.findByRole("button", {
+      name: "Copy merge prompt",
+    });
+    expect(
+      screen.queryByRole("button", { name: /Replace with upstream/ }),
+    ).toBeNull();
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0][0]).toContain("upstream/main");
+    expect(writeText.mock.calls[0][0]).toContain("pockets");
+    expect(writeText.mock.calls[0][0]).toContain("pockets validate");
+  });
+
+  it("lets a Git-tracked Pocket watch an upstream GitHub repo and restores Git tracking on unwatch", async () => {
+    const gitUpToDate: UpstreamStatus = {
+      ...UPDATE_AVAILABLE,
+      mode: "git",
+      state: "upToDate",
+      behind: 0,
+      notes: [],
+    };
+    const watchedStatus: UpstreamStatus = {
+      state: "upToDate",
+      mode: "watch",
+      repo: "ethstaker/staker-console",
+      repoUrl: "https://github.com/ethstaker/staker-console",
+      ahead: 0,
+      behind: 0,
+      localDirty: false,
+      currentVersion: "1.0.0",
+      watchedRefKind: "release",
+      latestRef: "v1.0.0",
+      notes: [],
+    };
+
+    let watching = false;
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "check_project_upstream") {
+        return watching ? watchedStatus : gitUpToDate;
+      }
+      if (command === "watch_project_upstream") {
+        watching = true;
+        return watchedStatus;
+      }
+      if (command === "unwatch_project_upstream") {
+        watching = false;
+        return null;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    render(<UpstreamUpdates projectId="p-1" built workingDigest="d-1" />);
+
+    const summary = await screen.findByText("Updates");
+    const details = summary.closest("details")!;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Watch upstream repo…" }),
+    );
+    const input = screen.getByLabelText("Upstream GitHub repository");
+    fireEvent.change(input, { target: { value: "ethstaker/staker-console" } });
+    fireEvent.click(screen.getByRole("button", { name: "Watch repo" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("watch_project_upstream", {
+        id: "p-1",
+        source: "ethstaker/staker-console",
+      }),
+    );
+    expect(await screen.findByText("ethstaker/staker-console")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop watching" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("unwatch_project_upstream", {
+        id: "p-1",
+      }),
+    );
+    expect(await screen.findByText("runpockets/coinkiwi")).toBeTruthy();
+  });
+
+  it("formats inline Markdown in upstream release notes without raw markers", async () => {
+    invokeMock.mockResolvedValueOnce({
+      state: "updateAvailable",
+      mode: "watch",
+      repo: "open-webui/open-webui",
+      repoUrl: "https://github.com/open-webui/open-webui",
+      ahead: 0,
+      behind: 1,
+      localDirty: false,
+      currentVersion: "0.1.0",
+      watchedRefKind: "release",
+      baselineRef: "v0.13.5",
+      latestRef: "v0.14.1",
+      releaseUrl: "https://github.com/open-webui/open-webui/releases/tag/v0.14.1",
+      notes: [
+        "**Saved artifacts.** Keep HTML previews in `Library > Artifacts` ([details](https://example.com/artifacts)).",
+      ],
+    } satisfies UpstreamStatus);
+
+    render(<UpstreamUpdates projectId="p-1" built workingDigest="d-1" />);
+
+    const notesList = await screen.findByRole("list", {
+      name: "Incoming changes",
+    });
+    expect(notesList.querySelector("strong")?.textContent).toBe(
+      "Saved artifacts.",
+    );
+    expect(notesList.querySelector("code")?.textContent).toBe(
+      "Library > Artifacts",
+    );
+    const link = notesList.querySelector("a");
+    expect(link?.textContent).toBe("details");
+    expect(link?.getAttribute("href")).toBe("https://example.com/artifacts");
+    expect(notesList.textContent).not.toContain("**");
+    expect(notesList.textContent).not.toContain("`");
+  });
 });
