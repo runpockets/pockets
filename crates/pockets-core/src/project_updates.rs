@@ -30,6 +30,7 @@ fn prepare_installation(
     store: &Store,
     candidate: &BuiltCandidate,
 ) -> Result<(Project, Project), String> {
+    crate::backup_v2::require_recovered(store, &candidate.project.id)?;
     let current = store.load(&candidate.project.id)?;
     require_same_source(&current, &candidate.project)?;
     if let Some(installed) = &current.installed {
@@ -130,6 +131,7 @@ fn prepare_installation(
                 .as_secs() as i64,
         ),
         service_images: candidate.service_images.clone(),
+        image_sources: candidate.image_sources.clone(),
     });
     next.built_image_id = Some(candidate.image_id.clone());
     next.phase = Phase::Installed;
@@ -374,12 +376,12 @@ async fn apply_v2_candidate_with_runtime(
             crate::compose::CompileMode::StaticValidation,
         )?;
         let current = crate::orchestrator::inspect_plan(rt, &previous.id, &prev_plan).await?;
-        let running = current.status.state == PocketState::Running;
+        // Degraded services can still be serving traffic. Never stop them
+        // without verifying the replacement or attempting recovery.
+        let running = current.status.state != PocketState::Stopped;
         if running {
             crate::local_sites::Site::Managed(&previous)
                 .running_address(store, current.status.url.as_deref())?;
-        }
-        if current.status.state != PocketState::Stopped {
             crate::orchestrator::stop_plan(rt, &previous.id, &prev_plan).await?;
         }
         if let Err(err) = crate::data_snapshots::capture_pre_update_v2_with_runtime(
@@ -722,6 +724,7 @@ mod tests {
             project,
             image_id: format!("sha256:{}", digit.to_string().repeat(64)),
             service_images: Default::default(),
+            image_sources: Default::default(),
             runtime_binding: None,
         }
     }
@@ -850,6 +853,7 @@ compose:
             project,
             image_id: digest,
             service_images,
+            image_sources: Default::default(),
             runtime_binding: None,
         }
     }
@@ -891,7 +895,11 @@ case "$1" in
     fi
     ;;
   inspect)
-    printf '%s\n' '{inspect_json}'
+    if [ -f '{degraded}' ] && [ ! -f '{started}' ]; then
+        printf '%s\n' '{inspect_json}' | sed 's/"ExitCode":0/"ExitCode":0,"Health":{{"Status":"unhealthy"}}/'
+    else
+        printf '%s\n' '{inspect_json}'
+    fi
     ;;
   stop|rm)
     rm -f '{state}'
@@ -933,6 +941,7 @@ exit 0
             record = record.display(),
             state = state_file.display(),
             started = started_marker.display(),
+            degraded = dir.join("degraded").display(),
         );
         let bin = dir.join("fake-podman");
         std::fs::write(&bin, script).unwrap();
@@ -972,6 +981,15 @@ exit 0
 
     #[tokio::test]
     async fn v2_running_pocket_update_stops_and_restarts_with_new_image_on_same_port() {
+        verify_active_update(false).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_update_restarts_and_verifies_replacement() {
+        verify_active_update(true).await;
+    }
+
+    async fn verify_active_update(degraded: bool) {
         let (temp, store, project) = v2_fixture();
         let installed = apply_candidate(
             &store,
@@ -987,6 +1005,9 @@ exit 0
         };
         let (bin, record, started_marker) =
             write_fake_v2_podman(temp.path(), &installed.id, port, true);
+        if degraded {
+            std::fs::write(temp.path().join("degraded"), "").unwrap();
+        }
         let server = spawn_health_server_on_marker(port, started_marker);
 
         let source = temp.path().join("source");

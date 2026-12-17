@@ -1118,7 +1118,7 @@ pub(crate) async fn reset_volume_with_runtime(
 /// a Pocket or modifying its Podman volume. Accepts standard POSIX/USTAR/GNU
 /// tar archives (verified by header checksum) as well as empty 1024-byte
 /// zero-block tar archives produced by `podman volume export` on empty volumes.
-fn validate_tar_backup(source: &Path) -> Result<(), String> {
+pub(crate) fn validate_tar_backup(source: &Path) -> Result<(), String> {
     use std::io::Read;
 
     let meta = std::fs::symlink_metadata(source)
@@ -1169,7 +1169,7 @@ fn validate_tar_backup(source: &Path) -> Result<(), String> {
     if unsigned_sum != expected {
         return Err("The selected file is not a valid Pocket backup (.tar archive).".to_owned());
     }
-    Ok(())
+    crate::backup_v2::reject_bundle_for_single_volume(source)
 }
 
 /// Restores one managed project's data volume from a `.tar` backup archive.

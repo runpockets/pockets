@@ -352,6 +352,10 @@ impl PodmanAdapter {
         let Ok(containers) = self.list_containers(None).await else {
             return inv;
         };
+        // A container-only inventory cannot authorize removing a VM.
+        let Ok(vols) = self.volume_list(None).await else {
+            return inv;
+        };
         inv.engine_reachable = true;
         for c in containers {
             let name = c.names.first().cloned().unwrap_or_else(|| c.id.clone());
@@ -367,21 +371,19 @@ impl PodmanAdapter {
                 inv.other_containers.push(clean);
             }
         }
-        if let Ok(vols) = self.volume_list(None).await {
-            for v in vols {
-                let is_ours = v.starts_with("pockets-project-")
-                    || v.starts_with("pockets-preview-")
-                    || v == "pockets-hello-pocket-data"
-                    || self
-                        .volume_inspect(&v)
-                        .await
-                        .ok()
-                        .is_some_and(|meta| meta.labels.contains_key(OWNERSHIP_LABEL));
-                if is_ours {
-                    inv.pockets_volumes.push(v);
-                } else {
-                    inv.other_volumes.push(v);
-                }
+        for v in vols {
+            let is_ours = v.starts_with("pockets-project-")
+                || v.starts_with("pockets-preview-")
+                || v == "pockets-hello-pocket-data"
+                || self
+                    .volume_inspect(&v)
+                    .await
+                    .ok()
+                    .is_some_and(|meta| meta.labels.contains_key(OWNERSHIP_LABEL));
+            if is_ours {
+                inv.pockets_volumes.push(v);
+            } else {
+                inv.other_volumes.push(v);
             }
         }
         if let Ok(nets) = self.network_list(None).await {

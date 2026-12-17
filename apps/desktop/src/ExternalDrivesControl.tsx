@@ -224,7 +224,7 @@ export function ExternalDrivesControl({
                 )}
                 <p className="runtime-setting-desc">
                   {plan.migratedPockets.length > 0
-                    ? `Pockets will back up ${plan.migratedPockets.join(", ")}, recreate the Podman VM (${plan.machineName ?? "default"}) ${targetEnabled ? "with /Volumes shared" : "without /Volumes"}, and restore them automatically.`
+                    ? `Pockets will temporarily copy all managed volumes for ${plan.migratedPockets.join(", ")}, including those excluded from regular backups, recreate the Podman VM (${plan.machineName ?? "default"}) ${targetEnabled ? "with /Volumes shared" : "without /Volumes"}, and restore them automatically.`
                     : `Pockets will recreate the Podman VM (${plan.machineName ?? "default"}) ${targetEnabled ? "with /Volumes shared" : "without /Volumes"}. No installed Pockets need migration.`}
                 </p>
                 <div className="runtime-setting-actions">
@@ -381,7 +381,7 @@ export function ExternalDrivesControl({
               )}
               <p className="storage-item-desc">
                 {plan.migratedPockets.length > 0
-                  ? `Pockets will back up ${plan.migratedPockets.join(", ")}, recreate the Podman VM (${plan.machineName ?? "default"}) ${targetEnabled ? "with /Volumes shared" : "without /Volumes"}, and restore them automatically.`
+                  ? `Pockets will temporarily copy all managed volumes for ${plan.migratedPockets.join(", ")}, including those excluded from regular backups, recreate the Podman VM (${plan.machineName ?? "default"}) ${targetEnabled ? "with /Volumes shared" : "without /Volumes"}, and restore them automatically.`
                   : `Pockets will recreate the Podman VM (${plan.machineName ?? "default"}) ${targetEnabled ? "with /Volumes shared" : "without /Volumes"}. No installed Pockets need migration.`}
               </p>
               <div className="storage-item-actions">

@@ -2471,6 +2471,7 @@ describe("CreationPanel page modes", () => {
       if (cmd === "restore_project_data") {
         return {
           fileName: "timer-pocket-data-backup.tar",
+          skippedVolumes: ["prometheus-data"],
           status: {
             state: "stopped",
             ready: false,
@@ -2545,7 +2546,7 @@ describe("CreationPanel page modes", () => {
     );
     expect(
       await within(dataDetails).findByText(
-        /Backup restored from timer-pocket-data-backup\.tar\./,
+        /Backup restored from timer-pocket-data-backup\.tar\..*excluded prometheus-data\. That data stayed unchanged\./,
       ),
     ).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith("restore_project_data", {

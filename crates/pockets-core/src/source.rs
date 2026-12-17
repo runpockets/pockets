@@ -1189,7 +1189,7 @@ fn utf8_file<'f>(files: &'f [(String, Vec<u8>)], want: &str) -> Option<&'f str> 
 /// Canonical snapshot digest: SHA-256 over each sorted relative path
 /// length (u64 BE), path bytes, file length (u64 BE), and file bytes.
 /// Paths and content are committed together, in sorted order.
-fn snapshot_digest(files: &[(String, Vec<u8>)]) -> String {
+pub(crate) fn snapshot_digest(files: &[(String, Vec<u8>)]) -> String {
     let mut hasher = Sha256::new();
     for (path, bytes) in files {
         hasher.update((path.len() as u64).to_be_bytes());
@@ -1668,6 +1668,7 @@ mod tests {
             revision_id: None,
             built_at_seconds: Some(1_700_000_000),
             service_images: Default::default(),
+            image_sources: Default::default(),
         });
         store
             .save(&installed)

@@ -124,6 +124,7 @@ export interface Project {
   /** True when the linked development folder on disk differs from Pockets'
    *  saved snapshot (and therefore from the current installed build). */
   unsyncedChanges?: boolean;
+  imageUpdatePending?: boolean;
   /** True when the Pocket passes local validation and has no unadapted
    *  placeholder files blocking Build & start. */
   readyToBuild?: boolean;
@@ -354,6 +355,14 @@ export interface PocketCatalog {
   loading: boolean;
   error: string | null;
   buildingProjectId: string | null;
+}
+
+function restoreMessage(result: RestoreSnapshotResult): string {
+  const skipped = result.skippedVolumes;
+  const notice = skipped?.length
+    ? ` The current backup policy excluded ${skipped.join(", ")}. That data stayed unchanged.`
+    : "";
+  return `Backup restored from ${result.fileName}.${notice} Start this Pocket to use the restored data.`;
 }
 
 function errorMessage(err: unknown): string {
@@ -1601,12 +1610,12 @@ export default function CreationPanel({
     setRestoreDataError(null);
     setDataFeedback(null);
     try {
-      const result = await invoke<{
-        fileName: string;
-        status: PocketStatus;
-      } | null>("restore_project_data", {
-        id: target.id,
-      });
+      const result = await invoke<RestoreSnapshotResult | null>(
+        "restore_project_data",
+        {
+          id: target.id,
+        },
+      );
       if (result === null) {
         // User cancelled the native file picker; keep the dialog closed cleanly.
         setRestoreTarget(null);
@@ -1620,7 +1629,7 @@ export default function CreationPanel({
       setDataFeedback({
         id: target.id,
         tone: "ok",
-        message: `Backup restored from ${result.fileName}. Start this Pocket to use the restored data.`,
+        message: restoreMessage(result),
       });
       const opener = restoreReturnFocusRef.current;
       restoreReturnFocusRef.current = null;
@@ -1986,9 +1995,11 @@ export default function CreationPanel({
       }
     };
     window.addEventListener("focus", resync);
+    window.addEventListener("pockets-image-selection", resync);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("focus", resync);
+      window.removeEventListener("pockets-image-selection", resync);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [
@@ -2212,7 +2223,7 @@ export default function CreationPanel({
         setDataFeedback({
           id: projectId,
           tone: "ok",
-          message: `Restored data from ${result.fileName}. Start this Pocket when you are ready.`,
+          message: restoreMessage(result),
         });
       }}
     />
@@ -2583,9 +2594,9 @@ export default function CreationPanel({
                 Restore backup for “{restoreTarget.manifest.metadata.name}”?
               </h3>
               <p className="creation-modal-warning">
-                Choosing a backup archive stops the Pocket if it is running and
-                replaces all data currently in its container volume. The Pocket
-                app and your source folder are not touched.
+                Choosing a backup stops the Pocket if it is running and replaces
+                data in the eligible volumes in the archive. Excluded volumes,
+                the Pocket app and your source folder stay unchanged.
               </p>
               {restoreDataError && <p className="error">{restoreDataError}</p>}
               <div className="creation-modal-actions">
@@ -2926,7 +2937,8 @@ function ProjectCard({
   const compact = live && liveGroup(status, runtimeReady) === "stopped";
   const pending = hasPendingChanges(project);
   const unsynced = project.unsyncedChanges === true;
-  const hasChanges = pending || unsynced;
+  const imageChanged = project.imageUpdatePending === true;
+  const hasChanges = pending || unsynced || imageChanged;
   // In the development workspace, a linked installed Pocket can be updated
   // directly from its live folder (build_project syncs it automatically).
   const canSyncUpdate =
@@ -3085,7 +3097,9 @@ function ProjectCard({
   const localUpdateDetail = hasLocalUpdate
     ? unsynced
       ? "Unsynced folder changes waiting on update"
-      : "Saved source changes waiting on update"
+      : imageChanged
+        ? "Image version changed in runtime settings"
+        : "Saved source changes waiting on update"
     : null;
   const waitingUpdateTooltip = [upstreamUpdateDetail, localUpdateDetail]
     .filter((part): part is string => part !== null)
@@ -3103,7 +3117,13 @@ function ProjectCard({
       (canBuild && !runtimeReady));
   const bannerHostsBuild = showUpdateBanner && hasLocalUpdate && canBuild;
   const updateBannerText = [
-    hasLocalUpdate ? (unsynced ? "Unsynced changes" : "Local changes") : null,
+    hasLocalUpdate
+      ? unsynced
+        ? "Unsynced changes"
+        : imageChanged
+          ? "Image version changed"
+          : "Local changes"
+      : null,
     upstreamUpdateDetail,
   ]
     .filter((part): part is string => part !== null)

@@ -5,11 +5,11 @@
 //!
 //! ```text
 //! <root>/<id>/project.json   the [`Project`] record
+//! <root>/<id>/image-sources-<pin>.json   Compose image selections for one install
 //! <root>/<id>/source/        reserved for the imported source snapshot
 //! ```
 //!
-//! Records are written atomically (temp file plus rename) and are the only
-//! native state kept per project. The original host source path is
+//! Records are written atomically (temp file plus rename). The original host source path is
 //! deliberately never persisted — only the [`SourceSummary`] snapshot
 //! description. Every id-crossing method validates the id before joining it
 //! onto the root, so a hostile id can never escape the store. Corrupt or
@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::manifest::Manifest;
@@ -125,9 +126,47 @@ pub struct InstalledRevision {
     /// single-container Pockets.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub service_images: std::collections::BTreeMap<String, String>,
+    /// Keep both project.json and archived revision.json readable by v0.7.4,
+    /// which rejects unknown fields. Accept inline data from development builds.
+    #[serde(default, skip_serializing)]
+    pub image_sources: std::collections::BTreeMap<String, String>,
 }
 
 impl InstalledRevision {
+    /// A settings-only update can reuse the same source revision. Bind the
+    /// selection to the installation, including every pinned service digest.
+    fn image_sources_path(&self, dir: &Path) -> Result<PathBuf, String> {
+        let identity = serde_json::to_vec(&(
+            &self.source_digest,
+            &self.revision_id,
+            self.built_at_seconds,
+            &self.image_id,
+            &self.service_images,
+        ))
+        .map_err(|e| format!("Cannot identify installed images: {e}"))?;
+        Ok(dir.join(format!("image-sources-{:x}.json", Sha256::digest(identity))))
+    }
+
+    fn load_image_sources(&mut self, dir: &Path) -> Result<(), String> {
+        if self.service_images.is_empty() || !self.image_sources.is_empty() {
+            return Ok(());
+        }
+        let path = self.image_sources_path(dir)?;
+        match std::fs::symlink_metadata(&path) {
+            // Releases through v0.7.4 resolved images from source defaults.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(corrupt_record(&path, &e.to_string())),
+            Ok(meta) if !meta.is_file() => {
+                return Err(corrupt_record(&path, "expected a regular file"))
+            }
+            Ok(_) => {}
+        }
+        let bytes = std::fs::read(&path).map_err(|e| corrupt_record(&path, &e.to_string()))?;
+        self.image_sources = serde_json::from_slice(&bytes)
+            .map_err(|e| corrupt_record(&path, &format!("invalid image selections: {e}")))?;
+        Ok(())
+    }
+
     /// Validates the installed identity: image id shape, manifest value
     /// constraints, source digest shape, and a present revision id being
     /// nonempty. Host architecture is not checked here, mirroring
@@ -140,6 +179,12 @@ impl InstalledRevision {
             if revision_id.is_empty() {
                 return Err("installed.revisionId must not be empty when present".to_owned());
             }
+        }
+        for (svc, image) in &self.image_sources {
+            if !self.service_images.contains_key(svc) {
+                return Err("Missing pinned digest for a Compose image.".into());
+            }
+            crate::manifest::validate_image("installed.imageSources", image)?;
         }
         for (svc, img_id) in &self.service_images {
             crate::manifest::validate_resource_name("installed.serviceImages key", svc)?;
@@ -328,6 +373,7 @@ impl Project {
                     revision_id: None,
                     built_at_seconds: None,
                     service_images: Default::default(),
+                    image_sources: Default::default(),
                 });
                 self.phase = Phase::Installed;
             }
@@ -494,6 +540,9 @@ impl Store {
         let mut project: Project = serde_json::from_str(&text).map_err(|err| {
             corrupt_record(&path, &format!("it is not a valid project record: {err}"))
         })?;
+        if let Some(installed) = &mut project.installed {
+            installed.load_image_sources(&dir)?;
+        }
         project
             .validate()
             .map_err(|err| corrupt_record(&path, &err))?;
@@ -550,25 +599,23 @@ impl Store {
         record.normalize_identity();
         let json = serde_json::to_string_pretty(&record)
             .map_err(|err| format!("project {} could not be serialized: {err}", project.id))?;
-        // Unique temp name so concurrent or crashed saves can never
-        // clobber a live record; the rename within the directory is atomic.
-        let tmp = dir.join(format!("{}.{}.tmp", RECORD_FILE, new_id()));
-        if let Err(err) = std::fs::write(&tmp, &json) {
-            return Err(format!(
-                "the record for project {} could not be staged at {}: {err}",
-                project.id,
-                tmp.display()
-            ));
+        // Publish the selection before its record. A failed install leaves the
+        // previous pin's file usable, even if a reader already opened it.
+        if let Some(pin) = record
+            .installed
+            .as_ref()
+            .filter(|pin| !pin.image_sources.is_empty())
+        {
+            let selections = serde_json::to_vec(&pin.image_sources)
+                .map_err(|e| format!("Cannot serialize installed image selections: {e}"))?;
+            let selection_path = pin.image_sources_path(&dir)?;
+            let unchanged = std::fs::symlink_metadata(&selection_path).is_ok_and(|m| m.is_file())
+                && std::fs::read(&selection_path).is_ok_and(|bytes| bytes == selections);
+            if !unchanged {
+                write_project_file(&selection_path, &selections)?;
+            }
         }
-        if let Err(err) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "the record for project {} could not be committed to {}: {err}",
-                project.id,
-                path.display()
-            ));
-        }
-        Ok(())
+        write_project_file(&path, json.as_bytes())
     }
 
     /// All records under the root, sorted by id for a stable order. A
@@ -685,6 +732,15 @@ impl Store {
     fn record_path(&self, id: &str) -> Result<PathBuf, String> {
         Ok(self.project_dir(id)?.join(RECORD_FILE))
     }
+}
+
+fn write_project_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("{}.tmp", new_id()));
+    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not save {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 /// A freshly generated native project id: UUID v4 simple form, 32
@@ -822,6 +878,7 @@ mod tests {
             revision_id: None,
             built_at_seconds: None,
             service_images: Default::default(),
+            image_sources: Default::default(),
         }
     }
 
@@ -867,6 +924,82 @@ mod tests {
         assert_eq!(summary.source_digest, "a".repeat(64));
         assert_eq!(summary.total_bytes, 2048);
         assert_eq!(reopened.list().expect("list"), vec![project]);
+    }
+
+    #[test]
+    fn compose_selections_round_trip_without_extending_the_v0_7_4_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("projects"));
+        let mut project = store
+            .create(manifest::bundled_manifest().unwrap(), test_summary())
+            .unwrap();
+        let image = format!("sha256:{}", "b".repeat(64));
+        project.phase = Phase::Installed;
+        project.built_image_id = Some(image.clone());
+        project.installed = Some(InstalledRevision {
+            revision_id: Some("rev-7".into()),
+            built_at_seconds: Some(123),
+            service_images: [("web".into(), image.clone())].into(),
+            image_sources: [("web".into(), "docker.io/library/alpine:3.20".into())].into(),
+            ..pin_of(&project, &image)
+        });
+        store.save(&project).unwrap();
+        let path = store.record_path(&project.id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // v0.7.4 denies unknown fields in InstalledRevision, including in history.
+        let old_keys = [
+            "imageId",
+            "manifest",
+            "sourceDigest",
+            "revisionId",
+            "builtAtSeconds",
+            "serviceImages",
+        ];
+        let installed = record["installed"].as_object().unwrap();
+        assert_eq!(installed.len(), old_keys.len());
+        assert!(old_keys.iter().all(|key| installed.contains_key(*key)));
+        assert_eq!(installed["serviceImages"]["web"], image);
+        assert_eq!(store.list().unwrap(), vec![project.clone()]);
+
+        // An older binary can edit the project without understanding the
+        // selection. An older binary installing a new revision supersedes it.
+        record["previewed"] = true.into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        let reopened = store.load(&project.id).unwrap();
+        assert_eq!(reopened.installed, project.installed);
+        record["installed"]["builtAtSeconds"] = 124.into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        let replacement = store.load(&project.id).unwrap().installed.unwrap();
+        assert!(replacement.image_sources.is_empty());
+    }
+
+    #[test]
+    fn image_selection_write_failure_preserves_previous_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("projects"));
+        let mut project = store
+            .create(manifest::bundled_manifest().unwrap(), test_summary())
+            .unwrap();
+        let image = format!("sha256:{}", "c".repeat(64));
+        project.phase = Phase::Installed;
+        project.built_image_id = Some(image.clone());
+        project.installed = Some(InstalledRevision {
+            service_images: [("web".into(), image.clone())].into(),
+            image_sources: [("web".into(), "docker.io/library/alpine:3.20".into())].into(),
+            ..pin_of(&project, &image)
+        });
+        store.save(&project).unwrap();
+        let mut updated = project.clone();
+        let pin = updated.installed.as_mut().unwrap();
+        pin.service_images
+            .insert("web".into(), format!("sha256:{}", "d".repeat(64)));
+        pin.image_sources
+            .insert("web".into(), "docker.io/library/alpine:3.21".into());
+        let dir = store.project_dir(&project.id).unwrap();
+        std::fs::create_dir(pin.image_sources_path(&dir).unwrap()).unwrap();
+        assert!(store.save(&updated).is_err());
+        assert_eq!(store.load(&project.id).unwrap(), project);
     }
 
     /// A legacy record — a persisted `draft` with a durable `builtImageId`

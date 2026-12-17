@@ -16,6 +16,7 @@ export interface DataSnapshot {
 export interface RestoreSnapshotResult {
   fileName: string;
   status: PocketStatus;
+  skippedVolumes?: string[];
 }
 
 function errorMessage(err: unknown): string {
@@ -161,6 +162,12 @@ export function PreUpdateSnapshots({
                     {formatSnapshotDate(snap.createdAtSeconds)} ·{" "}
                     {formatBytes(snap.bytes)}
                   </span>
+                  {confirming && (
+                    <span className="hint">
+                      Restore replaces eligible volumes in this snapshot.
+                      Excluded volumes stay unchanged.
+                    </span>
+                  )}
                 </div>
                 {confirming ? (
                   <div className="creation-snapshot-confirm">

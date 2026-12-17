@@ -223,9 +223,19 @@ pub fn read_tx_journal(
     }
 }
 
-pub fn clear_tx_journal(store: &Store, project_id: &str) {
-    if let Ok(path) = tx_journal_path(store, project_id) {
-        let _ = std::fs::remove_file(path);
+pub(crate) fn require_recovered(store: &Store, project_id: &str) -> Result<(), String> {
+    if read_tx_journal(store, project_id)?.is_some() {
+        return Err(format!("Pocket {project_id} has an unfinished data restore. Bring its container runtime online and retry recovery before using the Pocket."));
+    }
+    Ok(())
+}
+
+pub fn clear_tx_journal(store: &Store, project_id: &str) -> Result<(), String> {
+    let path = tx_journal_path(store, project_id)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot clear restore journal for {project_id}: {e}. The safety archive has been retained.")),
     }
 }
 
@@ -236,9 +246,7 @@ pub fn clear_tx_journal(store: &Store, project_id: &str) {
 /// Exports all managed volumes selected by `scope` into a portable v2
 /// `.pockets-backup.tar` bundle at `destination`.
 ///
-/// Stops running services cleanly (reverse DAG order, flushing databases)
-/// before exporting, and restarts them if `restart_if_was_running` is true
-/// and they were running beforehand.
+/// Stops services before exporting. The caller handles any subsequent restart.
 #[allow(clippy::too_many_arguments)]
 pub async fn export_plan_backup(
     rt: &ContainerRuntime,
@@ -257,7 +265,10 @@ pub async fn export_plan_backup(
         staging_dir,
         scope,
         exact_volumes,
-        None,
+        Some(match scope {
+            BackupScope::RollbackExact => MAX_VOLUME_TAR_BYTES * 4,
+            _ => crate::pocket::MAX_BACKUP_ARCHIVE_BYTES,
+        }),
     )
     .await
 }
@@ -444,7 +455,23 @@ pub async fn export_plan_backup_with_limit(
         uuid::Uuid::new_v4().simple()
     );
     let tmp_dest = destination.with_file_name(tmp_name);
-    pack_v2_bundle(&tmp_dest, &manifest_bytes, &staged_tars)?;
+    // Account for headers, padding, the manifest and both end blocks as well as payloads.
+    if let Some(limit) = max_total_bytes {
+        let size = bundle_size(
+            manifest_bytes.len() as u64,
+            manifest.volumes.iter().map(|v| v.bytes),
+        );
+        if size > limit {
+            return Err(format!(
+                "Backup bundle exceeds the {} MiB limit including archive overhead.",
+                limit / (1024 * 1024)
+            ));
+        }
+    }
+    if let Err(err) = pack_v2_bundle(&tmp_dest, &manifest_bytes, &staged_tars) {
+        let _ = std::fs::remove_file(&tmp_dest);
+        return Err(err);
+    }
     std::fs::rename(&tmp_dest, destination).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_dest);
         format!(
@@ -458,6 +485,21 @@ pub async fn export_plan_backup_with_limit(
 // ---------------------------------------------------------------------------
 // Staged Transactional Multi-Volume Restore + Automatic Rollback
 // ---------------------------------------------------------------------------
+
+/// Only the reserved bundle marker matters here. Ordinary volume archives
+/// need not follow the v2 naming rules for their other files.
+pub(crate) fn reject_bundle_for_single_volume(path: &Path) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read backup: {e}"))?;
+    read_tar_entries(&mut file, |name, _, _| {
+        if name == BACKUP_MANIFEST_ENTRY {
+            return Err(
+                "A multi-volume Pockets backup cannot be restored into a single-volume Pocket."
+                    .into(),
+            );
+        }
+        Ok(())
+    })
+}
 
 /// Inspects a backup archive and validates it if it is a v2 bundle (`Some(manifest)`),
 /// or returns `Ok(None)` if it is a legacy v1 single-volume tar archive.
@@ -474,6 +516,9 @@ pub fn inspect_v2_bundle(archive_path: &Path) -> Result<Option<BackupManifestV2>
     read_tar_entries(&mut file, |name, size, reader| {
         validate_bundle_entry_name(name)?;
         if name == BACKUP_MANIFEST_ENTRY {
+            if manifest_bytes.is_some() {
+                return Err("Duplicate backup manifest.".into());
+            }
             if size > MAX_MANIFEST_JSON_BYTES {
                 return Err("backup-manifest.json exceeds maximum allowed size.".to_owned());
             }
@@ -508,7 +553,12 @@ pub fn inspect_v2_bundle(archive_path: &Path) -> Result<Option<BackupManifestV2>
                     }
                     hasher.update(&chunk[..n]);
                 }
-                found_volumes.insert(vol_name.to_owned(), (total, hex_lower(&hasher.finalize())));
+                if found_volumes
+                    .insert(vol_name.to_owned(), (total, hex_lower(&hasher.finalize())))
+                    .is_some()
+                {
+                    return Err(format!("Duplicate archive for volume {vol_name:?}."));
+                }
             }
         }
         Ok(())
@@ -529,36 +579,39 @@ pub fn inspect_v2_bundle(archive_path: &Path) -> Result<Option<BackupManifestV2>
 
     // Verify every declared volume is present and matches exact byte count & SHA-256!
     for vol in &manifest.volumes {
-        let Some((actual_bytes, actual_sha)) = found_volumes.get(&vol.name) else {
+        let Some((actual_bytes, actual_sha)) = found_volumes.remove(&vol.name) else {
             return Err(format!(
                 "Backup archive is incomplete: missing volume tar for {:?}.",
                 vol.name
             ));
         };
-        if *actual_bytes != vol.bytes || actual_sha != &vol.sha256 {
+        if actual_bytes != vol.bytes || actual_sha != vol.sha256 {
             return Err(format!(
                 "Backup archive integrity check failed for volume {:?} (checksum or size mismatch).",
                 vol.name
             ));
         }
     }
+    if !found_volumes.is_empty() {
+        return Err("Backup contains undeclared volume archives.".into());
+    }
     Ok(Some(manifest))
 }
 
-/// Restores a v2 `.pockets-backup.tar` bundle transactionally with persisted
-/// `tx.json` journaling and automatic pre-restore rollback on failure.
-pub async fn restore_plan_backup(
-    store: &Store,
-    rt: &ContainerRuntime,
-    project_id: &str,
+/// Keep the extracted volume files alive until the transaction completes.
+/// VM migration performs the same preflight before removing the old VM.
+pub(crate) struct StagedRestore {
+    manifest: BackupManifestV2,
+    unpacked: BTreeMap<String, PathBuf>,
+    _guard: RemoveDirGuard,
+}
+
+pub(crate) fn stage_restore(
     plan: &AppPlan,
     source_bundle: &Path,
     staging_dir: &Path,
-) -> Result<BackupManifestV2, String> {
-    validate_project_id(project_id)?;
-
-    // 1. Validate bundle manifest + SHA-256 integrity BEFORE touching any live container or volume!
-    let manifest = inspect_v2_bundle(source_bundle)?
+) -> Result<StagedRestore, String> {
+    let mut manifest = inspect_v2_bundle(source_bundle)?
         .ok_or("Expected a v2 multi-volume backup bundle containing backup-manifest.json.")?;
 
     if manifest.pocket_id != plan.pocket_id {
@@ -568,19 +621,40 @@ pub async fn restore_plan_backup(
         ));
     }
 
-    let managed_plan_vols: BTreeSet<&str> = plan
-        .volumes
-        .iter()
-        .filter(|(_, vp)| vp.volume_type == VolumeType::Managed)
-        .map(|(k, _)| k.as_str())
-        .collect();
-    for vol in &manifest.volumes {
-        if !managed_plan_vols.contains(vol.name.as_str()) {
+    if manifest.volumes.is_empty() {
+        return Err("Backup contains no data volumes to restore.".into());
+    }
+    // Report skips from this restore only. The original export's skipped list
+    // is untrusted metadata and says nothing about the volumes in the bundle.
+    manifest.skipped_volumes.clear();
+    for vol in std::mem::take(&mut manifest.volumes) {
+        let Some(target) = plan
+            .volumes
+            .get(&vol.name)
+            .filter(|v| v.volume_type == VolumeType::Managed)
+        else {
             return Err(format!(
                 "Backup contains volume {:?}, which is not a managed volume of this Pocket.",
                 vol.name
             ));
+        };
+        if matches!(
+            target.backup_policy,
+            BackupPolicy::Auto | BackupPolicy::Manual
+        ) {
+            manifest.volumes.push(vol);
+        } else {
+            // Older backups may contain caches now excluded by the installed
+            // Pocket. Keep these out of the journal, rollback and import.
+            manifest.skipped_volumes.push(SkippedVolumeEntry {
+                name: vol.name,
+                backup_policy: target.backup_policy,
+                reason: "Excluded by the installed Pocket's current backup policy.".into(),
+            });
         }
+    }
+    if manifest.volumes.is_empty() {
+        return Err("All volumes in this backup are excluded by the current backup policy. No data was changed.".into());
     }
 
     // Unpack verified volume `.tar` files into staging dir and validate every inner
@@ -597,6 +671,32 @@ pub async fn restore_plan_backup(
         validate_inner_volume_tar(tar_path, MAX_VOLUME_TAR_BYTES)
             .map_err(|e| format!("Unsafe backup archive for volume {vol_name:?}: {e}"))?;
     }
+
+    Ok(StagedRestore {
+        manifest,
+        unpacked,
+        _guard,
+    })
+}
+
+/// Restores a v2 `.pockets-backup.tar` bundle transactionally with persisted
+/// `tx.json` journaling and automatic pre-restore rollback on failure.
+/// The returned manifest lists restored volumes and skips under current policy.
+pub async fn restore_plan_backup(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    source_bundle: &Path,
+    staging_dir: &Path,
+) -> Result<BackupManifestV2, String> {
+    validate_project_id(project_id)?;
+
+    require_recovered(store, project_id)?;
+    // 1. Check identity, policy, checksums and inner archives before stopping.
+    let staged = stage_restore(plan, source_bundle, staging_dir)?;
+    let manifest = staged.manifest;
+    let unpacked = staged.unpacked;
 
     let target_volumes: Vec<String> = manifest.volumes.iter().map(|v| v.name.clone()).collect();
     let tx_id = uuid::Uuid::new_v4().simple().to_string();
@@ -629,7 +729,7 @@ pub async fn restore_plan_backup(
     )
     .await
     {
-        clear_tx_journal(store, project_id);
+        clear_tx_journal(store, project_id)?;
         let _ = std::fs::remove_file(&rollback_path);
         return Err(format!(
             "Could not capture pre-restore safety snapshot before restoring: {err}"
@@ -646,9 +746,9 @@ pub async fn restore_plan_backup(
         // Automatic rollback!
         tx.phase = TxPhase::RollingBack;
         let _ = write_tx_journal(store, &tx);
-        match rollback_from_bundle(rt, project_id, &rollback_path, staging_dir).await {
+        match rollback_from_bundle(rt, plan, &tx, &rollback_path, staging_dir).await {
             Ok(()) => {
-                clear_tx_journal(store, project_id);
+                clear_tx_journal(store, project_id)?;
                 let _ = std::fs::remove_file(&rollback_path);
                 return Err(format!(
                     "Restore failed ({apply_err}). Pockets automatically rolled back all volumes to their previous state."
@@ -665,7 +765,7 @@ pub async fn restore_plan_backup(
     }
 
     // 5. Commit: remove tx.json and temporary rollback bundle.
-    clear_tx_journal(store, project_id);
+    clear_tx_journal(store, project_id)?;
     let _ = std::fs::remove_file(&rollback_path);
     Ok(manifest)
 }
@@ -705,6 +805,7 @@ pub async fn reset_plan_managed_volumes(
 /// journals and cleanly rolls back any half-applied multi-volume restore
 /// before Pockets auto-starts installed applications.
 pub async fn recover_interrupted_transactions(ctx: &crate::AppContext) -> Vec<String> {
+    let _guard = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
     let Ok(projects) = store.list() else {
         return Vec::new();
@@ -714,103 +815,91 @@ pub async fn recover_interrupted_transactions(ctx: &crate::AppContext) -> Vec<St
     };
     let mut notes = Vec::new();
     for project in projects {
-        let Ok(Some(tx)) = read_tx_journal(&store, &project.id) else {
-            continue;
-        };
-        notes.extend(recover_one_transaction(&store, &project, tx, &staging_dir).await);
+        if let Err(err) = recover_if_needed(&store, &project, &staging_dir).await {
+            notes.push(err);
+        }
     }
     notes
 }
 
-async fn recover_one_transaction(
+/// Called under the lifecycle lock, including on a later manual start if
+/// the runtime was unavailable when the daemon started.
+pub(crate) async fn recover_if_needed(
     store: &Store,
     project: &Project,
-    tx: LifecycleTransaction,
     staging_dir: &Path,
-) -> Vec<String> {
-    let mut notes = Vec::new();
+) -> Result<(), String> {
+    let Some(tx) = read_tx_journal(store, &project.id)? else {
+        return Ok(());
+    };
+    if tx.project_id != project.id {
+        return Err("Restore journal belongs to a different project.".into());
+    }
     match tx.phase {
         TxPhase::Preparing | TxPhase::BackingUpRollback => {
-            // Crash occurred before any live volume was modified; discard partial rollback archive and clear journal.
-            if let Some(rb) = &tx.rollback_bundle_path {
-                let _ = std::fs::remove_file(rb);
-            }
-            clear_tx_journal(store, &project.id);
-            notes.push(format!(
-                "Cleaned up interrupted pre-apply transaction {} for Pocket {}.",
-                tx.tx_id, project.id
-            ));
+            // The import could not have begun yet.
         }
         TxPhase::Applying | TxPhase::RollingBack => {
-            let Some(rb_path) = &tx.rollback_bundle_path else {
-                notes.push(format!(
-                    "Pocket {} has an interrupted transaction {} without a rollback archive; manual review required.",
-                    project.id, tx.tx_id
-                ));
-                return notes;
-            };
-            if !rb_path.is_file() {
-                notes.push(format!(
-                    "Pocket {} rollback archive {} is missing; leaving tx.json in place.",
-                    project.id,
-                    rb_path.display()
-                ));
-                return notes;
-            }
-            let Ok((rt, _)) =
+            let path = tx.rollback_bundle_path.as_deref().filter(|p| p.is_file()).ok_or_else(|| {
+                format!("Pocket {} is missing its rollback archive. Resolve the interrupted restore before starting.", project.id)
+            })?;
+            let (rt, _) =
                 crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
                     .await
-            else {
-                notes.push(format!(
-                    "Pocket {} has a pending rollback transaction {} waiting for its container runtime to come online.",
-                    project.id, tx.tx_id
-                ));
-                return notes;
-            };
-            // Ensure services are stopped before rolling back volumes.
-            if let Ok(snapshot_dir) =
-                crate::project_lifecycle::installed_snapshot_dir(store, project)
-            {
-                if let Ok(plan) = crate::compose::compile_app_plan(
-                    project.installed_manifest(),
-                    &snapshot_dir,
-                    &Default::default(),
-                    crate::compose::CompileMode::StaticValidation,
-                ) {
-                    let _ = orchestrator::stop_plan(&rt, &project.id, &plan).await;
-                }
-            }
-            match rollback_from_bundle(&rt, &project.id, rb_path, staging_dir).await {
-                Ok(()) => {
-                    clear_tx_journal(store, &project.id);
-                    let _ = std::fs::remove_file(rb_path);
-                    notes.push(format!(
-                        "Automatically recovered Pocket {} by rolling back interrupted transaction {}.",
-                        project.id, tx.tx_id
-                    ));
-                }
-                Err(err) => {
-                    notes.push(format!(
-                        "Failed recovering interrupted transaction {} for Pocket {}: {err} (safety backup retained at {}).",
-                        tx.tx_id,
-                        project.id,
-                        rb_path.display()
-                    ));
-                }
-            }
+                    .map_err(|e| {
+                        format!(
+                            "Cannot recover Pocket {} until its runtime is ready: {e}",
+                            project.id
+                        )
+                    })?;
+            let snapshot_dir = crate::project_lifecycle::installed_snapshot_dir(store, project)?;
+            let plan = crate::compose::compile_app_plan(
+                project.installed_manifest(),
+                &snapshot_dir,
+                &Default::default(),
+                crate::compose::CompileMode::StaticValidation,
+            )?;
+            orchestrator::stop_plan(&rt, &project.id, &plan).await?;
+            rollback_from_bundle(&rt, &plan, &tx, path, staging_dir).await.map_err(|e| {
+                format!(
+                    "Cannot start Pocket {} until recovery succeeds: {e}. Safety backup retained at {}.",
+                    project.id, path.display()
+                )
+            })?;
         }
     }
-    notes
+    clear_tx_journal(store, &project.id)?;
+    if let Some(rb) = tx.rollback_bundle_path {
+        let _ = std::fs::remove_file(rb);
+    }
+    Ok(())
 }
 
 async fn rollback_from_bundle(
     rt: &ContainerRuntime,
-    project_id: &str,
+    plan: &AppPlan,
+    tx: &LifecycleTransaction,
     rollback_bundle: &Path,
     staging_dir: &Path,
 ) -> Result<(), String> {
     let manifest = inspect_v2_bundle(rollback_bundle)?
         .ok_or("Rollback archive is missing backup-manifest.json.")?;
+    let project_id = &tx.project_id;
+    let targets: BTreeSet<_> = tx.target_volumes.iter().cloned().collect();
+    if manifest.pocket_id != plan.pocket_id
+        || targets.is_empty()
+        || targets.iter().any(|name| {
+            !plan
+                .volumes
+                .get(name)
+                .is_some_and(|v| v.volume_type == VolumeType::Managed)
+        })
+    {
+        return Err("The rollback targets do not match this installed Pocket.".into());
+    }
+    if manifest.volumes.iter().any(|v| !targets.contains(&v.name)) {
+        return Err("Rollback archive does not match the journal's target volumes.".into());
+    }
     let work_dir = staging_dir.join(format!(
         "pockets-v2-rollback-{}",
         uuid::Uuid::new_v4().simple()
@@ -820,7 +909,32 @@ async fn rollback_from_bundle(
     let _guard = RemoveDirGuard(work_dir.clone());
     let unpacked = unpack_v2_volume_tars(rollback_bundle, &work_dir)?;
     let vols: Vec<String> = manifest.volumes.iter().map(|v| v.name.clone()).collect();
-    import_volumes_for_plan(rt, project_id, &vols, &unpacked).await
+    import_volumes_for_plan(rt, project_id, &vols, &unpacked).await?;
+    // RollbackExact omits uninitialized targets. Restore absence as well
+    // as bytes, even if a previous rollback attempt was interrupted.
+    for name in targets.iter().filter(|name| !unpacked.contains_key(*name)) {
+        remove_owned_volume_if_present(rt, project_id, name).await?;
+    }
+    Ok(())
+}
+
+async fn remove_owned_volume_if_present(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let engine_vol = orchestrator::service_volume_name(project_id, name);
+    let filter = format!("^{engine_vol}$");
+    if rt.volume_list(Some(&filter)).await?.contains(&engine_vol) {
+        let meta = rt.volume_inspect(&engine_vol).await?;
+        if meta.labels.get(OWNERSHIP_LABEL)
+            != Some(&orchestrator::project_ownership_value(project_id))
+        {
+            return Err(format!("Volume {engine_vol:?} is not labelled as managed by this Pocket; refusing to overwrite."));
+        }
+        rt.volume_remove(&engine_vol).await?;
+    }
+    Ok(())
 }
 
 async fn import_volumes_for_plan(
@@ -836,18 +950,7 @@ async fn import_volumes_for_plan(
             .ok_or_else(|| format!("Unpacked tar missing for volume {vol_name:?}"))?;
         let engine_vol = orchestrator::service_volume_name(project_id, vol_name);
 
-        // Recreate managed volume cleanly so stale files from before restore never linger.
-        let filter = format!("^{engine_vol}$");
-        let existing = rt.volume_list(Some(&filter)).await?;
-        if existing.iter().any(|v| v == &engine_vol) {
-            let meta = rt.volume_inspect(&engine_vol).await?;
-            if meta.labels.get(OWNERSHIP_LABEL).map(String::as_str) != Some(ownership.as_str()) {
-                return Err(format!(
-                    "Volume {engine_vol:?} is not labelled as managed by this Pocket; refusing to overwrite."
-                ));
-            }
-            rt.volume_remove(&engine_vol).await?;
-        }
+        remove_owned_volume_if_present(rt, project_id, vol_name).await?;
         let mut labels = BTreeMap::new();
         labels.insert(OWNERSHIP_LABEL.to_owned(), ownership.clone());
         labels.insert(orchestrator::VOLUME_LABEL.to_owned(), vol_name.clone());
@@ -862,6 +965,13 @@ async fn import_volumes_for_plan(
 // ---------------------------------------------------------------------------
 // Minimal, Zero-Dependency POSIX USTAR Tar Packer & Unpacker
 // ---------------------------------------------------------------------------
+
+fn bundle_size(manifest_bytes: u64, sizes: impl Iterator<Item = u64>) -> u64 {
+    1024 + std::iter::once(manifest_bytes)
+        .chain(sizes)
+        .map(|size| 512 + size.next_multiple_of(512))
+        .sum::<u64>()
+}
 
 fn pack_v2_bundle(
     dest_path: &Path,
@@ -999,6 +1109,9 @@ where
         // Drain any unread bytes of this entry + 512-byte alignment padding.
         std::io::copy(&mut limited, &mut std::io::sink())
             .map_err(|e| format!("Skip tar entry body failed: {e}"))?;
+        if limited.limit() != 0 {
+            return Err("Truncated tar entry body.".into());
+        }
         let rem = (size % 512) as usize;
         if rem != 0 {
             let mut pad = [0u8; 512];
@@ -1356,7 +1469,39 @@ mod tests {
         };
         write_tx_journal(&store, &tx).unwrap();
         assert_eq!(read_tx_journal(&store, &proj.id).unwrap(), Some(tx));
-        clear_tx_journal(&store, &proj.id);
+        clear_tx_journal(&store, &proj.id).unwrap();
         assert!(read_tx_journal(&store, &proj.id).unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn unresolved_and_unreadable_journals_block_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("projects"));
+        let project = crate::source::import_project(
+            &store,
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/hello-pocket")
+                .as_path(),
+        )
+        .unwrap();
+        let tx = LifecycleTransaction {
+            tx_id: "pending".into(),
+            project_id: project.id.clone(),
+            kind: TxKind::MultiVolumeRestore,
+            phase: TxPhase::Applying,
+            started_at_seconds: 1,
+            rollback_bundle_path: Some(temp.path().join("missing.tar")),
+            target_volumes: vec!["data".into()],
+        };
+        write_tx_journal(&store, &tx).unwrap();
+        let err = recover_if_needed(&store, &project, temp.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("missing"));
+        assert!(require_recovered(&store, &project.id).is_err());
+        std::fs::write(tx_journal_path(&store, &project.id).unwrap(), "{").unwrap();
+        assert!(recover_if_needed(&store, &project, temp.path())
+            .await
+            .is_err());
+        assert!(require_recovered(&store, &project.id).is_err());
     }
 }

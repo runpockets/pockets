@@ -149,6 +149,7 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
     let project = store.load(&id)?;
     let image_id = require_built(&project)?;
     let staging_dir = ctx.staging_dir()?;
+    crate::backup_v2::recover_if_needed(&store, &project, &staging_dir).await?;
     let view = if project.installed_manifest().is_v2() {
         drop(serializing);
         let values = crate::runtime_settings::launch_values(
@@ -158,6 +159,9 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
         )
         .await?;
         serializing = ctx.controller.lifecycle_guard().await;
+        if crate::creation::image_update_pending(&store, &store.load(&id)?)? {
+            return Err("The selected container image changed. Choose Update to build and verify it before starting.".into());
+        }
         start_v2_with_runtime(&store, &rt, &id, &values, &staging_dir).await?
     } else {
         let target = managed_target(&project, image_id)?;
@@ -714,6 +718,7 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
         );
     };
     let store = ctx.store();
+    crate::backup_v2::require_recovered(&store, &id)?;
     crate::project_preview::stop_owned(ctx, &id).await?;
     let loaded = store.load(&id)?;
     let has_nas_grants = {
@@ -796,6 +801,7 @@ pub async fn export_project_data_to_path(
 ) -> Result<String, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
+    crate::backup_v2::require_recovered(&store, &id)?;
     let project = store.load(&id)?;
     let _ = require_built(&project)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
@@ -881,6 +887,8 @@ pub async fn project_backup_coverage(
 pub struct RestoreDataResult {
     pub file_name: String,
     pub status: PocketView,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_volumes: Vec<String>,
 }
 
 /// Restores one built project's data volume(s) from a `.tar` archive at `source`.
@@ -901,11 +909,13 @@ async fn restore_project_data_locked(
     display_name: Option<String>,
 ) -> Result<RestoreDataResult, String> {
     let store = ctx.store();
+    crate::backup_v2::require_recovered(&store, &id)?;
     let project = store.load(&id)?;
     let _ = require_built(&project)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
     let staging_dir = ctx.staging_dir()?;
 
+    let mut skipped_volumes = Vec::new();
     if project.installed_manifest().is_v2() {
         let plan = compile_installed_plan(
             &store,
@@ -916,11 +926,25 @@ async fn restore_project_data_locked(
         let restore_outcome =
             crate::backup_v2::restore_plan_backup(&store, &rt, &id, &plan, source, &staging_dir)
                 .await;
-        if let Err(err) = restore_outcome {
-            let _ = set_desired_running(&store, &id, false);
-            let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
-            return Err(err);
-        }
+        let restored = match restore_outcome {
+            Ok(restored) => restored,
+            Err(err) => {
+                // Validation errors leave running services and their share intact.
+                if crate::orchestrator::inspect_plan(&rt, &id, &plan)
+                    .await
+                    .is_ok_and(|s| s.status.state == PocketState::Stopped)
+                {
+                    let _ = set_desired_running(&store, &id, false);
+                    let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
+                }
+                return Err(err);
+            }
+        };
+        skipped_volumes = restored
+            .skipped_volumes
+            .into_iter()
+            .map(|vol| vol.name)
+            .collect();
     } else {
         let target = managed_target(&project, require_built(&project)?)?;
         let restore_outcome =
@@ -947,7 +971,11 @@ async fn restore_project_data_locked(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| source.display().to_string())
     });
-    Ok(RestoreDataResult { file_name, status })
+    Ok(RestoreDataResult {
+        file_name,
+        status,
+        skipped_volumes,
+    })
 }
 
 /// Lists automatic pre-update data volume snapshots saved for a Pocket.
@@ -986,6 +1014,7 @@ pub async fn restore_project_data_snapshot(
 pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
     let store = ctx.store();
+    crate::backup_v2::require_recovered(&store, &id)?;
     let project = store.load(&id)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
     let mut view = reset_data_with_runtime(&store, &rt, &id).await?;
@@ -1557,6 +1586,7 @@ pub(crate) async fn start_v2_project_with_runtime(
     staging_dir: &Path,
 ) -> Result<PocketView, String> {
     let id = project.id.as_str();
+    crate::backup_v2::require_recovered(store, id)?;
     let _ = require_built(project)?;
     let installed = project
         .installed
@@ -1710,6 +1740,7 @@ async fn start_with_runtime(
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
 ) -> Result<PocketView, String> {
+    crate::backup_v2::require_recovered(store, id)?;
     let project = store.load(id)?;
     let image_id = require_built(&project)?;
     let target = managed_target(&project, image_id)?;

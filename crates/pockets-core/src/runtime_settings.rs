@@ -73,6 +73,8 @@ pub struct VariableInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSettingsSnapshot {
     pub variables: Vec<VariableInfo>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub image_update_pending: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared: Vec<crate::manifest::RuntimeVariable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -475,6 +477,34 @@ fn ensure_auto_generated(
         credentials.set(account, &bytes)?;
     }
     Ok(settings)
+}
+
+/// An image reference can appear in progress, engine arguments and project
+/// metadata. Require a plain declaration AND a plain saved setting.
+pub(crate) fn image_values(
+    store: &crate::projects::Store,
+    id: &str,
+    manifest: &crate::manifest::Manifest,
+) -> Result<BTreeMap<String, String>, String> {
+    let declared = &manifest.runtime_variables;
+    if !manifest.is_compose() || !declared.iter().any(|d| d.kind == VariableKind::Plain) {
+        return Ok(BTreeMap::new());
+    }
+    let settings = load(
+        &PlatformCredentials::for_store(store),
+        &Environment::Installed.account(id),
+    )?;
+    Ok(settings
+        .variables
+        .into_iter()
+        .filter(|(k, v)| {
+            v.kind == VariableKind::Plain
+                && declared
+                    .iter()
+                    .any(|d| d.name == *k && d.kind == VariableKind::Plain)
+        })
+        .map(|(k, v)| (k, v.value))
+        .collect())
 }
 
 pub(crate) async fn launch_values(
@@ -1050,6 +1080,8 @@ fn snapshot_for(
         .map(|root| detect_source_variables(root, &declared))
         .unwrap_or_default();
     RuntimeSettingsSnapshot {
+        image_update_pending: environment == Environment::Installed
+            && crate::creation::image_update_pending(store, project).unwrap_or(false),
         variables,
         declared,
         detected,

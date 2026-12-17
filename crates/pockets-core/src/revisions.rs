@@ -1001,6 +1001,7 @@ mod tests {
             revision_id: None,
             built_at_seconds: Some(1_700_000_000),
             service_images: Default::default(),
+            image_sources: Default::default(),
         });
         store
             .save(&installed)

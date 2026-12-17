@@ -655,6 +655,7 @@ mod tests {
             revision_id: None,
             built_at_seconds: None,
             service_images: Default::default(),
+            image_sources: Default::default(),
         });
         store.save(&project).unwrap();
         std::fs::create_dir(root.join("data")).unwrap();

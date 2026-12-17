@@ -477,3 +477,23 @@ it("displays autoGenerate secrets as auto-generated without flagging them as mis
   // Only EXTERNAL_API_KEY counts as missing required, not SESSION_SECRET.
   expect(screen.getByText("1 required")).toBeTruthy();
 });
+
+it("directs a changed image selection to Update, keeping the running app online", async () => {
+  invokeMock.mockResolvedValue({
+    variables: [{ name: "IMMICH_VERSION", kind: "plain", value: "v2.0.0" }],
+    imageUpdatePending: true,
+  });
+  render(
+    <RuntimeSettings
+      projectId="immich"
+      disabled={false}
+      showPreview={false}
+      installedRunning
+    />,
+  );
+  openSection();
+  expect(
+    await screen.findByText(/Image version changed. Choose Update/),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
+});

@@ -47,6 +47,42 @@ pub fn compile_compose_app_plan(
     runtime_values: &BTreeMap<String, String>,
     mode: CompileMode,
 ) -> Result<AppPlan, String> {
+    compile_with_image_values(
+        manifest,
+        snapshot_root,
+        runtime_values,
+        mode,
+        &BTreeMap::new(),
+    )
+}
+
+/// Keep build-time image selection separate from environment, commands,
+/// build arguments and other Compose interpolation.
+/// Callers must supply only declared plain settings from the installed environment.
+pub fn compile_build_plan(
+    manifest: &Manifest,
+    snapshot_root: &Path,
+    image_values: &BTreeMap<String, String>,
+) -> Result<AppPlan, String> {
+    if !manifest.is_compose() {
+        return AppPlan::from_manifest(manifest);
+    }
+    compile_with_image_values(
+        manifest,
+        snapshot_root,
+        &BTreeMap::new(),
+        CompileMode::StaticValidation,
+        image_values,
+    )
+}
+
+fn compile_with_image_values(
+    manifest: &Manifest,
+    snapshot_root: &Path,
+    runtime_values: &BTreeMap<String, String>,
+    mode: CompileMode,
+    image_values: &BTreeMap<String, String>,
+) -> Result<AppPlan, String> {
     let v2 = manifest
         .v2
         .as_ref()
@@ -69,6 +105,17 @@ pub fn compile_compose_app_plan(
     if defaults_path.is_file() {
         if let Ok(parsed) = parse_env_file_in_snapshot(snapshot_root, ".env.defaults") {
             interp_vars.extend(parsed);
+        }
+    }
+    let mut image_vars = interp_vars.clone();
+    for var in &manifest.runtime_variables {
+        if var.kind == crate::runtime_settings::VariableKind::Plain {
+            if let Some(value) = image_values
+                .get(&var.name)
+                .or_else(|| runtime_values.get(&var.name))
+            {
+                image_vars.insert(var.name.clone(), value.clone());
+            }
         }
     }
     for (k, v) in runtime_values {
@@ -124,6 +171,9 @@ pub fn compile_compose_app_plan(
 
     let active_profiles: BTreeSet<&str> = compose.profiles.iter().map(String::as_str).collect();
     let mut warnings = Vec::new();
+    if !v2.volumes.is_empty() {
+        warnings.push("Compose ignores top-level pocket.yaml volumes. Move their storage and backup settings to compose.volumeBindings.".to_owned());
+    }
     let mut services: BTreeMap<String, ServicePlan> = BTreeMap::new();
     let mut referenced_volumes: BTreeSet<String> = BTreeSet::new();
 
@@ -155,6 +205,7 @@ pub fn compile_compose_app_plan(
             compose,
             snapshot_root,
             &interp_vars,
+            &image_vars,
             &declared_vars,
             &secret_vars,
             &compose_volumes,
@@ -369,8 +420,16 @@ fn uses_privilege_dropping_db_or_cache_image(source: &ServiceImageSource) -> boo
     )
 }
 
-/// Compiles ANY [`Manifest`] (`v1alpha1`, native `v1alpha2`, or Compose `v1alpha2`)
-/// into an [`AppPlan`].
+pub(crate) fn image_sources(plan: &AppPlan) -> BTreeMap<String, String> {
+    plan.services
+        .iter()
+        .filter_map(|(name, service)| match &service.source {
+            ServiceImageSource::Prebuilt { image } => Some((name.clone(), image.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn compile_app_plan(
     manifest: &Manifest,
     snapshot_root: &Path,
@@ -776,6 +835,7 @@ fn compile_service(
     compose: &ComposeSpec,
     snapshot_root: &Path,
     interp_vars: &BTreeMap<String, String>,
+    image_vars: &BTreeMap<String, String>,
     declared_vars: &BTreeSet<String>,
     secret_vars: &BTreeSet<String>,
     compose_volumes: &BTreeSet<String>,
@@ -851,9 +911,17 @@ fn compile_service(
         parse_build_source(svc_name, build_val, interp_vars, declared_vars, mode)?
     } else if let Some(img_val) = map_get(svc_map, "image") {
         let raw_img = scalar_to_string(img_val, &format!("services.{svc_name}.image"))?;
+        if extract_referenced_vars(&raw_img)
+            .iter()
+            .any(|name| secret_vars.contains(name))
+        {
+            return Err(format!(
+                "services.{svc_name}.image cannot reference secret runtime variables."
+            ));
+        }
         let resolved = interpolate_string(
             &raw_img,
-            interp_vars,
+            image_vars,
             declared_vars,
             mode,
             &format!("services.{svc_name}.image"),
@@ -2468,5 +2536,32 @@ services:
         // 2 GiB + 4 GiB + 2 GiB (default) + 512 MiB = 8.5 GiB
         let expected = (2 * 1024 + 4 * 1024 + 2 * 1024 + 512) * 1024 * 1024;
         assert_eq!(total, expected);
+    }
+    #[test]
+    fn declared_plain_image_selection_matches_launch_and_ignores_secret_inputs() {
+        let dir = compose_fixture("immich");
+        let yaml = std::fs::read_to_string(dir.join("pocket.yaml")).unwrap();
+        let m = parse_manifest(&format!(
+            "{yaml}\n  - name: IMMICH_VERSION\n    kind: plain\n    purpose: Image tag\n"
+        ))
+        .unwrap();
+        let vars = BTreeMap::from([
+            ("IMMICH_VERSION".to_string(), "v2.0.0".to_string()),
+            ("DB_PASSWORD".to_string(), "private-value".to_string()),
+        ]);
+        let build = compile_build_plan(&m, &dir, &vars).unwrap();
+        let run = compile_app_plan(&m, &dir, &vars, CompileMode::RuntimeExecution).unwrap();
+        assert_eq!(image_sources(&build), image_sources(&run));
+        for name in ["immich-server", "immich-machine-learning"] {
+            assert!(image_sources(&build)[name].ends_with(":v2.0.0"));
+        }
+        assert!(!format!("{build:?}").contains("private-value"));
+        let m = parse_manifest(&format!(
+            "{yaml}\n  - name: IMMICH_VERSION\n    kind: secret\n    purpose: Image tag\n"
+        ))
+        .unwrap();
+        assert!(compile_build_plan(&m, &dir, &vars)
+            .unwrap_err()
+            .contains("secret runtime variables"));
     }
 }

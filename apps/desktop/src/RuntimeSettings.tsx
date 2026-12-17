@@ -19,6 +19,7 @@ type DeclaredVariable = {
 };
 type RuntimeSettingsSnapshot = {
   variables: Variable[];
+  imageUpdatePending?: boolean;
   declared?: DeclaredVariable[];
   detected?: string[];
 };
@@ -231,6 +232,7 @@ function Variables({
   setBusy: (busy: boolean) => void;
   onSummary: (summary: SummaryCounts) => void;
 }) {
+  const [otherImageChanged, setOtherImageChanged] = useState(false);
   const [snapshot, setSnapshot] = useState<RuntimeSettingsSnapshot | null>(
     null,
   );
@@ -348,6 +350,12 @@ function Variables({
       );
       if (!isStillCurrent()) return;
       applySnapshot(result);
+      if (
+        environment === "installed" &&
+        (result.imageUpdatePending || snapshot?.imageUpdatePending)
+      ) {
+        window.dispatchEvent(new Event("pockets-image-selection"));
+      }
       const draftName =
         draft?.mode === "replace"
           ? draft.variable.name
@@ -374,7 +382,7 @@ function Variables({
           const existsInOther = otherSnapshot.variables.some(
             (variable) => variable.name === change.name,
           );
-          await invoke<RuntimeSettingsSnapshot>(
+          const savedOther = await invoke<RuntimeSettingsSnapshot>(
             "change_project_runtime_settings",
             {
               id: targetProjectId,
@@ -383,6 +391,15 @@ function Variables({
             },
           );
           if (!isStillCurrent()) return;
+          if (otherEnvironment === "installed") {
+            setOtherImageChanged(!!savedOther.imageUpdatePending);
+            if (
+              savedOther.imageUpdatePending ||
+              otherSnapshot.imageUpdatePending
+            ) {
+              window.dispatchEvent(new Event("pockets-image-selection"));
+            }
+          }
           onMarkDirty(otherEnvironment, "saved");
           setLastSavedBoth(true);
         } catch (otherFailure) {
@@ -797,6 +814,17 @@ function Variables({
             const otherDirty = showPreview
               ? (dirtyEnvs[otherEnvironment] ?? null)
               : null;
+            if (
+              (environment === "installed" && snapshot?.imageUpdatePending) ||
+              (environment === "preview" && lastSavedBoth && otherImageChanged)
+            ) {
+              return (
+                <p role="status">
+                  Image version changed. Choose Update on the Pocket to apply
+                  it.
+                </p>
+              );
+            }
             const restartTargets: Environment[] = [];
             if (currentDirty !== null && running) {
               restartTargets.push(environment);

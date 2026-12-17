@@ -61,9 +61,11 @@ A `v1alpha2` manifest replaces `runtime`, `web`, and `storage` with:
 
 - `compatibility`: required `architectures` (`arm64` / `amd64`), plus optional soft `runtimePreference` (`docker` or `podman`) and hard `requiredRuntime`. Pockets never installs or starts a second engine automatically.
 - Either **native mode** (`entrypoint` + `services` map of 1–16 services, optional `volumes`, `externalFolders`, `networks`), **or Compose mode** (`compose.file` snapshot-relative path, optional `overrideFiles`, `profiles`, `entrypoint`, `volumeBindings`, `externalFolderBindings`).
+- Compose image tags can reference plain variables declared in `runtimeVariables`. Build resolves the installed values and records each selected image reference and immutable image ID. After changing a tag, choose **Update** to apply it. Secret variables cannot select images.
 - **3-tier storage**:
   - `volumes.<name>.type`: `managed` (engine volume, default) or `user-selected` (host directory chosen locally by the owner, e.g. external SSD).
-  - `volumes.<name>.backupPolicy`: `auto` (default), `manual`, `exclude`, or `external`.
+  - Set `backupPolicy` under `volumes.<name>` in native mode or `compose.volumeBindings.<name>` in Compose mode. Options are `auto` (default), `manual`, `exclude`, and `external`.
+  - Dashboard backups and uploads share a 4 GiB limit for the complete archive. Restore verifies the full bundle, restores managed volumes currently marked `auto` or `manual`, and reports any managed volumes it skipped under the current policy. Unknown or user-selected targets and bundles with no eligible volumes fail before the Pocket stops. Changing external drive sharing on macOS moves all managed volumes, including caches, through a temporary local copy when Podman recreates the VM.
   - `externalFolders.<name>`: abstract declaration (`description`, `access: read-only | read-write`, `required`) for existing user folders such as photo or media libraries.
 - **Security parity across Docker and Podman**:
   - Manifests and Hub Compose files never carry raw host paths, local storage grants, secret values, `privileged: true`, host namespace sharing (`network_mode: host`, `pid: host`, `ipc: host`, `uts: host`), raw `devices`, or engine socket mounts (`docker.sock` / `podman.sock`).

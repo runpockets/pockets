@@ -739,7 +739,11 @@ describe("InstalledRuntimeControls", () => {
       screen.getByRole("button", { name: "Enable external drives…" }),
     );
     await waitFor(() => {
-      expect(screen.getByText(/Pockets will back up Jellyfin/i)).toBeTruthy();
+      expect(
+        screen.getByText(
+          /temporarily copy all managed volumes for Jellyfin, including those excluded from regular backups/i,
+        ),
+      ).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Enable now" }));

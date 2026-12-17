@@ -263,6 +263,11 @@ pub async fn inspect_podman_external_drives_plan(
         .collect();
 
     let inventory = rt.inventory_pockets_resources().await;
+    if !inventory.engine_reachable {
+        return Err(
+            "Cannot verify all Podman containers and volumes. Check the runtime and retry.".into(),
+        );
+    }
 
     Ok(PodmanExternalDrivesPlan {
         supported: machine_name.is_some(),
@@ -472,6 +477,63 @@ async fn discover_stopped_podman_machine() -> Option<(PathBuf, String)> {
     None
 }
 
+/// Freeze only verified installed bytes before any VM changes. Legacy
+/// projects without an archive can use the working copy only on a digest match.
+#[cfg(any(target_os = "macos", test))]
+fn stage_installed_source(
+    store: &crate::projects::Store,
+    project: &Project,
+    output: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let installed = project
+        .installed
+        .as_ref()
+        .ok_or("Missing installed revision.")?;
+    if let Some(rev) = &installed.revision_id {
+        let files = crate::revisions::revision_files(store, &project.id, rev)?;
+        if crate::source::snapshot_digest(&files) != installed.source_digest {
+            return Err(
+                "Archived source differs from the installed revision. VM migration cancelled."
+                    .into(),
+            );
+        }
+        let context = output.join("installed");
+        std::fs::create_dir(&context).map_err(|e| format!("Cannot stage installed source: {e}"))?;
+        crate::source::write_snapshot(&context, &files)?;
+        return Ok(context);
+    }
+    if project.has_pending_changes() || installed.manifest != project.manifest {
+        return Err(format!(
+            "Cannot verify the installed source for {:?}. Its working copy has pending edits and no installed archive is available.",
+            installed.manifest.metadata.name
+        ));
+    }
+    crate::source::prepare_build_context(store, project, output)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_migration_inventory(
+    inventory: &engine::EngineInventory,
+    transferred: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    if !inventory.engine_reachable || inventory.has_other_workloads() {
+        return Err(
+            "The Podman inventory changed or could not be verified. VM migration cancelled.".into(),
+        );
+    }
+    let live: std::collections::BTreeSet<_> = inventory.pockets_volumes.iter().cloned().collect();
+    if live != *transferred {
+        return Err(format!(
+            "Cannot account for every Podman volume before VM recreation. Check these volumes: {}.",
+            live.symmetric_difference(transferred)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 async fn reconfigure_podman_external_drives_macos(
     ctx: &AppContext,
@@ -543,24 +605,13 @@ async fn reconfigure_podman_external_drives_macos(
     )
     .await?;
     let machine_settings = parse_podman_machine_inspect(&inspect_out.stdout, &machine_name)
-        .unwrap_or(PodmanMachineSettings {
-            name: machine_name.clone(),
-            cpus: None,
-            memory_mib: None,
-            disk_size_gib: None,
-            rootful: false,
-            user_mode_networking: None,
-        });
+        .filter(|settings| settings.name == machine_name)
+        .ok_or("Cannot verify the Podman machine settings. VM migration cancelled.")?;
 
     let store = ctx.store();
     let staging_dir = ctx.staging_dir()?;
     let all_projects = store.list()?;
     let projects = installed_podman_projects(all_projects.clone());
-
-    // Stop any active live previews (including unbuilt drafts) before recreating the VM.
-    for project in &all_projects {
-        let _ = crate::project_preview::stop_owned(ctx, &project.id).await;
-    }
 
     // Phase 1: Export all installed Podman Pockets' managed volumes to the host
     // BEFORE modifying the Podman VM. Any error here leaves the VM 100% untouched.
@@ -573,56 +624,93 @@ async fn reconfigure_podman_external_drives_macos(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&migration_dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(&migration_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Cannot secure migration backups: {e}"))?;
     }
 
     struct MigratedEntry {
         project: Project,
-        is_v2: bool,
+        snapshot_dir: PathBuf,
+        plan: Option<crate::app_plan::AppPlan>,
         backup_archive: Option<PathBuf>,
     }
-
-    let mut backed_up: Vec<MigratedEntry> = Vec::with_capacity(projects.len());
+    let build_out_root =
+        staging_dir.join(format!("podman-migrate-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&build_out_root).map_err(|e| format!("Cannot stage migration: {e}"))?;
+    struct StagingGuard(PathBuf);
+    impl Drop for StagingGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = StagingGuard(build_out_root.clone());
+    let mut backed_up = Vec::with_capacity(projects.len());
     for project in projects {
-        let is_v2 = project.installed_manifest().is_v2();
-        let backup_archive = if is_v2 {
-            let snapshot_dir = store.source_path(&project.id)?;
-            let plan = compose::compile_app_plan(
+        project
+            .effective_runtime_binding()
+            .verify_against(identity)?;
+        backup_v2::require_recovered(&store, &project.id)?;
+        let output = build_out_root.join(&project.id);
+        std::fs::create_dir(&output).map_err(|e| format!("Cannot stage Pocket: {e}"))?;
+        let snapshot_dir = stage_installed_source(&store, &project, &output)?;
+        let plan = if project.installed_manifest().is_v2() {
+            let mut plan = compose::compile_app_plan(
                 project.installed_manifest(),
                 &snapshot_dir,
                 &BTreeMap::new(),
                 CompileMode::StaticValidation,
             )?;
-            let _ = orchestrator::stop_plan(&rt, &project.id, &plan).await;
-
-            // Only export when at least one Auto/Manual managed volume actually exists.
-            let mut has_any_volume = false;
-            for (vol_name, vol_plan) in &plan.volumes {
-                if vol_plan.volume_type == VolumeType::Managed
-                    && matches!(
-                        vol_plan.backup_policy,
-                        BackupPolicy::Auto | BackupPolicy::Manual
-                    )
-                {
-                    let engine_vol = orchestrator::service_volume_name(&project.id, vol_name);
-                    let filter = format!("^{engine_vol}$");
-                    if rt
-                        .volume_list(Some(&filter))
-                        .await?
-                        .iter()
-                        .any(|v| v == &engine_vol)
-                    {
-                        has_any_volume = true;
-                        break;
-                    }
+            if let Some(installed) = &project.installed {
+                for (service, image) in &installed.image_sources {
+                    let Some(crate::app_plan::ServiceImageSource::Prebuilt { image: source }) =
+                        plan.services.get_mut(service).map(|s| &mut s.source)
+                    else {
+                        return Err(format!(
+                            "Missing installed image source for {service}. VM migration cancelled."
+                        ));
+                    };
+                    source.clone_from(image);
                 }
             }
-            if has_any_volume {
+            // This private transfer replaces the entire VM. Even cache volumes
+            // excluded from ordinary backups must survive the move.
+            for volume in plan
+                .volumes
+                .values_mut()
+                .filter(|v| v.volume_type == VolumeType::Managed)
+            {
+                volume.backup_policy = BackupPolicy::Manual;
+            }
+            Some(plan)
+        } else {
+            None
+        };
+        backed_up.push(MigratedEntry {
+            project,
+            snapshot_dir,
+            plan,
+            backup_archive: None,
+        });
+    }
+    for project in &all_projects {
+        crate::project_preview::stop_owned(ctx, &project.id).await?;
+    }
+    let mut transferred = std::collections::BTreeSet::new();
+    for entry in &mut backed_up {
+        let project = &entry.project;
+        entry.backup_archive = if let Some(plan) = &entry.plan {
+            orchestrator::stop_plan(&rt, &project.id, plan).await?;
+            let mut managed = plan
+                .volumes
+                .iter()
+                .filter(|(_, v)| v.volume_type == VolumeType::Managed)
+                .map(|(name, _)| orchestrator::service_volume_name(&project.id, name));
+            if managed.any(|name| inventory.pockets_volumes.contains(&name)) {
                 let archive = migration_dir.join(format!("{}.pockets-backup.tar", project.id));
-                backup_v2::export_plan_backup(
+                let manifest = backup_v2::export_plan_backup(
                     &rt,
                     &project.id,
-                    &plan,
+                    plan,
                     &archive,
                     &staging_dir,
                     BackupScope::ManualFull,
@@ -635,6 +723,15 @@ async fn reconfigure_podman_external_drives_macos(
                         project.manifest.metadata.name
                     )
                 })?;
+                // Prove the exported archive can pass the actual restore checks
+                // while the original VM and its data still exist.
+                backup_v2::stage_restore(plan, &archive, &staging_dir)?;
+                transferred.extend(
+                    manifest
+                        .volumes
+                        .iter()
+                        .map(|v| orchestrator::service_volume_name(&project.id, &v.name)),
+                );
                 Some(archive)
             } else {
                 None
@@ -646,7 +743,7 @@ async fn reconfigure_podman_external_drives_macos(
                 .ok_or_else(|| format!("Pocket {:?} has no built image.", project.id))?;
             let target = Target::managed(project.installed_manifest(), &project.id, image_id)?
                 .with_network_mode(project.network_mode);
-            let _ = pocket::stop_target_with_runtime(&rt, &target).await;
+            pocket::stop_target_with_runtime(&rt, &target).await?;
             if pocket::has_owned_volume_with_runtime(&rt, &target).await? {
                 let archive = migration_dir.join(format!("{}.tar", project.id));
                 pocket::export_volume_with_runtime(&rt, &target, &archive)
@@ -657,22 +754,21 @@ async fn reconfigure_podman_external_drives_macos(
                             project.manifest.metadata.name
                         )
                     })?;
+                pocket::validate_tar_backup(&archive)?;
+                transferred.insert(orchestrator::service_volume_name(&project.id, "data"));
                 Some(archive)
             } else {
                 None
             }
         };
-
-        backed_up.push(MigratedEntry {
-            project,
-            is_v2,
-            backup_archive,
-        });
     }
+    // Repeat the scan immediately before destruction. Untracked, newly
+    // created and accidentally omitted volumes all cancel the operation.
+    verify_migration_inventory(&rt.inventory_pockets_resources().await, &transferred)?;
 
     // Phase 2: Stop cleanly (unmounting CIFS shares first), remove, re-initialize
     // with or without `/Volumes:/Volumes`, and start Podman VM.
-    let _ = stop_podman_machine_gracefully(&podman_bin, &machine_settings.name).await;
+    stop_podman_machine_gracefully(&podman_bin, &machine_settings.name).await?;
     runtime::run_detached_with_timeout(
         &podman_bin,
         &["machine", "rm", "-f", &machine_settings.name],
@@ -738,56 +834,17 @@ async fn reconfigure_podman_external_drives_macos(
     // Phase 3: Re-bind each Pocket, rebuild/re-pull its image(s), and restore its data volume(s).
     let mut migrated_names = Vec::new();
     let mut warnings = Vec::new();
-    let build_out_root =
-        staging_dir.join(format!("podman-migrate-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&build_out_root)
-        .map_err(|e| format!("Could not create migration build directory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&build_out_root, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Could not secure migration build directory: {e}"))?;
-    }
 
     for mut entry in backed_up {
-        let pocket_name = entry.project.manifest.metadata.name.clone();
+        let pocket_name = entry.project.installed_manifest().metadata.name.clone();
         let build_out_dir = build_out_root.join(&entry.project.id);
-        let _ = std::fs::create_dir_all(&build_out_dir);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&build_out_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let snapshot_dir = match store.source_path(&entry.project.id) {
-            Ok(p) => p,
-            Err(err) => {
-                warnings.push(format!(
-                    "Could not locate saved source for {pocket_name:?}: {err}"
-                ));
-                continue;
-            }
-        };
+        let snapshot_dir = entry.snapshot_dir;
 
         entry.project.runtime_binding = Some(new_binding.clone());
         entry.project.desired_running = false;
         let progress = BuildProgressHandle::new();
 
-        if entry.is_v2 {
-            let plan = match compose::compile_app_plan(
-                entry.project.installed_manifest(),
-                &snapshot_dir,
-                &BTreeMap::new(),
-                CompileMode::StaticValidation,
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Could not compile {pocket_name:?} after VM reset: {err}"
-                    ));
-                    continue;
-                }
-            };
+        if let Some(plan) = entry.plan {
             match orchestrator::prepare_plan_images(
                 &new_rt,
                 &entry.project.id,
@@ -908,7 +965,6 @@ async fn reconfigure_podman_external_drives_macos(
         migrated_names.push(pocket_name);
     }
 
-    let _ = std::fs::remove_dir_all(&build_out_root);
     if warnings.is_empty() {
         let _ = std::fs::remove_dir_all(&migration_dir);
     }
@@ -1121,5 +1177,51 @@ mod tests {
         assert!(validate_podman_vm_memory_mib(65536, Some(64 * 1024 * 1024 * 1024)).is_err());
         assert!(validate_podman_vm_memory_mib(65536, Some(128 * 1024 * 1024 * 1024)).is_ok());
         assert!(validate_podman_vm_memory_mib(81920, Some(128 * 1024 * 1024 * 1024)).is_err());
+    }
+    #[test]
+    fn migration_requires_exact_volume_inventory() {
+        let mut inventory = engine::EngineInventory {
+            engine_reachable: true,
+            pockets_volumes: vec!["data".into()],
+            ..Default::default()
+        };
+        let copied = std::collections::BTreeSet::from(["data".to_string()]);
+        assert!(verify_migration_inventory(&inventory, &copied).is_ok());
+        inventory.engine_reachable = false;
+        assert!(verify_migration_inventory(&inventory, &copied).is_err());
+        inventory.engine_reachable = true;
+        inventory.pockets_volumes.push("omitted".into());
+        assert!(verify_migration_inventory(&inventory, &copied).is_err());
+    }
+    #[test]
+    fn migration_stages_installed_revision_and_refuses_unverified_pending_source() {
+        use crate::projects::{Phase, Store};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().join("store"));
+        let src = tmp.path().join("source");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(
+            src.join("pocket.yaml"),
+            include_str!("../../../examples/hello-pocket/pocket.yaml"),
+        )
+        .unwrap();
+        std::fs::write(src.join("Containerfile"), "FROM scratch").unwrap();
+        std::fs::write(src.join("code"), "installed").unwrap();
+        let mut project = crate::source::import_project(&store, &src).unwrap();
+        let rev = crate::revisions::archive_current(&store, &project.id, "Installed").unwrap();
+        project.built_image_id = Some(format!("sha256:{}", "a".repeat(64)));
+        project.phase = Phase::Installed;
+        store.save(&project).unwrap();
+        std::fs::write(src.join("code"), "unpublished").unwrap();
+        let mut edited =
+            crate::revisions::publish_working(&store, &project.id, &src, "Edit").unwrap();
+        assert!(edited.has_pending_changes());
+        assert!(stage_installed_source(&store, &edited, tmp.path()).is_err());
+        edited.installed.as_mut().unwrap().revision_id = Some(rev.id);
+        let stage = stage_installed_source(&store, &edited, tmp.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(stage.join("code")).unwrap(),
+            "installed"
+        );
     }
 }

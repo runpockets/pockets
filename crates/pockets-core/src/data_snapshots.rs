@@ -517,6 +517,7 @@ mod tests {
             revision_id: Some("rev-1".into()),
             built_at_seconds: Some(1_700_000_000),
             service_images: Default::default(),
+            image_sources: Default::default(),
         });
         store.save(&project).unwrap();
         project

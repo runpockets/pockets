@@ -226,7 +226,9 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                         std::collections::BTreeMap::new(),
                     )
                 };
+                let image_update_pending = image_update_pending(&store, &project).unwrap_or(false);
                 ProjectView {
+                    image_update_pending,
                     project,
                     development_linked,
                     unsynced_changes,
@@ -254,6 +256,8 @@ pub struct ProjectView {
     pub development_linked: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unsynced_changes: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub image_update_pending: bool,
     pub ready_to_build: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_blockers: Vec<String>,
@@ -309,6 +313,35 @@ fn sync_if_linked(store: &Store, id: &str) -> Result<projects::Project, String> 
     }
 }
 
+pub(crate) fn image_update_pending(
+    store: &Store,
+    project: &projects::Project,
+) -> Result<bool, String> {
+    let Some(installed) = &project.installed else {
+        return Ok(false);
+    };
+    if !installed.manifest.is_compose() {
+        return Ok(false);
+    }
+    let dir = crate::project_lifecycle::installed_snapshot_dir(store, project)?;
+    let plain = crate::runtime_settings::image_values(store, &project.id, &installed.manifest)?;
+    let selected = crate::compose::compile_build_plan(&installed.manifest, &dir, &plain)?;
+    let previous = if installed.image_sources.is_empty() {
+        // Legacy builds only used the Compose file defaults.
+        if plain.is_empty() {
+            return Ok(false);
+        }
+        crate::compose::image_sources(&crate::compose::compile_build_plan(
+            &installed.manifest,
+            &dir,
+            &Default::default(),
+        )?)
+    } else {
+        installed.image_sources.clone()
+    };
+    Ok(crate::compose::image_sources(&selected) != previous)
+}
+
 pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Project, String> {
     let store = ctx.store();
     let _ = load_record(&store, &id).await?;
@@ -353,7 +386,7 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
         )
     };
     if updating {
-        if !project.has_pending_changes() {
+        if !project.has_pending_changes() && !image_update_pending(&store, &project)? {
             let image_present = match project.installed.as_ref() {
                 Some(installed) => rt.image_exists(&installed.image_id).await.unwrap_or(false),
                 None => false,
@@ -493,6 +526,7 @@ pub(crate) async fn build_approved_project_with_runtime(
     let staged = candidate.project;
     let image_id = candidate.image_id;
     let service_images = candidate.service_images;
+    let image_sources = candidate.image_sources;
     let binding = candidate.runtime_binding;
 
     let committed = {
@@ -507,7 +541,14 @@ pub(crate) async fn build_approved_project_with_runtime(
                     staged.id
                 ));
             }
-            commit_built_image_with_binding(&store, &staged.id, image_id, service_images, binding)
+            commit_built_image_with_binding(
+                &store,
+                &staged.id,
+                image_id,
+                service_images,
+                image_sources,
+                binding,
+            )
         })
         .await
         .map_err(|_| blocking_failed("recording the built image"))??
@@ -549,6 +590,7 @@ pub(crate) struct BuiltCandidate {
     pub image_id: String,
     /// Per-service pinned image IDs for `v1alpha2` multi-service / Compose Pockets.
     pub service_images: std::collections::BTreeMap<String, String>,
+    pub image_sources: std::collections::BTreeMap<String, String>,
     /// Engine instance identity captured during the build, if known.
     pub runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
 }
@@ -598,13 +640,15 @@ pub(crate) async fn build_candidate_image_with_runtime(
 
     let staged = record.clone();
     let project_id = record.id.clone();
-    let (build_dir, context) = {
+    let (build_dir, context, image_values) = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), String> {
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store = Store::new(root);
             let build_dir = create_build_dir(&store, &staged.id)?;
             let context = source::prepare_build_context(&store, &staged, &build_dir)?;
-            Ok((build_dir, context))
+            let image_values =
+                crate::runtime_settings::image_values(&store, &staged.id, &staged.manifest)?;
+            Ok((build_dir, context, image_values))
         })
         .await
         .map_err(|_| blocking_failed("staging the build context"))??
@@ -621,13 +665,12 @@ pub(crate) async fn build_candidate_image_with_runtime(
     ));
 
     let build_started = std::time::Instant::now();
+    let mut image_sources = std::collections::BTreeMap::new();
     let (image_id, service_images) = if record.manifest.is_v2() {
-        let plan = crate::compose::compile_app_plan(
-            &record.manifest,
-            &context,
-            &std::collections::BTreeMap::new(),
-            crate::compose::CompileMode::StaticValidation,
-        )?;
+        let plan = crate::compose::compile_build_plan(&record.manifest, &context, &image_values)?;
+        if record.manifest.is_compose() {
+            image_sources = crate::compose::image_sources(&plan);
+        }
         let prepared = crate::orchestrator::prepare_plan_images(
             rt,
             &project_id,
@@ -658,6 +701,7 @@ pub(crate) async fn build_candidate_image_with_runtime(
         project: record,
         image_id,
         service_images,
+        image_sources,
         runtime_binding,
     })
 }
@@ -680,7 +724,14 @@ fn commit_built_image(
     id: &str,
     image_id: String,
 ) -> Result<projects::Project, String> {
-    commit_built_image_with_binding(store, id, image_id, Default::default(), None)
+    commit_built_image_with_binding(
+        store,
+        id,
+        image_id,
+        Default::default(),
+        Default::default(),
+        None,
+    )
 }
 
 fn commit_built_image_with_binding(
@@ -688,12 +739,13 @@ fn commit_built_image_with_binding(
     id: &str,
     image_id: String,
     service_images: std::collections::BTreeMap<String, String>,
+    image_sources: std::collections::BTreeMap<String, String>,
     runtime_binding: Option<crate::engine::PocketRuntimeBinding>,
 ) -> Result<projects::Project, String> {
     let mut record = store.load(id)?;
     guard_buildable(&record)?;
-    if !service_images.is_empty() {
-        let archived_rev = crate::revisions::archive_current(store, id, "Initial build").ok();
+    let archived_rev = crate::revisions::archive_current(store, id, "Initial build").ok();
+    if archived_rev.is_some() || !service_images.is_empty() {
         record.installed = Some(projects::InstalledRevision {
             image_id: image_id.clone(),
             manifest: record.manifest.clone(),
@@ -701,6 +753,7 @@ fn commit_built_image_with_binding(
             revision_id: archived_rev.as_ref().map(|r| r.id.clone()),
             built_at_seconds: archived_rev.as_ref().map(|r| r.created_at_seconds),
             service_images,
+            image_sources,
         });
     }
     record.built_image_id = Some(image_id);
@@ -876,6 +929,7 @@ mod tests {
             revision_id: None,
             built_at_seconds: None,
             service_images: Default::default(),
+            image_sources: Default::default(),
         });
         assert_eq!(
             reopened.load(&draft.id).expect("load after commit"),
@@ -1166,5 +1220,89 @@ exit 0
         std::fs::write(root.join("server.js"), "console.log('after unlink');\n").unwrap();
         let unlinked = sync_if_linked(&store, &linked.id).expect("unlinked load succeeds");
         assert_eq!(unlinked.source_digest, synced.source_digest);
+    }
+    #[tokio::test]
+    async fn compose_build_pins_selected_tag_and_detects_settings_only_updates() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("projects"));
+        let src = temp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(
+            src.join("pocket.yaml"),
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata: {id: test-app, name: Demo, version: 1.0.0, description: Selection test.}
+compatibility: {architectures: [arm64, amd64]}
+compose:
+  file: compose.yaml
+  entrypoint: {service: web, port: 8080, healthcheck: /health}
+runtimeVariables:
+  - name: VERSION
+    kind: plain
+    purpose: Container image version.
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("compose.yaml"),
+            "services:\n  web:\n    image: docker.io/library/alpine:${VERSION:-latest}\n",
+        )
+        .unwrap();
+        let project = crate::source::import_project(&store, &src).unwrap();
+        let vault = temp.path().join("runtime-secrets");
+        std::fs::create_dir(&vault).unwrap();
+        let set = |kind: &str, tag: &str| {
+            let settings =
+                serde_json::json!({"version":1,"variables":{"VERSION":{"kind":kind,"value":tag}}});
+            std::fs::write(
+                vault.join(format!("{}__installed.json", project.id)),
+                settings.to_string(),
+            )
+            .unwrap();
+        };
+        set("plain", "3.20");
+        let engine = temp.path().join("engine");
+        let digest = format!("sha256:{}", "1".repeat(64));
+        std::fs::write(
+            &engine,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+ "image exists") test "$3" = "docker.io/library/alpine:3.20";;
+ "image inspect") test "$5" = "docker.io/library/alpine:3.20" || exit 1; echo '{digest} 123';;
+ *) exit 1;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let built = build_approved_project_with_runtime(
+            &store,
+            &crate::engine::ContainerRuntime::podman(engine),
+            None,
+            &project.id,
+            &BuildProgressHandle::new(),
+        )
+        .await
+        .unwrap();
+        let installed = built.installed.as_ref().unwrap();
+        assert_eq!(installed.service_images["web"], digest);
+        assert_eq!(
+            installed.image_sources["web"],
+            "docker.io/library/alpine:3.20"
+        );
+        let reopened = store.load(&built.id).unwrap();
+        assert_eq!(reopened.installed, built.installed);
+        assert!(!image_update_pending(&store, &reopened).unwrap());
+        set("plain", "3.21");
+        assert!(image_update_pending(&store, &reopened).unwrap());
+        set("secret", "hidden");
+        assert!(
+            crate::runtime_settings::image_values(&store, &built.id, &built.manifest)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
