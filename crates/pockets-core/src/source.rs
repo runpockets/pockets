@@ -20,9 +20,13 @@
 //!   opened or copied, so user-local data can never enter a snapshot.
 //! - Symlinks and special files are rejected, and on Unix included
 //!   files with more than one hard link are rejected.
-//! - Limits: at most 2000 regular files, 5 MiB each, 50 MiB total,
+//! - Limits: at most 10000 regular files, 25 MiB each, 250 MiB total,
 //!   relative depth 16, and root `pocket.yaml`/`Containerfile` at most
 //!   128 KiB.
+//! - Root `.containerignore` (or `.dockerignore` fallback) exclusions are
+//!   honored using Docker/Podman build-context pattern semantics, while
+//!   Pockets' security hard-blocks (`.git`, `.env*`, credentials, etc.)
+//!   can never be re-included by `!` negation.
 //! - Relative paths are normalized UTF-8 in the exact shape
 //!   `projects::Project` records accept.
 //!
@@ -76,11 +80,15 @@ const CONTAINERFILE: &str = "Containerfile";
 const CONTEXT_DIR: &str = "context";
 
 /// At most this many regular files per snapshot.
-const MAX_FILES: usize = 2_000;
+pub(crate) const MAX_FILES: usize = 10_000;
+/// At most this many MiB per snapshotted file.
+pub(crate) const MAX_FILE_MIB: u64 = 25;
 /// At most this many bytes per snapshotted file.
-const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = MAX_FILE_MIB * 1024 * 1024;
+/// At most this many MiB across a whole snapshot.
+pub(crate) const MAX_TOTAL_MIB: u64 = 250;
 /// At most this many bytes across a whole snapshot.
-const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = MAX_TOTAL_MIB * 1024 * 1024;
 /// Deepest allowed relative path (component count) in a snapshot.
 const MAX_DEPTH: usize = 16;
 /// Root manifest and Containerfile are bounded much tighter than data.
@@ -818,14 +826,271 @@ fn read_snapshot_includes(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Compiled `.containerignore` / `.dockerignore` rules following Docker/Podman
+/// build-context semantics (root-anchored patterns, `*`, `?`, `**`, trailing `/`
+/// for directories, and `!` negation). Hard-blocked security paths and hidden
+/// entries remain governed by Pockets' own rules and can never be re-included
+/// by `!` negation.
+#[derive(Debug, Default)]
+struct IgnoreRules {
+    rules: Vec<IgnoreRule>,
+    active_file: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct IgnoreRule {
+    negated: bool,
+    dir_only: bool,
+    segments: Vec<String>,
+}
+
+impl IgnoreRules {
+    /// Loads `.containerignore` at `root`, falling back to `.dockerignore`.
+    /// Symlinks, oversized files (> `MAX_ROOT_CONFIG_BYTES`), and invalid UTF-8
+    /// are ignored so capture falls back cleanly without reading outside `root`.
+    fn load(root: &Path) -> Self {
+        for filename in [".containerignore", ".dockerignore"] {
+            let path = root.join(filename);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.len() > MAX_ROOT_CONFIG_BYTES
+            {
+                continue;
+            }
+            let Ok(bytes) = read_capped(&path, MAX_ROOT_CONFIG_BYTES) else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            return Self::parse(text, filename);
+        }
+        Self::default()
+    }
+
+    fn parse(text: &str, active_file: &'static str) -> Self {
+        let mut rules = Vec::new();
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim_end_matches('\r').trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = match trimmed.strip_prefix('!') {
+                Some(after) => (true, after.trim()),
+                None => (false, trimmed),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let dir_only = rest.ends_with('/') && rest != "/";
+            let mut normalized = rest;
+            loop {
+                if let Some(s) = normalized.strip_prefix("./") {
+                    normalized = s;
+                } else if let Some(s) = normalized.strip_prefix('/') {
+                    normalized = s;
+                } else {
+                    break;
+                }
+            }
+            normalized = normalized.trim_end_matches('/');
+            if normalized.is_empty() || normalized == "." {
+                continue;
+            }
+            let mut segments: Vec<String> = Vec::new();
+            let mut invalid = false;
+            for part in normalized.split('/') {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part == ".." {
+                    invalid = true;
+                    break;
+                }
+                if part == "**" && segments.last().is_some_and(|prev| prev == "**") {
+                    continue;
+                }
+                segments.push(part.to_owned());
+            }
+            if invalid || segments.is_empty() {
+                continue;
+            }
+            rules.push(IgnoreRule {
+                negated,
+                dir_only,
+                segments,
+            });
+        }
+        Self {
+            rules,
+            active_file: Some(active_file),
+        }
+    }
+
+    fn is_essential_root_file(&self, rel: &str, is_dir: bool) -> bool {
+        !is_dir
+            && (rel == MANIFEST_FILE
+                || rel == CONTAINERFILE
+                || rel == crate::versions::CHANGES_FILE
+                || self.active_file.is_some_and(|name| rel == name))
+    }
+
+    /// Evaluates whether `rel` is ignored by the ordered rule list, returning
+    /// `(ignored, last_matching_rule_index)`.
+    fn evaluate(&self, rel: &str, is_dir: bool) -> (bool, Option<usize>) {
+        if self.rules.is_empty() || self.is_essential_root_file(rel, is_dir) {
+            return (false, None);
+        }
+        let path_segs: Vec<&str> = rel.split('/').collect();
+        let mut ignored = false;
+        let mut last_match: Option<usize> = None;
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if rule_matches_path_or_ancestor(rule, &path_segs, is_dir) {
+                ignored = !rule.negated;
+                last_match = Some(idx);
+            }
+        }
+        (ignored, last_match)
+    }
+
+    fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        self.evaluate(rel, is_dir).0
+    }
+
+    fn has_later_negation_under(&self, rel: &str, after_idx: Option<usize>) -> bool {
+        let start = after_idx.map_or(0, |idx| idx + 1);
+        let dir_segs: Vec<&str> = rel.split('/').collect();
+        self.rules[start..]
+            .iter()
+            .any(|rule| rule.negated && rule_could_match_under(&rule.segments, &dir_segs))
+    }
+
+    /// True when `rel` is unconditionally ignored regardless of whether it is a
+    /// regular file, symlink, or directory, and no later `!` negation rule can
+    /// re-include it or any descendant under it — safe to skip before stat.
+    fn can_skip_before_stat(&self, rel: &str) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let (ignored_file, _) = self.evaluate(rel, false);
+        if !ignored_file {
+            return false;
+        }
+        let (ignored_dir, dir_match_idx) = self.evaluate(rel, true);
+        ignored_dir && !self.has_later_negation_under(rel, dir_match_idx)
+    }
+
+    /// True when directory `rel` is ignored and no later `!` negation rule can
+    /// re-include any file underneath it.
+    fn should_prune_dir(&self, rel: &str) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let (ignored, match_idx) = self.evaluate(rel, true);
+        ignored && !self.has_later_negation_under(rel, match_idx)
+    }
+}
+
+fn rule_matches_path_or_ancestor(rule: &IgnoreRule, path_segs: &[&str], is_dir: bool) -> bool {
+    if (!rule.dir_only || is_dir) && segments_match(&rule.segments, path_segs) {
+        return true;
+    }
+    // Every proper prefix of `path_segs` is an ancestor directory.
+    for prefix_len in 1..path_segs.len() {
+        if segments_match(&rule.segments, &path_segs[..prefix_len]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sound over-approximation: returns `false` only when no path equal to or
+/// descending from `dir_segs` can possibly match `rule_segs`.
+fn rule_could_match_under(rule_segs: &[String], dir_segs: &[&str]) -> bool {
+    for (i, dir_seg) in dir_segs.iter().enumerate() {
+        let Some(pat_seg) = rule_segs.get(i) else {
+            // Pattern already matched an ancestor prefix of `dir_segs`, so it
+            // applies to `dir_segs` and everything beneath it.
+            return true;
+        };
+        if pat_seg == "**" {
+            return true;
+        }
+        if !segment_glob_match(pat_seg, dir_seg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn segments_match(pattern: &[String], path: &[&str]) -> bool {
+    let m = pattern.len();
+    let n = path.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..m).rev() {
+        if pattern[i] == "**" {
+            dp[i][n] = dp[i + 1][n];
+            for j in (0..n).rev() {
+                dp[i][j] = dp[i + 1][j] || dp[i][j + 1];
+            }
+        } else {
+            for j in (0..n).rev() {
+                dp[i][j] = segment_glob_match(&pattern[i], path[j]) && dp[i + 1][j + 1];
+            }
+        }
+    }
+    dp[0][0]
+}
+
+fn segment_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Captures the approved snapshot of `root` as sorted
 /// (relative path, bytes) pairs. Exclusions are decided before any
 /// stat or open of the excluded contents.
 fn capture_snapshot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let includes = read_snapshot_includes(root);
+    let ignore_rules = IgnoreRules::load(root);
     let mut files = Vec::new();
     let mut total = 0u64;
-    capture_dir(root, "", 0, &includes, &mut files, &mut total)?;
+    capture_dir(
+        root,
+        "",
+        0,
+        &includes,
+        &ignore_rules,
+        &mut files,
+        &mut total,
+    )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
@@ -834,11 +1099,13 @@ fn capture_snapshot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// before statting entries; inspect metadata rather than reading source on
 /// every watcher tick. Full capture/validation still precedes execution.
 pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         root: &Path,
         rel: &str,
         depth: usize,
         includes: &[String],
+        ignore_rules: &IgnoreRules,
         entries: &mut Vec<(String, std::fs::Metadata)>,
         total: &mut u64,
         directories: &mut usize,
@@ -855,7 +1122,9 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
             } else {
                 format!("{rel}/{lossy}")
             };
-            if is_excluded_for_traversal(&candidate_rel, &lossy, rel.is_empty(), includes) {
+            if is_excluded_for_traversal(&candidate_rel, &lossy, rel.is_empty(), includes)
+                || ignore_rules.can_skip_before_stat(&candidate_rel)
+            {
                 continue;
             }
             let name = file_name
@@ -869,18 +1138,23 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
             };
             let meta = std::fs::symlink_metadata(root.join(&path)).map_err(|e| e.to_string())?;
             if meta.is_dir() {
+                if ignore_rules.should_prune_dir(&path) {
+                    continue;
+                }
                 *directories += 1;
                 walk(
                     root,
                     &path,
                     depth + 1,
                     includes,
+                    ignore_rules,
                     entries,
                     total,
                     directories,
                 )?;
             } else if meta.is_file() {
-                if !is_included_file_path(&path, includes) {
+                if !is_included_file_path(&path, includes) || ignore_rules.is_ignored(&path, false)
+                {
                     continue;
                 }
                 reject_hardlink(&meta, &path)?;
@@ -890,22 +1164,24 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
                 if entries.len() >= MAX_FILES {
                     return Err(format!(
                         "This folder holds more than {MAX_FILES} files (excluding .git, \
-                         node_modules, venv, __pycache__, dist, target, and data)."
+                         node_modules, venv, __pycache__, dist, target, data, and .containerignore entries)."
                     ));
                 }
                 if meta.len() > MAX_FILE_BYTES {
                     return Err(format!(
-                        "{path} is larger than 5 MiB ({:.1} MiB). Move large files or binaries \
-                         out of source (or into data/).",
+                        "{path} is larger than {MAX_FILE_MIB} MiB ({:.1} MiB). Move large files or binaries \
+                         out of source (or exclude them in .containerignore / data/).",
                         meta.len() as f64 / (1024.0 * 1024.0)
                     ));
                 }
                 if *total > MAX_TOTAL_BYTES {
                     return Err(format!(
-                        "Total source size exceeds 50 MiB (reached at {path})."
+                        "Total source size exceeds {MAX_TOTAL_MIB} MiB (reached at {path}). Add build outputs or large unused files to .containerignore."
                     ));
                 }
                 entries.push((path, meta));
+            } else if ignore_rules.is_ignored(&path, false) {
+                continue;
             } else {
                 return Err(format!("{path} is not a regular source file or directory."));
             }
@@ -919,8 +1195,18 @@ pub(crate) fn source_signature(root: &Path) -> Result<String, String> {
         return Err("Source root must be a real directory.".into());
     }
     let includes = read_snapshot_includes(root);
+    let ignore_rules = IgnoreRules::load(root);
     let mut entries = Vec::new();
-    walk(root, "", 0, &includes, &mut entries, &mut 0, &mut 0)?;
+    walk(
+        root,
+        "",
+        0,
+        &includes,
+        &ignore_rules,
+        &mut entries,
+        &mut 0,
+        &mut 0,
+    )?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
     for (path, meta) in entries {
@@ -953,6 +1239,7 @@ fn capture_dir(
     rel: &str,
     depth: usize,
     includes: &[String],
+    ignore_rules: &IgnoreRules,
     files: &mut Vec<(String, Vec<u8>)>,
     total: &mut u64,
 ) -> Result<(), String> {
@@ -973,7 +1260,9 @@ fn capture_dir(
         } else {
             format!("{rel}/{lossy}")
         };
-        if is_excluded_for_traversal(&candidate_rel, &lossy, rel.is_empty(), includes) {
+        if is_excluded_for_traversal(&candidate_rel, &lossy, rel.is_empty(), includes)
+            || ignore_rules.can_skip_before_stat(&candidate_rel)
+        {
             continue;
         }
         let name = entry.file_name().into_string().map_err(|_| {
@@ -1007,29 +1296,48 @@ fn capture_dir(
             .map_err(|err| format!("{child_rel} could not be inspected: {err}"))?;
         let file_type = meta.file_type();
         if file_type.is_symlink() {
+            if ignore_rules.is_ignored(&child_rel, false) {
+                continue;
+            }
             return Err(format!(
                 "{child_rel} is a symbolic link; replace it with a regular \
                  file or remove it, then retry"
             ));
         }
         if file_type.is_dir() {
-            capture_dir(root, &child_rel, child_depth, includes, files, total)?;
+            if ignore_rules.should_prune_dir(&child_rel) {
+                continue;
+            }
+            capture_dir(
+                root,
+                &child_rel,
+                child_depth,
+                includes,
+                ignore_rules,
+                files,
+                total,
+            )?;
             continue;
         }
         if !file_type.is_file() {
+            if ignore_rules.is_ignored(&child_rel, false) {
+                continue;
+            }
             return Err(format!(
                 "{child_rel} is neither a regular file nor a directory; \
                  remove it and retry"
             ));
         }
-        if !is_included_file_path(&child_rel, includes) {
+        if !is_included_file_path(&child_rel, includes)
+            || ignore_rules.is_ignored(&child_rel, false)
+        {
             continue;
         }
         reject_hardlink(&meta, &child_rel)?;
         if files.len() >= MAX_FILES {
             return Err(format!(
                 "the selected folder holds more than {MAX_FILES} files; \
-                 remove files and retry"
+                 add build outputs or unused files to .containerignore and retry"
             ));
         }
         let cap = if child_depth == 1 && (name == MANIFEST_FILE || name == CONTAINERFILE) {
@@ -1049,7 +1357,9 @@ fn capture_dir(
             .checked_add(bytes.len() as u64)
             .filter(|sum| *sum <= MAX_TOTAL_BYTES)
             .ok_or_else(|| {
-                format!("the selected folder exceeds the {MAX_TOTAL_BYTES} byte import limit")
+                format!(
+                    "the selected folder exceeds the {MAX_TOTAL_MIB} MiB ({MAX_TOTAL_BYTES} byte) import limit (reached at {child_rel}); add build outputs or unused files to .containerignore"
+                )
             })?;
         files.push((child_rel, bytes));
     }
@@ -1824,5 +2134,119 @@ mod tests {
         write_file(bad.path(), CONTAINERFILE, "FROM scratch\n");
         let err = capture_approved(bad.path(), "bad folder").expect_err("must reject .git");
         assert!(err.contains("cannot allow sensitive or excluded"), "{err}");
+    }
+
+    #[test]
+    fn containerignore_excludes_build_outputs_globs_and_prunes_symlinks_without_weakening_security()
+    {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        write_file(dir.path(), MANIFEST_FILE, TEST_MANIFEST);
+        write_file(dir.path(), CONTAINERFILE, "FROM scratch\n");
+        write_file(
+            dir.path(),
+            ".containerignore",
+            concat!(
+                "# Build artifacts and docs\n",
+                "apps/web/build\n",
+                "docs/\n",
+                "**/*.map\n",
+                "*.tmp\n",
+                "!.env\n",
+                "!.git/**\n",
+            ),
+        );
+        write_file(dir.path(), "apps/web/app/page.tsx", "export default 1;\n");
+        write_file(dir.path(), "apps/web/app/bundle.js.map", "source-map");
+        write_file(dir.path(), "apps/web/build/client/index.js", "generated");
+        write_file(dir.path(), "docs/guide.md", "documentation");
+        write_file(dir.path(), "scratch.tmp", "temp");
+        write_file(dir.path(), ".env", "SECRET=must-stay-blocked\n");
+        write_file(dir.path(), ".git/HEAD", "ref: refs/heads/main\n");
+        // A regular file named `docs` is not matched by `docs/`, wait: here `docs` is a dir.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            dir.path().join("apps/web/app/page.tsx"),
+            dir.path().join("apps/web/build/ignored-link.js"),
+        )
+        .expect("symlink inside ignored build dir");
+
+        let (files, _, _) = capture_approved(dir.path(), "test folder")
+            .expect("capture should ignore build outputs and symlinks inside them");
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                ".containerignore",
+                CONTAINERFILE,
+                "apps/web/app/page.tsx",
+                MANIFEST_FILE,
+            ]
+        );
+
+        // `source_signature` must also ignore edits inside `.containerignore` paths.
+        let sig_before = source_signature(dir.path()).expect("signature before");
+        write_file(
+            dir.path(),
+            "apps/web/build/client/index.js",
+            "generated-updated-bytes",
+        );
+        let sig_after_ignored = source_signature(dir.path()).expect("signature after ignored edit");
+        assert_eq!(
+            sig_before, sig_after_ignored,
+            "edits under .containerignore paths must not change source_signature"
+        );
+        write_file(
+            dir.path(),
+            "apps/web/app/page.tsx",
+            "export default 2; // changed\n",
+        );
+        let sig_after_real = source_signature(dir.path()).expect("signature after real edit");
+        assert_ne!(sig_before, sig_after_real);
+    }
+
+    #[test]
+    fn containerignore_supports_allowlist_negations_and_dockerignore_fallback() {
+        // Allowlist pattern using `*` + `!` negation preserves essential root files.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        write_file(dir.path(), MANIFEST_FILE, TEST_MANIFEST);
+        write_file(dir.path(), CONTAINERFILE, "FROM scratch\n");
+        write_file(
+            dir.path(),
+            crate::versions::CHANGES_FILE,
+            "- Added feature\n",
+        );
+        write_file(
+            dir.path(),
+            ".dockerignore",
+            "*\n!src/**\n!package.json\nsrc/generated/**\n",
+        );
+        write_file(dir.path(), "package.json", "{}\n");
+        write_file(dir.path(), "README.md", "ignored\n");
+        write_file(dir.path(), "docs/notes.md", "ignored\n");
+        write_file(dir.path(), "src/index.ts", "console.log('hi');\n");
+        write_file(dir.path(), "src/generated/out.js", "ignored\n");
+
+        let (files, _, _) =
+            capture_approved(dir.path(), "dockerignore folder").expect("capture must succeed");
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                ".dockerignore",
+                CONTAINERFILE,
+                crate::versions::CHANGES_FILE,
+                "package.json",
+                MANIFEST_FILE,
+                "src/index.ts",
+            ]
+        );
+
+        // When `.containerignore` is also present, it takes precedence over `.dockerignore`.
+        write_file(dir.path(), ".containerignore", "docs/\n");
+        let (files, _, _) = capture_approved(dir.path(), "containerignore precedence")
+            .expect("capture must succeed");
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"README.md"));
+        assert!(!paths.contains(&"docs/notes.md"));
     }
 }

@@ -96,7 +96,7 @@ Use this when you build the app from source or adapt its files directly:
 
 ### Flow B: Standalone wrapper repository (published container images)
 
-Use this when upstream publishes official container images or Compose files (or when the upstream source tree exceeds Pockets' 2,000-file / 50 MiB snapshot limits):
+Use this when upstream publishes official container images or Compose files (or when the upstream source tree exceeds Pockets' 10,000-file / 250 MiB snapshot limits):
 
 1. Import the app via **New pocket → GitHub → Create wrapper** (or **Import Compose**) with **Watch upstream repository for updates** checked.
 2. Adapt `pocket.yaml` and `compose.yaml` to pin the upstream image tag, and include root `README.md` + `LICENSE`.

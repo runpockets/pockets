@@ -60,7 +60,7 @@ const MAX_REVISIONS: usize = 1_000;
 /// Every revision metadata read is bounded to this many bytes. A project
 /// record with a maximal Containerfile and file list stays far below it,
 /// so anything larger is corruption or a hostile file, not history.
-const MAX_REVISION_META_BYTES: u64 = 1024 * 1024;
+const MAX_REVISION_META_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Label of the automatic archive a restore makes of the source it is
 /// about to replace.

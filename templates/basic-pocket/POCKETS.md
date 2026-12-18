@@ -83,12 +83,15 @@ Pick the simplest shape that fits what the user wants to build:
   `id_rsa`, `id_ed25519`, `id_ecdsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), Git
   metadata, local `data/`, `dist/`, `target/`, `node_modules`, `venv`,
   `__pycache__`, hidden entries (except root `.gitignore`, `.containerignore`,
-  `.dockerignore`, `.env.defaults`, `.env.example`), symlinks, and hard links.
-  If a repo needs a safe hidden directory or file during build (for example
-  `.github/assets/**`), opt it in explicitly via `snapshot.include` in
-  `pocket.yaml` (sensitive paths like `.git`, `.env*`, and keys remain strictly
-  blocked). `pockets validate` warns when `Containerfile` `COPY`/`ADD`
-  references a path excluded from the snapshot.
+  `.dockerignore`, `.env.defaults`, `.env.example`), entries matched by root
+  `.containerignore` (or `.dockerignore` fallback), symlinks, and hard links.
+  Use `.containerignore` to exclude generated build outputs (such as `build/`
+  or `apps/web/build`) and large unused folders. If a repo needs a safe hidden
+  directory or file during build (for example `.github/assets/**`), opt it in
+  explicitly via `snapshot.include` in `pocket.yaml` (sensitive paths like
+  `.git`, `.env*`, and keys remain strictly blocked). `pockets validate` warns
+  when `Containerfile` `COPY`/`ADD` references a path excluded from the
+  snapshot.
 
 ## Instant startup for API-backed Pockets (optional)
 

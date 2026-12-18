@@ -2244,8 +2244,11 @@ async fn import_github_repo_from_bases(
             let _ = std::fs::remove_dir_all(&dest);
             let wrapper_hint = if effective_mode == GitHubImportMode::SourceSnapshot
                 && (err.contains("holds more than")
-                    || err.contains("exceeds 50 MiB")
-                    || err.contains("is larger than 5 MiB")
+                    || err.contains(&format!("exceeds {} MiB", crate::source::MAX_TOTAL_MIB))
+                    || err.contains(&format!(
+                        "is larger than {} MiB",
+                        crate::source::MAX_FILE_MIB
+                    ))
                     || err.contains("directory limits"))
             {
                 " Try Create wrapper instead to run its published container image without downloading the full repository."

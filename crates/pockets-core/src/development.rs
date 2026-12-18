@@ -469,20 +469,46 @@ pub(crate) fn folder(store: &Store, id: &str) -> Result<PathBuf, String> {
     checked_folder(store, &link)
 }
 
-/// True when the verified linked folder captures cleanly to a different
-/// source digest than `project.source_digest`. Missing, moved, or mid-edit
-/// invalid folders quietly return `false` so listing never fails or guesses.
-pub(crate) fn has_unsynced_changes(store: &Store, project: &Project) -> bool {
+/// Result of comparing a linked development folder against the project's
+/// saved snapshot. Missing or moved folders report [`Self::Unchanged`] (the
+/// development panel surfaces link errors separately); an accessible linked
+/// folder that fails snapshot capture reports [`Self::Invalid`] so listing
+/// can surface validation blockers instead of silently hiding pending edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkedSourceState {
+    Unchanged,
+    Changed,
+    Invalid(String),
+}
+
+pub(crate) fn check_linked_source(store: &Store, project: &Project) -> LinkedSourceState {
     let Ok(Some(link)) = read_link(store, &project.id) else {
-        return false;
+        return LinkedSourceState::Unchanged;
     };
     let Ok(folder) = checked_folder(store, &link) else {
-        return false;
+        return LinkedSourceState::Unchanged;
     };
-    let Ok((_, _, summary)) = crate::source::capture_approved(&folder, "the linked folder") else {
-        return false;
-    };
-    summary.source_digest != project.source_digest
+    match crate::source::capture_approved(&folder, "the linked folder") {
+        Ok((_, _, summary)) => {
+            if summary.source_digest != project.source_digest {
+                LinkedSourceState::Changed
+            } else {
+                LinkedSourceState::Unchanged
+            }
+        }
+        Err(err) => LinkedSourceState::Invalid(err),
+    }
+}
+
+/// True when the verified linked folder captures cleanly to a different
+/// source digest than `project.source_digest`. Missing, moved, or invalid
+/// folders return `false`.
+#[cfg(test)]
+pub(crate) fn has_unsynced_changes(store: &Store, project: &Project) -> bool {
+    matches!(
+        check_linked_source(store, project),
+        LinkedSourceState::Changed
+    )
 }
 
 #[cfg(test)]
@@ -876,8 +902,13 @@ mod tests {
         let synced = sync(&store, &project.id).unwrap();
         assert!(!has_unsynced_changes(&store, &synced));
 
-        // Mid-edit invalid YAML returns false rather than erroring list_projects.
+        // Mid-edit invalid YAML returns false for unsynced_changes while
+        // `check_linked_source` surfaces the capture error for validation.
         std::fs::write(root.join("pocket.yaml"), "metadata: [broken").unwrap();
         assert!(!has_unsynced_changes(&store, &synced));
+        assert!(matches!(
+            check_linked_source(&store, &synced),
+            LinkedSourceState::Invalid(_)
+        ));
     }
 }

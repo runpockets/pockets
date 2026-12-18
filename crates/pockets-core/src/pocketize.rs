@@ -92,7 +92,7 @@ pub struct PocketizeInspection {
     pub git_is_root: bool,
     pub git_is_non_default_branch: bool,
     /// Set when the folder cannot be adapted in place (for example, it exceeds
-    /// Pockets' 2,000-file / 50 MiB snapshot limits or contains symlinks), while
+    /// Pockets' 10,000-file / 250 MiB snapshot limits or contains symlinks), while
     /// creating a separate Pocket folder remains possible.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_place_blocker: Option<String>,
@@ -1225,8 +1225,8 @@ mod tests {
         let store = Store::new(temp.path().join("store/projects"));
         let large = temp.path().join("huge-game");
         std::fs::create_dir(&large).unwrap();
-        // Exceed the 5 MiB per-file snapshot limit without creating 2,000 files.
-        std::fs::write(large.join("assets.bin"), vec![0u8; 6 * 1024 * 1024]).unwrap();
+        // Exceed the 25 MiB per-file snapshot limit without creating 10,000 files.
+        std::fs::write(large.join("assets.bin"), vec![0u8; 26 * 1024 * 1024]).unwrap();
 
         let report = inspect(&store, &large).unwrap();
         assert!(!report.already_pocket);
@@ -1235,7 +1235,7 @@ mod tests {
             report
                 .in_place_blocker
                 .as_deref()
-                .is_some_and(|msg| msg.contains("5 MiB")),
+                .is_some_and(|msg| msg.contains("25 MiB")),
             "expected in_place_blocker for oversized file, got {:?}",
             report.in_place_blocker
         );

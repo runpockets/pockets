@@ -1408,6 +1408,9 @@ async fn run_list(ctx: AppContext, json_output: bool) -> Result<(), String> {
                     "networkMode": item.project.network_mode,
                     "desiredRunning": item.project.desired_running,
                     "hasPendingChanges": item.project.has_pending_changes(),
+                    "unsyncedChanges": item.unsynced_changes,
+                    "readyToBuild": item.ready_to_build,
+                    "buildBlockers": item.build_blockers,
                     "linked": item.development_linked,
                     "linkedFolder": linked_folder,
                 })

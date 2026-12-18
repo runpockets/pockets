@@ -4281,4 +4281,46 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
       host.remove();
     }
   });
+
+  it("surfaces linked-folder build blockers on installed Pocket cards", async () => {
+    const blockedInstalled: Project = {
+      ...INSTALLED,
+      phase: "installed",
+      developmentLinked: true,
+      readyToBuild: false,
+      buildBlockers: [
+        "the selected folder exceeds the 250 MiB import limit; add build outputs to .containerignore",
+      ],
+      installed: {
+        imageId: INSTALLED.builtImageId!,
+        manifest: INSTALLED.manifest,
+        sourceDigest: INSTALLED.sourceDigest,
+      },
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [blockedInstalled];
+        case "project_status":
+          return {
+            state: "stopped",
+            url: null,
+            message: "Stopped.",
+            ready: false,
+          };
+        case "pocket_thumb":
+        case "pocket_thumb_capture":
+          return null;
+        default:
+          return [];
+      }
+    });
+
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    expect(within(card).getByText("Update blocked:")).toBeTruthy();
+    expect(
+      within(card).getByText(/exceeds the 250 MiB import limit/),
+    ).toBeTruthy();
+  });
 });

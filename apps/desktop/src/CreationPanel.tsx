@@ -3152,9 +3152,19 @@ function ProjectCard({
       disabled={
         busy ||
         !runtimeReady ||
-        (built ? !hasChanges : project.readyToBuild === false)
+        project.readyToBuild === false ||
+        (built && !hasChanges)
       }
-      title={built && !hasChanges ? "No source changes to update" : undefined}
+      title={
+        project.readyToBuild === false
+          ? (project.buildBlockers?.[0] ??
+            (built
+              ? "Update blocked by linked folder validation errors"
+              : "Not ready to build"))
+          : built && !hasChanges
+            ? "No source changes to update"
+            : undefined
+      }
       onClick={() => onBuild(project, !built)}
     >
       {live && <IconReload size={14} />}
@@ -3652,13 +3662,17 @@ function ProjectCard({
           </section>
         )}
 
-        {!built && project.readyToBuild === false && (
+        {project.readyToBuild === false && (
           <div className="creation-build-blockers" role="status">
             <p className="hint">
-              <strong>Not ready to build:</strong>{" "}
+              <strong>
+                {built ? "Update blocked:" : "Not ready to build:"}
+              </strong>{" "}
               {project.buildBlockers && project.buildBlockers.length > 0
                 ? project.buildBlockers[0]
-                : "Finish adapting this Pocket in your coding tool and run `pockets validate`."}
+                : built
+                  ? "Fix the linked folder issue and run `pockets validate`."
+                  : "Finish adapting this Pocket in your coding tool and run `pockets validate`."}
             </p>
           </div>
         )}

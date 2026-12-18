@@ -125,11 +125,17 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                 // The development panel reports the link error separately.
                 let development_linked =
                     crate::development::is_linked(&store, &project.id).unwrap_or(false);
-                let unsynced_changes = if development_linked {
-                    crate::development::has_unsynced_changes(&store, &project)
+                let linked_state = if development_linked {
+                    crate::development::check_linked_source(&store, &project)
                 } else {
-                    false
+                    crate::development::LinkedSourceState::Unchanged
                 };
+                let unsynced_changes =
+                    matches!(linked_state, crate::development::LinkedSourceState::Changed);
+                let linked_invalid = matches!(
+                    linked_state,
+                    crate::development::LinkedSourceState::Invalid(_)
+                );
                 let linked_folder = if development_linked {
                     crate::development::linked_folder(&store, &project.id)
                         .ok()
@@ -147,19 +153,21 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                     linked_folder.as_deref(),
                     stored_source.as_deref(),
                 );
-                let (ready_to_build, build_blockers) =
-                    if project.phase == projects::Phase::Draft || unsynced_changes {
-                        let target = linked_folder.or(stored_source);
-                        match target {
-                            Some(dir) if dir.is_dir() => {
-                                let report = crate::validate::validate_path(&dir);
-                                (report.ready_to_build, report.errors)
-                            }
-                            _ => (true, Vec::new()),
+                let (ready_to_build, build_blockers) = if project.phase == projects::Phase::Draft
+                    || unsynced_changes
+                    || linked_invalid
+                {
+                    let target = linked_folder.or(stored_source);
+                    match target {
+                        Some(dir) if dir.is_dir() => {
+                            let report = crate::validate::validate_path(&dir);
+                            (report.ready_to_build, report.errors)
                         }
-                    } else {
-                        (true, Vec::new())
-                    };
+                        _ => (true, Vec::new()),
+                    }
+                } else {
+                    (true, Vec::new())
+                };
                 let (
                     default_memory_limit_bytes,
                     default_memory_limit_max_bytes,
@@ -1387,6 +1395,64 @@ esac
         assert!(
             crate::pocketize::is_placeholder_containerfile(&after[0].project.containerfile),
             "stored snapshot stays untouched until sync/build"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_projects_surfaces_capture_blockers_for_installed_linked_pockets() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("app-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let ctx = AppContext::new(data_dir);
+        let store = ctx.store();
+
+        let root = temp.path().join("game-pocket");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("pocket.yaml"),
+            "apiVersion: pockets.dev/v1alpha1\nkind: Pocket\nmetadata:\n  id: game-pocket\n  name: Game Pocket\n  version: 0.1.0\n  description: Linked capture blocker test.\nweb:\n  port: 8080\n  healthcheck: /health\nstorage:\n  name: game-data\n  path: /data\nruntime:\n  image: game-pocket:local\n  architectures: [arm64, amd64]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Containerfile"),
+            "FROM node:24-alpine\nWORKDIR /app\nCOPY . .\nRUN mkdir -p /data && chown node:node /data\nUSER node\nCMD [\"node\", \"server.js\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("server.js"), "console.log('hi');\n").unwrap();
+
+        let mut project = crate::source::import_project(&store, &root).unwrap();
+        let image_id = format!("sha256:{}", "a".repeat(64));
+        project.phase = projects::Phase::Installed;
+        project.built_image_id = Some(image_id.clone());
+        project.installed = Some(projects::InstalledRevision {
+            image_id,
+            manifest: project.manifest.clone(),
+            source_digest: project.source_digest.clone(),
+            revision_id: None,
+            built_at_seconds: Some(1_700_000_000),
+            service_images: Default::default(),
+            image_sources: Default::default(),
+        });
+        store.save(&project).unwrap();
+        crate::development::link(&store, Some(&project.id), &root).unwrap();
+
+        let clean = list_projects(&ctx).await.unwrap();
+        assert_eq!(clean.len(), 1);
+        assert!(clean[0].ready_to_build);
+        assert!(clean[0].build_blockers.is_empty());
+
+        // Break the linked folder with a symlink so capture_approved fails.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("server.js"), root.join("bad-link.js")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(root.join("pocket.yaml"), "metadata: [broken").unwrap();
+
+        let blocked = list_projects(&ctx).await.unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert!(!blocked[0].ready_to_build);
+        assert!(
+            !blocked[0].build_blockers.is_empty(),
+            "installed linked pocket with capture failure must surface build_blockers"
         );
     }
 }

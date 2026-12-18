@@ -1579,4 +1579,26 @@ describe("pocket sidebar layout contract", () => {
       "Local update ready (unsynced folder changes) · Upstream update available (v0.14.1)",
     );
   });
+
+  it("shows an update blocked cue when an installed Pocket has linked-folder blockers", () => {
+    const blocked: Project = {
+      ...makeProject("pillage-first", "installed"),
+      readyToBuild: false,
+      buildBlockers: ["the selected folder exceeds the 250 MiB import limit"],
+    };
+    const catalog = makeCatalog({
+      projects: [blocked],
+      statuses: {
+        "pillage-first": readyStatus("stopped", false),
+      },
+    });
+
+    renderSidebar(catalog);
+
+    const cue = screen.getByText("· update blocked");
+    expect(cue.className).toContain("pocket-sidebar-update--local");
+    expect(cue.getAttribute("title")).toBe(
+      "Update blocked: the selected folder exceeds the 250 MiB import limit",
+    );
+  });
 });

@@ -410,6 +410,15 @@ export default function PocketSidebar({
     const hasUpstreamUpdate =
       upstream?.state === "updateAvailable" || upstream?.state === "diverged";
     const showLocalUpdate = !isBuilding && hasLocalUpdate(project);
+    const hasUpdateBlocker =
+      !isBuilding &&
+      project.phase === "installed" &&
+      project.readyToBuild === false;
+    const blockerTitle = hasUpdateBlocker
+      ? project.buildBlockers && project.buildBlockers.length > 0
+        ? `Update blocked: ${project.buildBlockers[0]}`
+        : "Update blocked by linked folder validation errors"
+      : undefined;
     const upstreamTitle = hasUpstreamUpdate
       ? upstream.upstreamVersion
         ? `Upstream update available (${formatVersionTag(upstream.upstreamVersion)})`
@@ -426,8 +435,13 @@ export default function PocketSidebar({
           ? "Local update ready (image version changed)"
           : "Local update ready (saved source changes)"
       : undefined;
-    const updateCue =
-      showLocalUpdate && hasUpstreamUpdate
+    const updateCue = hasUpdateBlocker
+      ? {
+          label: "· update blocked",
+          toneClass: "pocket-sidebar-update--local",
+          title: blockerTitle,
+        }
+      : showLocalUpdate && hasUpstreamUpdate
         ? {
             label: "· local & upstream",
             toneClass: "pocket-sidebar-update--local",

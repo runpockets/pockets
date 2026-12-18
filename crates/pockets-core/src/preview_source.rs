@@ -73,11 +73,11 @@ fn inventory(
     depth: usize,
 ) -> Result<(), String> {
     real_directory(directory)?;
-    if depth > 16 || files.len() + dirs.len() > 4_000 {
+    if depth > 16 || files.len() + dirs.len() > 20_000 {
         return Err("The preview workspace exceeds its tree limits.".into());
     }
     for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
-        if files.len() + dirs.len() > 4_000 {
+        if files.len() + dirs.len() > 20_000 {
             return Err("The preview workspace exceeds its tree limits.".into());
         }
         let entry = entry.map_err(|e| e.to_string())?;
