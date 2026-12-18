@@ -339,12 +339,13 @@ type TailscaleReportState =
   | { status: "ready"; value: TailscaleReport };
 
 /** User-initiated lifecycle operations; one across the panel at a time. */
-type LifecycleOperation = "starting" | "opening" | "stopping";
+type LifecycleOperation = "starting" | "opening" | "stopping" | "restarting";
 
 const LIFECYCLE_LABELS: Record<LifecycleOperation, string> = {
   starting: "Starting…",
   opening: "Opening…",
   stopping: "Stopping…",
+  restarting: "Restarting…",
 };
 
 /**
@@ -762,8 +763,9 @@ export default function CreationPanel({
   const [qrCopied, setQrCopied] = useState(false);
   const [memoryWarning, setMemoryWarning] = useState<{
     warning: StartMemoryWarning;
-    actionLabel: "start" | "build & start";
+    actionLabel: "start" | "build & start" | "restart";
     proceed: () => void;
+    onCancel?: () => void;
   } | null>(null);
   const [stoppingAllIds, setStoppingAllIds] = useState<string[]>([]);
   const [stopAllError, setStopAllError] = useState<string | null>(null);
@@ -1380,6 +1382,65 @@ export default function CreationPanel({
     [getOtherRunningContext, runBuild, runtimeOverview, usageByProject],
   );
 
+  const runRestart = useCallback(
+    async (project: Project): Promise<boolean> => {
+      const id = project.id;
+      setLifecycle({
+        id,
+        name: project.manifest.metadata.name,
+        operation: "restarting",
+        openAfterStart: false,
+      });
+      setLifecycleError(null);
+      try {
+        const stopped = await invoke<PocketStatus>("stop_project", { id });
+        applyStatus(id, { status: "ready", value: stopped });
+        const started = await invoke<PocketStatus>("start_project", { id });
+        applyStatus(id, { status: "ready", value: started });
+        return true;
+      } catch (err) {
+        setLifecycleError({
+          id,
+          name: project.manifest.metadata.name,
+          operation: "restarting",
+          message: errorMessage(err),
+        });
+        await loadStatus(id);
+        return false;
+      } finally {
+        setLifecycle(null);
+      }
+    },
+    [applyStatus, loadStatus],
+  );
+
+  const handleRestart = useCallback(
+    (project: Project): Promise<boolean> => {
+      const warning = evaluateStartMemoryWarning(
+        project,
+        runtimeOverview,
+        usageByProject,
+        undefined,
+        getOtherRunningContext(),
+      );
+      if (warning) {
+        return new Promise<boolean>((resolve) => {
+          setMemoryWarning({
+            warning,
+            actionLabel: "restart",
+            onCancel: () => resolve(false),
+            proceed: () => {
+              setMemoryWarning(null);
+              void runRestart(project).then(resolve);
+            },
+          });
+        });
+      }
+      return runRestart(project);
+    },
+    [getOtherRunningContext, runRestart, runtimeOverview, usageByProject],
+  );
+
   const handleStop = useCallback(
     async (project: Project) => {
       const id = project.id;
@@ -1427,7 +1488,8 @@ export default function CreationPanel({
     if (entry?.status !== "ready") return;
     const progressed =
       ((lifecycleError.operation === "starting" ||
-        lifecycleError.operation === "opening") &&
+        lifecycleError.operation === "opening" ||
+        lifecycleError.operation === "restarting") &&
         entry.value.state === "running" &&
         entry.value.ready) ||
       (lifecycleError.operation === "stopping" &&
@@ -2078,7 +2140,7 @@ export default function CreationPanel({
   const handleRefreshAll = useCallback(() => {
     void refresh();
     if (runtimeReady && builtKey !== "") {
-      void refreshStatuses(builtKey.split(","));
+      void refreshStatuses(builtKey.split(","), true);
     }
   }, [refresh, refreshStatuses, runtimeReady, builtKey]);
 
@@ -2207,6 +2269,7 @@ export default function CreationPanel({
       onOpen={handleOpen}
       onStart={handleStart}
       onStop={handleStop}
+      onRestart={handleRestart}
       onAskDelete={handleAskDelete}
       onExportData={handleExportData}
       onAskRestoreData={handleAskRestoreData}
@@ -2351,7 +2414,9 @@ export default function CreationPanel({
         {panelLifecycle !== null && (
           <p className="hint strong">
             {namedLifecycle(panelLifecycle.operation, panelLifecycle.name)}
-            {panelLifecycle.operation === "starting" && STARTING_NOTE}
+            {(panelLifecycle.operation === "starting" ||
+              panelLifecycle.operation === "restarting") &&
+              STARTING_NOTE}
           </p>
         )}
         {stopAllError !== null && (
@@ -2741,7 +2806,10 @@ export default function CreationPanel({
         <MemoryWarningModal
           warning={memoryWarning.warning}
           actionLabel={memoryWarning.actionLabel}
-          onCancel={() => setMemoryWarning(null)}
+          onCancel={() => {
+            memoryWarning.onCancel?.();
+            setMemoryWarning(null);
+          }}
           onProceed={memoryWarning.proceed}
           onRuntimeOverviewUpdated={onRuntimeOverviewUpdated}
         />
@@ -2773,6 +2841,7 @@ function ProjectCard({
   onOpen,
   onStart,
   onStop,
+  onRestart,
   onAskDelete,
   onExportData,
   onAskRestoreData,
@@ -2844,6 +2913,7 @@ function ProjectCard({
   onOpen: (project: Project) => void;
   onStart: (project: Project) => void;
   onStop: (project: Project) => void;
+  onRestart: (project: Project) => Promise<boolean>;
   onAskDelete?: (project: Project) => void;
   onExportData: (project: Project) => void;
   onAskRestoreData: (project: Project) => void;
@@ -3645,7 +3715,8 @@ function ProjectCard({
             {operation && (
               <p className="hint strong">
                 {LIFECYCLE_LABELS[operation]}
-                {operation === "starting" && STARTING_NOTE}
+                {(operation === "starting" || operation === "restarting") &&
+                  STARTING_NOTE}
               </p>
             )}
 
@@ -4024,8 +4095,10 @@ function ProjectCard({
               <InstalledRuntimeControls
                 project={project}
                 running={running}
+                statusLoading={status?.status === "loading"}
                 runtimeReady={runtimeReady}
                 busy={busy}
+                restarting={operation === "restarting"}
                 services={
                   status?.status === "ready" ? status.value.services : undefined
                 }
@@ -4036,6 +4109,7 @@ function ProjectCard({
                   onDismissOperationError();
                   onRestored();
                 }}
+                onRestart={(override) => onRestart(override ?? project)}
               />
             )}
             <details

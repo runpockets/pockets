@@ -4323,4 +4323,132 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
       within(card).getByText(/exceeds the 250 MiB import limit/),
     ).toBeTruthy();
   });
+
+  it("keeps the memory restart banner visible after changing RAM on a running Pocket and restarts inline", async () => {
+    const GIB = 1024 * 1024 * 1024;
+    let currentProject: Project = {
+      ...INSTALLED,
+      phase: "installed",
+      memoryLimitBytes: null,
+      installed: {
+        imageId: INSTALLED.builtImageId!,
+        manifest: INSTALLED.manifest,
+        sourceDigest: INSTALLED.sourceDigest,
+      },
+    };
+    const runningStatus = {
+      state: "running",
+      url: "http://127.0.0.1:41234",
+      message: "Running.",
+      ready: true,
+    };
+    const stoppedStatus = {
+      state: "stopped",
+      url: null,
+      message: "Stopped.",
+      ready: false,
+    };
+    let liveStatus: {
+      state: string;
+      url: string | null;
+      message: string;
+      ready: boolean;
+    } = runningStatus;
+    const lifecycleCalls: string[] = [];
+
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        switch (cmd) {
+          case "list_projects":
+            return [currentProject];
+          case "project_status":
+            return liveStatus;
+          case "set_project_memory_limit":
+            currentProject = {
+              ...currentProject,
+              memoryLimitBytes: (args?.memoryBytes as number | null) ?? null,
+            };
+            return currentProject;
+          case "stop_project":
+            lifecycleCalls.push("stop_project");
+            liveStatus = stoppedStatus;
+            return stoppedStatus;
+          case "start_project":
+            lifecycleCalls.push("start_project");
+            liveStatus = runningStatus;
+            return runningStatus;
+          case "pocket_thumb":
+          case "pocket_thumb_capture":
+            return null;
+          case "tailscale_status":
+            return {
+              state: "ready",
+              installed: true,
+              running: true,
+              hostName: null,
+              dnsName: null,
+              shares: [],
+            };
+          default:
+            return [];
+        }
+      },
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    try {
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="live"
+          workspace={{ project: currentProject, host }}
+        />,
+      );
+
+      const card = await within(host).findByRole("article", {
+        name: "Installed app",
+      });
+      // Wait for initial running status to settle.
+      await within(card).findByText("Running");
+
+      const resourcesDetails = card.querySelector(
+        "details.creation-resources",
+      ) as HTMLDetailsElement;
+      expect(resourcesDetails).toBeTruthy();
+      resourcesDetails.open = true;
+
+      const select = within(card).getByLabelText(
+        "Memory limit for Timer Pocket",
+      );
+      fireEvent.change(select, { target: { value: String(2 * GIB) } });
+
+      // The restart notice must stay visible after handleRefreshAll refreshes
+      // catalog + statuses silently.
+      await waitFor(() => {
+        expect(
+          within(card).getByText(
+            "Restart this Pocket to apply the updated memory limit.",
+          ),
+        ).toBeTruthy();
+      });
+
+      const restartBtn = within(card).getByRole("button", { name: "Restart" });
+      fireEvent.click(restartBtn);
+
+      await waitFor(() => {
+        expect(lifecycleCalls).toEqual(["stop_project", "start_project"]);
+      });
+
+      await waitFor(() => {
+        expect(
+          within(card).queryByText(
+            "Restart this Pocket to apply the updated memory limit.",
+          ),
+        ).toBeNull();
+      });
+    } finally {
+      host.remove();
+    }
+  });
 });

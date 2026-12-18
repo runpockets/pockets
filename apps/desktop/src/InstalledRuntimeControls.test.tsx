@@ -1525,4 +1525,104 @@ describe("InstalledRuntimeControls", () => {
     ).toBeTruthy();
     expect(onUpdated).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps the memory restart banner visible across statusLoading pulses and invokes onRestart with the updated limit", async () => {
+    const GIB = 1024 * 1024 * 1024;
+    const project = sampleProject();
+    const onUpdated = vi.fn();
+    const onRestart = vi.fn();
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "set_project_memory_limit") {
+          return Promise.resolve({
+            ...project,
+            memoryLimitBytes: args?.memoryBytes ?? null,
+          });
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { rerender } = render(
+      <InstalledRuntimeControls
+        project={project}
+        running={true}
+        statusLoading={false}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={onUpdated}
+        onRestart={onRestart}
+      />,
+    );
+
+    const select = screen.getByLabelText("Memory limit for Notes Pocket");
+    fireEvent.change(select, { target: { value: String(2 * GIB) } });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Restart this Pocket to apply the updated memory limit.",
+        ),
+      ).toBeTruthy();
+    });
+
+    // A transient status refresh flips running -> false while statusLoading -> true;
+    // the restart notice must remain visible.
+    rerender(
+      <InstalledRuntimeControls
+        project={project}
+        running={false}
+        statusLoading={true}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={onUpdated}
+        onRestart={onRestart}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "Restart this Pocket to apply the updated memory limit.",
+      ),
+    ).toBeTruthy();
+
+    // Status settles back to running; inline Restart passes the new limit.
+    rerender(
+      <InstalledRuntimeControls
+        project={{ ...project, memoryLimitBytes: 2 * GIB }}
+        running={true}
+        statusLoading={false}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={onUpdated}
+        onRestart={onRestart}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+    expect(onRestart).toHaveBeenCalledTimes(1);
+    expect(onRestart).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: project.id,
+        memoryLimitBytes: 2 * GIB,
+      }),
+    );
+
+    // Once actually stopped (not statusLoading), the notice clears.
+    rerender(
+      <InstalledRuntimeControls
+        project={{ ...project, memoryLimitBytes: 2 * GIB }}
+        running={false}
+        statusLoading={false}
+        runtimeReady={true}
+        busy={false}
+        onUpdated={onUpdated}
+        onRestart={onRestart}
+      />,
+    );
+    expect(
+      screen.queryByText(
+        "Restart this Pocket to apply the updated memory limit.",
+      ),
+    ).toBeNull();
+  });
 });

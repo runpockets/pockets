@@ -198,7 +198,9 @@ export function MemoryWarningModal({
           <button type="button" onClick={onProceed} disabled={resizing}>
             {actionLabel === "build & start"
               ? "Build & start anyway"
-              : "Start anyway"}
+              : actionLabel === "restart"
+                ? "Restart anyway"
+                : "Start anyway"}
           </button>
           {recommendedMib !== null && recommendedLabel !== null && (
             <button

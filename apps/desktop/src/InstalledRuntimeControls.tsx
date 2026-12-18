@@ -147,13 +147,16 @@ function unhealthyStatusText(kind: string, state: string): string {
 interface InstalledRuntimeControlsProps {
   project: Project;
   running: boolean;
+  statusLoading?: boolean;
   runtimeReady: boolean;
   busy: boolean;
+  restarting?: boolean;
   services?: ServiceStatusView[];
   runtimeOverview?: MemoryRuntimeOverview | null;
   usageByProject?: Record<string, MemoryUsageLike>;
   otherRunningContext?: OtherRunningProjectContext;
   onUpdated: () => void;
+  onRestart?: (projectOverride?: Project) => Promise<boolean> | void;
 }
 
 /**
@@ -168,13 +171,16 @@ interface InstalledRuntimeControlsProps {
 export function InstalledRuntimeControls({
   project,
   running,
+  statusLoading = false,
   runtimeReady,
   busy,
+  restarting = false,
   services,
   runtimeOverview,
   usageByProject,
   otherRunningContext,
   onUpdated,
+  onRestart,
 }: InstalledRuntimeControlsProps) {
   const isV2 =
     (project.installed?.manifest ?? project.manifest).apiVersion ===
@@ -325,14 +331,15 @@ export function InstalledRuntimeControls({
   }, [project.id]);
 
   // Once the Pocket is stopped, updated network mode, memory limits, and folder mounts take effect on next start.
+  // Ignore transient status-loading pulses so an in-flight refresh does not wipe out a just-shown notice.
   useEffect(() => {
-    if (!running) {
+    if (!running && !statusLoading) {
       setRestartNotice(false);
       setMemoryRestartNotice(false);
       setStorageRestartNotice(false);
     }
     setStorageError(null);
-  }, [running]);
+  }, [running, statusLoading]);
 
   const effectiveMode = pendingMode ?? serverMode;
   const isOffline = effectiveMode === "offline";
@@ -484,6 +491,28 @@ export function InstalledRuntimeControls({
     [busy, memoryBusy, onUpdated, project.id, running],
   );
 
+  const handleRestartPocket = useCallback(async () => {
+    if (!onRestart || busy || restarting || !runtimeReady) return;
+    const restarted = await onRestart({
+      ...project,
+      memoryLimitBytes: effectiveMemoryBytes,
+      serviceMemoryLimits: effectiveServiceMemoryLimits,
+    });
+    if (restarted === true) {
+      setRestartNotice(false);
+      setMemoryRestartNotice(false);
+      setStorageRestartNotice(false);
+    }
+  }, [
+    busy,
+    effectiveMemoryBytes,
+    effectiveServiceMemoryLimits,
+    onRestart,
+    project,
+    restarting,
+    runtimeReady,
+  ]);
+
   const handleToggleOffline = useCallback(async () => {
     if (networkBusy || busy) return;
     const nextMode: "standard" | "offline" = isOffline ? "standard" : "offline";
@@ -592,12 +621,13 @@ export function InstalledRuntimeControls({
   // Re-check folder mount health automatically when a Pocket finishes starting
   // (e.g. after the user restarts it to apply newly granted folders).
   useEffect(() => {
+    if (statusLoading) return;
     const wasRunning = wasRunningRef.current;
     wasRunningRef.current = running;
     if (!wasRunning && running && grants !== null && !storageLoading) {
       void loadStorageDetails();
     }
-  }, [grants, loadStorageDetails, running, storageLoading]);
+  }, [grants, loadStorageDetails, running, statusLoading, storageLoading]);
 
   const handleGrantSlot = useCallback(
     async (slot: DeclaredStorageSlot) => {
@@ -1439,10 +1469,30 @@ export function InstalledRuntimeControls({
                   )}
 
                 {storageRestartNotice && (
-                  <p className="hint" role="status">
-                    Restart this Pocket to apply the updated folder mounts
-                    inside the running container.
-                  </p>
+                  <div className="runtime-restart-banner" role="status">
+                    <span className="runtime-restart-text">
+                      <span
+                        className="runtime-restart-pip"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Restart this Pocket to apply the updated folder mounts
+                        inside the running container.
+                      </span>
+                    </span>
+                    {onRestart && (
+                      <button
+                        type="button"
+                        className="runtime-restart-btn"
+                        disabled={
+                          busy || storageBusy || restarting || !runtimeReady
+                        }
+                        onClick={() => void handleRestartPocket()}
+                      >
+                        {restarting ? "Restarting…" : "Restart"}
+                      </button>
+                    )}
+                  </div>
                 )}
                 {!isDocker && podmanExternalDrivesShared !== null && (
                   <ExternalDrivesControl
@@ -1620,9 +1670,24 @@ export function InstalledRuntimeControls({
             </p>
           )}
           {memoryRestartNotice && (
-            <p className="hint" role="status">
-              Restart this Pocket to apply the updated memory limit.
-            </p>
+            <div className="runtime-restart-banner" role="status">
+              <span className="runtime-restart-text">
+                <span className="runtime-restart-pip" aria-hidden="true" />
+                <span>
+                  Restart this Pocket to apply the updated memory limit.
+                </span>
+              </span>
+              {onRestart && (
+                <button
+                  type="button"
+                  className="runtime-restart-btn"
+                  disabled={busy || memoryBusy || restarting || !runtimeReady}
+                  onClick={() => void handleRestartPocket()}
+                >
+                  {restarting ? "Restarting…" : "Restart"}
+                </button>
+              )}
+            </div>
           )}
           {memoryBudgetWarning && (
             <div
@@ -1689,9 +1754,24 @@ export function InstalledRuntimeControls({
             </button>
           </div>
           {restartNotice && (
-            <p className="hint" role="status">
-              Restart this Pocket to apply the updated network mode.
-            </p>
+            <div className="runtime-restart-banner" role="status">
+              <span className="runtime-restart-text">
+                <span className="runtime-restart-pip" aria-hidden="true" />
+                <span>
+                  Restart this Pocket to apply the updated network mode.
+                </span>
+              </span>
+              {onRestart && (
+                <button
+                  type="button"
+                  className="runtime-restart-btn"
+                  disabled={busy || networkBusy || restarting || !runtimeReady}
+                  onClick={() => void handleRestartPocket()}
+                >
+                  {restarting ? "Restarting…" : "Restart"}
+                </button>
+              )}
+            </div>
           )}
           {networkError && (
             <div className="error-row">
