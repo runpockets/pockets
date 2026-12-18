@@ -269,6 +269,27 @@ mod tests {
         assert!(runtime_instructions.contains("lib/cache.js"));
         assert!(runtime_instructions.contains("stale-while-revalidate"));
         assert!(runtime_instructions.contains("https://github.com/runpockets/pockets"));
+        assert!(runtime_instructions.contains("LAN & Mobile HTTP Compatibility"));
+        assert!(runtime_instructions.contains("window.isSecureContext"));
+        assert!(runtime_instructions.contains("crypto.getRandomValues()"));
+        assert!(runtime_instructions.contains("document.cookie"));
+        assert!(runtime_instructions.contains("SameSite=Lax"));
+        assert!(runtime_instructions.contains("X-Forwarded-Proto"));
+        assert!(runtime_instructions.contains("error boundary"));
+        let basic_report = crate::validate::validate_path(&folder);
+        assert!(
+            basic_report.ready_to_build,
+            "basic starter should validate ready_to_build: {:?}",
+            basic_report.errors
+        );
+        assert!(
+            !basic_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Secure Context")),
+            "basic starter should have zero Secure Context warnings: {:?}",
+            basic_report.warnings
+        );
         let containerfile = std::fs::read_to_string(folder.join("Containerfile")).unwrap();
         assert!(
             crate::hub::audit_containerfile(&containerfile).is_empty(),
@@ -390,6 +411,11 @@ mod tests {
             report.ready_to_build,
             "example todo should validate ready_to_build: {:?}",
             report.errors
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("Secure Context")),
+            "example todo should have zero Secure Context warnings: {:?}",
+            report.warnings
         );
 
         let second =

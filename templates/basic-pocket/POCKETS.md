@@ -46,6 +46,27 @@ Pick the simplest shape that fits what the user wants to build:
   escape untrusted text in HTML responses, never use `GET` for state-changing
   mutations, and protect browser write endpoints against cross-origin requests
   (for example, verify `Origin` / `Sec-Fetch-Site` or require `application/json`).
+- **LAN & Mobile HTTP Compatibility:** Installed Pockets are often accessed
+  over plain HTTP on a LAN IP (for example `http://192.168.x.x:<port>` on
+  phones or tablets where `window.isSecureContext === false`), even though Live
+  Preview and local dev run on `localhost` (`window.isSecureContext === true`).
+  - Never call Secure-Context-only browser APIs without guards (`crypto.randomUUID`,
+    `crypto.subtle`, `navigator.clipboard`, `navigator.serviceWorker`,
+    `window.caches`, `navigator.locks`, `navigator.storage`,
+    `window.cookieStore`) — they are `undefined` on plain HTTP LAN origins and
+    an unguarded call during app boot or hydration will crash with a blank white
+    screen. Use `crypto.getRandomValues()` for client-side UUIDs (with
+    `crypto.randomUUID?.()` only as an optional fast path), use `document.cookie`
+    (with `path=/; SameSite=Lax`) as a cookie fallback, and feature-detect or
+    guard all other Secure-Context APIs.
+  - Only set the `Secure` cookie attribute when the incoming request (or
+    `X-Forwarded-Proto`) is actually HTTPS; never set `Secure` unconditionally
+    on plain HTTP responses (otherwise browsers silently drop session/auth
+    cookies on LAN IPs).
+  - Include a root error boundary / fallback UI so startup or render errors
+    display a readable message instead of a silent white screen.
+  - Verify client apps still boot and work when `window.isSecureContext` is
+    `false` (for example with `crypto.randomUUID` undefined).
 - For read-only APIs, declare each exact lowercase hostname under `previewApis`
   in `pocket.yaml` as an object with `host`, `name`, and `purpose`. Pockets asks
   the owner to approve new hosts. When `POCKETS_HTTPS_GATEWAY` is set, send `GET`
@@ -147,9 +168,13 @@ Pick the simplest shape that fits what the user wants to build:
   `text/event-stream` without response buffering; send
   `Cache-Control: no-cache, no-transform` and periodic `: keepalive` comments
   (every 15–25 s) so proxies and browsers detect dead connections cleanly.
-  Browser APIs requiring a Secure Context (`window.isSecureContext`: OPFS,
-  Service Workers, Cache Storage, Notifications) work on `localhost` and
-  Tailscale HTTPS (`*.ts.net`), but not plain `http://<lan-ip>`.
+  Browser APIs requiring a Secure Context (`window.isSecureContext`:
+  `crypto.randomUUID`, `crypto.subtle`, `navigator.clipboard`,
+  `navigator.serviceWorker`, `window.caches`, `navigator.locks`,
+  `navigator.storage`, `window.cookieStore`, OPFS, Notifications) work on
+  `localhost` and Tailscale HTTPS (`*.ts.net`), but are `undefined` on plain
+  `http://<lan-ip>` — follow the **LAN & Mobile HTTP Compatibility** contract
+  above.
 
 ## Lifecycle, builds & stateful app safety
 
@@ -179,7 +204,10 @@ Pick the simplest shape that fits what the user wants to build:
 2. Run `pockets validate` (or `pockets validate --json`) and the project's test
    suite (for the Node starter: `node --check server.js` and `npm test`) when
    authorized by the user's session. `pockets validate` checks `pocket.yaml`,
-   snapshot hygiene, and `Containerfile` security without executing app code.
+   snapshot hygiene, `Containerfile` security, and client-side non-secure HTTP
+   warnings without executing app code. Also verify client apps boot cleanly
+   when `window.isSecureContext` is `false` (e.g. `crypto.randomUUID`
+   undefined).
 3. For single-container `v1alpha1` Pockets, the user can click **Start** in
    **Live Preview Workspace** to watch saved edits refresh automatically
    (dependency-free root `server.js` reloads instantly with live CSS swaps;

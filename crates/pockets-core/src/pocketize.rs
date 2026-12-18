@@ -55,7 +55,16 @@ Pockets can build and run it cleanly:\n\
 4. **Declare environment variables and APIs** under `runtimeVariables` and\n\
    `previewApis` in `pocket.yaml` (never commit `.env` values; `.env*` files\n\
    are excluded from snapshots).\n\
-5. **Remove `# POCKETS-PLACEHOLDER-CONTAINERFILE`** from `Containerfile` once\n\
+5. **Check LAN & Mobile HTTP Compatibility** (plain `http://<lan-ip>:<port>`\n\
+   has `window.isSecureContext === false`): guard Secure-Context-only browser\n\
+   APIs (such as `crypto.randomUUID()`, `crypto.subtle`, `navigator.clipboard`,\n\
+   `navigator.serviceWorker`, `window.caches`, `navigator.locks`,\n\
+   `navigator.storage`, `window.cookieStore`) with fallbacks like\n\
+   `crypto.getRandomValues()` and `document.cookie` (`path=/; SameSite=Lax`),\n\
+   only set `Secure` on cookies when the request / `X-Forwarded-Proto` is\n\
+   HTTPS, and keep a root error boundary / fallback UI so startup errors never\n\
+   render a silent white screen.\n\
+6. **Remove `# POCKETS-PLACEHOLDER-CONTAINERFILE`** from `Containerfile` once\n\
    adapted, verify with `pockets validate` (and tests if applicable), and\n\
    record a one-line summary in `POCKETS_CHANGES.md`.\n\
 \n\
@@ -1009,6 +1018,8 @@ mod tests {
         assert!(agents.contains("https://github.com/runpockets/pockets"));
         let pockets_md = std::fs::read_to_string(repo.join("POCKETS.md")).unwrap();
         assert!(pockets_md.contains("Adapting an existing project"));
+        assert!(pockets_md.contains("LAN & Mobile HTTP Compatibility"));
+        assert!(pockets_md.contains("crypto.getRandomValues()"));
         assert!(pockets_md.contains("https://github.com/runpockets/pockets"));
     }
 
