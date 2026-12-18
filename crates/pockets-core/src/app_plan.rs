@@ -268,7 +268,7 @@ impl AppPlan {
                 context: ".".to_owned(),
                 containerfile: Some("Containerfile".to_owned()),
                 target: None,
-                build_args: BTreeMap::new(),
+                build_args: manifest.source_build_args(),
             },
             command: None,
             entrypoint: None,
@@ -360,14 +360,17 @@ impl AppPlan {
             .map(|(name, _)| name.clone())
             .collect();
 
+        let source_build_args = manifest.source_build_args();
         let mut services = BTreeMap::new();
         for (svc_name, spec) in &v2.services {
             let source = if let Some(build) = &spec.build {
+                let mut build_args = source_build_args.clone();
+                build_args.extend(build.args.clone());
                 ServiceImageSource::LocalBuild {
                     context: build.context.clone(),
                     containerfile: build.file_name().map(str::to_owned),
                     target: build.target.clone(),
-                    build_args: build.args.clone(),
+                    build_args,
                 }
             } else if let Some(image) = &spec.image {
                 ServiceImageSource::Prebuilt {
@@ -797,6 +800,74 @@ services:
                 !m.requires_root_containerfile(),
                 "{app} must not require root Containerfile"
             );
+        }
+    }
+
+    #[test]
+    fn propagates_source_build_args_into_v2_local_builds() {
+        let yaml = r#"
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: staker-console
+  name: Staker Console
+  version: "0.2.0"
+  description: Multi-repo validator console.
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: web
+  port: 3000
+  healthcheck: /health
+services:
+  web:
+    build:
+      context: .
+      containerfile: Containerfile
+      args:
+        OVERRIDE_ARG: custom
+  deposit-backend:
+    build:
+      context: ./deposit-backend
+      containerfile: Containerfile
+sources:
+  deposit-backend:
+    repo: ethstaker/deposit-backend
+    branch: master
+    commit: 0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e
+    buildArg: DEPOSIT_BACKEND_COMMIT
+  shared:
+    repo: ethstaker/shared
+    tag: v2.0.0
+    buildArg: OVERRIDE_ARG
+"#;
+        let manifest = parse_manifest(yaml).expect("valid manifest");
+        let plan = AppPlan::from_manifest(&manifest).expect("lower plan");
+        match &plan.services["web"].source {
+            ServiceImageSource::LocalBuild { build_args, .. } => {
+                assert_eq!(
+                    build_args.get("DEPOSIT_BACKEND_COMMIT").map(String::as_str),
+                    Some("0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
+                );
+                assert_eq!(
+                    build_args.get("OVERRIDE_ARG").map(String::as_str),
+                    Some("custom")
+                );
+            }
+            other => panic!("expected LocalBuild, got {other:?}"),
+        }
+        match &plan.services["deposit-backend"].source {
+            ServiceImageSource::LocalBuild { build_args, .. } => {
+                assert_eq!(
+                    build_args.get("DEPOSIT_BACKEND_COMMIT").map(String::as_str),
+                    Some("0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
+                );
+                assert_eq!(
+                    build_args.get("OVERRIDE_ARG").map(String::as_str),
+                    Some("v2.0.0")
+                );
+            }
+            other => panic!("expected LocalBuild, got {other:?}"),
         }
     }
 }

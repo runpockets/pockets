@@ -199,7 +199,7 @@ fn compile_with_image_values(
             }
         }
 
-        let plan = compile_service(
+        let mut plan = compile_service(
             svc_name,
             svc_map,
             compose,
@@ -215,6 +215,14 @@ fn compile_with_image_values(
             &mut referenced_volumes,
             &mut warnings,
         )?;
+        let source_build_args = manifest.source_build_args();
+        if !source_build_args.is_empty() {
+            if let ServiceImageSource::LocalBuild { build_args, .. } = &mut plan.source {
+                for (k, v) in source_build_args {
+                    build_args.entry(k).or_insert(v);
+                }
+            }
+        }
         services.insert(svc_name.to_owned(), plan);
     }
 

@@ -292,3 +292,55 @@ snapshot:
     assert.equal(r.ok, false, `expected rejection for:\n${bad}`);
   }
 });
+
+test("sources declares external GitHub repositories with validation constraints", async (t) => {
+  const base = `apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: staker-console
+  name: Staker Console
+  version: "0.2.0"
+  description: Multi-repo Ethereum validator console.
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: web
+  port: 3000
+  healthcheck: /health
+services:
+  web:
+    build:
+      context: .
+      containerfile: Containerfile
+  deposit-backend:
+    build:
+      context: ./deposit-backend
+      containerfile: Containerfile
+`;
+
+  const valid = `${base}sources:
+  deposit-backend:
+    repo: ethstaker/deposit-backend
+    branch: master
+    commit: 0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e
+    buildArg: DEPOSIT_BACKEND_COMMIT
+  ui-kit:
+    repo: ethstaker/ui-kit
+    tag: v1.2.3
+`;
+  const validPath = await makeTempFile(t, "valid-sources.yaml", valid);
+  const validRes = await validateManifestFile(validPath);
+  assert.equal(validRes.ok, true, JSON.stringify(validRes.errors));
+
+  for (const bad of [
+    `${base}sources:\n  backend:\n    repo: https://github.com/ethstaker/deposit-backend\n`,
+    `${base}sources:\n  backend:\n    repo: ethstaker/deposit-backend\n    commit: 0462928\n    tag: v1.0.0\n`,
+    `${base}sources:\n  backend:\n    repo: ethstaker/deposit-backend\n    commit: 046292\n`,
+    `${base}sources:\n  backend:\n    repo: ethstaker/deposit-backend\n    branch: master\n    buildArg: DEPOSIT_BACKEND_COMMIT\n`,
+    `${base}sources:\n  a:\n    repo: ethstaker/a\n    commit: 0462928\n    buildArg: SHARED_REF\n  b:\n    repo: ethstaker/b\n    tag: v1.0.0\n    buildArg: SHARED_REF\n`,
+  ]) {
+    const p = await makeTempFile(t, "bad-sources.yaml", bad);
+    const r = await validateManifestFile(p);
+    assert.equal(r.ok, false, `expected rejection for:\n${bad}`);
+  }
+});

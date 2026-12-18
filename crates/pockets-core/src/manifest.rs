@@ -25,6 +25,7 @@ pub const KIND: &str = "Pocket";
 pub(crate) const MAX_ID_LEN: usize = 63;
 pub(crate) const MAX_PREVIEW_APIS: usize = 16;
 pub(crate) const MAX_SERVICES: usize = 16;
+pub(crate) const MAX_SOURCES: usize = 16;
 pub(crate) const MAX_SNAPSHOT_INCLUDES: usize = 32;
 
 /// Narrow Linux capability allowlist permitted for well-known official container
@@ -60,8 +61,38 @@ pub struct Manifest {
     pub runtime_variables: Vec<RuntimeVariable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, SourceSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2: Option<ManifestV2>,
+}
+
+/// External public GitHub repository tracked alongside this Pocket for
+/// upstream update monitoring and optional pinned `--build-arg` injection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SourceSpec {
+    /// Public GitHub repository slug in `owner/repo` form.
+    pub repo: String,
+    /// Optional upstream branch to monitor for new commits (e.g. `main`, `master`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Pinned lowercase hexadecimal Git commit SHA (7..=40 chars). Mutually exclusive with `tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Pinned release or Git tag. Mutually exclusive with `commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Optional Docker/Podman `--build-arg` name populated with the pinned `commit` or `tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_arg: Option<String>,
+}
+
+impl SourceSpec {
+    /// Returns the pinned ref (`commit` or `tag`) if declared.
+    pub fn pinned_ref(&self) -> Option<&str> {
+        self.commit.as_deref().or(self.tag.as_deref())
+    }
 }
 
 /// Optional snapshot capture overrides (for example, allowing safe hidden
@@ -91,6 +122,8 @@ struct RawManifestV1 {
     runtime_variables: Vec<RuntimeVariable>,
     #[serde(default)]
     snapshot: Option<SnapshotConfig>,
+    #[serde(default)]
+    sources: BTreeMap<String, SourceSpec>,
 }
 
 /// Strict `v1alpha2` wire representation enforcing `deny_unknown_fields`.
@@ -120,6 +153,8 @@ struct RawManifestV2 {
     runtime_variables: Vec<RuntimeVariable>,
     #[serde(default)]
     snapshot: Option<SnapshotConfig>,
+    #[serde(default)]
+    sources: BTreeMap<String, SourceSpec>,
 }
 
 /// Full lossless `pockets.dev/v1alpha2` specification stored on [`Manifest::v2`].
@@ -609,6 +644,109 @@ fn validate_snapshot_config(snapshot: &SnapshotConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_source_repo(field: &str, raw: &str) -> Result<(), String> {
+    if raw.ends_with(".git")
+        || raw.contains("://")
+        || raw.contains('@')
+        || raw.starts_with("github.com/")
+    {
+        return Err(format!(
+            "{field} must be a public GitHub slug in `owner/repo` form (without scheme, branch, or `.git`), found {raw:?}."
+        ));
+    }
+    let parsed = crate::github_install::parse_github_repo(raw).map_err(|_| {
+        format!(
+            "{field} must be a valid public GitHub repository in `owner/repo` form, found {raw:?}."
+        )
+    })?;
+    if parsed.branch.is_some() || format!("{}/{}", parsed.owner, parsed.repo) != raw {
+        return Err(format!(
+            "{field} must be a clean `owner/repo` slug, found {raw:?}."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_source_commit(field: &str, value: &str) -> Result<(), String> {
+    let valid = (7..=40).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must be a 7 to 40 character lowercase hexadecimal Git commit SHA, found {value:?}."
+        ))
+    }
+}
+
+fn validate_source_tag(field: &str, value: &str) -> Result<(), String> {
+    let valid = !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '%' | '\\'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must be a valid Git tag or release name (1-128 chars, no whitespace or traversal), found {value:?}."
+        ))
+    }
+}
+
+fn validate_sources(sources: &BTreeMap<String, SourceSpec>) -> Result<(), String> {
+    if sources.len() > MAX_SOURCES {
+        return Err(format!(
+            "sources supports at most {MAX_SOURCES} repositories (found {}).",
+            sources.len()
+        ));
+    }
+    let mut seen_build_args = BTreeSet::new();
+    for (name, spec) in sources {
+        validate_resource_name("sources key", name)?;
+        validate_source_repo(&format!("sources.{name}.repo"), &spec.repo)?;
+        if let Some(branch) = &spec.branch {
+            if !crate::github_install::valid_branch_ref(branch) {
+                return Err(format!(
+                    "sources.{name}.branch must be a valid Git branch name, found {branch:?}."
+                ));
+            }
+        }
+        if spec.commit.is_some() && spec.tag.is_some() {
+            return Err(format!(
+                "sources.{name} cannot specify both `commit` and `tag`; choose one."
+            ));
+        }
+        if let Some(commit) = &spec.commit {
+            validate_source_commit(&format!("sources.{name}.commit"), commit)?;
+        }
+        if let Some(tag) = &spec.tag {
+            validate_source_tag(&format!("sources.{name}.tag"), tag)?;
+        }
+        if let Some(build_arg) = &spec.build_arg {
+            crate::runtime_settings::validate_name(build_arg)
+                .map_err(|err| format!("Invalid sources.{name}.buildArg: {err}"))?;
+            if spec.pinned_ref().is_none() {
+                return Err(format!(
+                    "sources.{name}.buildArg requires a pinned `commit` or `tag`."
+                ));
+            }
+            if !seen_build_args.insert(build_arg.as_str()) {
+                return Err(format!(
+                    "sources.{name}.buildArg {build_arg:?} must appear only once across sources."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Identity and display metadata. All strings must be nonempty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -705,6 +843,7 @@ pub fn parse_manifest(yaml: &str) -> Result<Manifest, String> {
                 preview_apis: raw.preview_apis,
                 runtime_variables: raw.runtime_variables,
                 snapshot: raw.snapshot,
+                sources: raw.sources,
                 v2: None,
             }
         }
@@ -787,6 +926,7 @@ impl RawManifestV2 {
             preview_apis: self.preview_apis,
             runtime_variables: self.runtime_variables,
             snapshot: self.snapshot,
+            sources: self.sources,
             v2: Some(ManifestV2 {
                 compatibility: self.compatibility,
                 entrypoint: self.entrypoint,
@@ -840,6 +980,17 @@ impl Manifest {
             .and_then(|v2| v2.compatibility.required_runtime)
     }
 
+    /// Returns pinned `--build-arg` entries declared via `sources.<name>.buildArg`.
+    pub fn source_build_args(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for spec in self.sources.values() {
+            if let (Some(arg), Some(pinned)) = (spec.build_arg.as_ref(), spec.pinned_ref()) {
+                out.insert(arg.clone(), pinned.to_owned());
+            }
+        }
+        out
+    }
+
     /// Enforces all value constraints for `v1alpha1` and `v1alpha2`.
     pub fn validate(&self) -> Result<(), String> {
         if self.api_version != API_VERSION && self.api_version != API_VERSION_V2 {
@@ -868,6 +1019,7 @@ impl Manifest {
         if let Some(snapshot) = &self.snapshot {
             validate_snapshot_config(snapshot)?;
         }
+        validate_sources(&self.sources)?;
 
         if let Some(v2) = &self.v2 {
             if self.api_version != API_VERSION_V2 {
@@ -1591,6 +1743,59 @@ mod tests {
             assert!(
                 parse_manifest(&doc).is_err(),
                 "expected invalid runtimeVariables to be rejected:\n{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn sources_manifest_validation() {
+        let valid = format!(
+            "{BUNDLED_MANIFEST}\nsources:\n  deposit-backend:\n    repo: ethstaker/deposit-backend\n    branch: master\n    commit: 0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e\n    buildArg: DEPOSIT_BACKEND_COMMIT\n  ui-kit:\n    repo: ethstaker/ui-kit\n    tag: v1.2.3\n    buildArg: UI_KIT_TAG\n  docs:\n    repo: ethstaker/docs\n"
+        );
+        let parsed = parse_manifest(&valid).expect("valid sources must parse");
+        assert_eq!(parsed.sources.len(), 3);
+        let backend = &parsed.sources["deposit-backend"];
+        assert_eq!(backend.repo, "ethstaker/deposit-backend");
+        assert_eq!(backend.branch.as_deref(), Some("master"));
+        assert_eq!(
+            backend.commit.as_deref(),
+            Some("0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
+        );
+        assert_eq!(backend.build_arg.as_deref(), Some("DEPOSIT_BACKEND_COMMIT"));
+        let args = parsed.source_build_args();
+        assert_eq!(
+            args.get("DEPOSIT_BACKEND_COMMIT").map(String::as_str),
+            Some("0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
+        );
+        assert_eq!(args.get("UI_KIT_TAG").map(String::as_str), Some("v1.2.3"));
+        assert_eq!(args.len(), 2);
+
+        for invalid in [
+            // Full URL instead of owner/repo
+            "  a:\n    repo: https://github.com/ethstaker/deposit-backend\n",
+            // .git suffix
+            "  a:\n    repo: ethstaker/deposit-backend.git\n",
+            // Both commit and tag
+            "  a:\n    repo: ethstaker/deposit-backend\n    commit: 0462928\n    tag: v1.0.0\n",
+            // Uppercase / invalid commit SHA
+            "  a:\n    repo: ethstaker/deposit-backend\n    commit: 0462928ABCDEF\n",
+            // Too-short commit SHA
+            "  a:\n    repo: ethstaker/deposit-backend\n    commit: 046292\n",
+            // buildArg without pinned commit/tag
+            "  a:\n    repo: ethstaker/deposit-backend\n    branch: master\n    buildArg: DEPOSIT_BACKEND_COMMIT\n",
+            // Reserved buildArg
+            "  a:\n    repo: ethstaker/deposit-backend\n    commit: 0462928\n    buildArg: POCKETS_FOO\n",
+            // Duplicate buildArg across sources
+            "  a:\n    repo: ethstaker/a\n    commit: 0462928\n    buildArg: SHARED_REF\n  b:\n    repo: ethstaker/b\n    tag: v1.0.0\n    buildArg: SHARED_REF\n",
+            // Invalid branch name
+            "  a:\n    repo: ethstaker/deposit-backend\n    branch: HEAD\n",
+            // Invalid source key
+            "  Bad_Key:\n    repo: ethstaker/deposit-backend\n",
+        ] {
+            let doc = format!("{BUNDLED_MANIFEST}\nsources:\n{invalid}");
+            assert!(
+                parse_manifest(&doc).is_err(),
+                "expected invalid sources to be rejected:\n{invalid}"
             );
         }
     }

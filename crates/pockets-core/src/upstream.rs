@@ -33,7 +33,7 @@
 //!      requires a clean working tree and saves a `pockets-backup-<sha>` branch
 //!      before resetting).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -46,7 +46,7 @@ use crate::development;
 use crate::git;
 use crate::github_install::{self, GitHubRepo};
 use crate::hub::parse_git_remote_github_repo;
-use crate::manifest;
+use crate::manifest::{self, SourceSpec};
 use crate::projects::{Project, Store};
 use crate::source;
 use crate::AppContext;
@@ -56,13 +56,16 @@ const WATCH_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const FETCH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_FETCH_COOLDOWN: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_CONCURRENT_BACKGROUND_CHECKS: usize = 3;
+const MAX_CONCURRENT_SOURCE_CHECKS: usize = 4;
 const MAX_ETAG_BYTES: usize = 256;
 const MAX_NOTES: usize = 10;
 const MAX_NOTE_CHARS: usize = 200;
 const MAX_ROOT_FILE_BYTES: usize = 128 * 1024;
 const MAX_GITHUB_API_BYTES: usize = 512 * 1024;
 const WATCH_FILE: &str = "upstream_watch.json";
+const SOURCE_WATCH_FILE: &str = "source_watches.json";
 const MAX_WATCH_BYTES: u64 = 64 * 1024;
+const MAX_SOURCE_WATCH_BYTES: u64 = 128 * 1024;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +110,42 @@ pub enum PullMode {
     ReplaceWithUpstream,
 }
 
+/// Per-source upstream status for an external GitHub repository declared under
+/// `sources` in `pocket.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceUpstreamStatus {
+    pub name: String,
+    pub repo: String,
+    pub repo_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub state: UpstreamState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracked_kind: Option<WatchedRefKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_commit: Option<String>,
+    pub behind: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_arg: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamStatus {
@@ -146,6 +185,8 @@ pub struct UpstreamStatus {
     pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetch_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceUpstreamStatus>,
 }
 
 impl UpstreamStatus {
@@ -171,8 +212,13 @@ impl UpstreamStatus {
             release_url: None,
             notes: Vec::new(),
             fetch_error: None,
+            sources: Vec::new(),
         }
     }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -188,17 +234,51 @@ pub struct UpstreamSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_ref: Option<String>,
     pub behind: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub source_updates: u32,
 }
 
 impl UpstreamSummary {
     fn from_status(status: &UpstreamStatus) -> Self {
+        let source_updates = status
+            .sources
+            .iter()
+            .filter(|s| s.state == UpstreamState::UpdateAvailable)
+            .count() as u32;
+        let primary_has_update = matches!(
+            status.state,
+            UpstreamState::UpdateAvailable | UpstreamState::Diverged
+        );
+        let state = if primary_has_update {
+            status.state
+        } else if source_updates > 0 {
+            UpstreamState::UpdateAvailable
+        } else if matches!(
+            status.state,
+            UpstreamState::Unlinked | UpstreamState::NoRemote
+        ) && !status.sources.is_empty()
+        {
+            UpstreamState::UpToDate
+        } else {
+            status.state
+        };
+        let behind = if primary_has_update {
+            status.behind
+        } else {
+            status
+                .sources
+                .iter()
+                .filter(|s| s.state == UpstreamState::UpdateAvailable)
+                .fold(0u32, |acc, s| acc.saturating_add(s.behind))
+        };
         Self {
-            state: status.state,
+            state,
             mode: status.mode,
             current_version: status.current_version.clone(),
             upstream_version: status.upstream_version.clone(),
             latest_ref: status.latest_ref.clone(),
-            behind: status.behind,
+            behind,
+            source_updates,
         }
     }
 }
@@ -839,6 +919,7 @@ fn inspect_local_upstream(
         release_url: None,
         notes,
         fetch_error,
+        sources: Vec::new(),
     })
 }
 
@@ -1423,6 +1504,7 @@ fn evaluate_watched_status(
             Vec::new()
         },
         fetch_error,
+        sources: Vec::new(),
     })
 }
 
@@ -1553,7 +1635,9 @@ async fn watch_project_upstream_from_api_base(
     let store = ctx.store();
     tokio::task::spawn_blocking(move || {
         write_watch(&store, &watch)?;
-        evaluate_watched_status(&store, &project, &mut watch, fetch_error, false)
+        let mut status = evaluate_watched_status(&store, &project, &mut watch, fetch_error, false)?;
+        hydrate_cached_sources(&store, &project, &mut status);
+        Ok(status)
     })
     .await
     .map_err(|_| "Saving the upstream watch was interrupted.".to_owned())?
@@ -1581,11 +1665,747 @@ pub fn acknowledge_project_upstream(
         watch.seed_on_first_fetch = false;
         write_watch(&store, &watch)?;
     }
-    evaluate_watched_status(&store, &project, &mut watch, None, false)
+    let mut status = evaluate_watched_status(&store, &project, &mut watch, None, false)?;
+    hydrate_cached_sources(&store, &project, &mut status);
+    Ok(status)
 }
 
-/// Checks whether a Pocket's upstream Git remote or watched GitHub repository
-/// has newer updates.
+fn hydrate_cached_sources(store: &Store, project: &Project, status: &mut UpstreamStatus) {
+    let folder = development::linked_folder(store, &project.id)
+        .ok()
+        .flatten()
+        .filter(|d| d.is_dir());
+    let live_sources = read_live_sources(folder.as_deref(), &project.manifest.sources);
+    if !live_sources.is_empty() {
+        let cache = read_source_cache(store, &project.id).unwrap_or_else(|_| SourceWatchCache {
+            version: 1,
+            project_id: project.id.clone(),
+            entries: BTreeMap::new(),
+        });
+        status.sources = live_sources
+            .iter()
+            .map(|(name, spec)| {
+                let cached = cache.entries.get(name).filter(|c| c.matches_spec(spec));
+                evaluate_source_status(name, spec, cached, None)
+            })
+            .collect();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CachedSourceCheck {
+    repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_tag: Option<String>,
+    kind: WatchedRefKind,
+    latest_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_commit: Option<String>,
+    #[serde(default)]
+    behind: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compare_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpinned_baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag_url: Option<String>,
+}
+
+impl CachedSourceCheck {
+    fn matches_spec(&self, spec: &SourceSpec) -> bool {
+        self.repo == spec.repo
+            && self.branch == spec.branch
+            && self.pinned_commit == spec.commit
+            && self.pinned_tag == spec.tag
+    }
+
+    fn as_watched_latest(&self) -> CachedUpstreamLatest {
+        CachedUpstreamLatest {
+            kind: self.kind,
+            ref_id: self
+                .latest_commit
+                .clone()
+                .unwrap_or_else(|| self.latest_ref.clone()),
+            release_name: self.release_name.clone(),
+            release_url: self.release_url.clone(),
+            short_commit: self.latest_commit.as_deref().map(short_sha),
+            notes: self.notes.clone(),
+            etag: self.etag.clone(),
+            etag_url: self.etag_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceWatchCache {
+    version: u8,
+    project_id: String,
+    #[serde(default)]
+    entries: BTreeMap<String, CachedSourceCheck>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCompareResp {
+    #[serde(default)]
+    ahead_by: Option<u32>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    commits: Vec<GitHubCommitResp>,
+    #[serde(default)]
+    base_commit: Option<GitHubCommitResp>,
+}
+
+fn source_cache_path(store: &Store, id: &str) -> Result<PathBuf, String> {
+    store.load(id)?;
+    Ok(store.source_path(id)?.with_file_name(SOURCE_WATCH_FILE))
+}
+
+fn read_source_cache(store: &Store, id: &str) -> Result<SourceWatchCache, String> {
+    let path = source_cache_path(store, id)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SourceWatchCache {
+                version: 1,
+                project_id: id.to_owned(),
+                entries: BTreeMap::new(),
+            });
+        }
+        Err(error) => {
+            return Err(format!("The source watch cache could not be read: {error}"));
+        }
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_SOURCE_WATCH_BYTES
+    {
+        return Err("The source watch cache must be a bounded regular file.".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|file| {
+            file.take(MAX_SOURCE_WATCH_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("The source watch cache could not be read: {error}"))?;
+    if bytes.len() as u64 > MAX_SOURCE_WATCH_BYTES {
+        return Err("The source watch cache is too large.".into());
+    }
+    let cache: SourceWatchCache = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("The source watch cache is invalid: {error}"))?;
+    if cache.version != 1 || cache.project_id != id {
+        return Err("The source watch cache has an unsupported version or project.".into());
+    }
+    Ok(cache)
+}
+
+fn write_source_cache(store: &Store, cache: &SourceWatchCache) -> Result<(), String> {
+    let path = source_cache_path(store, &cache.project_id)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("The source watch cache must be a regular file.".into());
+        }
+    }
+    let staging = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let bytes = serde_json::to_vec_pretty(cache).map_err(|error| error.to_string())?;
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&staging)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&staging, &path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(staging);
+        return Err(format!(
+            "The source watch cache could not be saved: {error}"
+        ));
+    }
+    Ok(())
+}
+
+/// Reads `sources` from the linked folder's `pocket.yaml` when available so
+/// edits in the user's coding tool are picked up immediately without waiting
+/// for a snapshot sync.
+fn read_live_sources(
+    folder: Option<&Path>,
+    fallback: &BTreeMap<String, SourceSpec>,
+) -> BTreeMap<String, SourceSpec> {
+    let Some(dir) = folder else {
+        return fallback.clone();
+    };
+    let manifest_path = dir.join("pocket.yaml");
+    let Ok(meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return fallback.clone();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ROOT_FILE_BYTES as u64 {
+        return fallback.clone();
+    }
+    let mut bytes = Vec::new();
+    let Ok(_) = std::fs::File::open(&manifest_path).and_then(|file| {
+        file.take((MAX_ROOT_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+    }) else {
+        return fallback.clone();
+    };
+    if bytes.len() > MAX_ROOT_FILE_BYTES {
+        return fallback.clone();
+    }
+    let Ok(yaml) = String::from_utf8(bytes) else {
+        return fallback.clone();
+    };
+    match manifest::parse_manifest(&yaml) {
+        Ok(parsed) => parsed.sources,
+        Err(_) => fallback.clone(),
+    }
+}
+
+fn encode_branch_path(branch: &str) -> String {
+    branch
+        .split('/')
+        .map(encode_url_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn source_cooldown_key(project_id: &str, name: &str, spec: &SourceSpec) -> String {
+    format!(
+        "{project_id}::source::{name}::{}::{}::{}::{}",
+        spec.repo,
+        spec.branch.as_deref().unwrap_or(""),
+        spec.commit.as_deref().unwrap_or(""),
+        spec.tag.as_deref().unwrap_or(""),
+    )
+}
+
+fn commit_subject_line(commit: &GitHubCommitResp) -> Option<String> {
+    commit
+        .commit
+        .as_ref()
+        .and_then(|d| d.message.as_deref())
+        .and_then(|m| m.lines().next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(truncate_note)
+}
+
+async fn fetch_source_upstream(
+    api_base: &str,
+    spec: &SourceSpec,
+    prev: Option<&CachedSourceCheck>,
+) -> Result<CachedSourceCheck, String> {
+    let parsed_repo = github_install::parse_github_repo(&spec.repo)?;
+    let owner = parsed_repo.owner.as_str();
+    let repo = parsed_repo.repo.as_str();
+    let slug = format!("{owner}/{repo}");
+
+    // 1. Pinned commit: compare pinned_commit...<branch-or-HEAD>.
+    if let Some(pinned_commit) = spec.commit.as_deref() {
+        let client = github_install::http_client(WATCH_FETCH_TIMEOUT)?;
+        let target_head = spec.branch.as_deref().unwrap_or("HEAD");
+        let encoded_base = encode_url_path_segment(pinned_commit);
+        let encoded_head = encode_branch_path(target_head);
+        let compare_api_url =
+            format!("{api_base}/repos/{owner}/{repo}/compare/{encoded_base}...{encoded_head}");
+        let mut req = client
+            .get(&compare_api_url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(prev_entry) = prev {
+            if prev_entry.etag_url.as_deref() == Some(compare_api_url.as_str()) {
+                if let Some(etag) = prev_entry.etag.as_deref().filter(|s| !s.is_empty()) {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| format!("Could not reach GitHub while checking {slug}: {err}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(cached) = prev {
+                return Ok(cached.clone());
+            }
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(format!(
+                "Pinned commit {} or ref {target_head} was not found in {slug} (or repository is private).",
+                short_sha(pinned_commit)
+            ));
+        }
+        if resp.status() == reqwest::StatusCode::FORBIDDEN
+            || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(format!(
+                "GitHub API rate limit reached while checking {slug}; try again later."
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "GitHub returned HTTP {} while checking {slug}.",
+                resp.status().as_u16()
+            ));
+        }
+
+        let etag = extract_etag(&resp);
+        let bytes = github_install::read_response_bounded(
+            resp,
+            MAX_GITHUB_API_BYTES,
+            "GitHub compare response exceeds maximum size.",
+            "Could not read GitHub compare response",
+        )
+        .await?;
+        let compare: GitHubCompareResp = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("Could not parse GitHub compare metadata: {err}"))?;
+
+        let behind = compare.ahead_by.unwrap_or(0);
+        let latest_commit = if behind > 0 {
+            compare
+                .commits
+                .last()
+                .and_then(|c| c.sha.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            compare
+                .base_commit
+                .as_ref()
+                .and_then(|c| c.sha.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| Some(pinned_commit.to_owned()))
+        };
+        let latest_ref = latest_commit
+            .as_deref()
+            .map(short_sha)
+            .unwrap_or_else(|| short_sha(pinned_commit));
+        let notes: Vec<String> = if behind > 0 {
+            compare
+                .commits
+                .iter()
+                .rev()
+                .filter_map(commit_subject_line)
+                .take(MAX_NOTES)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let compare_url = if behind > 0 {
+            sanitize_github_html_url(compare.html_url).or_else(|| {
+                Some(format!(
+                    "https://github.com/{owner}/{repo}/compare/{encoded_base}...{encoded_head}"
+                ))
+            })
+        } else {
+            None
+        };
+
+        return Ok(CachedSourceCheck {
+            repo: spec.repo.clone(),
+            branch: spec.branch.clone(),
+            pinned_commit: spec.commit.clone(),
+            pinned_tag: None,
+            kind: WatchedRefKind::Commit,
+            latest_ref,
+            latest_commit,
+            behind,
+            compare_url,
+            release_name: None,
+            release_url: None,
+            notes,
+            unpinned_baseline: None,
+            etag_url: etag.as_ref().map(|_| compare_api_url),
+            etag,
+        });
+    }
+
+    // 2. Pinned tag: track latest GitHub Release (falling back to latest Git tag).
+    if let Some(pinned_tag) = spec.tag.as_deref() {
+        let prev_latest = prev.map(CachedSourceCheck::as_watched_latest);
+        let latest =
+            fetch_github_upstream_latest(api_base, owner, repo, prev_latest.as_ref()).await?;
+        let matches = normalize_version_str(pinned_tag) == normalize_version_str(&latest.ref_id);
+        let behind = if matches { 0 } else { 1 };
+        let compare_url = if matches {
+            None
+        } else {
+            Some(format!(
+                "https://github.com/{owner}/{repo}/compare/{}...{}",
+                encode_url_path_segment(pinned_tag),
+                encode_url_path_segment(&latest.ref_id)
+            ))
+        };
+        return Ok(CachedSourceCheck {
+            repo: spec.repo.clone(),
+            branch: spec.branch.clone(),
+            pinned_commit: None,
+            pinned_tag: spec.tag.clone(),
+            kind: latest.kind,
+            latest_ref: latest.ref_id.clone(),
+            latest_commit: latest.short_commit,
+            behind,
+            compare_url,
+            release_name: latest.release_name,
+            release_url: latest.release_url,
+            notes: if matches { Vec::new() } else { latest.notes },
+            unpinned_baseline: None,
+            etag: latest.etag,
+            etag_url: latest.etag_url,
+        });
+    }
+
+    // 3. Unpinned with explicit branch: poll latest commits on that branch.
+    if let Some(branch) = spec.branch.as_deref() {
+        let client = github_install::http_client(WATCH_FETCH_TIMEOUT)?;
+        let encoded_branch = encode_url_path_segment(branch);
+        let commits_url = format!(
+            "{api_base}/repos/{owner}/{repo}/commits?sha={encoded_branch}&per_page={MAX_NOTES}"
+        );
+        let mut req = client
+            .get(&commits_url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(prev_entry) = prev {
+            if prev_entry.etag_url.as_deref() == Some(commits_url.as_str()) {
+                if let Some(etag) = prev_entry.etag.as_deref().filter(|s| !s.is_empty()) {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| format!("Could not reach GitHub while checking {slug}: {err}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(cached) = prev {
+                return Ok(cached.clone());
+            }
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(format!(
+                "Branch {branch} was not found in {slug} (or repository is private)."
+            ));
+        }
+        if resp.status() == reqwest::StatusCode::FORBIDDEN
+            || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(format!(
+                "GitHub API rate limit reached while checking {slug}; try again later."
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "GitHub returned HTTP {} while checking {slug}.",
+                resp.status().as_u16()
+            ));
+        }
+
+        let etag = extract_etag(&resp);
+        let bytes = github_install::read_response_bounded(
+            resp,
+            MAX_GITHUB_API_BYTES,
+            "GitHub commits response exceeds maximum size.",
+            "Could not read GitHub commits response",
+        )
+        .await?;
+        let commits: Vec<GitHubCommitResp> = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("Could not parse GitHub commit metadata: {err}"))?;
+        let Some(head) = commits.first() else {
+            return Err(format!("Repository {slug} branch {branch} has no commits."));
+        };
+        let head_sha = head
+            .sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Repository {slug} returned an empty commit SHA."))?
+            .to_owned();
+        let baseline = prev
+            .and_then(|p| p.unpinned_baseline.clone())
+            .unwrap_or_else(|| head_sha.clone());
+        let (behind, notes, compare_url) = if baseline == head_sha {
+            (0, Vec::new(), None)
+        } else {
+            let mut new_notes = Vec::new();
+            let mut count: u32 = 0;
+            for c in &commits {
+                if c.sha.as_deref().map(str::trim) == Some(baseline.as_str()) {
+                    break;
+                }
+                count = count.saturating_add(1);
+                if let Some(line) = commit_subject_line(c) {
+                    new_notes.push(line);
+                }
+            }
+            let diff_url = format!(
+                "https://github.com/{owner}/{repo}/compare/{}...{}",
+                short_sha(&baseline),
+                short_sha(&head_sha)
+            );
+            (count.max(1), new_notes, Some(diff_url))
+        };
+        return Ok(CachedSourceCheck {
+            repo: spec.repo.clone(),
+            branch: spec.branch.clone(),
+            pinned_commit: None,
+            pinned_tag: None,
+            kind: WatchedRefKind::Commit,
+            latest_ref: short_sha(&head_sha),
+            latest_commit: Some(head_sha),
+            behind,
+            compare_url,
+            release_name: None,
+            release_url: sanitize_github_html_url(head.html_url.clone()),
+            notes,
+            unpinned_baseline: Some(baseline),
+            etag_url: etag.as_ref().map(|_| commits_url),
+            etag,
+        });
+    }
+
+    // 4. Unpinned without branch: poll releases -> tags -> default branch commits.
+    let prev_latest = prev.map(CachedSourceCheck::as_watched_latest);
+    let latest = fetch_github_upstream_latest(api_base, owner, repo, prev_latest.as_ref()).await?;
+    let baseline = prev
+        .and_then(|p| p.unpinned_baseline.clone())
+        .unwrap_or_else(|| latest.ref_id.clone());
+    let matches = baseline == latest.ref_id;
+    let latest_display = if latest.kind == WatchedRefKind::Commit {
+        latest
+            .short_commit
+            .clone()
+            .unwrap_or_else(|| short_sha(&latest.ref_id))
+    } else {
+        latest.ref_id.clone()
+    };
+    let compare_url = if matches {
+        None
+    } else {
+        Some(format!(
+            "https://github.com/{owner}/{repo}/compare/{}...{}",
+            encode_url_path_segment(&baseline),
+            encode_url_path_segment(&latest.ref_id)
+        ))
+    };
+    Ok(CachedSourceCheck {
+        repo: spec.repo.clone(),
+        branch: None,
+        pinned_commit: None,
+        pinned_tag: None,
+        kind: latest.kind,
+        latest_ref: latest_display,
+        latest_commit: if latest.kind == WatchedRefKind::Commit {
+            Some(latest.ref_id)
+        } else {
+            latest.short_commit
+        },
+        behind: if matches { 0 } else { 1 },
+        compare_url,
+        release_name: latest.release_name,
+        release_url: latest.release_url,
+        notes: if matches { Vec::new() } else { latest.notes },
+        unpinned_baseline: Some(baseline),
+        etag: latest.etag,
+        etag_url: latest.etag_url,
+    })
+}
+
+fn evaluate_source_status(
+    name: &str,
+    spec: &SourceSpec,
+    cached: Option<&CachedSourceCheck>,
+    fetch_error: Option<String>,
+) -> SourceUpstreamStatus {
+    let repo_url = format!("https://github.com/{}", spec.repo);
+    let pinned_ref = spec
+        .commit
+        .as_deref()
+        .map(short_sha)
+        .or_else(|| spec.tag.clone())
+        .or_else(|| {
+            cached
+                .and_then(|c| c.unpinned_baseline.as_deref())
+                .map(|b| {
+                    if cached.is_some_and(|c| c.kind == WatchedRefKind::Commit) && b.len() > 7 {
+                        short_sha(b)
+                    } else {
+                        b.to_owned()
+                    }
+                })
+        });
+    let Some(c) = cached else {
+        return SourceUpstreamStatus {
+            name: name.to_owned(),
+            repo: spec.repo.clone(),
+            repo_url,
+            branch: spec.branch.clone(),
+            state: UpstreamState::UpToDate,
+            tracked_kind: spec
+                .commit
+                .as_ref()
+                .map(|_| WatchedRefKind::Commit)
+                .or_else(|| spec.tag.as_ref().map(|_| WatchedRefKind::Tag)),
+            pinned_ref,
+            pinned_commit: spec.commit.clone(),
+            latest_ref: None,
+            latest_commit: None,
+            behind: 0,
+            compare_url: None,
+            release_name: None,
+            release_url: None,
+            build_arg: spec.build_arg.clone(),
+            notes: Vec::new(),
+            fetch_error,
+        };
+    };
+
+    let state = if c.behind > 0 {
+        UpstreamState::UpdateAvailable
+    } else {
+        UpstreamState::UpToDate
+    };
+    SourceUpstreamStatus {
+        name: name.to_owned(),
+        repo: spec.repo.clone(),
+        repo_url,
+        branch: spec.branch.clone(),
+        state,
+        tracked_kind: Some(c.kind),
+        pinned_ref,
+        pinned_commit: spec.commit.clone(),
+        latest_ref: Some(c.latest_ref.clone()),
+        latest_commit: c.latest_commit.clone(),
+        behind: c.behind,
+        compare_url: if state == UpstreamState::UpdateAvailable {
+            c.compare_url.clone()
+        } else {
+            None
+        },
+        release_name: c.release_name.clone(),
+        release_url: c.release_url.clone(),
+        build_arg: spec.build_arg.clone(),
+        notes: if state == UpstreamState::UpdateAvailable {
+            c.notes.clone()
+        } else {
+            Vec::new()
+        },
+        fetch_error,
+    }
+}
+
+async fn check_manifest_sources(
+    ctx: &AppContext,
+    project_id: &str,
+    sources: &BTreeMap<String, SourceSpec>,
+    force: bool,
+    cooldown: Duration,
+    allow_remote: bool,
+    api_base: &str,
+) -> Vec<SourceUpstreamStatus> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+
+    let store = ctx.store();
+    let pid = project_id.to_owned();
+    let mut cache = tokio::task::spawn_blocking(move || read_source_cache(&store, &pid))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| SourceWatchCache {
+            version: 1,
+            project_id: project_id.to_owned(),
+            entries: BTreeMap::new(),
+        });
+
+    let mut cache_dirty = false;
+    let initial_len = cache.entries.len();
+    cache.entries.retain(|k, _| sources.contains_key(k));
+    if cache.entries.len() != initial_len {
+        cache_dirty = true;
+    }
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SOURCE_CHECKS));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (name, spec) in sources {
+        let name = name.clone();
+        let spec = spec.clone();
+        let pid = project_id.to_owned();
+        let api_base = api_base.to_owned();
+        let prev = cache
+            .entries
+            .get(&name)
+            .filter(|c| c.matches_spec(&spec))
+            .cloned();
+        let key = source_cooldown_key(&pid, &name, &spec);
+        let should_remote = allow_remote
+            && (should_fetch_watch_with_cooldown(&key, force, cooldown) || prev.is_none());
+        let sem = semaphore.clone();
+
+        join_set.spawn(async move {
+            if !should_remote {
+                return (name, spec, prev, false, None);
+            }
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (name, spec, prev, false, None);
+            };
+            match fetch_source_upstream(&api_base, &spec, prev.as_ref()).await {
+                Ok(fresh) => {
+                    mark_watch_fetched(&key);
+                    let changed = prev.as_ref() != Some(&fresh);
+                    (name, spec, Some(fresh), changed, None)
+                }
+                Err(err) => (name, spec, prev, false, Some(err)),
+            }
+        });
+    }
+
+    let mut statuses: BTreeMap<String, SourceUpstreamStatus> = BTreeMap::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((name, spec, cached_opt, changed, fetch_error)) = joined {
+            let status = evaluate_source_status(&name, &spec, cached_opt.as_ref(), fetch_error);
+            if let Some(entry) = cached_opt {
+                if changed || !cache.entries.contains_key(&name) {
+                    cache.entries.insert(name.clone(), entry);
+                    cache_dirty = true;
+                }
+            }
+            statuses.insert(name, status);
+        }
+    }
+
+    if cache_dirty {
+        let store = ctx.store();
+        let _ = tokio::task::spawn_blocking(move || write_source_cache(&store, &cache)).await;
+    }
+
+    statuses.into_values().collect()
+}
+
+/// Checks whether a Pocket's upstream Git remote, watched GitHub repository, or
+/// declared `pocket.yaml` `sources` have newer updates.
 ///
 /// Uses a 5-minute cooldown for remote checks unless `force` is true, while
 /// always inspecting local state fresh so edits in the user's coding tool show
@@ -1617,45 +2437,56 @@ async fn check_project_upstream_inner(
 ) -> Result<UpstreamStatus, String> {
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, folder, git_bin, git_remote, watched) = tokio::task::spawn_blocking(move || {
-        let project = store.load(&pid)?;
-        let watched = read_watch(&store, &project.id)?;
-        let Some(folder) = development::linked_folder(&store, &project.id)? else {
-            return Ok::<_, String>((project, None, None, None, watched));
-        };
-        if !folder.is_dir() {
-            return Ok((project, None, None, None, watched));
-        }
-        let Some(git_bin) = git::find_git() else {
-            return Ok((project, Some(folder), None, None, watched));
-        };
-        let git_remote = select_git_remote(&git_bin, &folder).map(|(name, _)| name);
-        Ok((project, Some(folder), Some(git_bin), git_remote, watched))
-    })
-    .await
-    .map_err(|_| "Checking upstream updates was interrupted.".to_owned())??;
+    let (project, folder, git_bin, git_remote, watched, live_sources) =
+        tokio::task::spawn_blocking(move || {
+            let project = store.load(&pid)?;
+            let watched = read_watch(&store, &project.id)?;
+            let folder =
+                development::linked_folder(&store, &project.id)?.filter(|dir| dir.is_dir());
+            let live_sources = read_live_sources(folder.as_deref(), &project.manifest.sources);
+            let Some(folder) = folder else {
+                return Ok::<_, String>((project, None, None, None, watched, live_sources));
+            };
+            let Some(git_bin) = git::find_git() else {
+                return Ok((project, Some(folder), None, None, watched, live_sources));
+            };
+            let git_remote = select_git_remote(&git_bin, &folder).map(|(name, _)| name);
+            Ok((
+                project,
+                Some(folder),
+                Some(git_bin),
+                git_remote,
+                watched,
+                live_sources,
+            ))
+        })
+        .await
+        .map_err(|_| "Checking upstream updates was interrupted.".to_owned())??;
 
     let is_linked = folder.is_some();
+    let pid = project.id.clone();
 
-    // Explicit watched upstream repo takes precedence over Git remotes so
-    // publishing a wrapper Pocket to your own GitHub repo (`origin`) never
-    // disables upstream release notifications.
-    if let Some(watch) = watched {
-        return check_watched_upstream_from_api_base(
-            ctx,
-            project,
-            watch,
-            force,
-            cooldown,
-            allow_remote,
-            api_base,
-        )
-        .await;
-    }
+    let primary_future = async {
+        // Explicit watched upstream repo takes precedence over Git remotes so
+        // publishing a wrapper Pocket to your own GitHub repo (`origin`) never
+        // disables upstream release notifications.
+        if let Some(watch) = watched {
+            return check_watched_upstream_from_api_base(
+                ctx,
+                project,
+                watch,
+                force,
+                cooldown,
+                allow_remote,
+                api_base,
+            )
+            .await;
+        }
 
-    if let (Some(remote_name), Some(folder), Some(git_bin)) = (git_remote, folder, git_bin) {
-        let fetch_error =
-            if allow_remote && should_fetch_with_cooldown(&folder, remote_name, force, cooldown) {
+        if let (Some(remote_name), Some(folder), Some(git_bin)) = (git_remote, folder, git_bin) {
+            let fetch_error = if allow_remote
+                && should_fetch_with_cooldown(&folder, remote_name, force, cooldown)
+            {
                 match run_git_fetch(&git_bin, &folder, remote_name).await {
                     Ok(()) => {
                         mark_fetched(&folder, remote_name);
@@ -1667,22 +2498,38 @@ async fn check_project_upstream_inner(
                 None
             };
 
-        return tokio::task::spawn_blocking(move || {
-            inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
-        })
-        .await
-        .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
-    }
+            return tokio::task::spawn_blocking(move || {
+                inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
+            })
+            .await
+            .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
+        }
 
-    if !is_linked {
-        return Ok(UpstreamStatus::empty(UpstreamState::Unlinked));
-    }
+        if !is_linked {
+            return Ok(UpstreamStatus::empty(UpstreamState::Unlinked));
+        }
 
-    Ok(UpstreamStatus::empty(UpstreamState::NoRemote))
+        Ok(UpstreamStatus::empty(UpstreamState::NoRemote))
+    };
+
+    let sources_future = check_manifest_sources(
+        ctx,
+        &pid,
+        &live_sources,
+        force,
+        cooldown,
+        allow_remote,
+        api_base,
+    );
+
+    let (primary_res, source_statuses) = tokio::join!(primary_future, sources_future);
+    let mut status = primary_res?;
+    status.sources = source_statuses;
+    Ok(status)
 }
 
-/// Checks all linked Pockets that track a Git remote or watched GitHub
-/// repository and returns a compact status map keyed by project ID.
+/// Checks all linked Pockets (and any Pocket declaring `sources` in
+/// `pocket.yaml`) and returns a compact status map keyed by project ID.
 ///
 /// Designed for quiet background polling: enforces a 4-hour remote cooldown
 /// unless `force` is true, bounds concurrency, respects
@@ -1712,11 +2559,11 @@ async fn check_all_projects_upstream_from_api_base(
         let projects = store.list()?;
         let mut ids = Vec::new();
         for project in projects {
-            if development::linked_folder(&store, &project.id)
+            let is_linked = development::linked_folder(&store, &project.id)
                 .ok()
                 .flatten()
-                .is_some_and(|dir| dir.is_dir())
-            {
+                .is_some_and(|dir| dir.is_dir());
+            if is_linked || !project.manifest.sources.is_empty() {
                 ids.push(project.id);
             }
         }
@@ -1757,7 +2604,8 @@ async fn check_all_projects_upstream_from_api_base(
             if !matches!(
                 status.state,
                 UpstreamState::Unlinked | UpstreamState::NoRemote
-            ) {
+            ) || !status.sources.is_empty()
+            {
                 summaries.insert(pid, UpstreamSummary::from_status(&status));
             }
         }
@@ -2815,7 +3663,10 @@ mod tests {
         let cut = truncate_note(prose);
         assert!(cut.ends_with('…'), "{cut}");
         assert!(!cut.ends_with("ver…"), "should not slice mid-word: {cut}");
-        assert!(cut.ends_with("earlier…"), "expected clean word boundary: {cut}");
+        assert!(
+            cut.ends_with("earlier…"),
+            "expected clean word boundary: {cut}"
+        );
         assert!(cut.chars().count() <= MAX_NOTE_CHARS);
 
         // Unclosed inline code span at the cutoff is trimmed back cleanly.
@@ -2844,5 +3695,166 @@ mod tests {
         let cut_bold = truncate_note(&with_bold);
         assert_eq!(cut_bold.matches("**").count() % 2, 0, "{cut_bold}");
         assert!(cut_bold.ends_with('…'), "{cut_bold}");
+    }
+
+    #[tokio::test]
+    async fn manifest_sources_track_pinned_commits_and_tags_alongside_git_remote() {
+        let fx = setup_shallow_clone_fixture();
+        let pinned = "0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e";
+        let newer = "99887766554433221100aabbccddeeff00112233";
+
+        let with_sources = format!(
+            "{}\nsources:\n  deposit-backend:\n    repo: ethstaker/deposit-backend\n    branch: master\n    commit: {pinned}\n    buildArg: DEPOSIT_BACKEND_COMMIT\n  ui-kit:\n    repo: ethstaker/ui-kit\n    tag: v1.0.0\n",
+            manifest_yaml("0.1.0", "/data")
+        );
+        std::fs::write(fx.user_dir.join("pocket.yaml"), &with_sources).unwrap();
+
+        let compare_body = format!(
+            r#"{{
+              "status": "ahead",
+              "ahead_by": 2,
+              "html_url": "https://github.com/ethstaker/deposit-backend/compare/{pinned}...master",
+              "commits": [
+                {{"sha": "1111111111111111111111111111111111111111", "commit": {{"message": "Fix deposit validation"}}}},
+                {{"sha": "{newer}", "commit": {{"message": "Add Pectra support\n\nDetailed body"}}}}
+              ]
+            }}"#
+        );
+        let release_body = r#"{
+            "tag_name": "v1.2.0",
+            "name": "v1.2.0 Release",
+            "html_url": "https://github.com/ethstaker/ui-kit/releases/tag/v1.2.0",
+            "body": "- Improved dark mode\n- Fixed table sorting"
+        }"#
+        .to_owned();
+
+        let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            (
+                format!("/repos/ethstaker/deposit-backend/compare/{pinned}...master"),
+                200,
+                compare_body,
+            ),
+            (
+                "/repos/ethstaker/ui-kit/releases/latest".to_owned(),
+                200,
+                release_body,
+            ),
+        ]));
+        let api_base = spawn_mock_github_api(routes.clone()).await;
+
+        let status = check_project_upstream_from_api_base(&fx.ctx, &fx.project.id, true, &api_base)
+            .await
+            .expect("check with sources");
+        // Main Git remote stays UpToDate while both declared sources report UpdateAvailable.
+        assert_eq!(status.mode, Some(UpstreamMode::Git));
+        assert_eq!(status.state, UpstreamState::UpToDate);
+        assert_eq!(status.sources.len(), 2);
+
+        let backend = &status.sources[0];
+        assert_eq!(backend.name, "deposit-backend");
+        assert_eq!(backend.repo, "ethstaker/deposit-backend");
+        assert_eq!(backend.branch.as_deref(), Some("master"));
+        assert_eq!(backend.state, UpstreamState::UpdateAvailable);
+        assert_eq!(backend.tracked_kind, Some(WatchedRefKind::Commit));
+        assert_eq!(backend.pinned_ref.as_deref(), Some("0462928"));
+        assert_eq!(backend.latest_ref.as_deref(), Some("9988776"));
+        assert_eq!(backend.latest_commit.as_deref(), Some(newer));
+        assert_eq!(backend.behind, 2);
+        assert_eq!(backend.build_arg.as_deref(), Some("DEPOSIT_BACKEND_COMMIT"));
+        assert_eq!(
+            backend.compare_url.as_deref(),
+            Some(
+                format!("https://github.com/ethstaker/deposit-backend/compare/{pinned}...master")
+                    .as_str()
+            )
+        );
+        // Newest commit appears first.
+        assert_eq!(
+            backend.notes,
+            vec![
+                "Add Pectra support".to_owned(),
+                "Fix deposit validation".to_owned(),
+            ]
+        );
+
+        let ui = &status.sources[1];
+        assert_eq!(ui.name, "ui-kit");
+        assert_eq!(ui.state, UpstreamState::UpdateAvailable);
+        assert_eq!(ui.tracked_kind, Some(WatchedRefKind::Release));
+        assert_eq!(ui.pinned_ref.as_deref(), Some("v1.0.0"));
+        assert_eq!(ui.latest_ref.as_deref(), Some("v1.2.0"));
+        assert_eq!(ui.behind, 1);
+        assert_eq!(
+            ui.compare_url.as_deref(),
+            Some("https://github.com/ethstaker/ui-kit/compare/v1.0.0...v1.2.0")
+        );
+        assert_eq!(
+            ui.notes,
+            vec![
+                "Improved dark mode".to_owned(),
+                "Fixed table sorting".to_owned(),
+            ]
+        );
+
+        // Background batch summary rolls up source updates so the sidebar cue triggers.
+        let summary_map =
+            check_all_projects_upstream_from_api_base(&fx.ctx, false, false, &api_base)
+                .await
+                .expect("batch summary");
+        let summary = summary_map.get(&fx.project.id).expect("summary present");
+        assert_eq!(summary.state, UpstreamState::UpdateAvailable);
+        assert_eq!(summary.source_updates, 2);
+        assert_eq!(summary.behind, 3);
+
+        // Editing pocket.yaml locally to bump `deposit-backend` to `newer` invalidates
+        // its cache immediately and marks it UpToDate on the next check.
+        routes.lock().unwrap().push((
+            format!("/repos/ethstaker/deposit-backend/compare/{newer}...master"),
+            200,
+            format!(
+                r#"{{"status": "identical", "ahead_by": 0, "commits": [], "base_commit": {{"sha": "{newer}"}}}}"#
+            ),
+        ));
+        let bumped = with_sources.replace(pinned, newer);
+        std::fs::write(fx.user_dir.join("pocket.yaml"), &bumped).unwrap();
+
+        let after_bump =
+            check_project_upstream_from_api_base(&fx.ctx, &fx.project.id, false, &api_base)
+                .await
+                .expect("check after bump");
+        let backend_after = &after_bump.sources[0];
+        assert_eq!(backend_after.state, UpstreamState::UpToDate);
+        assert_eq!(backend_after.behind, 0);
+        assert!(backend_after.notes.is_empty());
+        assert!(backend_after.compare_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn manifest_sources_isolate_errors_per_source() {
+        let (_tmp, ctx, dir, project) = setup_local_wrapper_project("0.1.0");
+        let pinned = "abcdef1234567890abcdef1234567890abcdef12";
+        let yaml = format!(
+            "{}\nsources:\n  broken:\n    repo: ethstaker/missing-repo\n    branch: main\n    commit: {pinned}\n  healthy:\n    repo: ethstaker/healthy-repo\n    tag: v2.0.0\n",
+            manifest_yaml("0.1.0", "/data")
+        );
+        std::fs::write(dir.join("pocket.yaml"), &yaml).unwrap();
+
+        let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            "/repos/ethstaker/healthy-repo/releases/latest".to_owned(),
+            200,
+            r#"{"tag_name": "v2.0.0", "html_url": "https://github.com/ethstaker/healthy-repo/releases/tag/v2.0.0", "body": ""}"#.to_owned(),
+        )]));
+        let api_base = spawn_mock_github_api(routes).await;
+
+        let status = check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
+            .await
+            .expect("check succeeds despite one failing source");
+        assert_eq!(status.state, UpstreamState::NoRemote);
+        assert_eq!(status.sources.len(), 2);
+        assert_eq!(status.sources[0].name, "broken");
+        assert!(status.sources[0].fetch_error.is_some());
+        assert_eq!(status.sources[1].name, "healthy");
+        assert_eq!(status.sources[1].state, UpstreamState::UpToDate);
+        assert!(status.sources[1].fetch_error.is_none());
     }
 }

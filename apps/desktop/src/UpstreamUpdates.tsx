@@ -11,6 +11,26 @@ export type WatchedRefKind = "release" | "tag" | "commit";
 export type UpstreamState =
   "unlinked" | "noRemote" | "upToDate" | "updateAvailable" | "diverged";
 
+export interface SourceUpstreamStatus {
+  name: string;
+  repo: string;
+  repoUrl: string;
+  branch?: string | null;
+  state: UpstreamState;
+  trackedKind?: WatchedRefKind | null;
+  pinnedRef?: string | null;
+  pinnedCommit?: string | null;
+  latestRef?: string | null;
+  latestCommit?: string | null;
+  behind: number;
+  compareUrl?: string | null;
+  releaseName?: string | null;
+  releaseUrl?: string | null;
+  buildArg?: string | null;
+  notes?: string[];
+  fetchError?: string | null;
+}
+
 export interface UpstreamStatus {
   state: UpstreamState;
   mode?: UpstreamMode | null;
@@ -32,6 +52,7 @@ export interface UpstreamStatus {
   releaseUrl?: string | null;
   notes?: string[];
   fetchError?: string | null;
+  sources?: SourceUpstreamStatus[];
 }
 
 export interface UpstreamPullResult {
@@ -48,6 +69,46 @@ export interface UpstreamSummary {
   upstreamVersion?: string | null;
   latestRef?: string | null;
   behind: number;
+  sourceUpdates?: number;
+}
+
+export function summarizeUpstreamStatus(
+  status: UpstreamStatus,
+): UpstreamSummary | null {
+  const sources = status.sources ?? [];
+  if (
+    (status.state === "unlinked" || status.state === "noRemote") &&
+    sources.length === 0
+  ) {
+    return null;
+  }
+  const updatedSources = sources.filter((s) => s.state === "updateAvailable");
+  const primaryHasUpdate =
+    status.state === "updateAvailable" || status.state === "diverged";
+  let state: UpstreamState = status.state;
+  if (!primaryHasUpdate) {
+    if (updatedSources.length > 0) {
+      state = "updateAvailable";
+    } else if (
+      (status.state === "unlinked" || status.state === "noRemote") &&
+      sources.length > 0
+    ) {
+      state = "upToDate";
+    }
+  }
+  const behind = primaryHasUpdate
+    ? status.behind
+    : updatedSources.reduce((acc, s) => acc + (s.behind || 0), 0);
+  return {
+    state,
+    mode: status.mode,
+    currentVersion: status.currentVersion,
+    upstreamVersion: status.upstreamVersion,
+    latestRef: status.latestRef,
+    behind,
+    sourceUpdates:
+      updatedSources.length > 0 ? updatedSources.length : undefined,
+  };
 }
 
 export interface UpstreamUpdatesProps {
@@ -112,6 +173,54 @@ export function formatUpstreamDelta(status: UpstreamStatus): string {
   return n === 1 ? "1 new commit" : `${n} new commits`;
 }
 
+export function formatSourceDelta(source: SourceUpstreamStatus): string {
+  if (source.trackedKind === "commit") {
+    if (source.behind > 0) {
+      return source.behind === 1
+        ? "1 new commit"
+        : `${source.behind} new commits`;
+    }
+    if (
+      source.pinnedRef &&
+      source.latestRef &&
+      source.pinnedRef !== source.latestRef
+    ) {
+      return `${source.pinnedRef} → ${source.latestRef}`;
+    }
+    return "New upstream commits";
+  }
+  const cur = normalizeBareVersion(source.pinnedRef);
+  const next = normalizeBareVersion(source.latestRef);
+  if (cur && next && cur !== next) {
+    return `${formatVersionTag(cur)} → ${formatVersionTag(next)}`;
+  }
+  if (next) {
+    return formatVersionTag(next);
+  }
+  return "New upstream update";
+}
+
+export function buildSourceUpgradePrompt(source: SourceUpstreamStatus): string {
+  const targetRef = source.latestCommit ?? source.latestRef ?? "latest";
+  const fromRef = source.pinnedCommit ?? source.pinnedRef;
+  const diffUrl =
+    safeExternalUrl(source.compareUrl) ??
+    safeExternalUrl(source.releaseUrl) ??
+    safeExternalUrl(source.repoUrl);
+  const refTransition = fromRef
+    ? `from ${fromRef} to ${targetRef}`
+    : `to ${targetRef}`;
+  const diffClause = diffUrl ? ` (${diffUrl})` : "";
+  const pinField =
+    source.trackedKind === "commit" || source.pinnedCommit
+      ? `sources.${source.name}.commit`
+      : `sources.${source.name}.tag`;
+  const buildArgClause = source.buildArg
+    ? ` (which automatically passes --build-arg ${source.buildArg})`
+    : " and any matching ref in your Containerfile or compose.yaml";
+  return `Review the upstream update for source "${source.name}" (${source.repo}) ${refTransition}${diffClause}: (1) inspect the upstream diff for breaking changes, dependency updates, or config/API changes; (2) update ${pinField} in pocket.yaml to ${targetRef}${buildArgClause}, adapting Containerfile/service config if needed; (3) preserve metadata.id and storage settings; (4) run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md when done.`;
+}
+
 function safeExternalUrl(raw?: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -123,13 +232,80 @@ export function buildAgentMergePrompt(status: UpstreamStatus): string {
   const isNonPocketFork =
     Boolean(status.upstreamRef?.startsWith("upstream/")) &&
     !status.upstreamVersion;
+  const hasSources = (status.sources?.length ?? 0) > 0;
   if (isNonPocketFork) {
     const branchClause = status.branch
       ? ` into ${status.branch}`
       : " into the current branch";
-    return `Sync upstream updates from ${target}${branchClause} while preserving my Pocket files (pocket.yaml, Containerfile, POCKETS_README.md, POCKETS_CHANGES.md) and local customizations: fetch upstream, merge ${target}${branchClause}, resolve any conflicts carefully, bump metadata.version in pocket.yaml if appropriate, run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md.`;
+    const sourcesClause = hasSources
+      ? ", and declared `sources` pins in pocket.yaml"
+      : "";
+    return `Sync upstream updates from ${target}${branchClause} while preserving my Pocket files (pocket.yaml, Containerfile(s), compose.yaml if present, POCKETS_README.md, POCKETS_CHANGES.md${sourcesClause}) and local customizations: fetch upstream, merge ${target}${branchClause}, resolve any conflicts carefully, bump metadata.version in pocket.yaml if appropriate, run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md.`;
   }
-  return `Merge ${target} into the current branch while preserving my local customizations, resolve any conflicts carefully, and run the tests.`;
+  return `Merge ${target} into the current branch while preserving my local customizations${hasSources ? " and `sources` pins in pocket.yaml" : ""}, resolve any conflicts carefully, and run the tests.`;
+}
+
+export function buildCombinedUpgradePrompt(status: UpstreamStatus): string {
+  const updatedSources = (status.sources ?? []).filter(
+    (s) => s.state === "updateAvailable",
+  );
+  const primaryHasUpdate =
+    status.state === "updateAvailable" || status.state === "diverged";
+  const steps: string[] = [];
+
+  if (primaryHasUpdate) {
+    if (status.mode === "watch") {
+      const repo = status.repo ?? "the primary upstream repository";
+      const url =
+        safeExternalUrl(status.releaseUrl) ??
+        safeExternalUrl(status.repoUrl) ??
+        (status.repo ? `https://github.com/${status.repo}` : "");
+      const targetRef =
+        status.latestRef ??
+        status.upstreamVersion ??
+        status.upstreamCommit ??
+        "latest";
+      const refClause = url ? `${url} (${targetRef})` : targetRef;
+      steps.push(
+        `review and apply upstream updates for ${repo} at ${refClause}`,
+      );
+    } else {
+      const target = status.upstreamRef ?? "origin/main";
+      const branchClause = status.branch
+        ? ` into ${status.branch}`
+        : " into the current branch";
+      steps.push(
+        `fetch and merge ${target}${branchClause} (preserving pocket.yaml, Containerfile(s), compose.yaml if present, POCKETS_README.md, POCKETS_CHANGES.md, and local customizations)`,
+      );
+    }
+  }
+
+  for (const src of updatedSources) {
+    const targetRef = src.latestCommit ?? src.latestRef ?? "latest";
+    const fromRef = src.pinnedCommit ?? src.pinnedRef;
+    const diffUrl =
+      safeExternalUrl(src.compareUrl) ??
+      safeExternalUrl(src.releaseUrl) ??
+      safeExternalUrl(src.repoUrl);
+    const refTransition = fromRef
+      ? `from ${fromRef} to ${targetRef}`
+      : `to ${targetRef}`;
+    const diffClause = diffUrl ? ` (${diffUrl})` : "";
+    const pinField =
+      src.trackedKind === "commit" || src.pinnedCommit
+        ? `sources.${src.name}.commit`
+        : `sources.${src.name}.tag`;
+    const buildArgClause = src.buildArg
+      ? ` (auto-passed as --build-arg ${src.buildArg})`
+      : " and any matching ref in Containerfile/compose.yaml";
+    steps.push(
+      `review source "${src.name}" (${src.repo}) ${refTransition}${diffClause} and update ${pinField} in pocket.yaml to ${targetRef}${buildArgClause}`,
+    );
+  }
+
+  const numbered = steps.map((step, i) => `(${i + 1}) ${step}`).join("; ");
+  const finalStepNum = steps.length + 1;
+  return `Sync all pending upstream updates for this multi-repo Pocket together: ${numbered}; (${finalStepNum}) check cross-repo compatibility and breaking changes across services, preserve metadata.id and storage settings, bump metadata.version in pocket.yaml if appropriate, run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md when done.`;
 }
 
 export function buildAgentUpgradePrompt(status: UpstreamStatus): string {
@@ -170,7 +346,7 @@ export default function UpstreamUpdates({
   const [watchInput, setWatchInput] = useState("");
   const [showWatchForm, setShowWatchForm] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [copiedPromptKey, setCopiedPromptKey] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<{
     tone: "ok" | "error";
     message: string;
@@ -200,7 +376,7 @@ export default function UpstreamUpdates({
     setWatchInput("");
     setShowWatchForm(false);
     setConfirmReplace(false);
-    setCopiedPrompt(false);
+    setCopiedPromptKey(null);
     setOutcome(null);
     autoOpenedProject.current = null;
     if (copiedTimer.current !== null) {
@@ -233,8 +409,13 @@ export default function UpstreamUpdates({
         });
         if (seq !== seqRef.current) return;
         applyStatus(next);
+        const hasSourceUpdates = (next.sources ?? []).some(
+          (s) => s.state === "updateAvailable",
+        );
         if (
-          (next.state === "updateAvailable" || next.state === "diverged") &&
+          (next.state === "updateAvailable" ||
+            next.state === "diverged" ||
+            hasSourceUpdates) &&
           autoOpenedProject.current !== projectId
         ) {
           autoOpenedProject.current = projectId;
@@ -303,16 +484,16 @@ export default function UpstreamUpdates({
     }
   }
 
-  async function copyPrompt(text: string) {
+  async function copyPrompt(text: string, key = "primary") {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedPrompt(true);
+      setCopiedPromptKey(key);
       if (copiedTimer.current !== null) {
         window.clearTimeout(copiedTimer.current);
       }
       copiedTimer.current = window.setTimeout(() => {
         copiedTimer.current = null;
-        setCopiedPrompt(false);
+        setCopiedPromptKey(null);
       }, 2000);
     } catch {
       setOutcome({
@@ -408,39 +589,58 @@ export default function UpstreamUpdates({
     }
   }
 
-  if (!status || status.state === "unlinked") {
+  const sources = status?.sources ?? [];
+  if (!status || (status.state === "unlinked" && sources.length === 0)) {
     return null;
   }
 
   const isWatch = status.mode === "watch";
+  const isUnlinked = status.state === "unlinked";
   const isNoRemote = status.state === "noRemote";
   const isNonPocketFork =
     !isWatch &&
     Boolean(status.upstreamRef?.startsWith("upstream/")) &&
     !status.upstreamVersion;
   const canReplace = !status.localDirty && !isNonPocketFork;
-  const hasUpdate =
+  const primaryHasUpdate =
     status.state === "updateAvailable" || status.state === "diverged";
+  const updatedSources = sources.filter((s) => s.state === "updateAvailable");
+  const hasUpdate = primaryHasUpdate || updatedSources.length > 0;
   const sourceLabel = status.repo ?? status.upstreamRef ?? "origin";
   const notes = status.notes ?? [];
   const busy = disabled || pulling || checking || watchBusy;
+  const copiedPrompt = copiedPromptKey === "primary";
 
-  const isUpToDate = !isNoRemote && !hasUpdate;
+  const hasPrimarySource = !isNoRemote && !isUnlinked;
+  const isUpToDate = (hasPrimarySource || sources.length > 0) && !hasUpdate;
   let summaryMeta: string;
-  if (isNoRemote) {
+  if (!hasPrimarySource && sources.length === 0) {
     summaryMeta = "Watch upstream";
+  } else if (primaryHasUpdate && updatedSources.length > 0) {
+    const suffix =
+      updatedSources.length === 1
+        ? "1 source"
+        : `${updatedSources.length} sources`;
+    summaryMeta = `${formatUpstreamDelta(status)} + ${suffix}`;
   } else if (status.state === "updateAvailable") {
     summaryMeta = formatUpstreamDelta(status);
   } else if (status.state === "diverged") {
     summaryMeta = `${formatUpstreamDelta(status)} · local changes`;
-  } else if (status.ahead > 0) {
+  } else if (updatedSources.length === 1) {
+    summaryMeta = `${updatedSources[0].name} · ${formatSourceDelta(updatedSources[0])}`;
+  } else if (updatedSources.length > 1) {
+    summaryMeta = `${updatedSources.length} sources have updates`;
+  } else if (hasPrimarySource && status.ahead > 0) {
     summaryMeta = `Up to date · ${status.ahead} local`;
   } else {
     summaryMeta = "Up to date";
   }
-  const summaryTitle = isNoRemote
-    ? summaryMeta
-    : `${sourceLabel} · ${summaryMeta}`;
+  const summaryTitle =
+    !hasPrimarySource && sources.length === 0
+      ? summaryMeta
+      : hasPrimarySource
+        ? `${sourceLabel} · ${summaryMeta}`
+        : `${sources.map((s) => s.repo).join(", ")} · ${summaryMeta}`;
   const badgeToneClass = hasUpdate
     ? "upstream-badge-update"
     : isUpToDate
@@ -484,7 +684,7 @@ export default function UpstreamUpdates({
           className="upstream-body"
           aria-busy={pulling || checking || watchBusy}
         >
-          {!isNoRemote && (
+          {hasPrimarySource && (
             <div className="upstream-source">
               {safeExternalUrl(status.repoUrl) ? (
                 <a
@@ -556,7 +756,7 @@ export default function UpstreamUpdates({
             </p>
           )}
 
-          {isNoRemote && (
+          {isNoRemote && sources.length === 0 && (
             <>
               <p className="hint">
                 Watch a public GitHub repository for new releases or commits.
@@ -874,6 +1074,168 @@ export default function UpstreamUpdates({
                 </>
               )}
             </>
+          )}
+          {sources.length > 0 && (
+            <div
+              className="upstream-sources"
+              aria-label="Tracked source repositories"
+            >
+              <div className="upstream-sources-header">
+                <span className="upstream-sources-title">
+                  Tracked repos ({sources.length})
+                </span>
+                <div className="upstream-sources-header-actions">
+                  {(primaryHasUpdate ? 1 : 0) + updatedSources.length >= 2 && (
+                    <button
+                      type="button"
+                      className="upstream-sources-check"
+                      disabled={busy}
+                      onClick={() =>
+                        void copyPrompt(
+                          buildCombinedUpgradePrompt(status),
+                          "combined",
+                        )
+                      }
+                    >
+                      {copiedPromptKey === "combined"
+                        ? "All-updates prompt copied"
+                        : "Copy all updates prompt"}
+                    </button>
+                  )}
+                  {!hasPrimarySource && (
+                    <button
+                      type="button"
+                      className="upstream-sources-check"
+                      disabled={busy}
+                      onClick={() => void checkUpstream(true)}
+                    >
+                      {checking ? "Checking…" : "Check for updates"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {sources.map((src) => {
+                const srcHasUpdate = src.state === "updateAvailable";
+                const srcNotes = src.notes ?? [];
+                const diffHref =
+                  safeExternalUrl(src.compareUrl) ??
+                  safeExternalUrl(src.releaseUrl);
+                const promptKey = `source:${src.name}`;
+                const srcCopied = copiedPromptKey === promptKey;
+                const srcBadgeText = srcHasUpdate
+                  ? formatSourceDelta(src)
+                  : "Up to date";
+                return (
+                  <div key={src.name} className="upstream-source-card">
+                    <div className="upstream-source-card-top">
+                      <span className="upstream-source-name">{src.name}</span>
+                      <span
+                        className={`upstream-badge ${
+                          srcHasUpdate
+                            ? "upstream-badge-update"
+                            : "upstream-badge-ok"
+                        }`}
+                      >
+                        {srcHasUpdate && (
+                          <span className="upstream-pip" aria-hidden="true" />
+                        )}
+                        <span className="upstream-badge-text">
+                          {srcBadgeText}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="upstream-source">
+                      {safeExternalUrl(src.repoUrl) ? (
+                        <a
+                          href={safeExternalUrl(src.repoUrl)!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="upstream-repo-link"
+                        >
+                          {src.repo}
+                        </a>
+                      ) : (
+                        <span>{src.repo}</span>
+                      )}
+                      {src.branch && (
+                        <>
+                          {" · "}
+                          <span>{src.branch}</span>
+                        </>
+                      )}
+                      {src.pinnedRef && (
+                        <>
+                          {" · "}
+                          {src.trackedKind === "commit" || src.pinnedCommit ? (
+                            <code>{src.pinnedRef}</code>
+                          ) : (
+                            <span>{formatVersionTag(src.pinnedRef)}</span>
+                          )}
+                        </>
+                      )}
+                      {srcHasUpdate &&
+                        src.latestRef &&
+                        src.latestRef !== src.pinnedRef && (
+                          <>
+                            {" → "}
+                            {src.trackedKind === "commit" ||
+                            src.latestCommit ? (
+                              <code>{src.latestRef}</code>
+                            ) : (
+                              <span>{formatVersionTag(src.latestRef)}</span>
+                            )}
+                          </>
+                        )}
+                    </div>
+                    {src.fetchError && (
+                      <p className="hint">
+                        Could not check {src.repo} ({src.fetchError}).
+                      </p>
+                    )}
+                    {srcHasUpdate && srcNotes.length > 0 && (
+                      <ul
+                        className="upstream-notes"
+                        aria-label={`Incoming changes for ${src.name}`}
+                      >
+                        {srcNotes.map((note, index) => (
+                          <li key={`${src.name}-${index}-${note}`}>
+                            {renderInlineMarkdown(note)}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {srcHasUpdate && (
+                      <div className="upstream-actions">
+                        {diffHref && (
+                          <a
+                            href={diffHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="upstream-diff-link"
+                          >
+                            View diff
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void copyPrompt(
+                              buildSourceUpgradePrompt(src),
+                              promptKey,
+                            )
+                          }
+                        >
+                          {srcCopied
+                            ? "Prompt copied"
+                            : "Copy AI upgrade prompt"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
       )}

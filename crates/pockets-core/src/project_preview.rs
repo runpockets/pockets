@@ -504,12 +504,14 @@ async fn update(
             previews.mark_building(id, "Building preview container image…");
             let build_dir = create_preview_build_dir(staging_dir)?;
             let build_progress = crate::builder::BuildProgressHandle::new();
+            let source_build_args = manifest.source_build_args();
             let build_result = tokio::select! {
                 res = crate::builder::build_preview_image_with_runtime(
                     rt,
                     crate::preview_source::PreviewSource::root(&source),
                     &build_dir,
                     id,
+                    &source_build_args,
                     &build_progress,
                 ) => Some(res),
                 () = session.wait_cancelled() => None,

@@ -283,6 +283,20 @@ export async function validateManifestFile(filePath) {
     normalizedIncludes.add(normalized);
   }
 
+  const sources = value.sources ?? {};
+  const seenBuildArgs = new Set();
+  for (const [sourceName, spec] of Object.entries(sources)) {
+    if (spec?.buildArg) {
+      if (seenBuildArgs.has(spec.buildArg)) {
+        result.errors.push(
+          `sources.${sourceName}.buildArg '${spec.buildArg}' must appear only once across sources.`,
+        );
+        return result;
+      }
+      seenBuildArgs.add(spec.buildArg);
+    }
+  }
+
   result.ok = true;
   result.data = value;
   result.errors = [];

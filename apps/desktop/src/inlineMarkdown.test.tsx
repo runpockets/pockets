@@ -63,10 +63,7 @@ describe("renderInlineMarkdown", () => {
     const codes = Array.from(container.querySelectorAll("code")).map(
       (el) => el.textContent,
     );
-    expect(codes).toEqual([
-      "**literal**",
-      "[not a link](https://example.com)",
-    ]);
+    expect(codes).toEqual(["**literal**", "[not a link](https://example.com)"]);
     expect(container.textContent).toContain("[click](javascript:alert(1))");
   });
 

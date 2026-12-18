@@ -394,12 +394,35 @@ pub async fn build_image_with_runtime(
     project_id: &str,
     progress: &BuildProgressHandle,
 ) -> Result<String, String> {
+    build_image_with_runtime_and_args(
+        rt,
+        context,
+        output_dir,
+        project_id,
+        &std::collections::BTreeMap::new(),
+        progress,
+    )
+    .await
+}
+
+/// Runs a managed container image build via the provided [`ContainerRuntime`]
+/// with validated manifest-pinned `--build-arg` entries (for example from
+/// `sources.<name>.buildArg`).
+pub async fn build_image_with_runtime_and_args(
+    rt: &crate::engine::ContainerRuntime,
+    context: &Path,
+    output_dir: &Path,
+    project_id: &str,
+    build_args: &std::collections::BTreeMap<String, String>,
+    progress: &BuildProgressHandle,
+) -> Result<String, String> {
     build_tagged_image_with_runtime(
         rt,
         context,
         output_dir,
         project_id,
         managed_tag(project_id),
+        build_args,
         progress,
     )
     .await
@@ -413,6 +436,7 @@ pub(crate) async fn build_preview_image_with_runtime(
     context: &Path,
     output_dir: &Path,
     project_id: &str,
+    build_args: &std::collections::BTreeMap<String, String>,
     progress: &BuildProgressHandle,
 ) -> Result<String, String> {
     build_tagged_image_with_runtime(
@@ -421,6 +445,7 @@ pub(crate) async fn build_preview_image_with_runtime(
         output_dir,
         project_id,
         preview_tag(project_id),
+        build_args,
         progress,
     )
     .await
@@ -432,6 +457,7 @@ async fn build_tagged_image_with_runtime(
     output_dir: &Path,
     project_id: &str,
     tag: String,
+    build_args: &std::collections::BTreeMap<String, String>,
     progress: &BuildProgressHandle,
 ) -> Result<String, String> {
     // Preserve any existing log lines when the caller already started this
@@ -450,7 +476,7 @@ async fn build_tagged_image_with_runtime(
             tag,
             iidfile,
             target: None,
-            build_args: std::collections::BTreeMap::new(),
+            build_args: build_args.clone(),
         };
         progress.set_step("Building container image");
         rt.build_image(&spec, progress).await

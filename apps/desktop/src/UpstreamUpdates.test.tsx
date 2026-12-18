@@ -11,7 +11,12 @@ import { invoke } from "./api";
 import UpstreamUpdates, {
   buildAgentMergePrompt,
   buildAgentUpgradePrompt,
+  buildCombinedUpgradePrompt,
+  buildSourceUpgradePrompt,
+  formatSourceDelta,
   formatUpstreamDelta,
+  summarizeUpstreamStatus,
+  type SourceUpstreamStatus,
   type UpstreamPullResult,
   type UpstreamStatus,
 } from "./UpstreamUpdates";
@@ -550,7 +555,8 @@ describe("UpstreamUpdates", () => {
       watchedRefKind: "release",
       baselineRef: "v0.13.5",
       latestRef: "v0.14.1",
-      releaseUrl: "https://github.com/open-webui/open-webui/releases/tag/v0.14.1",
+      releaseUrl:
+        "https://github.com/open-webui/open-webui/releases/tag/v0.14.1",
       notes: [
         "**Saved artifacts.** Keep HTML previews in `Library > Artifacts` ([details](https://example.com/artifacts)).",
       ],
@@ -572,5 +578,160 @@ describe("UpstreamUpdates", () => {
     expect(link?.getAttribute("href")).toBe("https://example.com/artifacts");
     expect(notesList.textContent).not.toContain("**");
     expect(notesList.textContent).not.toContain("`");
+  });
+
+  it("renders per-source badges, diff link, and tailored AI upgrade prompt alongside an up-to-date main repo", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const backendSource: SourceUpstreamStatus = {
+      name: "deposit-backend",
+      repo: "ethstaker/deposit-backend",
+      repoUrl: "https://github.com/ethstaker/deposit-backend",
+      branch: "master",
+      state: "updateAvailable",
+      trackedKind: "commit",
+      pinnedRef: "0462928",
+      pinnedCommit: "0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e",
+      latestRef: "9988776",
+      latestCommit: "99887766554433221100aabbccddeeff00112233",
+      behind: 2,
+      compareUrl:
+        "https://github.com/ethstaker/deposit-backend/compare/0462928...master",
+      buildArg: "DEPOSIT_BACKEND_COMMIT",
+      notes: ["Add Pectra support", "Fix deposit validation"],
+    };
+    const uiSource: SourceUpstreamStatus = {
+      name: "ui-kit",
+      repo: "ethstaker/ui-kit",
+      repoUrl: "https://github.com/ethstaker/ui-kit",
+      state: "upToDate",
+      trackedKind: "release",
+      pinnedRef: "v1.2.0",
+      latestRef: "v1.2.0",
+      behind: 0,
+    };
+
+    const status: UpstreamStatus = {
+      state: "upToDate",
+      mode: "git",
+      repo: "ethstaker/staker-console",
+      repoUrl: "https://github.com/ethstaker/staker-console",
+      branch: "main",
+      upstreamRef: "origin/main",
+      localCommit: "aaa1111",
+      upstreamCommit: "aaa1111",
+      ahead: 0,
+      behind: 0,
+      localDirty: false,
+      currentVersion: "0.2.0",
+      upstreamVersion: "0.2.0",
+      sources: [backendSource, uiSource],
+    };
+
+    expect(formatSourceDelta(backendSource)).toBe("2 new commits");
+    const summary = summarizeUpstreamStatus(status);
+    expect(summary).toMatchObject({
+      state: "updateAvailable",
+      behind: 2,
+      sourceUpdates: 1,
+    });
+
+    invokeMock.mockResolvedValueOnce(status);
+    render(<UpstreamUpdates projectId="p-1" built workingDigest="d-1" />);
+
+    // Auto-opens because a tracked source has updates and shows its delta in the header badge.
+    expect(
+      await screen.findByText("deposit-backend · 2 new commits"),
+    ).toBeTruthy();
+    expect(screen.getByText("Tracked repos (2)")).toBeTruthy();
+    expect(screen.getByText("Add Pectra support")).toBeTruthy();
+
+    const diffLink = screen.getByRole("link", { name: "View diff" });
+    expect(diffLink.getAttribute("href")).toBe(backendSource.compareUrl);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy AI upgrade prompt" }),
+    );
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        buildSourceUpgradePrompt(backendSource),
+      ),
+    );
+    expect(writeText.mock.calls[0][0]).toContain(
+      "sources.deposit-backend.commit",
+    );
+    expect(writeText.mock.calls[0][0]).toContain("DEPOSIT_BACKEND_COMMIT");
+  });
+
+  it("preserves multi-service files in merge prompts and offers a combined prompt when 2+ repos have updates", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const backendSource: SourceUpstreamStatus = {
+      name: "deposit-backend",
+      repo: "ethstaker/deposit-backend",
+      repoUrl: "https://github.com/ethstaker/deposit-backend",
+      branch: "master",
+      state: "updateAvailable",
+      trackedKind: "commit",
+      pinnedRef: "0462928",
+      pinnedCommit: "0462928a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e",
+      latestRef: "9988776",
+      latestCommit: "99887766554433221100aabbccddeeff00112233",
+      behind: 2,
+      compareUrl:
+        "https://github.com/ethstaker/deposit-backend/compare/0462928...master",
+      buildArg: "DEPOSIT_BACKEND_COMMIT",
+      notes: ["Add Pectra support"],
+    };
+
+    const status: UpstreamStatus = {
+      state: "diverged",
+      mode: "git",
+      repo: "ethstaker/staker-console",
+      repoUrl: "https://github.com/ethstaker/staker-console",
+      branch: "pockets",
+      upstreamRef: "upstream/main",
+      localCommit: "aaa1111",
+      upstreamCommit: "bbb2222",
+      ahead: 2,
+      behind: 3,
+      localDirty: false,
+      currentVersion: "0.2.0",
+      upstreamVersion: null,
+      notes: ["Update validator table"],
+      sources: [backendSource],
+    };
+
+    const mergePrompt = buildAgentMergePrompt(status);
+    expect(mergePrompt).toContain("Containerfile(s)");
+    expect(mergePrompt).toContain("`sources` pins in pocket.yaml");
+
+    invokeMock.mockResolvedValueOnce(status);
+    render(<UpstreamUpdates projectId="p-1" built workingDigest="d-1" />);
+
+    const combinedBtn = await screen.findByRole("button", {
+      name: "Copy all updates prompt",
+    });
+    fireEvent.click(combinedBtn);
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        buildCombinedUpgradePrompt(status),
+      ),
+    );
+    const copied = writeText.mock.calls[0][0] as string;
+    expect(copied).toContain("upstream/main into pockets");
+    expect(copied).toContain("deposit-backend");
+    expect(copied).toContain("sources.deposit-backend.commit");
+    expect(copied).toContain("DEPOSIT_BACKEND_COMMIT");
+    expect(copied).toContain("cross-repo compatibility");
+    expect(copied).toContain("pockets validate");
   });
 });

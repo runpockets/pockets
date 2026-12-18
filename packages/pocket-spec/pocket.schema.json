@@ -257,6 +257,59 @@
           "items": { "$ref": "#/$defs/serviceName" }
         }
       }
+    },
+    "sourceSpec": {
+      "type": "object",
+      "description": "External public GitHub repository tracked alongside this Pocket, optionally pinned to a commit or tag and forwarded to container builds via buildArg.",
+      "required": ["repo"],
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "Public GitHub repository in owner/repo form.",
+          "pattern": "^(?![A-Za-z0-9-]*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!.*\\.\\.)(?:[A-Za-z0-9_]|[A-Za-z0-9_][A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])$"
+        },
+        "branch": {
+          "type": "string",
+          "description": "Optional upstream branch to monitor for new commits (e.g. main or master).",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^(?!HEAD(?![\\s\\S]))(?!refs/)(?!/)(?!.*(?://|\\.\\.))(?!.*\\.lock(?![\\s\\S]))(?:[A-Za-z0-9_]|[A-Za-z0-9_][A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])(?:/(?:[A-Za-z0-9_]|[A-Za-z0-9_][A-Za-z0-9._-]{0,98}[A-Za-z0-9_-]))*$"
+        },
+        "commit": {
+          "type": "string",
+          "description": "Pinned lowercase hexadecimal Git commit SHA (7 to 40 chars; full 40-char SHA recommended). Mutually exclusive with tag.",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "tag": {
+          "type": "string",
+          "description": "Pinned release or Git tag name. Mutually exclusive with commit.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(?![-/])(?!.*\\.\\.)(?!.*/$)[^\\s\\u0000-\\u001f\\u007f?#%\\\\]+$"
+        },
+        "buildArg": {
+          "type": "string",
+          "description": "Optional Docker/Podman --build-arg name automatically populated with the pinned commit or tag during local container builds.",
+          "maxLength": 128,
+          "pattern": "^(?!(?:HOST|PORT|DATA_DIR)(?![\\s\\S]))(?!POCKETS_)[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])$"
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": ["commit", "tag"]
+          }
+        },
+        {
+          "if": {
+            "required": ["buildArg"]
+          },
+          "then": {
+            "anyOf": [{ "required": ["commit"] }, { "required": ["tag"] }]
+          }
+        }
+      ]
     }
   },
   "properties": {
@@ -489,6 +542,13 @@
           }
         }
       }
+    },
+    "sources": {
+      "type": "object",
+      "description": "External public GitHub repositories tracked alongside this Pocket for upstream updates and optional pinned buildArg injection.",
+      "maxProperties": 16,
+      "propertyNames": { "$ref": "#/$defs/serviceName" },
+      "additionalProperties": { "$ref": "#/$defs/sourceSpec" }
     }
   },
   "if": {

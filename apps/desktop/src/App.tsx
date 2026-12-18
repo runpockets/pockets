@@ -18,7 +18,11 @@ import ExternalWorkspace, {
   type PocketizeSourceInfo,
 } from "./ExternalWorkspace";
 import type { GuidedPreviewPhase } from "./ExampleGuidedPreview";
-import type { UpstreamStatus, UpstreamSummary } from "./UpstreamUpdates";
+import {
+  summarizeUpstreamStatus,
+  type UpstreamStatus,
+  type UpstreamSummary,
+} from "./UpstreamUpdates";
 
 const UPSTREAM_INITIAL_DELAY_MS = 5_000;
 const UPSTREAM_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -583,7 +587,8 @@ export default function App() {
   const handleUpstreamStatusChange = useCallback(
     (projectId: string, status: UpstreamStatus) => {
       setUpstreamByProject((prev) => {
-        if (status.state === "unlinked" || status.state === "noRemote") {
+        const summary = summarizeUpstreamStatus(status);
+        if (!summary) {
           if (!(projectId in prev)) return prev;
           const next = { ...prev };
           delete next[projectId];
@@ -591,14 +596,7 @@ export default function App() {
         }
         return {
           ...prev,
-          [projectId]: {
-            state: status.state,
-            mode: status.mode,
-            currentVersion: status.currentVersion,
-            upstreamVersion: status.upstreamVersion,
-            latestRef: status.latestRef,
-            behind: status.behind,
-          },
+          [projectId]: summary,
         };
       });
     },

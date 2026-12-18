@@ -47,6 +47,18 @@ Sensitive paths (`.git`, `.env*`, `.ssh`, `.aws`, `credentials.json`, private
 keys/certs) and build/local data directories (`node_modules`, `dist`, `target`,
 `data`) remain strictly blocked and cannot be included.
 
+The optional `sources` map (up to 16 entries, supported in both `v1alpha1` and
+`v1alpha2`) declares external public GitHub repositories tracked alongside the
+Pocket (for example, a companion backend or indexer repo). Each entry requires
+`repo` (`owner/repo`) and accepts an optional `branch`, a pinned `commit`
+(7–40 lowercase hex chars) or `tag` (mutually exclusive), and an optional
+`buildArg` (requires a pinned `commit` or `tag`; Pockets automatically passes
+`--build-arg <buildArg>=<pinned-ref>` during local container builds). Pockets
+polls every declared source alongside the Pocket's own Git remote, surfacing
+per-source update counts, commit/release notes, GitHub diff links, and an AI
+upgrade prompt without modifying `pocket.yaml` or restarting running containers
+automatically.
+
 Health checks are absolute HTTP paths, beginning with a single `/`, with no whitespace, fragments, or query strings. Storage paths are absolute container paths composed of ordinary alphanumeric, underscore, dot, or hyphen segments; `.` and `..` segments are prohibited. The bundled example remains fixed; locally imported source projects use this same manifest subset plus a reviewed, filtered build context. A manifest never supplies a host port, host mount, executable, arbitrary command, environment secret value, or privilege flag.
 
 The runtime allocates a loopback-only port and one engine-managed named volume. Stop preserves the volume. Managed project builds require explicit approval in Pockets; runtime launch pins the resulting immutable image ID instead of trusting the manifest's mutable image tag. The manifest never supplies a build command.

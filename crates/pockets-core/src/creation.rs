@@ -725,9 +725,16 @@ pub(crate) async fn build_candidate_image_with_runtime(
         progress.mark_succeeded();
         prepared
     } else {
-        let image_id =
-            builder::build_image_with_runtime(rt, &context, &build_dir, &project_id, progress)
-                .await?;
+        let source_build_args = record.manifest.source_build_args();
+        let image_id = builder::build_image_with_runtime_and_args(
+            rt,
+            &context,
+            &build_dir,
+            &project_id,
+            &source_build_args,
+            progress,
+        )
+        .await?;
         progress.append_line(&format!(
             "[pockets] Image built in {}.",
             builder::format_elapsed(build_started.elapsed())

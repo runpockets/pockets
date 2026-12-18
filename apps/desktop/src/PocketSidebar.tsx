@@ -424,9 +424,11 @@ export default function PocketSidebar({
         ? `Upstream update available (${formatVersionTag(upstream.upstreamVersion)})`
         : upstream.state === "diverged"
           ? "Upstream update available (local changes)"
-          : upstream.behind > 0
-            ? `Upstream update available (${upstream.behind} new ${upstream.behind === 1 ? "commit" : "commits"})`
-            : "Upstream update available"
+          : upstream.sourceUpdates && upstream.sourceUpdates > 0
+            ? `Upstream update available (${upstream.sourceUpdates} tracked ${upstream.sourceUpdates === 1 ? "repo has" : "repos have"} updates)`
+            : upstream.behind > 0
+              ? `Upstream update available (${upstream.behind} new ${upstream.behind === 1 ? "commit" : "commits"})`
+              : "Upstream update available"
       : undefined;
     const localTitle = showLocalUpdate
       ? project.unsyncedChanges === true

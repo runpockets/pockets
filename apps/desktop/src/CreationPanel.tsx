@@ -92,6 +92,16 @@ export interface ProjectManifest {
   };
   previewApis?: PreviewApi[];
   runtimeVariables?: RuntimeVariable[];
+  sources?: Record<
+    string,
+    {
+      repo: string;
+      branch?: string;
+      commit?: string;
+      tag?: string;
+      buildArg?: string;
+    }
+  >;
   v2?: {
     compatibility?: {
       architectures?: string[];
@@ -4128,8 +4138,9 @@ function ProjectCard({
               </div>
             </details>
 
-            {/* Upstream Git updates (for Hub/GitHub-pulled or remote-tracked Pockets). */}
-            {project.developmentLinked && (
+            {/* Upstream Git updates (for Hub/GitHub-pulled, remote-tracked, or multi-source Pockets). */}
+            {(project.developmentLinked ||
+              Object.keys(project.manifest.sources ?? {}).length > 0) && (
               <UpstreamUpdates
                 projectId={project.id}
                 built={built}

@@ -900,11 +900,13 @@ async fn reconfigure_podman_external_drives_macos(
                 }
             }
         } else {
-            let new_image_id = match builder::build_image_with_runtime(
+            let source_build_args = entry.project.installed_manifest().source_build_args();
+            let new_image_id = match builder::build_image_with_runtime_and_args(
                 &new_rt,
                 &snapshot_dir,
                 &build_out_dir,
                 &entry.project.id,
+                &source_build_args,
                 &progress,
             )
             .await
