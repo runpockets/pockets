@@ -6,35 +6,40 @@ installation and updates without needing a model connection for this workflow.
 
 ## Normal user workflow
 
-1. Choose **New pocket**, enter a project name (and optional custom folder slug),
-   then choose **Create project…**. The folder picker selects a parent
-   directory; Pockets creates a new subfolder and registers a linked draft. It
-   never overwrites existing folders or executes code during creation.
-2. For an existing local folder, open **Or start from an existing Pocket → Local folder** and
-   choose **Choose local folder…**:
-   - If the folder already contains `pocket.yaml`, Pockets shows its manifest
-     name and ID and lets you click **Link folder** (or run `pockets link .`).
-   - If the folder does not contain `pocket.yaml`, Pockets lets you name the
-     new Pocket and click **Pocketize** to create a fresh starter Pocket inside
-     a `pocket/` subfolder of the selected project (with a **Change location**
-     option if you prefer a separate folder), then opens the workspace with a
-     one-click **Copy AI prompt** card so your coding tool can stay in the same
-     workspace and build the Pocket with Live Preview.
-   - Developers who want to wrap an existing repository in place with a custom
-     `Containerfile` can run `pockets init [path]` from the CLI.
+1. In **New pocket**, enter a **Pocket name**. Check **Folder & ID**, then choose
+   **Choose folder…**. Select a parent directory or type a path and press Enter.
+   On a remote dashboard the folders belong to the displayed host. Check the
+   full destination and choose **Create here**. Pockets writes a new subfolder
+   and registers a linked draft. Nothing runs during creation.
+   - Choose a folder outside other linked Pockets so their source snapshots stay
+     separate. The picker offers a sibling location when you are inside one.
+   - A moved or missing folder stays reserved by its Pocket. Open **Manage
+     existing Pocket** to relink or unlink it, or use a different destination.
+2. To work with an existing folder, open **Local folder** and select
+   **Choose local folder…**.
+   - For a folder with `pocket.yaml`, check the displayed name and ID and choose
+     **Link folder** (or run `pockets link .`).
+   - **Create separate folder** puts a fresh starter in a `pocket/` subfolder
+     when available. Choose **Change location** to put it elsewhere. The
+     starter leaves existing files alone and gives you a prompt for your coding tool.
+   - **Adapt this folder in place** is preselected on a non-default Git branch
+     when available. Check the list of changes before choosing **Adapt & link
+     folder**. This adds a manifest, missing Pocket instructions and ignore
+     files, and a placeholder Containerfile if needed. It may append a section
+     to an existing `AGENTS.md`. A detected Compose file is referenced in place.
+     The CLI equivalent is `pockets init [path]`.
 3. Use **Open folder** or **Copy folder path** beside the linked path. Open the
    folder as your coding tool’s workspace. The starter’s `AGENTS.md` points to
    the runtime requirements in `POCKETS.md`.
-4. **Or start from an existing Pocket → GitHub / Paste Compose / Guided Example:**
+4. You can also start from a catalog entry, repository, Compose file or example.
+   - **Pockets Hub** copies a selected Pocket into Drafts for review.
    - **GitHub** lets you pull any public Pocket repository directly, or wrap/import any non-Pocket GitHub repository (`Create wrapper`, `Import Compose`, or `Download source`).
-   - **Paste Compose** lets you paste any upstream Docker Compose snippet to scaffold a `pockets.dev/v1alpha2` Pocket directly.
-   - **Guided Example** (`My todo list`) walks through editing and previewing a ready-to-run starter Pocket.
+   - **Paste Compose** saves the YAML as source. Remove credentials before pasting. Use references such as `${DB_PASSWORD}`, declare the corresponding secrets under `runtimeVariables` and set their values in **Runtime variables**. Pockets checks common environment keys for inline credentials. Review the rest of the file yourself. Inspection alone does not establish build readiness.
+   - **Try a guided example** creates a real Todo List draft. Choose **Start walkthrough** for the simulated coding session. Copying the prompt is optional.
    - When importing a non-Pocket repository, you can leave **Watch upstream repository for updates** checked (or add a watched GitHub repo later under **Updates → Watch upstream** / **Watch upstream repo…** on any linked Pocket — an explicit watch takes precedence over a Git `origin` remote so publishing a wrapper to your own GitHub repo never disables upstream release alerts).
    - For Git forks with a secondary `upstream` remote (`git remote add upstream ...`), Pockets automatically checks `upstream` ahead of `origin` so fork maintainers on a dedicated `pockets` branch receive upstream alerts and tailored merge prompts. See [Pockets Hub — Maintaining an upstream repository](pockets-hub.md#maintaining-an-upstream-repository-for-pockets-hub).
    - Watched repositories track new GitHub releases, tags, and commits. Because wrapped Pockets are adapted rather than direct Git clones of a Pocket repo, Pockets does not auto-pull them — when a new release appears, click **Copy AI upgrade prompt** to have your coding tool review and apply the upgrade, then click **Update** in Pockets.
-5. Choose **Start** in the preview pane. Saved source edits refresh automatically
-   while you iterate in your coding tool. Preview data is separate and
-   disposable; preview Stop discards it and keeps the preview stopped.
+5. For a starter, choose **Start** in the preview pane. Saved edits refresh automatically while you work in your coding tool. Stopping Preview discards its temporary data. Compose Pockets skip Live Preview. Adapt and validate their configuration before building.
 6. Choose **Build & start** for the first installation or **Update** for an
    installed app (Pockets automatically syncs your linked folder before
    building, or you can click **Sync source** first to review changes). These
@@ -51,11 +56,11 @@ builds into the isolated preview sandbox) on Docker or Podman. Use **Preview API
 access** for approved, read-only HTTPS requests. Use clearly labeled sample data for
 unsupported connections. See [live preview](live-preview.md) for the runtime contract.
 
-Source capture excludes local data, secrets and caches. It never copies local
+Source capture filters out local data directories, common credential files and caches. Keep secrets out of source files. It never copies local
 development `data/` into installed volumes. Source history remains in Pockets;
 while linked, restore in your coding tool and Sync rather than overwriting the
 external folder from a managed revision. If creation fails after writing files,
-the error gives their location so you can review and Link project to recover.
+review the reported location. For a complete starter, use **Local folder → Link folder** to recover. For an import, check whether Pockets removed the incomplete folder before retrying.
 
 ## Runtime variables
 

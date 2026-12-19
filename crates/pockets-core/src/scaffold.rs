@@ -126,12 +126,7 @@ pub(crate) fn create_with_id(
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_bytes())),
     )?;
-    crate::development::link(store, None, &destination).map_err(|error| {
-        format!(
-            "{error} Source was left at {}. Review it, then use Link project to register it.",
-            destination.display()
-        )
-    })
+    register_starter(store, &destination)
 }
 
 /// Create the guided example Todo List Pocket inside `examples_root` (outside
@@ -146,6 +141,7 @@ pub(crate) fn create_example_todo(
     std::fs::create_dir_all(examples_root)
         .map_err(|e| format!("Cannot prepare the examples folder: {e}"))?;
 
+    let canonical_root = std::fs::canonicalize(examples_root).map_err(|e| e.to_string())?;
     let mut chosen_slug = None;
     for suffix in 1u32..=99 {
         let candidate = if suffix == 1 {
@@ -159,7 +155,11 @@ pub(crate) fn create_example_todo(
                 .trim_end_matches('-');
             format!("{prefix}{tag}")
         };
-        if !examples_root.join(&candidate).exists() {
+        let dest = examples_root.join(&candidate);
+        if !dest.exists()
+            && crate::development::enclosing_project(store, &canonical_root.join(&candidate))?
+                .is_none()
+        {
             chosen_slug = Some(candidate);
             break;
         }
@@ -177,9 +177,13 @@ pub(crate) fn create_example_todo(
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_bytes())),
     )?;
-    crate::development::link(store, None, &destination).map_err(|error| {
+    register_starter(store, &destination)
+}
+
+fn register_starter(store: &Store, destination: &Path) -> Result<Project, String> {
+    crate::development::register_new(store, destination).map_err(|error| {
         format!(
-            "{error} Source was left at {}. Review it, then use Link project to register it.",
+            "{error} Source was left at {}. Review it, then use Local folder → Link folder to register it.",
             destination.display()
         )
     })
@@ -199,10 +203,10 @@ pub(crate) fn write_new_folder<'a>(
     }
     let parent = std::fs::canonicalize(selected_parent).map_err(|e| e.to_string())?;
     let destination: PathBuf = parent.join(slug);
-    crate::development::reject_managed_folder(store, &destination)?;
+    crate::development::check_new_destination(store, &destination)?;
     std::fs::create_dir(&destination).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            "That folder already exists. Choose another folder name, or use Link project for existing source.".to_owned()
+            "That folder already exists. Choose another folder name, or use Local folder → Link folder for existing source.".to_owned()
         } else {
             format!("Cannot create the project folder: {e}")
         }
@@ -276,6 +280,9 @@ mod tests {
         assert!(runtime_instructions.contains("SameSite=Lax"));
         assert!(runtime_instructions.contains("X-Forwarded-Proto"));
         assert!(runtime_instructions.contains("error boundary"));
+        assert!(runtime_instructions.contains("Launcher & Preview iframe compatibility"));
+        assert!(runtime_instructions.contains("X-Frame-Options"));
+        assert!(runtime_instructions.contains("frame-ancestors"));
         let basic_report = crate::validate::validate_path(&folder);
         assert!(
             basic_report.ready_to_build,
@@ -351,15 +358,89 @@ mod tests {
     }
 
     #[test]
-    fn registration_failure_leaves_new_source_available_to_recover_by_linking() {
+    fn missing_linked_paths_are_reserved_even_for_different_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let old = create(&store, temp.path(), "Original", "notes").unwrap();
+        let notes = temp.path().join("notes");
+        let archive = temp.path().join("archive");
+        std::fs::rename(&notes, &archive).unwrap();
+        for id in ["notes", "different"] {
+            let err = create_with_id(&store, temp.path(), "Fresh", id, "notes").unwrap_err();
+            assert!(err.contains("Original"));
+            assert!(!notes.exists());
+        }
+        std::fs::create_dir(&notes).unwrap();
+        assert!(crate::pocketize::pocketize(&store, &notes, "Fresh", "notes").is_err());
+        assert!(!notes.join("pocket.yaml").exists());
+        std::fs::remove_dir(&notes).unwrap();
+        std::fs::remove_dir_all(archive).unwrap();
+        assert!(create(&store, temp.path(), "Fresh", "notes").is_err());
+        assert!(!notes.exists());
+        assert_eq!(store.list().unwrap(), vec![old]);
+    }
+
+    #[test]
+    fn nested_destination_rejected_while_sibling_leaves_parent_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let parent = create(&store, temp.path(), "Parent", "parent").unwrap();
+        let root = temp.path().join("parent");
+        for dir in [&root, &root.join("lib")] {
+            assert!(create(&store, dir, "Child", "child")
+                .unwrap_err()
+                .contains("Parent"));
+            assert!(!dir.join("child").exists());
+        }
+        create(&store, temp.path(), "Child", "child").unwrap();
+        assert!(!crate::development::has_unsynced_changes(&store, &parent));
+        assert!(crate::development::register_new(&store, &root).is_err());
+        assert_eq!(
+            crate::development::link(&store, None, &root).unwrap().id,
+            parent.id
+        );
+    }
+
+    #[test]
+    fn yaml_ids_are_strings_in_both_starters() {
+        for id in ["001", "2026", "true", "null"] {
+            for files in [
+                render("Test", id).unwrap(),
+                render_example_todo("Test", id).unwrap(),
+            ] {
+                let val: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&files["pocket.yaml"]).unwrap();
+                assert_eq!(val["metadata"]["id"].as_str(), Some(id));
+            }
+        }
+    }
+
+    #[test]
+    fn post_write_registration_failure_reports_the_recovery_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let dest = write_new_folder(
+            &store,
+            temp.path(),
+            "notes",
+            [("server.js", b"unfinished".as_slice())],
+        )
+        .unwrap();
+        let error = register_starter(&store, &dest).unwrap_err();
+        assert!(error.contains("Local folder → Link folder"));
+        assert!(error.contains(dest.to_str().unwrap()));
+        assert!(dest.join("server.js").exists());
+    }
+
+    #[test]
+    fn unreadable_store_stops_creation_before_writing() {
         let temp = tempfile::tempdir().unwrap();
         let invalid_store = temp.path().join("projects-file");
         std::fs::write(&invalid_store, "keep existing file").unwrap();
         let store = Store::new(invalid_store.clone());
         let error = create(&store, temp.path(), "Recoverable", "recoverable").unwrap_err();
-        assert!(error.contains("Source was left at"));
-        assert!(error.contains("Link project"));
-        assert!(temp.path().join("recoverable/server.js").is_file());
+        assert!(error.contains("could not be read"));
+        assert!(!temp.path().join("recoverable").exists());
         assert_eq!(
             std::fs::read_to_string(invalid_store).unwrap(),
             "keep existing file"
@@ -422,5 +503,10 @@ mod tests {
             create_example_todo(&store, &examples_root, "My todo list", "my-todo-list").unwrap();
         assert_eq!(second.manifest.metadata.id, "my-todo-list-2");
         assert_ne!(first.id, second.id);
+        std::fs::rename(&first_dir, temp.path().join("moved")).unwrap();
+        let third =
+            create_example_todo(&store, &examples_root, "My todo list", "my-todo-list").unwrap();
+        assert_eq!(third.manifest.metadata.id, "my-todo-list-3");
+        assert!(!first_dir.exists());
     }
 }

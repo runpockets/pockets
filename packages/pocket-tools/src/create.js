@@ -13,7 +13,7 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { validateManifestFile } from "./validate.js";
+import { validateManifestText } from "./validate.js";
 
 const TEMPLATE_DIR = fileURLToPath(
   new URL("../../../templates/basic-pocket/", import.meta.url),
@@ -186,6 +186,18 @@ export async function createPocket(target) {
     return result;
   }
 
+  const manifest = await validateManifestText(
+    template.rendered.find(({ relative }) => relative === MANIFEST_NAME)
+      .contents,
+    path.join(destPath, MANIFEST_NAME),
+  );
+  if (!manifest.ok) {
+    result.errors = manifest.errors.map(
+      (message) => `generated ${MANIFEST_NAME} is invalid: ${message}`,
+    );
+    return result;
+  }
+
   const partialNote = `partial project left at ${destPath}; review and remove it manually`;
 
   try {
@@ -210,17 +222,6 @@ export async function createPocket(target) {
     }
   } catch (err) {
     result.errors.push(`failed writing project files: ${err.message}`);
-    result.errors.push(partialNote);
-    return result;
-  }
-
-  const manifest = await validateManifestFile(
-    path.join(destPath, MANIFEST_NAME),
-  );
-  if (!manifest.ok) {
-    for (const message of manifest.errors) {
-      result.errors.push(`generated ${MANIFEST_NAME} is invalid: ${message}`);
-    }
     result.errors.push(partialNote);
     return result;
   }

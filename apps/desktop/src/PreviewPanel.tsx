@@ -646,6 +646,14 @@ export default function PreviewPanel({
               className="preview-iframe"
               sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
             />
+          ) : installedView?.running ? (
+            <div className="preview-viewport-prompt">
+              <p className="preview-empty-title">Remote URL unavailable</p>
+              <p className="hint">
+                Enable Tailscale sharing on this Pocket to view it from this
+                device.
+              </p>
+            </div>
           ) : (
             <div className="preview-viewport-prompt">
               <p className="preview-empty-title">Installed Pocket is stopped</p>
@@ -677,15 +685,20 @@ export default function PreviewPanel({
                 <div className="preview-empty-guide">
                   <p className="preview-empty-title">Live workspace preview</p>
                   <p className="muted preview-empty">
-                    Create or link a project to begin. In its development
-                    workspace, choose Start to preview saved edits from your
-                    coding tool.
+                    Create or link a Pocket to begin. For a starter, choose
+                    Start to preview saved edits from your coding tool.
                   </p>
                   <ol className="preview-empty-steps">
                     <li>Create a starter folder or link an existing Pocket</li>
                     <li>Edit source files in your preferred coding tool</li>
-                    <li>Watch live reloads here, then Sync &amp; Build</li>
+                    <li>
+                      Choose Build &amp; start when you’re ready to install
+                    </li>
                   </ol>
+                  <p className="muted preview-empty">
+                    Compose Pockets skip Live Preview. Adapt the configuration,
+                    then choose Build &amp; start.
+                  </p>
                 </div>
               ) : (
                 <p className="muted preview-empty">

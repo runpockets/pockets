@@ -172,4 +172,80 @@ describe("api RPC bridge", () => {
       "noopener,noreferrer",
     );
   });
+
+  it("aborts an in-flight backup export and notifies the daemon when cancelled", async () => {
+    let downloadSignal: AbortSignal | undefined;
+    let resolveCancelRpc!: (response: Response) => void;
+    const cancelRpcResponse = new Promise<Response>((resolve) => {
+      resolveCancelRpc = resolve;
+    });
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/projects/p-1/backup") {
+        downloadSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      if (url === "/api/rpc/cancel_export_project_data") {
+        return cancelRpcResponse;
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const exportPromise = invoke<string | null>("export_project_data", {
+      id: "p-1",
+    });
+    let exportSettled = false;
+    void exportPromise.then(() => {
+      exportSettled = true;
+    });
+
+    const cancelPromise = invoke<boolean>("cancel_export_project_data", {
+      id: "p-1",
+    });
+    expect(downloadSignal?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/rpc/cancel_export_project_data",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ id: "p-1" }),
+      }),
+    );
+
+    // Export waits for the daemon cancel RPC (cleanup/restart) before settling.
+    await Promise.resolve();
+    expect(exportSettled).toBe(false);
+
+    resolveCancelRpc(
+      new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(await cancelPromise).toBe(true);
+    expect(await exportPromise).toBeNull();
+  });
+
+  it("treats an HTTP 499 cancelled backup response as null rather than an error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: "Backup export cancelled.",
+            cancelled: true,
+          }),
+          { status: 499, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+
+    const result = await invoke<string | null>("export_project_data", {
+      id: "p-2",
+    });
+    expect(result).toBeNull();
+  });
 });

@@ -39,6 +39,7 @@ async fn http_get_json(client: &reqwest::Client, url: &str) -> Result<serde_json
 }
 
 async fn run_multi_service_suite(engine: EngineKind) -> Result<(), String> {
+    let _ports = crate::local_sites::lock_live_test_ports()?;
     let tag_prefix = format!("[multi_service_live:{}]", engine.as_str());
     let (rt, _) = engine::resolve_runtime(engine).await?;
 

@@ -266,9 +266,23 @@
   color: var(--on-accent);
 }
 
+/* Restate fill, border, and foreground: global `button:disabled` would
+   otherwise swap in `--text-dim` and `--border` on top of the accent fill,
+   producing unreadable low-contrast text while updating or restarting. */
 .app-update-primary:disabled {
-  opacity: 0.65;
+  border-color: color-mix(in srgb, var(--accent) 82%, var(--surface));
+  background: color-mix(in srgb, var(--accent) 82%, var(--surface));
+  color: var(--on-accent);
   cursor: default;
+}
+
+/* Match the button's `--on-accent` foreground instead of the global amber
+   `--warn` spinner border, which clashes with the accent fill. */
+.app-update-primary .spinner {
+  width: 12px;
+  height: 12px;
+  border-color: currentColor;
+  border-right-color: transparent;
 }
 
 .app-update-secondary {

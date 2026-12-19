@@ -24,3 +24,8 @@ compose:
     temp_cache:
       type: managed
       backupPolicy: exclude
+runtimeVariables:
+  - name: POSTGRES_PASSWORD
+    kind: secret
+    required: true
+    purpose: Initialize the disposable PostgreSQL database.

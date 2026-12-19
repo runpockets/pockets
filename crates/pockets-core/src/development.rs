@@ -272,10 +272,70 @@ fn write_link(store: &Store, link: &Link) -> Result<(), String> {
     Ok(())
 }
 
+pub struct LinkedRoot {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Find the outermost linked project containing a directory, including the
+/// directory itself. A link reserves its canonical path even while offline.
+pub fn enclosing_project(store: &Store, folder: &Path) -> Result<Option<LinkedRoot>, String> {
+    let mut enclosing: Option<LinkedRoot> = None;
+    for project in store.list()? {
+        if let Some(root) = linked_folder(store, &project.id)? {
+            if folder.starts_with(&root)
+                && enclosing
+                    .as_ref()
+                    .is_none_or(|current| current.path.starts_with(&root))
+            {
+                enclosing = Some(LinkedRoot {
+                    id: project.id,
+                    name: project.manifest.metadata.name,
+                    path: root,
+                });
+            }
+        }
+    }
+    Ok(enclosing)
+}
+
+pub(crate) fn check_new_destination(store: &Store, path: &Path) -> Result<(), String> {
+    let dest = canonical_location(path)?;
+    reject_managed_folder(store, &dest)?;
+    if let Some(LinkedRoot {
+        name, path: root, ..
+    }) = enclosing_project(store, &dest)?
+    {
+        if root == dest {
+            return Err(format!("This folder is already linked to “{name}”. Choose another folder or manage that Pocket to relink or unlink its source."));
+        }
+        let sibling = root
+            .parent()
+            .map(crate::fs_browser::abbreviate_home_dir)
+            .unwrap_or_default();
+        return Err(format!("This folder is inside “{name}”. Its files would enter that Pocket’s source snapshot. Choose a folder outside it, such as {sibling}."));
+    }
+    Ok(())
+}
+
+pub(crate) fn register_new(store: &Store, folder: &Path) -> Result<Project, String> {
+    link_folder(store, None, folder, true)
+}
+
 /// Link a folder to an existing Pocket or register it once as a new draft.
 /// Linking captures an initial snapshot only for a new project. Attaching or
 /// relinking an existing project does not change its working/installed source.
 pub fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project, String> {
+    link_folder(store, id, selected, false)
+}
+
+fn link_folder(
+    store: &Store,
+    id: Option<&str>,
+    selected: &Path,
+    creating: bool,
+) -> Result<Project, String> {
     let metadata = std::fs::symlink_metadata(selected)
         .map_err(|error| format!("The selected folder could not be read: {error}"))?;
     if !metadata.is_dir() {
@@ -296,9 +356,16 @@ pub fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project,
     }
     let projects = store.list()?;
     for project in &projects {
-        if let Some(previous) =
-            read_link(store, &project.id)?.filter(|link| link.folder.as_ref() == Some(&folder))
-        {
+        let Some(previous) = read_link(store, &project.id)? else {
+            continue;
+        };
+        let Some(root) = previous.folder.as_ref() else {
+            continue;
+        };
+        if root == &folder {
+            if creating {
+                return Err(format!("This folder is already linked to “{}”. Choose another folder or manage that Pocket.", project.manifest.metadata.name));
+            }
             if id.is_some_and(|id| id != project.id) {
                 return Err(
                     "This folder is already linked to another Pocket. Unlink it there first."
@@ -306,6 +373,15 @@ pub fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project,
                 );
             }
             let current_identity = folder_identity(&metadata);
+            if id.is_none() {
+                if !same_persisted_identity(previous.identity.as_ref(), current_identity.as_ref())
+                    || project.manifest.metadata.id != manifest.metadata.id
+                {
+                    return Err(format!("The folder linked to “{}” has changed. Use Relink folder on that Pocket or choose another folder.", project.manifest.metadata.name));
+                }
+                crate::source::enforce_storage_pinned(project, &manifest)?;
+                return Ok(project.clone());
+            }
             let link = Link {
                 version: 1,
                 project_id: project.id.clone(),
@@ -323,6 +399,11 @@ pub fn link(store: &Store, id: Option<&str>, selected: &Path) -> Result<Project,
             };
             write_link(store, &link)?;
             return Ok(project.clone());
+        }
+        if id != Some(project.id.as_str())
+            && (folder.starts_with(root) || root.starts_with(&folder))
+        {
+            return Err(format!("This folder overlaps the linked source of “{}”. Choose a separate folder so their source snapshots stay independent.", project.manifest.metadata.name));
         }
     }
     let (project, created) = match id {

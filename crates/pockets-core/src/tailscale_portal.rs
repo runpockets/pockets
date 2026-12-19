@@ -42,6 +42,15 @@ const FAVICON_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 /// Maximum time to wait for a Pocket start/stop lifecycle call triggered from the launcher.
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Bounded timeout for probing whether a running Pocket can be embedded in the portal iframe.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// Maximum response head bytes read when probing a Pocket's framing headers.
+const MAX_PROBE_HEAD_BYTES: usize = 16 * 1024;
+
+/// Maximum same-origin redirects followed during a Pocket embeddability probe.
+const MAX_PROBE_REDIRECTS: usize = 3;
+
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Referrer-Policy: no-referrer\r\n\
@@ -521,6 +530,552 @@ fn validate_control_request(
     Ok((entry.id.clone(), action))
 }
 
+fn is_probe_target(target: &str) -> bool {
+    let raw_path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+    raw_path.trim_start_matches('/').starts_with("_probe/")
+}
+
+fn percent_decode_path_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FrameEmbedCheck {
+    Allowed,
+    Blocked { header: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RedirectTarget {
+    SameOriginPath(String),
+    CrossOrigin(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeVerdict {
+    Embeddable,
+    Blocked {
+        reason: &'static str,
+        header: Option<String>,
+        message: String,
+    },
+    Unreachable {
+        message: String,
+    },
+}
+
+fn csp_host_matches(pattern: &str, portal_dns: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return false;
+        }
+        let dns_lower = portal_dns.to_ascii_lowercase();
+        let dot_suffix = format!(".{}", suffix.to_ascii_lowercase());
+        return dns_lower.len() > dot_suffix.len() && dns_lower.ends_with(&dot_suffix);
+    }
+    pattern.eq_ignore_ascii_case(portal_dns)
+}
+
+fn csp_source_allows_portal(token: &str, portal_dns: &str, pocket_port: u16) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("'none'") {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("'self'") {
+        return pocket_port == 443;
+    }
+    if trimmed == "*" || trimmed.eq_ignore_ascii_case("https:") {
+        return true;
+    }
+    // Reject other schemes like `http:`, `data:`, etc.
+    if trimmed.ends_with(':') && !trimmed.contains("://") {
+        return false;
+    }
+    let rest = if let Some((scheme, after)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") {
+            return false;
+        }
+        after
+    } else {
+        trimmed
+    };
+    // Strip optional path suffix.
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') => (h, Some(p)),
+        _ => (authority, None),
+    };
+    if !csp_host_matches(host, portal_dns) {
+        return false;
+    }
+    match port_opt {
+        None => true, // Default HTTPS port 443 matches the portal origin.
+        Some("*") => true,
+        Some("443") => true,
+        Some(_) => false,
+    }
+}
+
+fn evaluate_frame_headers(
+    headers: &[(String, String)],
+    portal_dns: &str,
+    pocket_port: u16,
+) -> FrameEmbedCheck {
+    let mut has_frame_ancestors = false;
+
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-security-policy") {
+            for directive in value.split(';') {
+                let mut parts = directive.split_whitespace();
+                let Some(dir_name) = parts.next() else {
+                    continue;
+                };
+                if !dir_name.eq_ignore_ascii_case("frame-ancestors") {
+                    continue;
+                }
+                has_frame_ancestors = true;
+                let sources: Vec<&str> = parts.collect();
+                let allowed = sources
+                    .iter()
+                    .any(|src| csp_source_allows_portal(src, portal_dns, pocket_port));
+                if !allowed {
+                    let raw_dir = directive.trim();
+                    return FrameEmbedCheck::Blocked {
+                        header: format!("Content-Security-Policy: {raw_dir}"),
+                        message: format!(
+                            "This Pocket blocks embedded viewing ({raw_dir}) from https://{portal_dns}. Open it directly in a new tab instead."
+                        ),
+                    };
+                }
+            }
+        }
+    }
+
+    // Per CSP3, a `frame-ancestors` directive obsoletes `X-Frame-Options`.
+    if !has_frame_ancestors {
+        let portal_origin = format!("https://{portal_dns}");
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("x-frame-options") {
+                continue;
+            }
+            for token in value.split(',') {
+                let norm = token.trim();
+                if norm.is_empty() {
+                    continue;
+                }
+                if norm.eq_ignore_ascii_case("DENY") {
+                    return FrameEmbedCheck::Blocked {
+                        header: "X-Frame-Options: DENY".to_owned(),
+                        message: "This Pocket sets X-Frame-Options: DENY, which prevents embedded viewing in Safari. Open it directly in a new tab instead.".to_owned(),
+                    };
+                }
+                if norm.eq_ignore_ascii_case("SAMEORIGIN") && pocket_port != 443 {
+                    return FrameEmbedCheck::Blocked {
+                        header: "X-Frame-Options: SAMEORIGIN".to_owned(),
+                        message: format!(
+                            "This Pocket sets X-Frame-Options: SAMEORIGIN, which Safari blocks across ports (:443 to :{pocket_port}). Open it directly in a new tab instead."
+                        ),
+                    };
+                }
+                if let Some(rest) = norm.strip_prefix("ALLOW-FROM ").or_else(|| {
+                    norm.get(..11)
+                        .filter(|p| p.eq_ignore_ascii_case("ALLOW-FROM "))
+                        .map(|_| &norm[11..])
+                }) {
+                    let allowed_origin = rest.trim().trim_end_matches('/');
+                    if !allowed_origin.eq_ignore_ascii_case(&portal_origin) {
+                        return FrameEmbedCheck::Blocked {
+                            header: format!("X-Frame-Options: {norm}"),
+                            message: "This Pocket restricts framing via X-Frame-Options. Open it directly in a new tab instead.".to_owned(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    FrameEmbedCheck::Allowed
+}
+
+fn resolve_probe_redirect(
+    current_path: &str,
+    location: &str,
+    dns_name: &str,
+    pocket_port: u16,
+) -> RedirectTarget {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return RedirectTarget::CrossOrigin(loc.to_owned());
+    }
+    let normalized = if loc.starts_with("//") {
+        Cow::Owned(format!("https:{loc}"))
+    } else {
+        Cow::Borrowed(loc)
+    };
+    if normalized.starts_with('/') {
+        let without_fragment = normalized
+            .split_once('#')
+            .map(|(before, _)| before)
+            .unwrap_or(&normalized);
+        return RedirectTarget::SameOriginPath(without_fragment.to_owned());
+    }
+    if let Some((scheme, rest)) = normalized.split_once("://") {
+        let expected_authority = format!("{dns_name}:{pocket_port}");
+        let (authority, tail) = match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if scheme.eq_ignore_ascii_case("https")
+            && authority.eq_ignore_ascii_case(&expected_authority)
+        {
+            let without_fragment = tail
+                .split_once('#')
+                .map(|(before, _)| before)
+                .unwrap_or(tail);
+            let next_path = if without_fragment.is_empty() {
+                "/".to_owned()
+            } else if without_fragment.starts_with('?') {
+                format!("/{without_fragment}")
+            } else {
+                without_fragment.to_owned()
+            };
+            return RedirectTarget::SameOriginPath(next_path);
+        }
+        return RedirectTarget::CrossOrigin(normalized.into_owned());
+    }
+    // Relative path without leading slash.
+    let without_fragment = normalized
+        .split_once('#')
+        .map(|(before, _)| before)
+        .unwrap_or(&normalized);
+    if without_fragment.starts_with('?') {
+        let base_path = current_path
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(current_path);
+        return RedirectTarget::SameOriginPath(format!("{base_path}{without_fragment}"));
+    }
+    let base_path = current_path
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(current_path);
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    RedirectTarget::SameOriginPath(format!("{dir}{without_fragment}"))
+}
+
+fn parse_http_head(raw: &[u8]) -> Option<(u16, Vec<(String, String)>)> {
+    let head_str = String::from_utf8_lossy(raw);
+    let mut lines = head_str.lines();
+    let status_line = lines.next()?;
+    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    Some((status_code, headers))
+}
+
+async fn fetch_loopback_head(
+    port: u16,
+    dns_name: &str,
+    path: &str,
+) -> Result<(u16, Vec<(String, String)>), String> {
+    let fut = async {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(|err| format!("connection failed: {err}"))?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {dns_name}:{port}\r\n\
+             X-Forwarded-Proto: https\r\n\
+             X-Forwarded-Host: {dns_name}:{port}\r\n\
+             Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n\
+             Connection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|err| format!("write failed: {err}"))?;
+
+        let mut buf = vec![0u8; MAX_PROBE_HEAD_BYTES];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = stream
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|err| format!("read failed: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                filled = pos + 4;
+                break;
+            }
+        }
+        if filled == 0 {
+            return Err("empty response".to_owned());
+        }
+        parse_http_head(&buf[..filled]).ok_or_else(|| "invalid HTTP response".to_owned())
+    };
+
+    tokio::time::timeout(PROBE_TIMEOUT, fut)
+        .await
+        .map_err(|_| "timed out".to_owned())?
+}
+
+async fn probe_pocket_embeddability_with<F, Fut>(
+    port: u16,
+    dns_name: &str,
+    pocket_name: &str,
+    mut fetch_head: F,
+) -> ProbeVerdict
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<(u16, Vec<(String, String)>), String>>,
+{
+    let mut current_path = "/".to_owned();
+    for _ in 0..=MAX_PROBE_REDIRECTS {
+        let (status, headers) = match fetch_head(current_path.clone()).await {
+            Ok(res) => res,
+            Err(_) => {
+                return ProbeVerdict::Unreachable {
+                    message: format!(
+                        "{pocket_name} did not respond on port {port}. Check that it is running or try opening it directly in a new tab."
+                    ),
+                };
+            }
+        };
+
+        if let FrameEmbedCheck::Blocked { header, message } =
+            evaluate_frame_headers(&headers, dns_name, port)
+        {
+            return ProbeVerdict::Blocked {
+                reason: "frame_blocked",
+                header: Some(header),
+                message,
+            };
+        }
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some((_, location)) = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            {
+                match resolve_probe_redirect(&current_path, location, dns_name, port) {
+                    RedirectTarget::SameOriginPath(next_path) => {
+                        current_path = next_path;
+                        continue;
+                    }
+                    RedirectTarget::CrossOrigin(dest) => {
+                        return ProbeVerdict::Blocked {
+                            reason: "redirect_blocked",
+                            header: Some(format!("Location: {dest}")),
+                            message: format!(
+                                "{pocket_name} redirects to another address ({dest}), which cannot load inside the launcher frame. Open it directly in a new tab instead."
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+
+        return ProbeVerdict::Embeddable;
+    }
+
+    ProbeVerdict::Embeddable
+}
+
+async fn handle_probe_request(
+    target: &str,
+    headers: &RequestHeaders,
+    snapshot: &PortalSnapshot,
+) -> HttpResponse {
+    handle_probe_request_with(target, headers, snapshot, |port, dns, path| async move {
+        fetch_loopback_head(port, &dns, &path).await
+    })
+    .await
+}
+
+async fn handle_probe_request_with<F, Fut>(
+    target: &str,
+    headers: &RequestHeaders,
+    snapshot: &PortalSnapshot,
+    mut fetch_head: F,
+) -> HttpResponse
+where
+    F: FnMut(u16, String, String) -> Fut,
+    Fut: Future<Output = Result<(u16, Vec<(String, String)>), String>>,
+{
+    if target.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return HttpResponse::json(
+            "400 Bad Request",
+            serde_json::json!({
+                "ok": false,
+                "embeddable": false,
+                "reason": "bad_request",
+                "message": "Invalid probe path."
+            }),
+        );
+    }
+    if !host_matches_portal(headers.host.as_deref(), &snapshot.dns_name) {
+        return HttpResponse::json(
+            "403 Forbidden",
+            serde_json::json!({
+                "ok": false,
+                "embeddable": false,
+                "reason": "forbidden",
+                "message": "Refused request with unexpected Host header."
+            }),
+        );
+    }
+    if let Some(site) = headers.sec_fetch_site.as_deref() {
+        if !site.eq_ignore_ascii_case("same-origin") {
+            return HttpResponse::json(
+                "403 Forbidden",
+                serde_json::json!({
+                    "ok": false,
+                    "embeddable": false,
+                    "reason": "forbidden",
+                    "message": "Refused cross-origin probe request."
+                }),
+            );
+        }
+    }
+
+    let raw_path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+    let trimmed = raw_path.trim_start_matches('/');
+    let Some(raw_key) = trimmed.strip_prefix("_probe/") else {
+        return HttpResponse::json(
+            "404 Not Found",
+            serde_json::json!({
+                "ok": false,
+                "embeddable": false,
+                "reason": "not_found",
+                "message": "Unknown probe route."
+            }),
+        );
+    };
+    if raw_key.is_empty() || raw_key.contains('/') {
+        return HttpResponse::json(
+            "404 Not Found",
+            serde_json::json!({
+                "ok": false,
+                "embeddable": false,
+                "reason": "not_found",
+                "message": "No shared Pocket matches this address."
+            }),
+        );
+    }
+
+    let key = percent_decode_path_segment(raw_key);
+    let Some(entry) = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.slug.eq_ignore_ascii_case(&key) || entry.id.eq_ignore_ascii_case(&key))
+    else {
+        return HttpResponse::json(
+            "404 Not Found",
+            serde_json::json!({
+                "ok": false,
+                "embeddable": false,
+                "reason": "not_found",
+                "message": "No shared Pocket matches this address."
+            }),
+        );
+    };
+
+    let Some(port) = entry.port else {
+        return HttpResponse::json(
+            "200 OK",
+            serde_json::json!({
+                "ok": true,
+                "embeddable": false,
+                "reason": "stopped",
+                "message": format!("{} is stopped. Start it from the launcher to open it.", entry.name)
+            }),
+        );
+    };
+
+    let direct_url = format!("https://{}:{port}/", snapshot.dns_name);
+    let dns_owned = snapshot.dns_name.clone();
+    match probe_pocket_embeddability_with(port, &snapshot.dns_name, &entry.name, |path| {
+        fetch_head(port, dns_owned.clone(), path)
+    })
+    .await
+    {
+        ProbeVerdict::Embeddable => HttpResponse::json(
+            "200 OK",
+            serde_json::json!({
+                "ok": true,
+                "embeddable": true,
+                "reason": "ok",
+                "directUrl": direct_url
+            }),
+        ),
+        ProbeVerdict::Blocked {
+            reason,
+            header,
+            message,
+        } => HttpResponse::json(
+            "200 OK",
+            serde_json::json!({
+                "ok": true,
+                "embeddable": false,
+                "reason": reason,
+                "header": header,
+                "message": message,
+                "directUrl": direct_url
+            }),
+        ),
+        ProbeVerdict::Unreachable { message } => HttpResponse::json(
+            "200 OK",
+            serde_json::json!({
+                "ok": true,
+                "embeddable": false,
+                "reason": "unreachable",
+                "message": message,
+                "directUrl": direct_url
+            }),
+        ),
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     snapshot: Arc<RwLock<PortalSnapshot>>,
@@ -620,6 +1175,9 @@ async fn handle_connection(
                 }
             }
         }
+    } else if method == "GET" && is_probe_target(target) {
+        let snap = snap_check;
+        handle_probe_request(target, &headers, &snap).await
     } else {
         let raw_path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
         let trimmed = raw_path.trim_start_matches('/');
@@ -764,7 +1322,7 @@ fn launcher_csp(snapshot: &PortalSnapshot) -> String {
         frame_origins.join(" ")
     };
     format!(
-        "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; frame-src {frame_src}; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; frame-src {frame_src}; child-src {frame_src}; base-uri 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -971,10 +1529,10 @@ fn render_launcher_page(
     control_token: &str,
 ) -> String {
     let active_entry = initial_slug.and_then(|slug| {
-        snapshot
-            .entries
-            .iter()
-            .find(|entry| entry.port.is_some() && entry.slug.eq_ignore_ascii_case(slug))
+        snapshot.entries.iter().find(|entry| {
+            entry.port.is_some()
+                && (entry.slug.eq_ignore_ascii_case(slug) || entry.id.eq_ignore_ascii_case(slug))
+        })
     });
 
     let mut active_items = String::new();
@@ -991,9 +1549,10 @@ fn render_launcher_page(
         let current_class = if is_current { " is-current" } else { "" };
 
         if let Some(port) = entry.port {
+            let id_esc = escape_html(&entry.id);
             let href = escape_html(&format!("https://{}:{port}/", snapshot.dns_name));
             active_items.push_str(&format!(
-                r#"<li class="card-wrap"><a class="card" href="{href}" data-pocket-slug="{slug}" data-pocket-name="{name}"><div class="row"><span class="name">{name}</span><span class="status ok">Running</span></div><p class="desc">{desc}</p><div class="meta">/{slug} · :{port}</div></a><div class="card-actions"><button type="button" class="card-control card-stop" data-control-slug="{slug}" data-control-action="stop" aria-label="Stop {name}">Stop</button><a class="card-direct" href="{href}" target="_blank" rel="noopener noreferrer" aria-label="Open {name} directly" title="Open in browser">{SVG_EXTERNAL}</a></div></li>"#
+                r#"<li class="card-wrap"><a class="card" href="{href}" data-pocket-slug="{slug}" data-pocket-id="{id_esc}" data-pocket-name="{name}" data-pocket-port="{port}"><div class="row"><span class="name">{name}</span><span class="status ok">Running</span></div><p class="desc">{desc}</p><div class="meta">/{slug} · :{port}</div></a><div class="card-actions"><button type="button" class="card-control card-stop" data-control-slug="{slug}" data-control-action="stop" aria-label="Stop {name}">Stop</button><a class="card-direct" href="{href}" target="_blank" rel="noopener noreferrer" aria-label="Open {name} directly" title="Open in browser">{SVG_EXTERNAL}</a></div></li>"#
             ));
             switcher_items.push_str(&format!(
                 r#"<button type="button" class="switcher-row{current_class}" role="menuitemradio" aria-checked="{checked}" data-switch-slug="{slug}">{icon_html}<span class="switcher-name">{name}</span><span class="switcher-state ok">Running</span></button>"#
@@ -1109,6 +1668,18 @@ fn render_launcher_page(
     <button type="button" id="shell-action-copy" class="menu-row" role="menuitem">{SVG_COPY}<span>Copy link</span></button>
   </div>
   <div id="shell-frame-host" class="shell-frame-host">{initial_iframe}</div>
+  <div id="shell-frame-state" class="shell-frame-state" role="status" aria-live="polite" hidden>
+    <div class="shell-state-card">
+      <h2 id="shell-state-title" class="shell-state-title"></h2>
+      <p id="shell-state-message" class="shell-state-message"></p>
+      <code id="shell-state-url" class="shell-state-url" hidden></code>
+      <div id="shell-state-actions" class="shell-state-actions" hidden>
+        <a id="shell-state-open" class="shell-state-btn shell-state-primary" href="{shell_url}" target="_blank" rel="noopener noreferrer">{SVG_EXTERNAL}<span>Open in new tab</span></a>
+        <button type="button" id="shell-state-retry" class="shell-state-btn">{SVG_RELOAD}<span>Retry</span></button>
+        <a id="shell-state-home" class="shell-state-btn shell-state-quiet" href="/">{SVG_GRID}<span>All pockets</span></a>
+      </div>
+    </div>
+  </div>
 </section>
 <div id="shell-toast" class="shell-toast" role="status" aria-live="polite" hidden>Link copied</div>
 <script src="/portal.js" defer></script>
@@ -1207,7 +1778,10 @@ body {
   color: var(--text);
   font: 14px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
-body.shell-open { overflow: hidden; }
+body.shell-open {
+  height: 100%;
+  overflow: hidden;
+}
 main {
   max-width: 44rem;
   margin: 0 auto;
@@ -1346,6 +1920,7 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
   display: flex;
   flex-direction: column;
   width: 100%;
+  height: 100%;
   height: 100dvh;
   background: var(--bar-bg);
   z-index: 10;
@@ -1686,24 +2261,120 @@ a.card:focus-visible { border-color: var(--text); outline: none; }
 }
 .shell-toast[hidden] { display: none; }
 
-/* Embedded Pocket Viewport */
+/* Embedded Pocket Viewport
+   Anchored via absolute viewport bounds rather than `height: 100%` inside an
+   indefinite `flex: 1 1 auto` block so iOS/iPadOS Safari never collapses the
+   embedded iframe to 0px (WebKit FlexBug #17 / #137730). */
 .shell-frame-host {
-  flex: 1 1 auto;
+  position: absolute;
+  top: calc(var(--bar-total-h) + 1px);
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
-  position: relative;
-  padding-top: calc(var(--bar-total-h) + 1px);
+  width: 100%;
+  overflow: hidden;
   background: var(--bar-bg);
 }
 .shell.is-fullscreen .shell-frame-host {
-  padding-top: env(safe-area-inset-top, 0px);
+  top: env(safe-area-inset-top, 0px);
 }
 .shell-frame {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
+  min-height: 0;
   border: 0;
   background: var(--bar-bg);
 }
+.shell-frame-state {
+  position: absolute;
+  top: calc(var(--bar-total-h) + 1px);
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem calc(1.25rem + env(safe-area-inset-right, 0px)) calc(1.5rem + env(safe-area-inset-bottom, 0px)) calc(1.25rem + env(safe-area-inset-left, 0px));
+  background: var(--bg);
+  overflow-y: auto;
+}
+.shell.is-fullscreen .shell-frame-state {
+  top: env(safe-area-inset-top, 0px);
+}
+.shell-frame-state[hidden] { display: none; }
+.shell-state-card {
+  width: 100%;
+  max-width: 28rem;
+  padding: 1.25rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.shell-state-title {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+  font-weight: 700;
+}
+.shell-state-message {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+.shell-state-url {
+  display: block;
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--dim);
+  font-size: 0.78rem;
+  word-break: break-all;
+}
+.shell-state-url[hidden] { display: none; }
+.shell-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+.shell-state-actions[hidden] { display: none; }
+.shell-state-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 44px;
+  padding: 0 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.shell-state-btn:focus-visible {
+  border-color: var(--text);
+  outline: none;
+}
+.shell-state-primary {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: var(--on-ok);
+}
+.shell-state-primary svg { color: var(--on-ok); }
+.shell-state-quiet { color: var(--text-2); }
 "#;
 
 #[cfg(test)]
@@ -2169,6 +2840,324 @@ mod tests {
         assert_eq!(
             render_response("GET", "/notes\r\nX-Evil: 1", &snap).status,
             "400 Bad Request"
+        );
+    }
+
+    #[test]
+    fn mobile_webkit_layout_csp_id_routing_and_fallback_markup() {
+        let snap = sample_snapshot();
+        let res = render_response("GET", "/", &snap);
+        assert_eq!(res.status, "200 OK");
+        let html = body_str(&res);
+
+        // CSP sets both frame-src and child-src to the exact Tailscale HTTPS Pocket origin.
+        assert!(res
+            .csp
+            .contains("frame-src https://macbook-pro.tail00000.ts.net:18788;"));
+        assert!(res
+            .csp
+            .contains("child-src https://macbook-pro.tail00000.ts.net:18788;"));
+
+        // Cards include data-pocket-id and data-pocket-port alongside the Tailscale HTTPS href.
+        assert!(html.contains(&format!(r#"data-pocket-id="{}""#, "a".repeat(32))));
+        assert!(html.contains(r#"data-pocket-port="18788""#));
+
+        // SSR `/?pocket=<id>` resolves by project ID as well as slug.
+        let by_id = render_response("GET", &format!("/?pocket={}", "a".repeat(32)), &snap);
+        assert_eq!(by_id.status, "200 OK");
+        assert!(body_str(&by_id).contains(r#"src="https://macbook-pro.tail00000.ts.net:18788/""#));
+
+        // Fallback overlay includes a direct "Open in new tab" action and retry control.
+        assert!(html.contains(r#"id="shell-frame-state""#));
+        assert!(html.contains(r#"id="shell-state-open""#));
+        assert!(html.contains(">Open in new tab<"));
+        assert!(html.contains(r#"id="shell-state-retry""#));
+
+        // Mobile/WebKit CSS avoids FlexBug #17 (`height: 100%` inside indefinite flex item)
+        // by anchoring `.shell-frame-host` and `.shell-frame` to explicit viewport bounds.
+        assert!(BASE_CSS.contains("height: 100%;\n  height: 100dvh;"));
+        assert!(BASE_CSS.contains(
+            ".shell-frame-host {\n  position: absolute;\n  top: calc(var(--bar-total-h) + 1px);\n  right: 0;\n  bottom: 0;\n  left: 0;"
+        ));
+        assert!(BASE_CSS.contains(
+            ".shell-frame {\n  position: absolute;\n  inset: 0;\n  display: block;\n  width: 100%;\n  height: 100%;"
+        ));
+    }
+
+    #[test]
+    fn evaluate_frame_headers_detects_cross_port_xfo_and_csp_frame_ancestors() {
+        let dns = "pve-host.tail1234.ts.net";
+        let port = 18791;
+
+        // No framing restrictions -> embeddable.
+        assert_eq!(
+            evaluate_frame_headers(&[], dns, port),
+            FrameEmbedCheck::Allowed
+        );
+
+        // X-Frame-Options: DENY -> blocked.
+        let deny = vec![("X-Frame-Options".to_owned(), "DENY".to_owned())];
+        assert!(matches!(
+            evaluate_frame_headers(&deny, dns, port),
+            FrameEmbedCheck::Blocked { ref header, .. } if header == "X-Frame-Options: DENY"
+        ));
+
+        // X-Frame-Options: SAMEORIGIN -> blocked across ports (:443 vs :18791).
+        let sameorigin = vec![("X-Frame-Options".to_owned(), "SAMEORIGIN".to_owned())];
+        assert!(matches!(
+            evaluate_frame_headers(&sameorigin, dns, port),
+            FrameEmbedCheck::Blocked { ref header, .. } if header == "X-Frame-Options: SAMEORIGIN"
+        ));
+
+        // CSP frame-ancestors 'none' and 'self' -> blocked across ports.
+        for val in [
+            "default-src 'self'; frame-ancestors 'none'",
+            "frame-ancestors 'self'",
+            "frame-ancestors https://pve-host.tail1234.ts.net:18791",
+            "frame-ancestors http://pve-host.tail1234.ts.net",
+        ] {
+            let hdrs = vec![("Content-Security-Policy".to_owned(), val.to_owned())];
+            assert!(
+                matches!(
+                    evaluate_frame_headers(&hdrs, dns, port),
+                    FrameEmbedCheck::Blocked { .. }
+                ),
+                "expected blocked for CSP: {val}"
+            );
+        }
+
+        // CSP frame-ancestors explicitly permitting the portal origin overrides legacy XFO per CSP3.
+        for val in [
+            "frame-ancestors https://pve-host.tail1234.ts.net",
+            "frame-ancestors https://pve-host.tail1234.ts.net:443",
+            "frame-ancestors https://*.ts.net",
+            "frame-ancestors https:",
+            "frame-ancestors *",
+        ] {
+            let hdrs = vec![
+                ("X-Frame-Options".to_owned(), "SAMEORIGIN".to_owned()),
+                ("Content-Security-Policy".to_owned(), val.to_owned()),
+            ];
+            assert_eq!(
+                evaluate_frame_headers(&hdrs, dns, port),
+                FrameEmbedCheck::Allowed,
+                "expected allowed for CSP: {val}"
+            );
+        }
+
+        // Multiple CSP headers are intersected: one permissive + one restrictive -> blocked.
+        let multi = vec![
+            (
+                "Content-Security-Policy".to_owned(),
+                "frame-ancestors https://pve-host.tail1234.ts.net".to_owned(),
+            ),
+            (
+                "Content-Security-Policy".to_owned(),
+                "frame-ancestors 'self'".to_owned(),
+            ),
+        ];
+        assert!(matches!(
+            evaluate_frame_headers(&multi, dns, port),
+            FrameEmbedCheck::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn resolve_probe_redirect_distinguishes_same_origin_from_mixed_or_external() {
+        let dns = "pve-host.tail1234.ts.net";
+        let port = 18791;
+
+        assert_eq!(
+            resolve_probe_redirect("/", "/login?next=%2F", dns, port),
+            RedirectTarget::SameOriginPath("/login?next=%2F".to_owned())
+        );
+        assert_eq!(
+            resolve_probe_redirect("/app/index", "home", dns, port),
+            RedirectTarget::SameOriginPath("/app/home".to_owned())
+        );
+        assert_eq!(
+            resolve_probe_redirect(
+                "/",
+                "https://pve-host.tail1234.ts.net:18791/dashboard#top",
+                dns,
+                port
+            ),
+            RedirectTarget::SameOriginPath("/dashboard".to_owned())
+        );
+
+        // Downgraded loopback / HTTP / external redirects cannot load inside the HTTPS iframe.
+        for bad in [
+            "http://127.0.0.1:18791/login",
+            "http://localhost:18791/login",
+            "http://192.168.1.50:18791/",
+            "http://pve-host.tail1234.ts.net:18791/",
+            "https://other-host.tail1234.ts.net:18791/",
+        ] {
+            assert!(
+                matches!(
+                    resolve_probe_redirect("/", bad, dns, port),
+                    RedirectTarget::CrossOrigin(_)
+                ),
+                "expected CrossOrigin for redirect: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_endpoint_reports_embeddable_blocked_redirect_stopped_and_unreachable() {
+        let dns = "pve-host.tail1234.ts.net";
+        let headers = RequestHeaders {
+            host: Some(dns.to_owned()),
+            origin: None,
+            sec_fetch_site: Some("same-origin".to_owned()),
+            portal_header: Some("1".to_owned()),
+            portal_token: None,
+        };
+
+        let ok_port = 18791;
+        let xfo_port = 18792;
+        let redir_port = 18793;
+        let dead_port = 18794;
+
+        let mock_fetch = |port: u16, _dns: String, path: String| async move {
+            let raw = match (port, path.as_str()) {
+                (18791, "/") => {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\n"
+                }
+                (18792, "/") => {
+                    "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n"
+                }
+                (18792, "/login") => {
+                    "HTTP/1.1 200 OK\r\nX-Frame-Options: SAMEORIGIN\r\nContent-Length: 5\r\n\r\n"
+                }
+                (18793, "/") => {
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:3000/login\r\nContent-Length: 0\r\n\r\n"
+                }
+                _ => return Err("connection refused".to_owned()),
+            };
+            parse_http_head(raw.as_bytes()).ok_or_else(|| "invalid head".to_owned())
+        };
+
+        let snap = PortalSnapshot {
+            dns_name: dns.to_owned(),
+            entries: vec![
+                PortalEntry {
+                    id: "1".repeat(32),
+                    slug: "clean".to_owned(),
+                    name: "Clean".to_owned(),
+                    description: "Clean app".to_owned(),
+                    port: Some(ok_port),
+                    favicon: None,
+                },
+                PortalEntry {
+                    id: "2".repeat(32),
+                    slug: "xfo".to_owned(),
+                    name: "Locked App".to_owned(),
+                    description: "Sends XFO".to_owned(),
+                    port: Some(xfo_port),
+                    favicon: None,
+                },
+                PortalEntry {
+                    id: "3".repeat(32),
+                    slug: "redir".to_owned(),
+                    name: "Bad Redirect".to_owned(),
+                    description: "Redirects to http localhost".to_owned(),
+                    port: Some(redir_port),
+                    favicon: None,
+                },
+                PortalEntry {
+                    id: "4".repeat(32),
+                    slug: "stopped".to_owned(),
+                    name: "Stopped App".to_owned(),
+                    description: "Not running".to_owned(),
+                    port: None,
+                    favicon: None,
+                },
+                PortalEntry {
+                    id: "5".repeat(32),
+                    slug: "dead".to_owned(),
+                    name: "Dead App".to_owned(),
+                    description: "Port closed".to_owned(),
+                    port: Some(dead_port),
+                    favicon: None,
+                },
+            ],
+        };
+
+        // Clean Pocket by slug and by project ID.
+        for path in ["/_probe/clean", &format!("/_probe/{}", "1".repeat(32))] {
+            let res = handle_probe_request_with(path, &headers, &snap, mock_fetch).await;
+            assert_eq!(res.status, "200 OK");
+            let json: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+            assert_eq!(json["embeddable"], true, "probe response: {json}");
+            assert_eq!(json["reason"], "ok");
+            assert_eq!(json["directUrl"], format!("https://{dns}:{ok_port}/"));
+        }
+
+        // X-Frame-Options: SAMEORIGIN caught after same-origin redirect.
+        let xfo_res = handle_probe_request_with("/_probe/xfo", &headers, &snap, mock_fetch).await;
+        assert_eq!(xfo_res.status, "200 OK");
+        let xfo_json: serde_json::Value = serde_json::from_slice(&xfo_res.body).unwrap();
+        assert_eq!(xfo_json["embeddable"], false);
+        assert_eq!(xfo_json["reason"], "frame_blocked");
+        assert_eq!(xfo_json["header"], "X-Frame-Options: SAMEORIGIN");
+        assert_eq!(xfo_json["directUrl"], format!("https://{dns}:{xfo_port}/"));
+
+        // Redirect to http://localhost caught as redirect_blocked.
+        let redir_res =
+            handle_probe_request_with("/_probe/redir", &headers, &snap, mock_fetch).await;
+        let redir_json: serde_json::Value = serde_json::from_slice(&redir_res.body).unwrap();
+        assert_eq!(redir_json["embeddable"], false);
+        assert_eq!(redir_json["reason"], "redirect_blocked");
+        assert_eq!(
+            redir_json["directUrl"],
+            format!("https://{dns}:{redir_port}/")
+        );
+
+        // Stopped Pocket.
+        let stopped_res =
+            handle_probe_request_with("/_probe/stopped", &headers, &snap, mock_fetch).await;
+        let stopped_json: serde_json::Value = serde_json::from_slice(&stopped_res.body).unwrap();
+        assert_eq!(stopped_json["embeddable"], false);
+        assert_eq!(stopped_json["reason"], "stopped");
+
+        // Unreachable Pocket.
+        let dead_res = handle_probe_request_with("/_probe/dead", &headers, &snap, mock_fetch).await;
+        let dead_json: serde_json::Value = serde_json::from_slice(&dead_res.body).unwrap();
+        assert_eq!(dead_json["embeddable"], false);
+        assert_eq!(dead_json["reason"], "unreachable");
+        assert_eq!(
+            dead_json["directUrl"],
+            format!("https://{dns}:{dead_port}/")
+        );
+
+        // Host & Sec-Fetch-Site guards.
+        let bad_host = RequestHeaders {
+            host: Some("127.0.0.1:18787".to_owned()),
+            ..RequestHeaders::default()
+        };
+        assert_eq!(
+            handle_probe_request_with("/_probe/clean", &bad_host, &snap, mock_fetch)
+                .await
+                .status,
+            "403 Forbidden"
+        );
+        let cross_site = RequestHeaders {
+            host: Some(dns.to_owned()),
+            sec_fetch_site: Some("cross-site".to_owned()),
+            ..RequestHeaders::default()
+        };
+        assert_eq!(
+            handle_probe_request_with("/_probe/clean", &cross_site, &snap, mock_fetch)
+                .await
+                .status,
+            "403 Forbidden"
+        );
+        assert_eq!(
+            handle_probe_request_with("/_probe/missing", &headers, &snap, mock_fetch)
+                .await
+                .status,
+            "404 Not Found"
         );
     }
 }

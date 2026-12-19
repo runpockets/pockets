@@ -89,7 +89,7 @@ Use this when you build the app from source or adapt its files directly:
    git checkout -b pockets
    ```
 
-2. **Pocketize in place** with `pockets init` (or **New pocket → Local folder → Pocketize in place**). Put Pocket-specific installation docs in `POCKETS_README.md` instead of editing `README.md` so upstream merges stay conflict-free, and preserve upstream's root `LICENSE`.
+2. **Pocketize in place** with `pockets init` (or **New pocket → Local folder → Adapt this folder in place**). Put Pocket-specific installation docs in `POCKETS_README.md` instead of editing `README.md` so upstream merges stay conflict-free, and preserve upstream's root `LICENSE`.
 3. **Validate locally** (`pockets validate .` and `node hub/scripts/validate-catalog.mjs --local .`), then push your branch (`git push -u origin pockets`).
 4. **Submit to Pockets Hub** from the dashboard — Pockets auto-detects your fork and non-default `pockets` branch and generates the `catalog.json` entry with `"branch": "pockets"`.
 5. **Follow upstream updates:** Because your fork has a Git remote named `upstream`, Pockets automatically checks `upstream` (instead of `origin`), flags incoming commits, and generates a merge prompt for syncing `upstream/<default>` into `pockets`. Keep `main` fast-forwarded (`git fetch upstream && git checkout main && git merge --ff-only upstream/main`), merge into `pockets`, bump `metadata.version` + `POCKETS_CHANGES.md`, and push `origin pockets` so Hub users receive a clean fast-forward update.

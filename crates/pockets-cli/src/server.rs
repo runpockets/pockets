@@ -1990,11 +1990,59 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
         }
     };
     let temp = staging.join(format!("pockets-export-{}.tar", Uuid::new_v4().simple()));
-    let mut guard = StagingFileGuard::new(temp.clone());
-    let file_name = match project_lifecycle::export_project_data_to_path(ctx, id, &temp).await {
-        Ok(name) => name,
-        Err(error) => {
+    let (cancel, registration) = ctx.backup_exports.register(&id);
+
+    struct CancelOnDrop {
+        cancel: Option<pockets_core::CancelToken>,
+    }
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.cancel.take() {
+                cancel.cancel();
+            }
+        }
+    }
+    let mut disconnect_guard = CancelOnDrop {
+        cancel: Some(cancel.clone()),
+    };
+
+    let task_ctx = ctx.clone();
+    let task_id = id;
+    let task_temp = temp.clone();
+    let task_cancel = cancel.clone();
+    let export_result = tokio::spawn(async move {
+        let _registration = registration;
+        let guard = StagingFileGuard::new(task_temp.clone());
+        let res = project_lifecycle::export_project_data_to_path_cancellable(
+            &task_ctx,
+            task_id,
+            &task_temp,
+            task_cancel,
+        )
+        .await;
+        (res, guard)
+    })
+    .await;
+
+    disconnect_guard.cancel = None;
+
+    let (file_name, mut guard) = match export_result {
+        Ok((Ok(name), guard)) => (name, guard),
+        Ok((Err(project_lifecycle::BackupExportError::Cancelled), _guard)) => {
+            return json_response(
+                StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
+                json!({ "error": "Backup export cancelled.", "cancelled": true }),
+            );
+        }
+        Ok((Err(project_lifecycle::BackupExportError::Failed(error)), _guard)) => {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": error }));
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&temp);
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "Backup export was interrupted." }),
+            );
         }
     };
     let file = match tokio::fs::File::open(&temp).await {
@@ -2988,5 +3036,50 @@ mod tests {
             let head_body = head_resp.into_body().collect().await.unwrap().to_bytes();
             assert!(head_body.is_empty(), "HEAD {path} body should be empty");
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_export_rpc_cancels_active_export_and_waits_for_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().to_path_buf());
+
+        // Without an active export, the RPC reports false cleanly.
+        let idle = crate::rpc::dispatch(
+            &ctx,
+            "cancel_export_project_data",
+            json!({ "id": "p-export" }),
+            false,
+            Some("pockets.localhost:18786"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(idle, json!(false));
+
+        // With an active export, the RPC triggers cancellation and waits for cleanup.
+        let (cancel, registration) = ctx.backup_exports.register("p-export");
+        let cleaned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleaned_worker = cleaned.clone();
+        let worker = tokio::spawn(async move {
+            let _reg = registration;
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cleaned_worker.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let cancelled = crate::rpc::dispatch(
+            &ctx,
+            "cancel_export_project_data",
+            json!({ "id": "p-export" }),
+            false,
+            Some("pockets.localhost:18786"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled, json!(true));
+        assert!(
+            cleaned.load(std::sync::atomic::Ordering::Acquire),
+            "cancel RPC must await export cleanup before returning"
+        );
+        worker.await.unwrap();
     }
 }

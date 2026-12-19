@@ -848,6 +848,16 @@ async fn run_git_clone(
     Ok(())
 }
 
+fn cleanup_failed_import(dest: &Path) -> String {
+    match std::fs::remove_dir_all(dest) {
+        Ok(()) => "The incomplete import folder was removed.".into(),
+        Err(err) => format!(
+            "Could not remove the incomplete import at {}. Review it before retrying. {err}",
+            crate::fs_browser::abbreviate_home_dir(dest)
+        ),
+    }
+}
+
 struct StagingDirGuard(Option<PathBuf>);
 
 impl StagingDirGuard {
@@ -941,6 +951,7 @@ async fn add_github_pocket_from_url(
         ));
     }
 
+    development::check_new_destination(&ctx.store(), &dest)?;
     std::fs::create_dir_all(&parent).map_err(|err| {
         format!(
             "Could not create '{}': {err}",
@@ -1013,18 +1024,26 @@ async fn add_github_pocket_from_url(
 
     let store = ctx.store();
     let link_dest = std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
-    let linked = tokio::task::spawn_blocking(move || development::link(&store, None, &link_dest))
-        .await
-        .map_err(|_| "Registering the GitHub Pocket was interrupted.".to_owned())?;
+    let linked = tokio::task::spawn_blocking(move || {
+        if claimed_dest {
+            development::register_new(&store, &link_dest)
+        } else {
+            development::link(&store, None, &link_dest)
+        }
+    })
+    .await
+    .map_err(|_| "Registering the GitHub Pocket was interrupted.".to_owned())?;
 
     match linked {
         Ok(project) => Ok(project),
         Err(err) => {
-            if claimed_dest {
-                let _ = std::fs::remove_dir_all(&dest);
-            }
+            let cleanup = if claimed_dest {
+                cleanup_failed_import(&dest)
+            } else {
+                "The existing folder was left untouched.".into()
+            };
             Err(format!(
-                "Cloned {} but it is not a valid Pocket: {err}",
+                "Could not register {}. {err} {cleanup}",
                 repo.display_slug()
             ))
         }
@@ -1382,11 +1401,11 @@ pub fn inspect_pasted_compose(raw_yaml: &str) -> Result<ComposePasteInspection, 
     let root = val
         .as_mapping()
         .ok_or("Pasted YAML must be a Docker Compose mapping with a top-level `services:` key.")?;
-    let svc_map = map_lookup(root, "services")
+    map_lookup(root, "services")
         .and_then(|v| v.as_mapping())
         .filter(|m| !m.is_empty())
         .ok_or("Pasted YAML must include a non-empty `services:` section.")?;
-    let _ = svc_map;
+    crate::compose::check_inline_secrets(&val)?;
 
     let analysis = analyze_remote_compose("compose.yaml", raw_yaml);
     let (entry_service, entry_port) =
@@ -1464,6 +1483,7 @@ pub async fn import_pasted_compose(
         ));
     }
 
+    development::check_new_destination(&ctx.store(), &dest)?;
     std::fs::create_dir_all(&dest_parent).map_err(|err| {
         format!(
             "Could not create '{}': {err}",
@@ -1525,12 +1545,10 @@ pub async fn import_pasted_compose(
 
     match pocketized {
         Ok(result) => Ok(result),
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&dest);
-            Err(format!(
-                "Saved compose.yaml but could not pocketize it: {err}"
-            ))
-        }
+        Err(err) => Err(format!(
+            "Could not create the Compose Pocket. {err} {}",
+            cleanup_failed_import(&dest)
+        )),
     }
 }
 
@@ -2017,6 +2035,7 @@ async fn import_github_repo_from_bases(
         ));
     }
 
+    development::check_new_destination(&ctx.store(), &dest)?;
     std::fs::create_dir_all(&dest_parent).map_err(|err| {
         format!(
             "Could not create '{}': {err}",
@@ -2241,7 +2260,7 @@ async fn import_github_repo_from_bases(
             Ok(result)
         }
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&dest);
+            let cleanup = cleanup_failed_import(&dest);
             let wrapper_hint = if effective_mode == GitHubImportMode::SourceSnapshot
                 && (err.contains("holds more than")
                     || err.contains(&format!("exceeds {} MiB", crate::source::MAX_TOTAL_MIB))
@@ -2256,7 +2275,7 @@ async fn import_github_repo_from_bases(
                 ""
             };
             Err(format!(
-                "Imported {} but could not pocketize it: {err}{wrapper_hint}",
+                "Imported {} but could not pocketize it: {err} {cleanup}{wrapper_hint}",
                 inspection.slug
             ))
         }
@@ -2599,6 +2618,36 @@ storage:
     }
 
     #[tokio::test]
+    async fn repo_import_wont_reclaim_a_moved_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed_url = init_local_pocket_repo(temp.path());
+        let ctx = AppContext::new(temp.path().join("data"));
+        let repo = parse_github_repo("runpockets/coinkiwi").unwrap();
+        let project = add_github_pocket_from_url(&ctx, &repo, &seed_url, None)
+            .await
+            .unwrap();
+        let dir = ctx.data_dir().join("repos").join(repo.repo_folder_name());
+        std::fs::rename(&dir, temp.path().join("moved")).unwrap();
+        let error = add_github_pocket_from_url(&ctx, &repo, &seed_url, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("already linked"));
+        assert!(!dir.exists());
+        assert_eq!(ctx.store().list().unwrap(), vec![project]);
+    }
+
+    #[test]
+    fn cleanup_message_reports_whether_the_import_remains() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("incomplete");
+        std::fs::create_dir(&dest).unwrap();
+        assert!(cleanup_failed_import(&dest).contains("was removed"));
+        std::fs::write(&dest, "unexpected file").unwrap();
+        assert!(cleanup_failed_import(&dest).contains("Could not remove"));
+        assert!(dest.is_file());
+    }
+
+    #[tokio::test]
     async fn concurrent_clones_of_same_repo_are_race_safe_and_preserve_checkout() {
         let temp = tempfile::tempdir().unwrap();
         let seed_url = init_local_pocket_repo(temp.path());
@@ -2890,6 +2939,50 @@ services:
         );
         assert!(std::fs::symlink_metadata(root.join("escape.txt")).is_err());
         assert!(std::fs::symlink_metadata(root.join("dangling.txt")).is_err());
+    }
+
+    #[tokio::test]
+    async fn pasted_secrets_are_rejected_before_writes_and_never_echoed() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let dest = temp.path().join("workspace");
+        for env in [
+            "{DB_PASSWORD: dummy-audit-marker}",
+            "[API_TOKEN=dummy-audit-marker]",
+            "{API_KEY: '${API_KEY:-dummy-audit-marker}'}",
+        ] {
+            let yaml =
+                format!("services:\n  web:\n    image: nginx:1.28\n    environment: {env}\n");
+            let err = inspect_pasted_compose(&yaml).unwrap_err();
+            assert!(
+                err.contains("inline secrets") && !err.contains("dummy-audit-marker"),
+                "{err}"
+            );
+            assert!(
+                import_pasted_compose(&ctx, &yaml, dest.clone(), None, None, None)
+                    .await
+                    .is_err()
+            );
+            assert!(!dest.exists());
+        }
+        let corrected = "services:\n  web:\n    image: nginx:1.28\n    environment: ['DB_PASSWORD=${DB_PASSWORD}', 'API_TOKEN=${API_TOKEN:?required}', COLOR=red]\n";
+        let result = import_pasted_compose(
+            &ctx,
+            corrected,
+            dest.clone(),
+            None,
+            Some("001".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.project.manifest.metadata.id, "001");
+        for file in ["project.json", "source/compose.yaml"] {
+            let contents =
+                std::fs::read_to_string(ctx.store().root().join(&result.project.id).join(file))
+                    .unwrap();
+            assert!(!contents.contains("dummy-audit-marker"));
+        }
     }
 
     #[tokio::test]

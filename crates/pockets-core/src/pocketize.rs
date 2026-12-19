@@ -64,7 +64,14 @@ Pockets can build and run it cleanly:\n\
    only set `Secure` on cookies when the request / `X-Forwarded-Proto` is\n\
    HTTPS, and keep a root error boundary / fallback UI so startup errors never\n\
    render a silent white screen.\n\
-6. **Remove `# POCKETS-PLACEHOLDER-CONTAINERFILE`** from `Containerfile` once\n\
+6. **Allow Live Preview & Tailscale launcher embedding:** Live Preview and the\n\
+   Tailscale mobile launcher (`https://<host>.ts.net` -> `:<port>`) embed\n\
+   Pockets cross-origin. Remove or relax `X-Frame-Options: DENY`/`SAMEORIGIN`\n\
+   and restrictive `Content-Security-Policy: frame-ancestors 'none'`/`'self'`\n\
+   (e.g. `helmet({ frameguard: false })` or allowing `https://*.ts.net` and\n\
+   `http://pockets.localhost:*`), and keep `3xx` redirects relative instead of\n\
+   pointing to `http://localhost:...`.\n\
+7. **Remove `# POCKETS-PLACEHOLDER-CONTAINERFILE`** from `Containerfile` once\n\
    adapted, verify with `pockets validate` (and tests if applicable), and\n\
    record a one-line summary in `POCKETS_CHANGES.md`.\n\
 \n\
@@ -143,7 +150,10 @@ pub fn ensure_containerfile_adapted(containerfile: &str) -> Result<(), String> {
 pub fn slugify_folder_name(raw: &str) -> String {
     let mut slug = String::new();
     let mut prev_hyphen = true;
-    for ch in raw.chars() {
+    for ch in icu_normalizer::DecomposingNormalizer::new_nfkd()
+        .normalize_iter(raw.chars())
+        .filter(|ch| !matches!(ch, '\u{0300}'..='\u{036f}'))
+    {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
             prev_hyphen = false;
@@ -267,13 +277,12 @@ pub(crate) fn infer_compose_entrypoint_from_str(raw: &str, label: &str) -> (Stri
     (best_service.unwrap_or_else(|| "app".to_owned()), best_port)
 }
 
-/// Inspects an upstream Compose file (best effort) to guess the primary HTTP
-/// service name and container port for `pocket.yaml` scaffolding.
-fn infer_compose_entrypoint(dir: &Path, compose_file: &str) -> (String, u16) {
-    let Ok(raw) = std::fs::read_to_string(dir.join(compose_file)) else {
-        return ("app".to_owned(), 8080);
-    };
-    infer_compose_entrypoint_from_str(&raw, compose_file)
+fn inspect_local_compose(dir: &Path, file: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(dir.join(file))
+        .map_err(|err| format!("Could not read {file}. {err}"))?;
+    let document = crate::compose::parse_bounded_yaml_str(&raw, file)?;
+    crate::compose::check_inline_secrets(&document)?;
+    Ok(raw)
 }
 
 fn render_compose_pocket_yaml(
@@ -284,11 +293,12 @@ fn render_compose_pocket_yaml(
     entry_port: u16,
 ) -> Result<String, String> {
     let yaml_name = serde_json::to_string(name.trim()).map_err(|e| e.to_string())?;
+    let yaml_service = serde_json::to_string(entry_service).map_err(|e| e.to_string())?;
     let rendered = format!(
         "apiVersion: pockets.dev/v1alpha2\n\
          kind: Pocket\n\
          metadata:\n\
-         \x20\x20id: {id}\n\
+         \x20\x20id: \"{id}\"\n\
          \x20\x20name: {yaml_name}\n\
          \x20\x20version: \"0.1.0\"\n\
          \x20\x20description: Personal application powered by {compose_file}.\n\
@@ -298,7 +308,7 @@ fn render_compose_pocket_yaml(
          compose:\n\
          \x20\x20file: {compose_file}\n\
          \x20\x20entrypoint:\n\
-         \x20\x20\x20\x20service: {entry_service}\n\
+         \x20\x20\x20\x20service: {yaml_service}\n\
          \x20\x20\x20\x20port: {entry_port}\n\
          \x20\x20\x20\x20healthcheck: /\n"
     );
@@ -659,7 +669,13 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
 
     let (git_branch, git_is_root, git_is_non_default_branch) = inspect_folder_git(&effective_dir);
     let in_place_blocker = if !already_pocket && blockers.is_empty() {
-        source::source_signature(&canonical).err()
+        development::check_new_destination(store, &canonical)
+            .and_then(|_| source::source_signature(&canonical).map(|_| ()))
+            .and_then(|_| match compose_file.as_deref() {
+                Some(file) => inspect_local_compose(&canonical, file).map(|_| ()),
+                None => Ok(()),
+            })
+            .err()
     } else {
         None
     };
@@ -733,7 +749,12 @@ fn write_new_file(path: &Path, bytes: &[u8], created: &mut Vec<PathBuf>) -> Resu
         .map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
-fn write_atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomic_replace(
+    path: &Path,
+    bytes: &[u8],
+    permissions: &std::fs::Permissions,
+) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| format!("Could not resolve parent directory for {}", path.display()))?;
@@ -745,9 +766,11 @@ fn write_atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temp)
             .map_err(|err| format!("Could not stage {}: {err}", path.display()))?;
         file.write_all(bytes)
+            .and_then(|()| file.set_permissions(permissions.clone()))
             .and_then(|()| file.sync_all())
             .map_err(|err| {
                 let _ = std::fs::remove_file(&temp);
@@ -760,13 +783,24 @@ fn write_atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-fn rollback(created: &[PathBuf], agents_backup: &Option<(PathBuf, Vec<u8>)>) {
-    if let Some((path, original)) = agents_backup {
-        let _ = write_atomic_replace(path, original);
+fn rollback(
+    mut error: String,
+    created: &[PathBuf],
+    agents_backup: &Option<(PathBuf, Vec<u8>, std::fs::Permissions)>,
+) -> String {
+    if let Some((path, original, permissions)) = agents_backup {
+        if let Err(err) = write_atomic_replace(path, original, permissions) {
+            error.push_str(&format!(" Could not restore {}. {err}", path.display()));
+        }
     }
     for path in created.iter().rev() {
-        let _ = std::fs::remove_file(path);
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                error.push_str(&format!(" Could not remove {}. {err}", path.display()));
+            }
+        }
     }
+    error
 }
 
 /// Non-destructively adds missing Pocket contract files to an existing folder,
@@ -790,7 +824,7 @@ pub fn pocketize(
 
     let canonical = std::fs::canonicalize(folder)
         .map_err(|err| format!("Could not resolve '{}': {err}", folder.display()))?;
-    development::reject_managed_folder(store, &canonical)?;
+    development::check_new_destination(store, &canonical)?;
 
     if path_exists_any(&canonical.join("pocket.yaml")) {
         return Err(
@@ -818,7 +852,8 @@ pub fn pocketize(
     let has_containerfile = canonical.join("Containerfile").is_file();
 
     let manifest_text = if let Some(cf) = compose_file {
-        let (entry_service, entry_port) = infer_compose_entrypoint(&canonical, cf);
+        let raw = inspect_local_compose(&canonical, cf)?;
+        let (entry_service, entry_port) = infer_compose_entrypoint_from_str(&raw, cf);
         render_compose_pocket_yaml(name, id, cf, &entry_service, entry_port)?
     } else {
         render_pocket_yaml(name, id)?
@@ -829,7 +864,7 @@ pub fn pocketize(
         scaffold::template_file("AGENTS.md").ok_or("Bundled starter AGENTS.md is missing.")?;
 
     let mut created_paths: Vec<PathBuf> = Vec::new();
-    let mut agents_backup: Option<(PathBuf, Vec<u8>)> = None;
+    let mut agents_backup = None;
     let mut files_added: Vec<String> = Vec::new();
     let mut files_updated: Vec<String> = Vec::new();
     let mut existing_files_kept: Vec<String> = Vec::new();
@@ -899,7 +934,9 @@ pub fn pocketize(
                     .map_err(|err| format!("Could not read AGENTS.md: {err}"))?;
                 let existing_text = String::from_utf8(original.clone())
                     .map_err(|_| "Existing AGENTS.md is not valid UTF-8.".to_owned())?;
-                agents_backup = Some((agents_path.clone(), original));
+                let permissions = std::fs::metadata(&agents_path)
+                    .map_err(|err| err.to_string())?
+                    .permissions();
                 let separator = if existing_text.is_empty() || existing_text.ends_with("\n\n") {
                     ""
                 } else if existing_text.ends_with('\n') {
@@ -908,8 +945,9 @@ pub fn pocketize(
                     "\n\n"
                 };
                 let updated = format!("{existing_text}{separator}{AGENTS_APPEND_SECTION}");
-                write_atomic_replace(&agents_path, updated.as_bytes())
+                write_atomic_replace(&agents_path, updated.as_bytes(), &permissions)
                     .map_err(|err| format!("Could not update AGENTS.md: {err}"))?;
+                agents_backup = Some((agents_path, original, permissions));
                 files_updated.push("AGENTS.md".to_owned());
             }
             AgentsPlan::Keep => {
@@ -921,15 +959,13 @@ pub fn pocketize(
     })();
 
     if let Err(err) = write_outcome {
-        rollback(&created_paths, &agents_backup);
-        return Err(err);
+        return Err(rollback(err, &created_paths, &agents_backup));
     }
 
-    let project = match development::link(store, None, &canonical) {
+    let project = match development::register_new(store, &canonical) {
         Ok(project) => project,
         Err(err) => {
-            rollback(&created_paths, &agents_backup);
-            return Err(err);
+            return Err(rollback(err, &created_paths, &agents_backup));
         }
     };
 
@@ -965,8 +1001,71 @@ mod tests {
     fn slugifies_and_title_cases_folder_names() {
         assert_eq!(slugify_folder_name("My_Budget App!"), "my-budget-app");
         assert_eq!(slugify_folder_name("---"), "my-pocket");
+        assert_eq!(slugify_folder_name("Café déjà"), "cafe-deja");
+        assert_eq!(slugify_folder_name("家計簿"), "my-pocket");
+        for n in [47, 62] {
+            let prefix = "1".repeat(n);
+            let id = slugify_folder_name(&format!("{prefix} test"));
+            scaffold::inputs("Test", &id).unwrap();
+            assert_eq!(
+                id,
+                if n == 47 {
+                    format!("{prefix}-test")
+                } else {
+                    prefix
+                }
+            );
+        }
         assert_eq!(title_case_name("my_budget-app"), "My Budget App");
         assert_eq!(title_case_name("___"), "My Pocket");
+    }
+
+    #[test]
+    fn in_place_setup_preserves_modes_on_success_and_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+        for fail in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Store::new(temp.path().join("store/projects"));
+            let repo = temp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let agents = repo.join("AGENTS.md");
+            std::fs::write(&agents, "Original\n").unwrap();
+            std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if fail {
+                std::fs::write(repo.join("Containerfile"), "").unwrap();
+            }
+            assert_eq!(pocketize(&store, &repo, "Test", "test").is_err(), fail);
+            assert_eq!(
+                std::fs::metadata(&agents).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::read_to_string(&agents).unwrap() == "Original\n",
+                fail
+            );
+            assert!(
+                rollback("failure".into(), std::slice::from_ref(&repo), &None)
+                    .contains(repo.to_str().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn in_place_setup_rejects_literal_secrets_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("compose.yaml"),"services:\n  web:\n    image: nginx\n    environment:\n      DB_PASSWORD: dummy-audit-marker\n").unwrap();
+        assert!(inspect(&store, &repo)
+            .unwrap()
+            .in_place_blocker
+            .unwrap()
+            .contains("DB_PASSWORD"));
+        let err = pocketize(&store, &repo, "Web", "web").unwrap_err();
+        assert!(!err.contains("dummy-audit-marker"));
+        assert_eq!(std::fs::read_dir(repo).unwrap().count(), 1);
+        assert!(store.list().unwrap().is_empty());
     }
 
     #[test]

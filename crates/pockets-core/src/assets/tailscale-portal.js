@@ -15,6 +15,14 @@
   const actionCopy = document.getElementById("shell-action-copy");
   const shellToast = document.getElementById("shell-toast");
   const shellFrameHost = document.getElementById("shell-frame-host");
+  const shellFrameState = document.getElementById("shell-frame-state");
+  const shellStateTitle = document.getElementById("shell-state-title");
+  const shellStateMessage = document.getElementById("shell-state-message");
+  const shellStateUrl = document.getElementById("shell-state-url");
+  const shellStateActions = document.getElementById("shell-state-actions");
+  const shellStateOpen = document.getElementById("shell-state-open");
+  const shellStateRetry = document.getElementById("shell-state-retry");
+  const shellStateHome = document.getElementById("shell-state-home");
 
   if (
     !main ||
@@ -39,17 +47,131 @@
 
   const FS_STORAGE_PREFIX = "pockets.portal.fullscreen.";
   const SHOW_STOPPED_STORAGE_KEY = "pockets.portal.showStopped";
+  const FRAME_LOAD_TIMEOUT_MS = 12000;
 
-  /** @type {Map<string, { slug: string, name: string, url: string }>} */
+  function isLoopbackOrIpHost(hostname) {
+    const host = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host.endsWith(".localhost")
+    ) {
+      return true;
+    }
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+      return true;
+    }
+    return host.includes(":");
+  }
+
+  function parsePortNumber(raw) {
+    if (!raw || !/^\d+$/.test(String(raw).trim())) return null;
+    const num = Number.parseInt(String(raw).trim(), 10);
+    return num >= 1 && num <= 65535 ? num : null;
+  }
+
+  function resolvePocketUrl(rawHref, portAttr, loc) {
+    const currentLoc = loc || window.location;
+    const isHttpsPage = currentLoc.protocol === "https:";
+    let parsed = null;
+    if (rawHref) {
+      try {
+        parsed = new URL(rawHref, currentLoc.origin);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    const explicitPort =
+      parsePortNumber(portAttr) ||
+      (parsed ? parsePortNumber(parsed.port) : null);
+
+    if (isHttpsPage) {
+      if (
+        parsed &&
+        parsed.protocol === "https:" &&
+        !isLoopbackOrIpHost(parsed.hostname) &&
+        parsed.origin !== currentLoc.origin
+      ) {
+        return { ok: true, url: parsed.toString(), message: "" };
+      }
+      if (
+        explicitPort &&
+        explicitPort !== 443 &&
+        currentLoc.hostname &&
+        !isLoopbackOrIpHost(currentLoc.hostname)
+      ) {
+        return {
+          ok: true,
+          url: `https://${currentLoc.hostname}:${explicitPort}/`,
+          message: "",
+        };
+      }
+      return {
+        ok: false,
+        url: rawHref || "",
+        message:
+          "This Pocket resolved to an insecure or unreachable URL for an HTTPS Tailscale session. Open it directly instead.",
+      };
+    }
+
+    if (
+      parsed &&
+      (parsed.protocol === "https:" || parsed.protocol === "http:")
+    ) {
+      return { ok: true, url: parsed.toString(), message: "" };
+    }
+    if (explicitPort && currentLoc.hostname) {
+      return {
+        ok: true,
+        url: `${currentLoc.protocol}//${currentLoc.hostname}:${explicitPort}/`,
+        message: "",
+      };
+    }
+    return {
+      ok: false,
+      url: rawHref || "",
+      message: "Could not resolve a valid URL for this Pocket.",
+    };
+  }
+
+  /** @type {Map<string, { slug: string, id: string, name: string, port: number | null, url: string, urlOk: boolean, urlError: string }>} */
   const entriesBySlug = new Map();
+  /** @type {Map<string, { slug: string, id: string, name: string, port: number | null, url: string, urlOk: boolean, urlError: string }>} */
+  const entriesById = new Map();
   const cards = document.querySelectorAll("a.card[data-pocket-slug]");
   for (const card of cards) {
     const slug = (card.getAttribute("data-pocket-slug") || "").trim();
+    const id = (card.getAttribute("data-pocket-id") || "").trim();
     const name = (card.getAttribute("data-pocket-name") || slug).trim();
-    const url = card.getAttribute("href") || "";
-    if (!slug || !url) continue;
-    const entry = { slug, name, url };
+    const portAttr = (card.getAttribute("data-pocket-port") || "").trim();
+    const rawHref = card.getAttribute("href") || "";
+    if (!slug) continue;
+    const resolved = resolvePocketUrl(rawHref, portAttr, window.location);
+    if (!resolved.url && !resolved.ok) continue;
+    if (resolved.ok && resolved.url && resolved.url !== rawHref) {
+      card.setAttribute("href", resolved.url);
+      const wrap = card.closest(".card-wrap");
+      const directLink = wrap ? wrap.querySelector("a.card-direct") : null;
+      if (directLink) {
+        directLink.setAttribute("href", resolved.url);
+      }
+    }
+    const entry = {
+      slug,
+      id,
+      name,
+      port: parsePortNumber(portAttr),
+      url: resolved.url,
+      urlOk: resolved.ok,
+      urlError: resolved.message,
+    };
     entriesBySlug.set(slug.toLowerCase(), entry);
+    if (id) {
+      entriesById.set(id.toLowerCase(), entry);
+    }
 
     card.addEventListener("click", (event) => {
       if (isModifiedClick(event)) return;
@@ -58,12 +180,21 @@
     });
   }
 
+  function findEntry(key) {
+    if (!key) return null;
+    const lower = key.toLowerCase();
+    return entriesBySlug.get(lower) || entriesById.get(lower) || null;
+  }
+
   /** @type {string | null} */
   let activeSlug = null;
   /** @type {"switcher" | "more" | null} */
   let openOverlay = null;
   /** @type {number | null} */
   let toastTimer = null;
+  /** @type {number | null} */
+  let frameLoadTimer = null;
+  let loadGeneration = 0;
 
   function isModifiedClick(event) {
     return (
@@ -221,14 +352,190 @@
     }
   }
 
-  function mountFrame(entry) {
+  function clearFrameLoadTimer() {
+    if (frameLoadTimer !== null) {
+      window.clearTimeout(frameLoadTimer);
+      frameLoadTimer = null;
+    }
+  }
+
+  function hideFrameState() {
+    if (!shellFrameState) return;
+    shellFrameState.hidden = true;
+    shellFrameState.removeAttribute("data-state");
+  }
+
+  function showLoadingState(entry) {
+    if (!shellFrameState || !shellStateTitle || !shellStateMessage) return;
+    shellFrameState.setAttribute("data-state", "loading");
+    shellStateTitle.textContent = `Loading ${entry.name}…`;
+    shellStateMessage.textContent =
+      "Checking connection to this Pocket over Tailscale HTTPS.";
+    if (shellStateUrl) {
+      shellStateUrl.textContent = entry.url;
+      shellStateUrl.hidden = !entry.url;
+    }
+    if (shellStateOpen && entry.url) {
+      shellStateOpen.setAttribute("href", entry.url);
+    }
+    if (shellStateActions) {
+      shellStateActions.hidden = true;
+    }
+    shellFrameState.hidden = false;
+  }
+
+  function showErrorState(entry, { title, message, directUrl }) {
+    clearFrameLoadTimer();
+    shellFrameHost.replaceChildren();
+    const targetUrl = directUrl !== undefined ? directUrl : entry.url || "";
+    actionOpen.setAttribute("href", targetUrl || "/");
+    if (!shellFrameState || !shellStateTitle || !shellStateMessage) return;
+    shellFrameState.setAttribute("data-state", "error");
+    shellStateTitle.textContent = title || `Can’t display ${entry.name} here`;
+    shellStateMessage.textContent =
+      message ||
+      "This Pocket could not be loaded inside the launcher frame. Open it directly in a new tab instead.";
+    if (shellStateUrl) {
+      shellStateUrl.textContent = targetUrl;
+      shellStateUrl.hidden = !targetUrl || targetUrl === "/";
+    }
+    if (shellStateOpen) {
+      shellStateOpen.setAttribute("href", targetUrl || "/");
+      shellStateOpen.hidden = !targetUrl || targetUrl === "/";
+    }
+    if (shellStateActions) {
+      shellStateActions.hidden = false;
+    }
+    shellFrameState.hidden = false;
+  }
+
+  function titleForProbeReason(reason, name) {
+    if (reason === "frame_blocked") {
+      return `${name} blocks embedded viewing`;
+    }
+    if (reason === "redirect_blocked") {
+      return `${name} redirects outside the launcher`;
+    }
+    if (reason === "stopped") {
+      return `${name} is stopped`;
+    }
+    if (reason === "unreachable") {
+      return `Can’t reach ${name}`;
+    }
+    return `Can’t display ${name} here`;
+  }
+
+  function attachFrameListeners(iframe, entry, gen) {
+    clearFrameLoadTimer();
+    iframe.addEventListener("load", () => {
+      if (gen !== loadGeneration) return;
+      clearFrameLoadTimer();
+      hideFrameState();
+    });
+    iframe.addEventListener("error", () => {
+      if (gen !== loadGeneration) return;
+      showErrorState(entry, {
+        title: `Can’t load ${entry.name}`,
+        message:
+          "The browser could not load this Pocket inside the launcher. Open it directly in a new tab instead.",
+        directUrl: entry.url,
+      });
+    });
+    frameLoadTimer = window.setTimeout(() => {
+      if (gen !== loadGeneration) return;
+      showErrorState(entry, {
+        title: `${entry.name} didn’t finish loading`,
+        message:
+          "The embedded Pocket view timed out. Open it directly in a new tab or retry.",
+        directUrl: entry.url,
+      });
+    }, FRAME_LOAD_TIMEOUT_MS);
+  }
+
+  function mountFrame(entry, gen) {
     const iframe = document.createElement("iframe");
     iframe.className = "shell-frame";
     iframe.title = entry.name;
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("allow", "fullscreen; clipboard-write");
+    attachFrameListeners(iframe, entry, gen);
     iframe.src = entry.url;
     shellFrameHost.replaceChildren(iframe);
+  }
+
+  async function probePocketEmbeddability(entry) {
+    if (typeof window.fetch !== "function") {
+      return null;
+    }
+    try {
+      const resp = await window.fetch(
+        `/_probe/${encodeURIComponent(entry.slug)}`,
+        {
+          method: "GET",
+          headers: { "X-Pockets-Portal": "1" },
+          cache: "no-store",
+        },
+      );
+      if (!resp.ok) {
+        return null;
+      }
+      const payload = await resp.json();
+      return payload && typeof payload === "object" ? payload : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function loadPocketFrame(entry, { gen, reuseExistingFrame }) {
+    if (!entry.urlOk) {
+      showErrorState(entry, {
+        title: `Can’t open ${entry.name} here`,
+        message: entry.urlError,
+        directUrl: entry.url,
+      });
+      return;
+    }
+
+    const existingFrame = shellFrameHost.querySelector("iframe.shell-frame");
+    const hasMatchingFrame =
+      reuseExistingFrame &&
+      existingFrame &&
+      existingFrame.getAttribute("src") === entry.url;
+
+    if (!hasMatchingFrame) {
+      shellFrameHost.replaceChildren();
+      showLoadingState(entry);
+    }
+
+    const probe = await probePocketEmbeddability(entry);
+    if (gen !== loadGeneration) {
+      return;
+    }
+
+    if (probe && probe.embeddable === false) {
+      const directUrl =
+        probe.reason === "stopped"
+          ? ""
+          : typeof probe.directUrl === "string" && probe.directUrl
+            ? probe.directUrl
+            : entry.url;
+      showErrorState(entry, {
+        title: titleForProbeReason(probe.reason, entry.name),
+        message:
+          typeof probe.message === "string" && probe.message
+            ? probe.message
+            : `${entry.name} cannot be embedded inside the launcher. Open it directly in a new tab instead.`,
+        directUrl,
+      });
+      return;
+    }
+
+    if (hasMatchingFrame) {
+      hideFrameState();
+      return;
+    }
+
+    mountFrame(entry, gen);
   }
 
   function updateSwitcherCurrent(slugLower) {
@@ -245,21 +552,16 @@
 
   function openPocket(entry, { pushHistory, reuseExistingFrame = false }) {
     const slugLower = entry.slug.toLowerCase();
+    const gen = ++loadGeneration;
+    clearFrameLoadTimer();
     closeOverlays({ restoreFocus: false });
     activeSlug = slugLower;
 
-    actionOpen.setAttribute("href", entry.url);
+    actionOpen.setAttribute("href", entry.url || "/");
     updateSwitcherCurrent(slugLower);
 
-    const existingFrame = shellFrameHost.querySelector("iframe.shell-frame");
-    if (
-      !reuseExistingFrame ||
-      !existingFrame ||
-      existingFrame.getAttribute("src") !== entry.url
-    ) {
-      mountFrame(entry);
-    }
-
+    // Reveal the shell before creating/navigating the iframe so iOS/iPadOS
+    // WebKit lays out `.shell-frame-host` with non-zero dimensions first.
     shell.hidden = false;
     main.hidden = true;
     document.body.classList.add("shell-open");
@@ -275,9 +577,14 @@
         window.history.pushState({ pocket: entry.slug }, "", cleanUrl);
       }
     }
+
+    void loadPocketFrame(entry, { gen, reuseExistingFrame });
   }
 
   function closePocket({ updateHistory }) {
+    loadGeneration += 1;
+    clearFrameLoadTimer();
+    hideFrameState();
     closeOverlays({ restoreFocus: false });
     resetPullVisuals();
     activeSlug = null;
@@ -321,11 +628,12 @@
   }
 
   function syncFromLocation({ initial = false } = {}) {
-    const slug = parseRequestedSlug();
-    if (slug) {
-      const entry = entriesBySlug.get(slug);
+    const requested = parseRequestedSlug();
+    if (requested) {
+      const entry = findEntry(requested);
       if (entry) {
-        if (activeSlug !== slug) {
+        const entrySlugLower = entry.slug.toLowerCase();
+        if (activeSlug !== entrySlugLower) {
           openPocket(entry, {
             pushHistory: false,
             reuseExistingFrame: initial,
@@ -600,8 +908,48 @@
     if (!activeSlug) return;
     const entry = entriesBySlug.get(activeSlug);
     if (entry) {
-      mountFrame(entry);
+      const gen = ++loadGeneration;
+      void loadPocketFrame(entry, { gen, reuseExistingFrame: false });
     }
+  });
+
+  if (shellStateRetry) {
+    shellStateRetry.addEventListener("click", () => {
+      if (!activeSlug) return;
+      const entry = entriesBySlug.get(activeSlug);
+      if (entry) {
+        const gen = ++loadGeneration;
+        void loadPocketFrame(entry, { gen, reuseExistingFrame: false });
+      }
+    });
+  }
+
+  if (shellStateHome) {
+    shellStateHome.addEventListener("click", (event) => {
+      if (isModifiedClick(event)) return;
+      event.preventDefault();
+      closePocket({ updateHistory: true });
+    });
+  }
+
+  window.addEventListener("securitypolicyviolation", (event) => {
+    if (!activeSlug) return;
+    const directive = String(
+      event.effectiveDirective || event.violatedDirective || "",
+    ).toLowerCase();
+    if (
+      !directive.startsWith("frame-src") &&
+      !directive.startsWith("child-src")
+    ) {
+      return;
+    }
+    const entry = entriesBySlug.get(activeSlug);
+    if (!entry) return;
+    showErrorState(entry, {
+      title: `Blocked by browser security policy`,
+      message: `Content Security Policy (${directive}) prevented embedding ${entry.name}. Open it directly in a new tab instead.`,
+      directUrl: entry.url,
+    });
   });
 
   actionOpen.addEventListener("click", () => {

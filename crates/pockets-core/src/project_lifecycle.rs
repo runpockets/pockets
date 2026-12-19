@@ -788,6 +788,20 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
     .await
 }
 
+/// Failure mode for a cancellable backup export.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BackupExportError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Cancels any active backup export for `id` and waits for its cleanup
+/// (stopping helper processes, removing staging files, and restarting any
+/// quiesced v2 services) to finish. Returns `true` if an export was active.
+pub async fn cancel_project_data_export(ctx: &AppContext, id: String) -> bool {
+    ctx.backup_exports.cancel(&id).await
+}
+
 /// Exports one built project's Pockets-owned data volume(s) to `destination`
 /// and returns the suggested human-readable archive filename.
 ///
@@ -799,12 +813,44 @@ pub async fn export_project_data_to_path(
     id: String,
     destination: &Path,
 ) -> Result<String, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    export_project_data_to_path_cancellable(ctx, id, destination, crate::CancelToken::new())
+        .await
+        .map_err(|err| match err {
+            BackupExportError::Cancelled => crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned(),
+            BackupExportError::Failed(msg) => msg,
+        })
+}
+
+/// Like [`export_project_data_to_path`], stopping promptly when `cancel` is
+/// triggered while still cleaning up temp files and restarting any running v2
+/// Pocket services that were stopped for quiescing.
+pub async fn export_project_data_to_path_cancellable(
+    ctx: &AppContext,
+    id: String,
+    destination: &Path,
+    cancel: crate::CancelToken,
+) -> Result<String, BackupExportError> {
+    let _serializing = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
+        guard = ctx.controller.lifecycle_guard() => guard,
+    };
+    if cancel.is_cancelled() {
+        return Err(BackupExportError::Cancelled);
+    }
+
     let store = ctx.store();
-    crate::backup_v2::require_recovered(&store, &id)?;
-    let project = store.load(&id)?;
-    let _ = require_built(&project)?;
-    let (rt, _) = resolve_project_runtime(&project).await?;
+    crate::backup_v2::require_recovered(&store, &id).map_err(BackupExportError::Failed)?;
+    let project = store.load(&id).map_err(BackupExportError::Failed)?;
+    let _ = require_built(&project).map_err(BackupExportError::Failed)?;
+    let (rt, _) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
+        res = resolve_project_runtime(&project) => res.map_err(BackupExportError::Failed)?,
+    };
+    if cancel.is_cancelled() {
+        return Err(BackupExportError::Cancelled);
+    }
     let default_name = backup_file_name(&project.manifest.metadata.name);
 
     if project.installed_manifest().is_v2() {
@@ -813,13 +859,21 @@ pub async fn export_project_data_to_path(
             &project,
             &Default::default(),
             crate::compose::CompileMode::StaticValidation,
-        )?;
-        let was_running = crate::orchestrator::inspect_plan(&rt, &id, &plan)
-            .await
-            .map(|s| s.status.state != PocketState::Stopped)
-            .unwrap_or(false);
-        let staging_dir = ctx.staging_dir()?;
-        let export_res = crate::backup_v2::export_plan_backup(
+        )
+        .map_err(BackupExportError::Failed)?;
+        let was_running = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
+            inspected = crate::orchestrator::inspect_plan(&rt, &id, &plan) => inspected
+                .map(|s| s.status.state != PocketState::Stopped)
+                .unwrap_or(false),
+        };
+        if cancel.is_cancelled() {
+            return Err(BackupExportError::Cancelled);
+        }
+        let staging_dir = ctx.staging_dir().map_err(BackupExportError::Failed)?;
+        let mut stopped_for_export = false;
+        let export_res = crate::backup_v2::export_plan_backup_cancellable(
             &rt,
             &id,
             &plan,
@@ -827,9 +881,11 @@ pub async fn export_project_data_to_path(
             &staging_dir,
             crate::backup_v2::BackupScope::ManualFull,
             None,
+            Some(&cancel),
+            Some(&mut stopped_for_export),
         )
         .await;
-        if was_running {
+        if was_running && stopped_for_export {
             let values = crate::runtime_settings::launch_values(
                 &store,
                 &id,
@@ -845,7 +901,16 @@ pub async fn export_project_data_to_path(
                 );
             }
         }
-        export_res?;
+        if cancel.is_cancelled()
+            || matches!(
+                export_res.as_ref(),
+                Err(msg) if msg == crate::runtime::BACKUP_EXPORT_CANCELLED
+            )
+        {
+            let _ = std::fs::remove_file(destination);
+            return Err(BackupExportError::Cancelled);
+        }
+        export_res.map_err(BackupExportError::Failed)?;
         let v2_name = default_name
             .strip_suffix("-data-backup.tar")
             .map(|base| format!("{base}.pockets-backup.tar"))
@@ -853,14 +918,37 @@ pub async fn export_project_data_to_path(
         return Ok(v2_name);
     }
 
-    let target = managed_target(&project, require_built(&project)?)?;
-    if !pocket::has_owned_volume_with_runtime(&rt, &target).await? {
-        return Err(
+    let target = managed_target(
+        &project,
+        require_built(&project).map_err(BackupExportError::Failed)?,
+    )
+    .map_err(BackupExportError::Failed)?;
+    let has_volume = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
+        res = pocket::has_owned_volume_with_runtime(&rt, &target) => {
+            res.map_err(BackupExportError::Failed)?
+        }
+    };
+    if !has_volume {
+        return Err(BackupExportError::Failed(
             "This Pocket has no saved data volume yet. Start it at least once before exporting a backup."
                 .to_owned(),
-        );
+        ));
     }
-    pocket::export_volume_with_runtime(&rt, &target, destination).await?;
+    let res =
+        pocket::export_volume_with_runtime_cancellable(&rt, &target, destination, Some(&cancel))
+            .await;
+    if cancel.is_cancelled()
+        || matches!(
+            res.as_ref(),
+            Err(msg) if msg == crate::runtime::BACKUP_EXPORT_CANCELLED
+        )
+    {
+        let _ = std::fs::remove_file(destination);
+        return Err(BackupExportError::Cancelled);
+    }
+    res.map_err(BackupExportError::Failed)?;
     Ok(default_name)
 }
 

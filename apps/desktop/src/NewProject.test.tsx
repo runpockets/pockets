@@ -102,11 +102,12 @@ function stubInvoke(
   });
 }
 
-function renderForm() {
+function renderForm(remoteHost?: string) {
   const onCreated = vi.fn();
   const onSelectProject = vi.fn();
   const view = render(
     <NewProject
+      remoteHost={remoteHost}
       sidebarCollapsed={false}
       previewCollapsed={false}
       onToggleSidebar={vi.fn()}
@@ -125,6 +126,79 @@ describe("New project", () => {
   });
   afterEach(cleanup);
 
+  it.each(["家計簿", "🌿"])(
+    "keeps the editor mounted while entering a folder for %s",
+    async (name) => {
+      renderForm();
+      await screen.findByText("CoinKiwi");
+      fireEvent.change(screen.getByLabelText("Pocket name"), {
+        target: { value: name },
+      });
+      const input = screen.getByLabelText<HTMLInputElement>("Folder name");
+      act(() => input.focus());
+      for (const value of ["k", "ka", "", "kakeibo"]) {
+        fireEvent.change(input, { target: { value } });
+        expect(screen.getByLabelText("Folder name")).toBe(input);
+        expect(document.activeElement).toBe(input);
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      fireEvent.click(screen.getByText("Try a guided example"));
+      fireEvent.click(screen.getByText("Back to custom Pocket"));
+      expect(screen.getByText("kakeibo")).toBeTruthy();
+      expect(screen.getByLabelText<HTMLInputElement>("Pocket name").value).toBe(
+        name,
+      );
+    },
+  );
+
+  it("shows a remote destination and derives bounded IDs", async () => {
+    renderForm("studio.local");
+    expect(await screen.findByText("studio.local")).toBeTruthy();
+    const input = screen.getByLabelText("Pocket name");
+    fireEvent.change(input, { target: { value: "Café déjà" } });
+    expect(screen.getByText("cafe-deja")).toBeTruthy();
+    fireEvent.change(input, { target: { value: "1".repeat(62) + " test" } });
+    expect(screen.getByText("1".repeat(62))).toBeTruthy();
+  });
+
+  it("keeps pending imports and their errors visible while navigating by keyboard", async () => {
+    let fail!: (e: Error) => void;
+    stubInvoke({
+      add_github_pocket: () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+    });
+    renderForm();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Add to Pockets" }),
+    );
+    const hub = screen.getByRole("tab", { name: "Pockets Hub" });
+    fireEvent.keyDown(hub, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(
+      screen.getByRole("tab", { name: "Local folder" }),
+    );
+    expect(screen.getByRole("status").textContent).toContain(
+      "runpockets/coinkiwi",
+    );
+    await act(async () => fail(new Error("Unavailable")));
+    expect(screen.getByRole("alert").textContent).toContain("Unavailable");
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement).toBe(hub);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("Unavailable");
+    expect(
+      alert.compareDocumentPosition(screen.getByRole("tablist")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.keyDown(hub, { key: "ArrowRight" });
+    expect(
+      screen.getByRole("tab", { name: "GitHub" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(screen.getByRole("tab", { name: "Local folder" }).tabIndex).toBe(0);
+  });
+
   it("creates a linked starter project without a project brief field and auto-derives the folder slug", async () => {
     stubInvoke({ create_development_project: () => project });
     const { onCreated } = renderForm();
@@ -132,12 +206,12 @@ describe("New project", () => {
       screen.queryByLabelText(/brief|what do you want to build/i),
     ).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "My portfolio" },
     });
     expect(screen.getByText("my-portfolio")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Create project…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
     await waitFor(() =>
       expect(onCreated).toHaveBeenCalledWith(
         {
@@ -181,11 +255,11 @@ describe("New project", () => {
       screen.getByRole("heading", { name: "Create Example Pocket" }),
     ).toBeTruthy();
     expect(
-      (screen.getByLabelText("Project name") as HTMLInputElement).value,
+      (screen.getByLabelText("Pocket name") as HTMLInputElement).value,
     ).toBe("My todo list");
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Create Example Project" }),
+      screen.getByRole("button", { name: "Create example Pocket" }),
     );
 
     await waitFor(() =>
@@ -207,7 +281,7 @@ describe("New project", () => {
     });
   });
 
-  it("lets the user switch back from Create Example Pocket to Create a project", () => {
+  it("lets the user switch back from Create Example Pocket to Create a Pocket", () => {
     renderForm();
 
     fireEvent.click(
@@ -218,36 +292,36 @@ describe("New project", () => {
     ).toBeTruthy();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Back to custom project" }),
+      screen.getByRole("button", { name: "Back to custom Pocket" }),
     );
     expect(
-      screen.getByRole("heading", { name: "Create a project" }),
+      screen.getByRole("heading", { name: "Create a Pocket" }),
     ).toBeTruthy();
   });
 
   it("preserves form input on picker cancellation and respects an edited folder name", async () => {
     stubInvoke({ create_development_project: () => null });
     const { onCreated } = renderForm();
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "First name" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Change" }));
     fireEvent.change(screen.getByLabelText("Folder name"), {
       target: { value: "custom-folder" },
     });
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "Second name" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Create project…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
     await waitFor(() =>
       expect(
         screen
-          .getByRole("button", { name: "Create project…" })
+          .getByRole("button", { name: "Choose folder…" })
           .hasAttribute("disabled"),
       ).toBe(false),
     );
     expect(
-      (screen.getByLabelText("Project name") as HTMLInputElement).value,
+      (screen.getByLabelText("Pocket name") as HTMLInputElement).value,
     ).toBe("Second name");
     expect(
       (screen.getByLabelText("Folder name") as HTMLInputElement).value,
@@ -265,10 +339,10 @@ describe("New project", () => {
         }),
     });
     renderForm();
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "Tracker" },
     });
-    const form = screen.getByLabelText("Project name").closest("form")!;
+    const form = screen.getByLabelText("Pocket name").closest("form")!;
     fireEvent.submit(form);
     fireEvent.submit(form);
     const createCalls = native.mock.calls.filter(
@@ -276,13 +350,17 @@ describe("New project", () => {
     );
     expect(createCalls).toHaveLength(1);
     await act(async () =>
-      reject(new Error("That folder already exists. Use Link project.")),
+      reject(
+        new Error(
+          "That folder already exists. Use Local folder → Link folder.",
+        ),
+      ),
     );
     expect((await screen.findByRole("alert")).textContent).toContain(
       "already exists",
     );
     expect(
-      (screen.getByLabelText("Project name") as HTMLInputElement).value,
+      (screen.getByLabelText("Pocket name") as HTMLInputElement).value,
     ).toBe("Tracker");
   });
 
@@ -341,76 +419,98 @@ describe("New project", () => {
     });
   });
 
-  it("pocketizes a non-Pocket folder into a pocket subfolder inside the selected project by default", async () => {
-    stubInvoke({
-      inspect_pocketize_folder: () => ({
-        folderName: "dabn",
-        folderPath: "~/Code/personal/dabn",
-        alreadyPocket: false,
-        suggestedName: "Dabn",
-        suggestedId: "dabn",
-        suggestedSubfolder: "pocket",
-        detectedStack: "Rust",
-        hasServerJs: false,
-        hasDockerfile: false,
-        hasContainerfile: false,
-        filesToAdd: [],
-        filesToUpdate: [],
-        existingFilesKept: [],
-        warnings: [],
-        blockers: [],
-      }),
-      create_development_project: () => project,
-    });
-    const { onCreated } = renderForm();
-    fireEvent.click(screen.getByRole("tab", { name: "Local folder" }));
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Choose local folder…" }),
+  it.each([
+    { reselect: false, subfolder: "pocket" },
+    { reselect: true, subfolder: "dabn-app" },
+  ])(
+    "creates the displayed subfolder $subfolder in the selected project",
+    async ({ reselect, subfolder }) => {
+      stubInvoke({
+        inspect_pocketize_folder: () => ({
+          folderName: "dabn",
+          folderPath: "~/Code/personal/dabn",
+          alreadyPocket: false,
+          suggestedName: "Dabn",
+          suggestedId: "dabn",
+          suggestedSubfolder: "pocket",
+          detectedStack: "Rust",
+          hasServerJs: false,
+          hasDockerfile: false,
+          hasContainerfile: false,
+          filesToAdd: [],
+          filesToUpdate: [],
+          existingFilesKept: [],
+          warnings: [],
+          blockers: [],
+        }),
+        pick_parent_folder: () => "~/Code/personal/dabn",
+        create_development_project: () => project,
+      });
+      const { onCreated } = renderForm();
+      fireEvent.click(screen.getByRole("tab", { name: "Local folder" }));
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Choose local folder…" }),
+        );
+      });
+
+      const card = await screen.findByRole("form", {
+        name: "Project folder review",
+      });
+      expect(screen.getByText("~/Code/personal/dabn")).toBeTruthy();
+      expect(screen.getByText("Rust")).toBeTruthy();
+      expect(
+        within(card).getByText("~/Code/personal/dabn/pocket"),
+      ).toBeTruthy();
+      expect(
+        within(card).getByText(/Does not auto-convert or run existing code/),
+      ).toBeTruthy();
+
+      fireEvent.change(within(card).getByLabelText("Pocket name"), {
+        target: { value: "Dabn App" },
+      });
+      expect(
+        within(card).getByLabelText<HTMLInputElement>("Pocket ID").value,
+      ).toBe("dabn-app");
+      if (reselect) {
+        await act(async () => {
+          fireEvent.click(
+            within(card).getByRole("button", { name: "Change location" }),
+          );
+        });
+        expect(native).toHaveBeenCalledWith("pick_parent_folder", {
+          folderName: "dabn-app",
+        });
+      }
+      expect(
+        within(card).getByText(`~/Code/personal/dabn/${subfolder}`),
+      ).toBeTruthy();
+
+      await act(async () => {
+        fireEvent.click(
+          within(card).getByRole("button", { name: "Create Pocket" }),
+        );
+      });
+      expect(native).toHaveBeenCalledWith("create_development_project", {
+        parentPath: "~/Code/personal/dabn",
+        name: "Dabn App",
+        id: "dabn-app",
+        folderName: subfolder,
+      });
+      expect(onCreated).toHaveBeenCalledWith(
+        {
+          ...project,
+          developmentLinked: true,
+        },
+        {
+          folderPath: "~/Code/personal/dabn",
+          folderName: "dabn",
+          detectedStack: "Rust",
+          targetSubfolder: subfolder,
+        },
       );
-    });
-
-    const card = await screen.findByRole("form", {
-      name: "Project folder review",
-    });
-    expect(screen.getByText("~/Code/personal/dabn")).toBeTruthy();
-    expect(screen.getByText("Rust")).toBeTruthy();
-    expect(within(card).getByText("~/Code/personal/dabn/pocket")).toBeTruthy();
-    expect(
-      within(card).getByText(/Does not auto-convert or run existing code/),
-    ).toBeTruthy();
-
-    fireEvent.change(within(card).getByLabelText("Project name"), {
-      target: { value: "Dabn App" },
-    });
-    expect(
-      within(card).getByLabelText<HTMLInputElement>("Pocket ID").value,
-    ).toBe("dabn-app");
-
-    await act(async () => {
-      fireEvent.click(
-        within(card).getByRole("button", { name: "Create Pocket" }),
-      );
-    });
-    expect(native).toHaveBeenCalledWith("create_development_project", {
-      parentPath: "~/Code/personal/dabn",
-      name: "Dabn App",
-      id: "dabn-app",
-      folderName: "pocket",
-    });
-    expect(onCreated).toHaveBeenCalledWith(
-      {
-        ...project,
-        developmentLinked: true,
-      },
-      {
-        folderPath: "~/Code/personal/dabn",
-        folderName: "dabn",
-        detectedStack: "Rust",
-        targetSubfolder: "pocket",
-      },
-    );
-  });
+    },
+  );
 
   it("auto-selects Adapt this folder in place for a fork on a non-default branch and calls pocketize_development_folder", async () => {
     stubInvoke({
@@ -596,7 +696,7 @@ describe("New project", () => {
 
   it("explains invalid folder slugs inline while keeping submission disabled", () => {
     renderForm();
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "My App" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Change" }));
@@ -608,7 +708,7 @@ describe("New project", () => {
     ).toBeTruthy();
     expect(
       screen
-        .getByRole("button", { name: "Create project…" })
+        .getByRole("button", { name: "Choose folder…" })
         .hasAttribute("disabled"),
     ).toBe(true);
   });
@@ -1105,9 +1205,9 @@ describe("New project", () => {
       composeYaml: snippet,
     });
     const preview = await screen.findByRole("region", {
-      name: "Validated Compose preview",
+      name: "Inspected Compose preview",
     });
-    expect(within(preview).getByText("Compose config ready")).toBeTruthy();
+    expect(within(preview).getByText("Compose inspected")).toBeTruthy();
     expect(preview.textContent).toContain("jellyfin:8096");
     expect(preview.textContent).toContain("Unpinned image tags");
 

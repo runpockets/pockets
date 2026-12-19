@@ -257,7 +257,33 @@ pub async fn export_plan_backup(
     scope: BackupScope,
     exact_volumes: Option<&[String]>,
 ) -> Result<BackupManifestV2, String> {
-    export_plan_backup_with_limit(
+    export_plan_backup_cancellable(
+        rt,
+        project_id,
+        plan,
+        destination,
+        staging_dir,
+        scope,
+        exact_volumes,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_plan_backup_cancellable(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    destination: &Path,
+    staging_dir: &Path,
+    scope: BackupScope,
+    exact_volumes: Option<&[String]>,
+    cancel: Option<&crate::CancelToken>,
+    stopped_services: Option<&mut bool>,
+) -> Result<BackupManifestV2, String> {
+    export_plan_backup_with_limit_cancellable(
         rt,
         project_id,
         plan,
@@ -269,6 +295,8 @@ pub async fn export_plan_backup(
             BackupScope::RollbackExact => MAX_VOLUME_TAR_BYTES * 4,
             _ => crate::pocket::MAX_BACKUP_ARCHIVE_BYTES,
         }),
+        cancel,
+        stopped_services,
     )
     .await
 }
@@ -284,12 +312,53 @@ pub async fn export_plan_backup_with_limit(
     exact_volumes: Option<&[String]>,
     max_total_bytes: Option<u64>,
 ) -> Result<BackupManifestV2, String> {
+    export_plan_backup_with_limit_cancellable(
+        rt,
+        project_id,
+        plan,
+        destination,
+        staging_dir,
+        scope,
+        exact_volumes,
+        max_total_bytes,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_plan_backup_with_limit_cancellable(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    destination: &Path,
+    staging_dir: &Path,
+    scope: BackupScope,
+    exact_volumes: Option<&[String]>,
+    max_total_bytes: Option<u64>,
+    cancel: Option<&crate::CancelToken>,
+    stopped_services: Option<&mut bool>,
+) -> Result<BackupManifestV2, String> {
     validate_project_id(project_id)?;
+
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+    }
 
     // Ensure Pocket services are stopped so databases are quiesced cleanly!
     let status = orchestrator::inspect_plan(rt, project_id, plan).await?;
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+    }
     if status.status.state != PocketState::Stopped {
+        if let Some(stopped) = stopped_services {
+            *stopped = true;
+        }
         orchestrator::stop_plan(rt, project_id, plan).await?;
+    }
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
     }
 
     let ownership = orchestrator::project_ownership_value(project_id);
@@ -351,12 +420,18 @@ pub async fn export_plan_backup_with_limit(
     let mut staged_tars: Vec<(String, PathBuf)> = Vec::new();
 
     for vol_name in &selected {
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
         let vol_plan = &plan.volumes[vol_name];
         let engine_vol = orchestrator::service_volume_name(project_id, vol_name);
 
         // Verify volume exists and is owned by this Pocket.
         let filter = format!("^{engine_vol}$");
         let existing = rt.volume_list(Some(&filter)).await?;
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
         if !existing.iter().any(|v| v == &engine_vol) {
             // Volume hasn't been created yet (never started); skip cleanly for rollback, error if nothing exported.
             if scope == BackupScope::RollbackExact {
@@ -370,6 +445,9 @@ pub async fn export_plan_backup_with_limit(
             continue;
         }
         let meta = rt.volume_inspect(&engine_vol).await?;
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
         if meta.labels.get(OWNERSHIP_LABEL).map(String::as_str) != Some(ownership.as_str()) {
             return Err(format!(
                 "Volume {engine_vol:?} is not labelled as managed by this Pocket; refusing to export."
@@ -391,16 +469,31 @@ pub async fn export_plan_backup_with_limit(
             None => MAX_VOLUME_TAR_BYTES,
         };
         let vol_tar = work_dir.join(format!("{vol_name}.tar"));
-        rt.volume_export(
+        rt.volume_export_cancellable(
             &engine_vol,
             &vol_tar,
             VOLUME_TRANSFER_TIMEOUT,
             Some(vol_limit),
+            cancel,
         )
         .await
-        .map_err(|e| format!("Failed exporting volume {vol_name:?}: {e}"))?;
+        .map_err(|e| {
+            if cancel.is_some_and(crate::CancelToken::is_cancelled)
+                || e == crate::runtime::BACKUP_EXPORT_CANCELLED
+            {
+                crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned()
+            } else {
+                format!("Failed exporting volume {vol_name:?}: {e}")
+            }
+        })?;
 
-        let (bytes, sha256) = file_size_and_sha256(&vol_tar)?;
+        let hash_path = vol_tar.clone();
+        let hash_cancel = cancel.cloned();
+        let (bytes, sha256) = tokio::task::spawn_blocking(move || {
+            file_size_and_sha256_cancellable(&hash_path, hash_cancel.as_ref())
+        })
+        .await
+        .map_err(|_| "Checksumming backup volume was interrupted.".to_owned())??;
         if let Some(total_cap) = max_total_bytes {
             let new_total = entries
                 .iter()
@@ -468,9 +561,25 @@ pub async fn export_plan_backup_with_limit(
             ));
         }
     }
-    if let Err(err) = pack_v2_bundle(&tmp_dest, &manifest_bytes, &staged_tars) {
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+    }
+    let pack_dest = tmp_dest.clone();
+    let pack_manifest = manifest_bytes;
+    let pack_tars = staged_tars;
+    let pack_cancel = cancel.cloned();
+    let pack_res = tokio::task::spawn_blocking(move || {
+        pack_v2_bundle_cancellable(&pack_dest, &pack_manifest, &pack_tars, pack_cancel.as_ref())
+    })
+    .await
+    .map_err(|_| "Packing backup bundle was interrupted.".to_owned())?;
+    if let Err(err) = pack_res {
         let _ = std::fs::remove_file(&tmp_dest);
         return Err(err);
+    }
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        let _ = std::fs::remove_file(&tmp_dest);
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
     }
     std::fs::rename(&tmp_dest, destination).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_dest);
@@ -973,11 +1082,24 @@ fn bundle_size(manifest_bytes: u64, sizes: impl Iterator<Item = u64>) -> u64 {
         .sum::<u64>()
 }
 
+#[cfg(test)]
 fn pack_v2_bundle(
     dest_path: &Path,
     manifest_bytes: &[u8],
     volume_files: &[(String, PathBuf)],
 ) -> Result<(), String> {
+    pack_v2_bundle_cancellable(dest_path, manifest_bytes, volume_files, None)
+}
+
+fn pack_v2_bundle_cancellable(
+    dest_path: &Path,
+    manifest_bytes: &[u8],
+    volume_files: &[(String, PathBuf)],
+    cancel: Option<&crate::CancelToken>,
+) -> Result<(), String> {
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+    }
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let mut opts = std::fs::OpenOptions::new();
@@ -993,18 +1115,36 @@ fn pack_v2_bundle(
         .map_err(|e| format!("Write manifest to bundle failed: {e}"))?;
     write_tar_padding(&mut out, manifest_bytes.len() as u64)?;
 
+    let mut copy_buf = vec![0u8; 64 * 1024];
     for (entry_name, src_path) in volume_files {
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
         let size = std::fs::metadata(src_path)
             .map_err(|e| format!("Stat {} failed: {e}", src_path.display()))?
             .len();
         write_ustar_entry(&mut out, entry_name, size)?;
         let mut src = std::fs::File::open(src_path)
             .map_err(|e| format!("Open {} failed: {e}", src_path.display()))?;
-        std::io::copy(&mut src, &mut out)
-            .map_err(|e| format!("Copy {entry_name} into bundle failed: {e}"))?;
+        loop {
+            if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+                return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+            }
+            let n = src
+                .read(&mut copy_buf)
+                .map_err(|e| format!("Read {entry_name} into bundle failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&copy_buf[..n])
+                .map_err(|e| format!("Copy {entry_name} into bundle failed: {e}"))?;
+        }
         write_tar_padding(&mut out, size)?;
     }
 
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+    }
     // Two 512-byte zero blocks terminate a POSIX tar archive.
     out.write_all(&[0u8; 1024])
         .map_err(|e| format!("Write tar trailer failed: {e}"))?;
@@ -1312,13 +1452,24 @@ fn parse_tar_size(bytes: &[u8]) -> Option<u64> {
     }
 }
 
+#[allow(dead_code)]
 fn file_size_and_sha256(path: &Path) -> Result<(u64, String), String> {
+    file_size_and_sha256_cancellable(path, None)
+}
+
+fn file_size_and_sha256_cancellable(
+    path: &Path,
+    cancel: Option<&crate::CancelToken>,
+) -> Result<(u64, String), String> {
     let mut f = std::fs::File::open(path)
         .map_err(|e| format!("Open {} for checksum failed: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(crate::runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
         let n = f
             .read(&mut buf)
             .map_err(|e| format!("Read {} failed: {e}", path.display()))?;
@@ -1503,5 +1654,28 @@ mod tests {
             .await
             .is_err());
         assert!(require_recovered(&store, &project.id).is_err());
+    }
+
+    #[test]
+    fn pack_and_hash_abort_when_cancel_token_is_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let vol = temp.path().join("data.tar");
+        std::fs::write(&vol, vec![b'a'; 1024]).unwrap();
+
+        let cancel = crate::CancelToken::new();
+        cancel.cancel();
+
+        let hash_err = file_size_and_sha256_cancellable(&vol, Some(&cancel)).unwrap_err();
+        assert_eq!(hash_err, crate::runtime::BACKUP_EXPORT_CANCELLED);
+
+        let dest = temp.path().join("bundle.tar");
+        let pack_err = pack_v2_bundle_cancellable(
+            &dest,
+            b"{}",
+            &[("volumes/data.tar".to_owned(), vol)],
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert_eq!(pack_err, crate::runtime::BACKUP_EXPORT_CANCELLED);
     }
 }

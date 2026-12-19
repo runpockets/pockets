@@ -55,6 +55,7 @@ impl Drop for TempHomeDir {
 }
 
 async fn run_storage_suite(engine: EngineKind) -> Result<(), String> {
+    let _ports = crate::local_sites::lock_live_test_ports()?;
     let tag = format!("[storage_live:{}]", engine.as_str());
     let (rt, _) = engine::resolve_runtime(engine).await?;
 

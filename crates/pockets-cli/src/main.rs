@@ -1552,7 +1552,7 @@ async fn run_new(
         None => std::env::current_dir()
             .map_err(|err| format!("Could not read current directory: {err}"))?,
     };
-    let folder_slug = folder.unwrap_or_else(|| slugify(&name));
+    let folder_slug = folder.unwrap_or_else(|| pockets_core::pocketize::slugify_folder_name(&name));
     let project = development_commands::create_development_project(
         &ctx,
         parent_dir.clone(),
@@ -1780,26 +1780,6 @@ async fn run_logs(
         }
     }
     Ok(())
-}
-
-fn slugify(name: &str) -> String {
-    let mut slug = String::new();
-    let mut last_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_end_matches('-');
-    if trimmed.is_empty() {
-        "my-pocket".to_owned()
-    } else {
-        trimmed.chars().take(48).collect()
-    }
 }
 
 async fn run_service(

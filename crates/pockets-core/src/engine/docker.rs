@@ -298,13 +298,36 @@ impl DockerAdapter {
         timeout: Duration,
         max_bytes: Option<u64>,
     ) -> Result<(), String> {
+        self.volume_export_cancellable(name, destination, timeout, max_bytes, None)
+            .await
+    }
+
+    /// Like [`Self::volume_export`], aborting the helper container promptly when
+    /// `cancel` is triggered.
+    pub async fn volume_export_cancellable(
+        &self,
+        name: &str,
+        destination: &Path,
+        timeout: Duration,
+        max_bytes: Option<u64>,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<(), String> {
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
         let helper = self.ensure_volume_helper_image().await?;
+        if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+        }
+        let container_name = format!("pockets-vol-export-{}", uuid::Uuid::new_v4().simple());
         let mount = format!("{name}:/vol:ro");
-        runtime::run_to_file(
+        let res = runtime::run_to_file_cancellable(
             &self.bin,
             &[
                 "run",
                 "--rm",
+                "--name",
+                &container_name,
                 "--network=none",
                 "--read-only",
                 "--memory=256m",
@@ -327,8 +350,15 @@ impl DockerAdapter {
             destination,
             timeout,
             max_bytes,
+            cancel,
         )
-        .await
+        .await;
+        if res.is_err() {
+            // Killing the `docker run` CLI disconnects stdout, but force-removing
+            // the named ephemeral helper ensures the daemon stops it immediately.
+            let _ = runtime::run(&self.bin, &["rm", "-f", &container_name]).await;
+        }
+        res
     }
 
     /// Imports a POSIX tar stream into a Docker named volume preserving

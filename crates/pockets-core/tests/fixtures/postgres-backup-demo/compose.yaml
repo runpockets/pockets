@@ -3,7 +3,7 @@ services:
     image: docker.io/library/postgres:17-alpine
     environment:
       POSTGRES_USER: pockets
-      POSTGRES_PASSWORD: pockets-test-password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Postgres password required}
       POSTGRES_DB: finance
     volumes:
       - pgdata:/var/lib/postgresql/data

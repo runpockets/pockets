@@ -101,19 +101,12 @@ pub fn validate_path(path: &Path) -> ValidationReport {
     let mut manifest_summary: Option<ManifestSummary> = None;
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    let mut containerfile_text: Option<String> = None;
-    let mut captured_paths: Option<Vec<String>> = None;
-
-    let mut audit_containerfile = true;
 
     match source::capture_approved(target_dir, "Pocket folder") {
         Ok((files, parsed_manifest, summary)) => {
             manifest_summary = Some(ManifestSummary::from(&parsed_manifest));
             file_count = summary.files.len();
             total_bytes = summary.total_bytes;
-            audit_containerfile = parsed_manifest.requires_root_containerfile();
-            containerfile_text = Some(summary.containerfile);
-            captured_paths = Some(summary.files);
 
             if parsed_manifest.is_v2() {
                 match crate::compose::compile_app_plan(
@@ -123,46 +116,22 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                     crate::compose::CompileMode::StaticValidation,
                 ) {
                     Ok(plan) => {
-                        for warn in plan.warnings {
-                            warnings.push(warn);
-                        }
-                        for (svc_name, svc) in &plan.services {
+                        warnings.extend(plan.warnings);
+                        for (name, service) in &plan.services {
                             if let crate::app_plan::ServiceImageSource::LocalBuild {
                                 context,
                                 containerfile,
                                 ..
-                            } = &svc.source
+                            } = &service.source
                             {
-                                let ctx_rel = context
-                                    .strip_prefix("./")
-                                    .unwrap_or(context)
-                                    .trim_end_matches('/');
-                                let cf_name = containerfile.as_deref().unwrap_or("Containerfile");
-                                let rel_cf = if ctx_rel.is_empty() || ctx_rel == "." {
-                                    cf_name.to_owned()
-                                } else {
-                                    format!("{ctx_rel}/{cf_name}")
-                                };
-                                match crate::compose::read_contained_snapshot_utf8(
-                                    target_dir,
-                                    &rel_cf,
-                                    &format!("Service '{svc_name}' Containerfile"),
-                                    256 * 1024,
-                                ) {
-                                    Ok(cf_text) => {
-                                        if let Err(placeholder_err) =
-                                            crate::pocketize::ensure_containerfile_adapted(&cf_text)
-                                        {
-                                            errors.push(format!(
-                                                "Service '{svc_name}': {placeholder_err}"
-                                            ));
-                                        }
-                                        for issue in hub::audit_containerfile(&cf_text) {
-                                            errors.push(format!("Service '{svc_name}': {issue}"));
-                                        }
-                                    }
-                                    Err(err) => errors.push(err),
-                                }
+                                validate_service_build(
+                                    name,
+                                    context,
+                                    containerfile.as_deref(),
+                                    &files,
+                                    &mut errors,
+                                    &mut warnings,
+                                );
                             }
                         }
                     }
@@ -171,6 +140,14 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                     }
                 }
             } else {
+                let paths: Vec<_> = summary.files.iter().map(String::as_str).collect();
+                validate_containerfile(
+                    "Containerfile",
+                    &summary.containerfile,
+                    Some(&paths),
+                    &mut errors,
+                    &mut warnings,
+                );
                 let has_root_server_js = files.iter().any(|(rel, _)| rel == "server.js");
                 if !has_root_server_js {
                     warnings.push(
@@ -190,9 +167,15 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                     warnings.push(warning);
                 }
             }
+            for warning in warn_restrictive_framing_headers(&files) {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
         }
         Err(capture_err) => {
             errors.push(capture_err);
+            let mut audit_containerfile = true;
             // Best-effort secondary reads so agents see manifest and
             // Containerfile issues in a single pass (symlink-safe & capped at 128 KiB).
             let manifest_path = target_dir.join("pocket.yaml");
@@ -214,30 +197,11 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                     }
                 }
             }
-            let cf_path = target_dir.join("Containerfile");
-            if let Some(cf) = read_regular_text_capped(&cf_path, 128 * 1024) {
-                containerfile_text = Some(cf);
-            }
-        }
-    }
-
-    if audit_containerfile {
-        if let Some(cf) = containerfile_text.as_deref() {
-            if let Err(placeholder_err) = crate::pocketize::ensure_containerfile_adapted(cf) {
-                if !errors.contains(&placeholder_err) {
-                    errors.push(placeholder_err);
-                }
-            }
-            for issue in hub::audit_containerfile(cf) {
-                if !errors.contains(&issue) {
-                    errors.push(issue);
-                }
-            }
-            if let Some(ref paths) = captured_paths {
-                for warning in warn_excluded_copy_sources(cf, paths) {
-                    if !warnings.contains(&warning) {
-                        warnings.push(warning);
-                    }
+            if audit_containerfile {
+                if let Some(cf) =
+                    read_regular_text_capped(&target_dir.join("Containerfile"), 128 * 1024)
+                {
+                    validate_containerfile("Containerfile", &cf, None, &mut errors, &mut warnings);
                 }
             }
         }
@@ -275,130 +239,212 @@ pub fn validate_path(path: &Path) -> ValidationReport {
     }
 }
 
-/// Checks Containerfile `COPY` and `ADD` instructions (excluding multi-stage
-/// `--from=...` copies) for context source paths that are absent from the
-/// captured snapshot—catching hidden paths (like `.github/assets`) or excluded
-/// directories (`dist/`, `node_modules/`, `data/`) before a build fails.
-fn warn_excluded_copy_sources(containerfile: &str, captured_paths: &[String]) -> Vec<String> {
-    let mut logical_lines = Vec::new();
-    let mut buf = String::new();
-    for raw in containerfile.lines() {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.is_empty() {
-            if !buf.is_empty() {
-                logical_lines.push(std::mem::take(&mut buf).trim().to_owned());
-            }
-            continue;
-        }
-        if let Some(stripped) = trimmed.strip_suffix('\\') {
-            buf.push_str(stripped);
-            buf.push(' ');
-        } else {
-            buf.push_str(trimmed);
-            logical_lines.push(std::mem::take(&mut buf).trim().to_owned());
-        }
+/// Use the exact captured bytes, with the same default file order as the builder.
+fn validate_service_build(
+    service: &str,
+    context: &str,
+    explicit: Option<&str>,
+    files: &[(String, Vec<u8>)],
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let prefix = match context.trim_start_matches("./") {
+        "." => String::new(),
+        dir => format!("{dir}/"),
+    };
+    let paths: Vec<_> = files
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix(&prefix))
+        .collect();
+    let name = match explicit {
+        Some(name) => name.trim_start_matches("./"),
+        None if !paths.contains(&"Containerfile") && paths.contains(&"Dockerfile") => "Dockerfile",
+        None => "Containerfile",
+    };
+    let rel = format!("{prefix}{name}");
+    let label = format!("Service '{service}' {rel}");
+    let Some((_, bytes)) = files.iter().find(|(path, _)| path == &rel) else {
+        errors.push(format!("{label} is missing from the captured snapshot."));
+        return;
+    };
+    if bytes.len() > 256 * 1024 {
+        errors.push(format!("{label} exceeds Pockets' 256 KiB limit."));
+        return;
     }
-    if !buf.trim().is_empty() {
-        logical_lines.push(buf.trim().to_owned());
+    match std::str::from_utf8(bytes) {
+        Ok(text) => validate_containerfile(&label, text, Some(&paths), errors, warnings),
+        Err(_) => errors.push(format!("{label} must be UTF-8.")),
+    }
+}
+
+/// Only compare local sources with files in the captured build context. Neither
+/// stage copies nor dynamic paths can be checked against the host filesystem.
+fn validate_containerfile(
+    label: &str,
+    text: &str,
+    paths: Option<&[&str]>,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    for issue in crate::pocketize::ensure_containerfile_adapted(text)
+        .err()
+        .into_iter()
+        .chain(hub::audit_containerfile(text))
+    {
+        let issue = if label == "Containerfile" {
+            issue
+        } else {
+            format!("{label}: {issue}")
+        };
+        if !errors.contains(&issue) {
+            errors.push(issue);
+        }
     }
 
-    let mut warnings = Vec::new();
-    for line in logical_lines {
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let Some(instr_raw) = parts.next() else {
-            continue;
-        };
-        let instr = instr_raw.to_ascii_uppercase();
-        if instr != "COPY" && instr != "ADD" {
+    let mut stages = std::collections::BTreeSet::new();
+    let mut lines = text.lines().enumerate();
+    while let Some((index, raw)) = lines.next() {
+        let mut line = raw.trim().to_owned();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let rest = parts.next().unwrap_or("").trim();
-        if rest.is_empty() {
+        while line.ends_with('\\') {
+            line.pop();
+            let Some((_, next)) = lines.find(|(_, s)| !s.trim_start().starts_with('#')) else {
+                break;
+            };
+            line.push_str(next.trim_end());
+        }
+        let (instr, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
+        let instr = instr.to_ascii_uppercase();
+        if !matches!(instr.as_str(), "FROM" | "COPY" | "ADD" | "RUN") {
             continue;
         }
-        // Skip flags (`--from=...`, `--chown=...`, `--chmod=...`, `--link`, etc.).
-        let mut tokens: Vec<String> = Vec::new();
-        let mut from_stage = false;
-        let mut remaining = rest;
+        let field = format!("{label}:{} {instr}", index + 1);
+        let mut remaining = rest.trim_start();
+        let mut from = None;
         while remaining.starts_with("--") {
-            let mut split = remaining.splitn(2, char::is_whitespace);
-            let flag = split.next().unwrap_or("");
-            if flag.to_ascii_lowercase().starts_with("--from=") {
-                from_stage = true;
+            let (flag, tail) = remaining
+                .split_once(char::is_whitespace)
+                .unwrap_or((remaining, ""));
+            if let Some((key, value)) = flag.split_once('=') {
+                if key.eq_ignore_ascii_case("--from") {
+                    from = Some(value);
+                }
             }
-            remaining = split.next().unwrap_or("").trim_start();
+            remaining = tail.trim_start();
         }
-        if from_stage || remaining.is_empty() {
+
+        // Inline heredoc data can itself look like build instructions.
+        if let Some(marker) = remaining.strip_prefix("<<") {
+            if let Some(end) = marker.split_whitespace().next() {
+                let end = end.trim_start_matches('-').trim_matches(['\'', '"']);
+                for (_, body) in lines.by_ref() {
+                    if body.trim_start_matches('\t') == end {
+                        break;
+                    }
+                }
+            }
             continue;
         }
-        // Skip heredoc syntax (`COPY <<EOF ...`).
-        if remaining.starts_with("<<") {
+        if instr == "RUN" {
             continue;
         }
-        if remaining.starts_with('[') {
-            if let Ok(arr) = serde_json::from_str::<Vec<String>>(remaining) {
-                tokens = arr;
+        if instr == "FROM" {
+            let words: Vec<_> = remaining.split_whitespace().collect();
+            let (image, alias) = match words.as_slice() {
+                [image] => (*image, None),
+                [image, keyword, alias] if keyword.eq_ignore_ascii_case("AS") => {
+                    (*image, Some(*alias))
+                }
+                _ => {
+                    errors.push(format!(
+                        "{field} expects an image reference followed by optional AS <stage>."
+                    ));
+                    continue;
+                }
+            };
+            if !stages.contains(&image.to_ascii_lowercase()) {
+                check_build_image(&field, image, errors);
             }
+            if let Some(alias) = alias {
+                stages.insert(alias.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if let Some(image) = from {
+            if !stages.contains(&image.to_ascii_lowercase()) {
+                check_build_image(&format!("{field} --from"), image, errors);
+            }
+            continue;
+        }
+        let Some(paths) = paths else { continue };
+        let tokens = if remaining.starts_with('[') {
+            serde_json::from_str::<Vec<String>>(remaining).ok()
         } else {
-            tokens = remaining
-                .split_whitespace()
-                .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_owned())
+            shlex::split(remaining)
+        };
+        let Some(tokens) = tokens else { continue };
+        // The last argument is the destination, never a build-context input.
+        for raw_src in tokens.iter().take(tokens.len().saturating_sub(1)) {
+            if raw_src.contains('$') || raw_src.contains("://") || raw_src.starts_with("git@") {
+                continue;
+            }
+            let segments: Vec<_> = raw_src
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
                 .collect();
-        }
-        if tokens.len() < 2 {
-            continue;
-        }
-        // All arguments except the last (destination) are build-context sources.
-        for raw_src in &tokens[..tokens.len() - 1] {
-            let trimmed = raw_src.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.contains('$')
-            {
+            let normalized = segments.join("/");
+            if normalized.is_empty() || copy_source_matches_snapshot(&normalized, paths) {
                 continue;
             }
-            let normalized = trimmed
-                .trim_start_matches("./")
-                .trim_start_matches('/')
-                .trim_end_matches('/');
-            if normalized.is_empty() || normalized == "." || normalized == "*" {
-                continue;
-            }
-            if copy_source_matches_snapshot(normalized, captured_paths) {
-                continue;
-            }
-            let segments: Vec<&str> = normalized.split('/').collect();
-            let forbidden_seg = segments
+            if let Some(seg) = segments
                 .iter()
-                .find(|seg| crate::manifest::is_forbidden_snapshot_segment(seg));
-            if let Some(seg) = forbidden_seg {
+                .find(|seg| crate::manifest::is_forbidden_snapshot_segment(seg))
+            {
                 warnings.push(format!(
-                    "Containerfile {instr} references '{raw_src}', which contains excluded path component '{seg}'. Pockets strips it from snapshots; build artifacts inside Containerfile or store runtime data under DATA_DIR instead."
+                    "{field} references '{raw_src}', which contains excluded path component '{seg}'. Pockets strips it from snapshots; build artifacts inside Containerfile or store runtime data under DATA_DIR instead."
                 ));
             } else if segments.iter().any(|seg| seg.starts_with('.')) {
                 warnings.push(format!(
-                    "Containerfile {instr} references hidden path '{raw_src}', which Pockets excludes from snapshots by default. Add it under snapshot.include in pocket.yaml (or move it out of a hidden folder)."
+                    "{field} references hidden path '{raw_src}', which Pockets excludes from snapshots by default. Add it under snapshot.include in pocket.yaml (or move it out of a hidden folder)."
+                ));
+            } else if normalized.contains(['*', '?', '[']) {
+                warnings.push(format!(
+                    "{field} pattern '{raw_src}' has no known match in the captured build context."
                 ));
             } else {
-                warnings.push(format!(
-                    "Containerfile {instr} references '{raw_src}', which is not present in the captured snapshot."
+                errors.push(format!(
+                    "{field} source '{raw_src}' is missing from the captured build context."
                 ));
             }
         }
     }
-    warnings
 }
 
-fn copy_source_matches_snapshot(pattern: &str, captured_paths: &[String]) -> bool {
+fn check_build_image(field: &str, image: &str, errors: &mut Vec<String>) {
+    // Defer build-argument expansion, but still check a literal digest on a dynamic base.
+    let result = if image.contains('$') {
+        match image.split_once('@') {
+            Some((_, digest)) if !digest.contains('$') => {
+                manifest::validate_image(field, &format!("base@{digest}"))
+            }
+            _ => return,
+        }
+    } else {
+        manifest::validate_image(field, image)
+    };
+    if let Err(issue) = result {
+        errors.push(issue);
+    }
+}
+
+fn copy_source_matches_snapshot(pattern: &str, captured_paths: &[&str]) -> bool {
     if !pattern.contains('*') && !pattern.contains('?') {
         let prefix = format!("{pattern}/");
         return captured_paths
             .iter()
-            .any(|p| p == pattern || p.starts_with(&prefix));
+            .any(|p| *p == pattern || p.starts_with(&prefix));
     }
     captured_paths.iter().any(|p| simple_glob_match(pattern, p))
 }
@@ -1457,6 +1503,236 @@ fn has_tight_try_catch(comment_stripped: &str, starts: &[usize], line_idx: usize
     false
 }
 
+const MAX_FRAMING_WARNINGS: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FramingHeaderKind {
+    XFrameOptions(&'static str),
+    FrameAncestors(String),
+}
+
+/// Scans captured server/config source files for hardcoded restrictive framing
+/// headers (`X-Frame-Options: DENY`/`SAMEORIGIN` or CSP `frame-ancestors 'none'`
+/// / `'self'`) that block cross-port embedding in Live Preview and the Tailscale
+/// mobile launcher (`https://<host>.ts.net` on :443 -> `:<port>`).
+///
+/// Emits non-blocking warnings only and skips docs, dependencies, build outputs,
+/// comments, and test files to avoid false positives.
+fn warn_restrictive_framing_headers(files: &[(String, Vec<u8>)]) -> Vec<String> {
+    let mut findings: Vec<(String, usize, FramingHeaderKind)> = Vec::new();
+
+    for (rel_path, bytes) in files {
+        if bytes.len() > MAX_CLIENT_SCAN_BYTES {
+            continue;
+        }
+        if !should_scan_file_for_framing_headers(rel_path) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        scan_text_for_framing_headers(rel_path, text, &mut findings);
+    }
+
+    let mut unique: Vec<(String, usize, FramingHeaderKind)> = Vec::new();
+    for item in findings {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+
+    let total = unique.len();
+    let mut warnings = Vec::new();
+    for (rel_path, line, kind) in unique.into_iter().take(MAX_FRAMING_WARNINGS) {
+        let msg = match kind {
+            FramingHeaderKind::XFrameOptions(val) => format!(
+                "File '{rel_path}:{line}' sets X-Frame-Options ({val}), which blocks embedding in Live Preview and the Tailscale mobile launcher across ports (:443 to :<port>). Omit X-Frame-Options (for example helmet({{ frameguard: false }})) or allow 'self' http://pockets.localhost:* https://*.ts.net via Content-Security-Policy frame-ancestors."
+            ),
+            FramingHeaderKind::FrameAncestors(directive) => format!(
+                "File '{rel_path}:{line}' sets a restrictive Content-Security-Policy directive ({directive}), which blocks embedding in Live Preview and the Tailscale mobile launcher across ports (:443 to :<port>). Omit frame-ancestors or allow 'self' http://pockets.localhost:* https://*.ts.net."
+            ),
+        };
+        warnings.push(msg);
+    }
+    if total > MAX_FRAMING_WARNINGS {
+        warnings.push(format!(
+            "Found {} additional restrictive framing header(s). Omit X-Frame-Options or allow Tailscale/Preview origins in frame-ancestors so the Pocket embeds cleanly.",
+            total - MAX_FRAMING_WARNINGS
+        ));
+    }
+    warnings
+}
+
+fn should_scan_file_for_framing_headers(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((&filename, dirs)) = segments.split_last() else {
+        return false;
+    };
+    if dirs.iter().any(|dir| {
+        matches!(
+            *dir,
+            "node_modules"
+                | "dist"
+                | "build"
+                | "out"
+                | "target"
+                | "coverage"
+                | ".next"
+                | ".nuxt"
+                | ".svelte-kit"
+                | ".output"
+                | ".cache"
+                | "vendor"
+                | "third_party"
+                | "__pycache__"
+                | "venv"
+                | ".venv"
+                | "test"
+                | "tests"
+                | "__tests__"
+                | "__mocks__"
+                | "e2e"
+                | "playwright"
+                | "cypress"
+                | "spec"
+                | "specs"
+                | "fixtures"
+                | "__fixtures__"
+                | "stories"
+                | "docs"
+        )
+    }) {
+        return false;
+    }
+    if filename.contains(".test.")
+        || filename.contains(".spec.")
+        || filename.contains("_test.")
+        || filename.starts_with("test_")
+        || filename == "package-lock.json"
+        || filename == "cargo.lock"
+    {
+        return false;
+    }
+    if filename == "caddyfile" || filename == "nginx.conf" {
+        return true;
+    }
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "js" | "mjs"
+            | "cjs"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "py"
+            | "go"
+            | "rs"
+            | "rb"
+            | "php"
+            | "java"
+            | "kt"
+            | "cs"
+            | "conf"
+            | "nginx"
+            | "caddy"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "toml"
+            | "html"
+            | "htm"
+    )
+}
+
+fn contains_ascii_word(haystack_lower: &str, word_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack_lower[cursor..].find(word_lower) {
+        let start = cursor + rel;
+        let end = start + word_lower.len();
+        cursor = end;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_text_for_framing_headers(
+    rel_path: &str,
+    text: &str,
+    findings: &mut Vec<(String, usize, FramingHeaderKind)>,
+) {
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("--")
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let line_no = idx + 1;
+
+        // 1. `X-Frame-Options: DENY` / `SAMEORIGIN` (and Django `X_FRAME_OPTIONS = "DENY"`).
+        if let Some(pos) = lower
+            .find("x-frame-options")
+            .or_else(|| lower.find("x_frame_options"))
+        {
+            let after = &lower[pos + "x-frame-options".len()..];
+            if contains_ascii_word(after, "deny") {
+                findings.push((
+                    rel_path.to_owned(),
+                    line_no,
+                    FramingHeaderKind::XFrameOptions("DENY"),
+                ));
+            } else if contains_ascii_word(after, "sameorigin") {
+                findings.push((
+                    rel_path.to_owned(),
+                    line_no,
+                    FramingHeaderKind::XFrameOptions("SAMEORIGIN"),
+                ));
+            }
+        }
+
+        // 2. `frame-ancestors 'none'` or `'self'` without Tailscale/Preview allowances.
+        if let Some(pos) = lower.find("frame-ancestors") {
+            let after = &lower[pos + "frame-ancestors".len()..];
+            let end = after
+                .find([';', '"', '`', ')', '\r', '\n'])
+                .unwrap_or(after.len());
+            let segment = after[..end].trim();
+            let allows_remote = segment.contains("ts.net")
+                || segment.contains("pockets.localhost")
+                || segment.contains("https:")
+                || segment.split_whitespace().any(|tok| tok == "*");
+            if !allows_remote {
+                if segment.contains("'none'") {
+                    findings.push((
+                        rel_path.to_owned(),
+                        line_no,
+                        FramingHeaderKind::FrameAncestors("frame-ancestors 'none'".to_owned()),
+                    ));
+                } else if segment.contains("'self'") {
+                    findings.push((
+                        rel_path.to_owned(),
+                        line_no,
+                        FramingHeaderKind::FrameAncestors("frame-ancestors 'self'".to_owned()),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1483,6 +1759,158 @@ mod tests {
 
         let via_manifest = validate_path(&dir.path().join("pocket.yaml"));
         assert!(via_manifest.ok, "validating pocket.yaml path should pass");
+    }
+
+    #[test]
+    fn rejects_invalid_root_images_and_missing_local_inputs_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(root.join("server.js"), "").unwrap();
+        std::fs::write(
+            root.join("Containerfile"),
+            r#"FROM docker.io/library/node:26@sha256:abc
+FROM https://registry.example/repo
+COPY --chown=node server.js \
+    missing.js /app/
+COPY --from=org/image@sha256:abc /out /app
+ADD ["missing file.txt", "/app/"]
+USER node
+"#,
+        )
+        .unwrap();
+
+        let report = validate_path(root);
+        assert!(!report.ok && !report.ready_to_build);
+        assert_eq!(report.errors.len(), 5, "{:?}", report.errors);
+        for (location, message) in [
+            ("Containerfile:1 FROM", "64 lowercase"),
+            ("Containerfile:2 FROM", "image reference"),
+            ("Containerfile:3 COPY", "missing.js"),
+            ("Containerfile:5 COPY --from", "SHA-256"),
+            ("Containerfile:6 ADD", "missing file.txt"),
+        ] {
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains(location) && e.contains(message)),
+                "{:?}",
+                report.errors
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_pins_stages_and_dynamic_or_inline_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(root.join("server.js"), "").unwrap();
+        std::fs::write(root.join("with space"), "").unwrap();
+        std::fs::write(
+            root.join("Containerfile"),
+            r#"ARG BASE=node
+FROM --platform=$BUILDPLATFORM registry.example:5000/org/app:Tag@sha256:HEX AS Builder
+COPY --chown=node ["with space", "server.js", "/app/"]
+COPY "with space" /app/
+COPY *.js /app/
+COPY <<EOF /app/message
+COPY not-a-source /app/
+EOF
+FROM Builder AS intermediate
+FROM $BASE
+COPY --from=Builder /out /app
+COPY --from=0 /out /app
+COPY $SRC /app/
+FROM scratch
+USER 1000
+"#
+            .replace("HEX", &"ab".repeat(32)),
+        )
+        .unwrap();
+        let report = validate_path(root);
+        assert!(
+            report.ready_to_build && report.warnings.is_empty(),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn compose_checks_resolved_images_and_scopes_copy_to_service_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("pocket.yaml"),
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: demo
+  name: Demo
+  version: "1"
+  description: Test a service build.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+"#,
+        )
+        .unwrap();
+        let compose = root.join("compose.yaml");
+        std::fs::write(
+            &compose,
+            "services:\n  web:\n    image: node:${TAG:-26}@sha256:abc\n",
+        )
+        .unwrap();
+        let report = validate_path(root);
+        assert!(
+            !report.ready_to_build
+                && report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("services.web.image") && e.contains("SHA-256")),
+            "{report:?}"
+        );
+
+        std::fs::write(
+            &compose,
+            "services:\n  web:\n    build: ./web\n    image: invalid//name\n",
+        )
+        .unwrap();
+        let report = validate_path(root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("services.web.image")),
+            "{report:?}"
+        );
+
+        std::fs::write(&compose, "services:\n  web:\n    build: ./web\n").unwrap();
+        std::fs::create_dir(root.join("web")).unwrap();
+        std::fs::write(root.join("server.js"), "").unwrap();
+        let file = root.join("web/Dockerfile");
+        std::fs::write(
+            &file,
+            "FROM node@sha256:abc\nCOPY server.js ./\nUSER node\n",
+        )
+        .unwrap();
+        let report = validate_path(root);
+        assert!(!report.ready_to_build);
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(report
+            .errors
+            .iter()
+            .all(|e| e.contains("Service 'web' web/Dockerfile")));
+        assert!(report.errors.iter().any(|e| e.contains("server.js")));
+        std::fs::write(root.join("web/server.js"), "").unwrap();
+        std::fs::write(&file, valid_containerfile()).unwrap();
+        let fixed = validate_path(root);
+        assert!(fixed.ok && fixed.ready_to_build, "{fixed:?}");
     }
 
     #[test]
@@ -1838,6 +2266,85 @@ export function safeServiceWorker(): void {
                 .iter()
                 .any(|w| w.contains("server.js:5") && w.contains("crypto.randomUUID()")),
             "expected inline <script> warning at server.js:5, got {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn warns_on_restrictive_framing_headers_but_allows_tailscale_and_comments() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(dir.path().join("Containerfile"), valid_containerfile()).unwrap();
+        std::fs::write(
+            dir.path().join("server.js"),
+            r#"
+// X-Frame-Options: DENY in a comment is ignored.
+const headers = {
+  "x-frame-options": "SAMEORIGIN",
+  "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+};
+const safeCsp = "default-src 'self'; frame-ancestors 'self' http://pockets.localhost:* https://*.ts.net";
+res.removeHeader("X-Frame-Options");
+console.log(headers, safeCsp);
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("settings.py"), "X_FRAME_OPTIONS = 'DENY'\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("test")).unwrap();
+        std::fs::write(
+            dir.path().join("test/headers.test.js"),
+            "const bad = 'X-Frame-Options: DENY';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("POCKETS.md"),
+            "Do not send X-Frame-Options: DENY or frame-ancestors 'none'.\n",
+        )
+        .unwrap();
+
+        let report = validate_path(dir.path());
+        assert!(
+            report.ok,
+            "framing checks must be warnings only: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("server.js:4") && w.contains("X-Frame-Options (SAMEORIGIN)")),
+            "expected SAMEORIGIN warning at server.js:4, got {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("server.js:5") && w.contains("frame-ancestors 'none'")),
+            "expected frame-ancestors 'none' warning at server.js:5, got {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("settings.py:1") && w.contains("X-Frame-Options (DENY)")),
+            "expected Django X_FRAME_OPTIONS warning at settings.py:1, got {:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("server.js:2")
+                || w.contains("server.js:7")
+                || w.contains("server.js:8")),
+            "should not warn on comments, permissive CSP, or removeHeader: {:?}",
+            report.warnings
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("headers.test.js") || w.contains("POCKETS.md")),
+            "should skip test files and markdown docs: {:?}",
             report.warnings
         );
     }

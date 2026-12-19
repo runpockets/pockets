@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { createPocket } from "../src/create.js";
 import { validateManifestFile } from "../src/validate.js";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -199,5 +200,17 @@ test("create refuses an invalid Pocket ID slug and creates no directory", async 
     assert.equal(result.status, 1, `${bad}: stderr: ${result.stderr}`);
     assert.match(result.stderr, /invalid Pocket ID/);
     await assert.rejects(() => lstat(path.join(base, bad)), { code: "ENOENT" });
+  }
+});
+
+test("numeric, boolean and null-like folder IDs stay strings", async (t) => {
+  const parent = await makeTempDir(t);
+  for (const id of ["001", "2026", "true", "null"]) {
+    const created = await createPocket(path.join(parent, id));
+    assert.equal(created.ok, true, created.errors.join(" "));
+    const checked = await validateManifestFile(
+      path.join(parent, id, "pocket.yaml"),
+    );
+    assert.equal(checked.data.metadata.id, id);
   }
 });

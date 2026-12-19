@@ -650,6 +650,7 @@
 }
 
 .new-project-folder-value {
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-weight: 600;
   color: var(--text);

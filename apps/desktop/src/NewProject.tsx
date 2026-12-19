@@ -186,6 +186,17 @@ function hostRuntimeNote(activeEngine?: "podman" | "docker" | null): string {
 }
 
 type ExistingTab = "hub" | "github" | "compose" | "folder";
+type CreationAction =
+  | "starter"
+  | "example"
+  | "inspectFolder"
+  | "chooseLocation"
+  | "link"
+  | "adapt"
+  | "separate"
+  | "pull"
+  | "import"
+  | "compose";
 
 function capabilitySummary(
   runtimeVariables?: RuntimeVariable[],
@@ -305,7 +316,9 @@ function HubPocketCard({
   isPulling,
   onPullRepo,
   onSelectProject,
+  remoteHost,
 }: {
+  remoteHost?: string;
   pocket: HubPocket;
   activeEngine?: "podman" | "docker" | null;
   runtimeOverview?: MemoryRuntimeOverview | null;
@@ -409,7 +422,9 @@ function HubPocketCard({
               </span>
             ) : (
               <span className="new-project-hub-foot-hint">
-                {hostRuntimeNote(activeEngine)}
+                {remoteHost
+                  ? "Runs on " + remoteHost
+                  : hostRuntimeNote(activeEngine)}
               </span>
             )}
             <button
@@ -436,7 +451,9 @@ export default function NewProject({
   onTogglePreview,
   onCreated,
   onSelectProject,
+  remoteHost,
 }: {
+  remoteHost?: string;
   sidebarCollapsed: boolean;
   previewCollapsed: boolean;
   activeEngine?: "podman" | "docker" | null;
@@ -490,7 +507,11 @@ export default function NewProject({
   >(null);
   const [pocketizeError, setPocketizeError] = useState<string | null>(null);
 
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<{
+    action: CreationAction;
+    message: string;
+  } | null>(null);
+  const busy = operation !== null;
   const [pullingRepo, setPullingRepo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -533,42 +554,37 @@ export default function NewProject({
     };
   }, []);
 
-  async function submitCreateOrLink(link = false) {
+  async function submitCreate() {
     if (inFlight.current) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({ action: "starter", message: "Creating your starter…" });
     setError(null);
     try {
       const project = await invoke<Project | null>(
-        link ? "link_development_folder" : "create_development_project",
-        link ? {} : { name: name.trim(), folderName: folder },
+        "create_development_project",
+        { name: name.trim(), folderName: folder },
       );
-      // Registration still deserves a catalog refresh if the user navigated
-      // away during the native picker; App decides whether to navigate.
       if (project !== null) {
         onCreated(
           { ...project, developmentLinked: true },
-          link
-            ? undefined
-            : {
-                kind: "starter",
-                folderPath: "",
-                folderName: folder || project.manifest.metadata.id,
-              },
+          { kind: "starter", folderPath: "", folderName: folder },
         );
       }
     } catch (failure) {
-      if (mounted.current) setError(String(failure));
+      if (mounted.current) setError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
   async function submitCreateExample() {
     if (inFlight.current) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({
+      action: "example",
+      message: "Creating the guided example…",
+    });
     setError(null);
     try {
       const project = await invoke<Project | null>("create_example_pocket", {
@@ -586,17 +602,20 @@ export default function NewProject({
         );
       }
     } catch (failure) {
-      if (mounted.current) setError(String(failure));
+      if (mounted.current) setError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
   async function chooseLocalFolder() {
     if (inFlight.current) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({
+      action: "inspectFolder",
+      message: "Checking the local folder…",
+    });
     setError(null);
     setPocketizeError(null);
     try {
@@ -618,17 +637,17 @@ export default function NewProject({
         setPocketizeCustomParent(null);
       }
     } catch (failure) {
-      if (mounted.current) setPocketizeError(String(failure));
+      if (mounted.current) setPocketizeError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
   async function submitLinkFolder() {
     if (inFlight.current || pocketizePlan === null) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({ action: "link", message: "Linking the local folder…" });
     setError(null);
     setPocketizeError(null);
     try {
@@ -639,39 +658,46 @@ export default function NewProject({
         onCreated({ ...project, developmentLinked: true });
       }
     } catch (failure) {
-      if (mounted.current) setPocketizeError(String(failure));
+      if (mounted.current) setPocketizeError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
   async function choosePocketizeLocation() {
     if (inFlight.current || pocketizePlan === null) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({
+      action: "chooseLocation",
+      message: "Choosing a destination…",
+    });
     setPocketizeError(null);
     try {
       const picked = await invoke<string | null>("pick_parent_folder", {
         folderName: pocketizeId || pocketizePlan.suggestedId,
       });
       if (picked !== null && mounted.current) {
-        setPocketizeCustomParent(
-          picked === pocketizePlan.folderPath ? null : picked,
-        );
+        // Preserve the exact subfolder shown by the picker, even if the
+        // selected parent is the original repository.
+        setPocketizeCustomParent(picked);
       }
     } catch (failure) {
-      if (mounted.current) setPocketizeError(String(failure));
+      if (mounted.current) setPocketizeError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
   async function submitPocketize() {
     if (inFlight.current || pocketizePlan === null) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation(
+      pocketizeMode === "in_place"
+        ? { action: "adapt", message: "Adapting the local folder…" }
+        : { action: "separate", message: "Creating a separate Pocket…" },
+    );
     setError(null);
     setPocketizeError(null);
     try {
@@ -701,11 +727,12 @@ export default function NewProject({
         return;
       }
 
-      const insideSource = pocketizeCustomParent === null;
       const parentPath = pocketizeCustomParent ?? pocketizePlan.folderPath;
-      const targetFolderName = insideSource
-        ? pocketizePlan.suggestedSubfolder || "pocket"
-        : pocketizeId;
+      const insideSource = parentPath === pocketizePlan.folderPath;
+      const targetFolderName =
+        pocketizeCustomParent === null
+          ? pocketizePlan.suggestedSubfolder || "pocket"
+          : pocketizeId;
       const created = await invoke<Project | null>(
         "create_development_project",
         {
@@ -730,7 +757,7 @@ export default function NewProject({
       if (mounted.current) setPocketizeError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
@@ -769,7 +796,7 @@ export default function NewProject({
     const trimmedBranch = branch?.trim() || undefined;
     if (inFlight.current || trimmed === "") return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({ action: "pull", message: "Adding " + trimmed + "…" });
     setPullingRepo(formatRepoSpec(trimmed, trimmedBranch));
     setError(null);
     if (origin === "github") {
@@ -795,7 +822,7 @@ export default function NewProject({
     } finally {
       inFlight.current = false;
       if (mounted.current) {
-        setBusy(false);
+        setOperation(null);
         setPullingRepo(null);
       }
     }
@@ -807,7 +834,10 @@ export default function NewProject({
   ) {
     if (inFlight.current) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation({
+      action: "import",
+      message: "Importing " + inspection.slug + "…",
+    });
     setPullingRepo(formatRepoSpec(inspection.slug, inspection.branch));
     setError(null);
     setInspectError(null);
@@ -857,7 +887,7 @@ export default function NewProject({
     } finally {
       inFlight.current = false;
       if (mounted.current) {
-        setBusy(false);
+        setOperation(null);
         setPullingRepo(null);
       }
     }
@@ -882,7 +912,7 @@ export default function NewProject({
         setComposeCustomId(false);
       }
     } catch (failure) {
-      if (mounted.current) setComposeError(String(failure));
+      if (mounted.current) setComposeError(formatError(failure));
     } finally {
       if (mounted.current) setComposeInspecting(false);
     }
@@ -895,7 +925,7 @@ export default function NewProject({
       return;
     }
     inFlight.current = true;
-    setBusy(true);
+    setOperation({ action: "compose", message: "Importing Compose…" });
     setComposeError(null);
     setError(null);
     try {
@@ -923,13 +953,19 @@ export default function NewProject({
         );
       }
     } catch (failure) {
-      if (mounted.current) setComposeError(String(failure));
+      if (mounted.current) setComposeError(formatError(failure));
     } finally {
       inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setOperation(null);
     }
   }
 
+  const importErrors = [
+    { tab: "hub", source: "Pockets Hub", message: hubError },
+    { tab: "github", source: "GitHub", message: inspectError },
+    { tab: "compose", source: "Compose", message: composeError },
+    { tab: "folder", source: "Local folder", message: pocketizeError },
+  ] as const;
   const folderValid = FOLDER_RE.test(folder) && folder.length <= 63;
   const showFolderError =
     !folderValid && (folder.length > 0 || customFolder || name.trim() !== "");
@@ -962,7 +998,7 @@ export default function NewProject({
   return (
     <div className="new-project">
       <TitleBar
-        ariaLabel="New project"
+        ariaLabel="New pocket"
         title={<span>New pocket</span>}
         reserveTrafficLights={sidebarCollapsed}
         leading={
@@ -995,7 +1031,7 @@ export default function NewProject({
           <section
             className="new-project-section new-project-create-section"
             aria-label={
-              exampleMode ? "Create Example Pocket" : "Create a project"
+              exampleMode ? "Create Example Pocket" : "Create a Pocket"
             }
           >
             {exampleMode ? (
@@ -1014,13 +1050,12 @@ export default function NewProject({
                         setExampleMode(false);
                       }}
                     >
-                      Back to custom project
+                      Back to custom Pocket
                     </button>
                   </div>
                   <p className="hint">
-                    Take a quick guided tour: create a prefilled Todo List
-                    draft, copy the AI starter prompt, and watch a mock coding
-                    tool build and update it live in preview.
+                    Create a Todo List draft and watch a simulated coding tool
+                    build and update it in Preview.
                   </p>
                 </div>
                 <form
@@ -1034,7 +1069,7 @@ export default function NewProject({
                   <div className="new-project-field-group">
                     <label className="new-project-field">
                       <span className="new-project-field-label">
-                        Project name
+                        Pocket name
                       </span>
                       <input
                         className="new-project-name-input new-project-example-input"
@@ -1067,9 +1102,9 @@ export default function NewProject({
                       className="button-primary new-project-submit-button"
                       disabled={busy}
                     >
-                      {busy && pullingRepo === null
+                      {operation?.action === "example"
                         ? "Creating…"
-                        : "Create Example Project"}
+                        : "Create example Pocket"}
                     </button>
                     <p className="hint new-project-submit-hint">
                       Creates a real <strong>My todo list</strong> draft you can
@@ -1082,7 +1117,7 @@ export default function NewProject({
               <>
                 <div className="new-project-intro">
                   <div className="new-project-heading-row">
-                    <h2 className="new-project-heading">Create a project</h2>
+                    <h2 className="new-project-heading">Create a Pocket</h2>
                     <button
                       type="button"
                       className="new-project-link-button new-project-mode-link"
@@ -1096,22 +1131,22 @@ export default function NewProject({
                     </button>
                   </div>
                   <p className="hint">
-                    Start from a runnable Node template, build it in your coding
-                    tool, and watch saved edits refresh here.
+                    Start with a runnable Node app, tests and instructions for
+                    your coding tool.
                   </p>
                 </div>
                 <form
                   className="new-project-create-form"
                   onSubmit={(event) => {
                     event.preventDefault();
-                    if (createValid) void submitCreateOrLink();
+                    if (createValid) void submitCreate();
                   }}
                   aria-busy={busy}
                 >
                   <div className="new-project-field-group">
                     <label className="new-project-field">
                       <span className="new-project-field-label">
-                        Project name
+                        Pocket name
                       </span>
                       <input
                         className="new-project-name-input"
@@ -1121,6 +1156,7 @@ export default function NewProject({
                         disabled={busy}
                         onChange={(event) => {
                           const value = event.target.value;
+                          setError(null);
                           setName(value);
                           if (!customFolder) setFolder(slugFromName(value));
                         }}
@@ -1137,6 +1173,7 @@ export default function NewProject({
                             </span>
                             <input
                               ref={folderInputRef}
+                              onFocus={() => setEditingFolder(true)}
                               value={folder}
                               maxLength={63}
                               pattern="[a-z0-9]+(-[a-z0-9]+)*"
@@ -1147,6 +1184,8 @@ export default function NewProject({
                                 showFolderError ? folderErrorId : undefined
                               }
                               onChange={(event) => {
+                                setError(null);
+                                setEditingFolder(true);
                                 setCustomFolder(true);
                                 setFolder(event.target.value);
                               }}
@@ -1164,6 +1203,9 @@ export default function NewProject({
                             </button>
                           )}
                         </div>
+                        <p className="hint">
+                          The folder name also becomes the Pocket ID.
+                        </p>
                         {showFolderError && (
                           <p id={folderErrorId} className="error">
                             Use lowercase letters, numbers, and single hyphens
@@ -1174,7 +1216,7 @@ export default function NewProject({
                     ) : (
                       <div className="new-project-folder-inline">
                         <span className="new-project-folder-prefix">
-                          Folder
+                          Folder &amp; ID
                         </span>
                         <span
                           className={
@@ -1209,13 +1251,20 @@ export default function NewProject({
                       className="button-primary new-project-submit-button"
                       disabled={busy || !createValid}
                     >
-                      {busy && pullingRepo === null
+                      {operation?.action === "starter"
                         ? "Working…"
-                        : "Create project…"}
+                        : "Choose folder…"}
                     </button>
                     <p className="hint new-project-submit-hint">
-                      Pockets scaffolds a new folder with the starter app,
-                      manifest, tests, and agent instructions.
+                      Choose where to save your starter
+                      {remoteHost && (
+                        <>
+                          {" "}
+                          on <strong>{remoteHost}</strong>
+                        </>
+                      )}
+                      . It will appear in Drafts. Nothing runs until you start
+                      Preview or build it.
                     </p>
                   </div>
                 </form>
@@ -1231,8 +1280,65 @@ export default function NewProject({
               Or start from an existing project
             </h2>
 
+            {(operation || inspecting || composeInspecting) && (
+              <p className="hint" role="status">
+                {[
+                  operation?.message,
+                  inspecting && "Checking GitHub…",
+                  composeInspecting && "Checking Compose…",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              </p>
+            )}
+            {importErrors.map(({ tab, source, message }) => {
+              if (!message) return null;
+              // Keep detailed GitHub import errors next to the retry controls.
+              if (tab === "github" && tab === existingTab && repoPreview) {
+                return (
+                  <p key={tab} className="error">
+                    GitHub import failed. See the repository preview below.
+                  </p>
+                );
+              }
+              return (
+                <div key={tab} role="alert" className="error">
+                  {source} — {message}{" "}
+                  {tab !== existingTab && (
+                    <button
+                      type="button"
+                      className="new-project-link-button"
+                      onClick={() => setExistingTab(tab)}
+                    >
+                      Review {source}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
             <div
               className="new-project-tabs"
+              onKeyDown={(event) => {
+                const tabs = Array.from(
+                  event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                    '[role="tab"]',
+                  ),
+                );
+                const index = tabs.indexOf(event.target as HTMLButtonElement);
+                if (index < 0) return;
+                const offsets: Record<string, number> = {
+                  ArrowRight: index + 1,
+                  ArrowLeft: index - 1,
+                  Home: 0,
+                  End: tabs.length - 1,
+                };
+                const next = offsets[event.key];
+                if (next === undefined) return;
+                event.preventDefault();
+                const target = tabs[(next + tabs.length) % tabs.length];
+                target.focus();
+                target.click();
+              }}
               role="tablist"
               aria-label="Start from an existing project"
             >
@@ -1240,6 +1346,7 @@ export default function NewProject({
                 type="button"
                 role="tab"
                 id="new-project-tab-hub"
+                tabIndex={existingTab === "hub" ? 0 : -1}
                 aria-selected={existingTab === "hub"}
                 aria-controls="new-project-panel-hub"
                 className="new-project-tab"
@@ -1251,6 +1358,7 @@ export default function NewProject({
                 type="button"
                 role="tab"
                 id="new-project-tab-github"
+                tabIndex={existingTab === "github" ? 0 : -1}
                 aria-selected={existingTab === "github"}
                 aria-controls="new-project-panel-github"
                 className="new-project-tab"
@@ -1262,6 +1370,7 @@ export default function NewProject({
                 type="button"
                 role="tab"
                 id="new-project-tab-compose"
+                tabIndex={existingTab === "compose" ? 0 : -1}
                 aria-selected={existingTab === "compose"}
                 aria-controls="new-project-panel-compose"
                 className="new-project-tab"
@@ -1273,6 +1382,7 @@ export default function NewProject({
                 type="button"
                 role="tab"
                 id="new-project-tab-folder"
+                tabIndex={existingTab === "folder" ? 0 : -1}
                 aria-selected={existingTab === "folder"}
                 aria-controls="new-project-panel-folder"
                 className="new-project-tab"
@@ -1294,12 +1404,6 @@ export default function NewProject({
                   running it.
                 </p>
 
-                {hubError && (
-                  <p role="alert" className="error">
-                    {hubError}
-                  </p>
-                )}
-
                 {hubLoading && hubPockets.length === 0 ? (
                   <p className="hint">Loading featured Pockets…</p>
                 ) : hubPockets.length > 0 ? (
@@ -1313,6 +1417,7 @@ export default function NewProject({
                         <HubPocketCard
                           key={pocketKey}
                           pocket={pocket}
+                          remoteHost={remoteHost}
                           activeEngine={activeEngine}
                           runtimeOverview={runtimeOverview}
                           busy={busy}
@@ -1372,12 +1477,6 @@ export default function NewProject({
                     </button>
                   </div>
                 </form>
-
-                {inspectError && !repoPreview && (
-                  <p role="alert" className="error">
-                    {inspectError}
-                  </p>
-                )}
 
                 {repoPreview && (
                   <div
@@ -1736,8 +1835,8 @@ export default function NewProject({
                 <p className="hint">
                   Paste a <code>compose.yaml</code> or{" "}
                   <code>docker-compose.yml</code> snippet from any app&rsquo;s
-                  docs. Pockets inspects it and scaffolds a draft{" "}
-                  <code>pocket.yaml</code> for your coding tool to adapt.
+                  docs. Pockets saves this YAML as source. Replace passwords and
+                  tokens with variable references before pasting.
                 </p>
                 <form
                   className="new-project-compose-form"
@@ -1775,17 +1874,11 @@ export default function NewProject({
                   </div>
                 </form>
 
-                {composeError && (
-                  <p role="alert" className="error">
-                    {composeError}
-                  </p>
-                )}
-
                 {composePreview && (
                   <div
                     className="new-project-repo-preview"
                     role="region"
-                    aria-label="Validated Compose preview"
+                    aria-label="Inspected Compose preview"
                   >
                     <div className="new-project-repo-status">
                       <StatusPip
@@ -1793,7 +1886,7 @@ export default function NewProject({
                         word={
                           composePreview.hasLocalBuild
                             ? "Compose config uses local build"
-                            : "Compose config ready"
+                            : "Compose inspected"
                         }
                       />
                       <span className="new-project-repo-slug">
@@ -1822,6 +1915,11 @@ export default function NewProject({
                         </ul>
                       )}
 
+                    <p className="hint">
+                      After adapting the draft, use{" "}
+                      <strong>Build &amp; start</strong>. Compose skips Live
+                      Preview.
+                    </p>
                     <div className="new-project-compose-fields">
                       <label className="new-project-compose-field">
                         <span>Pocket name</span>
@@ -1867,7 +1965,9 @@ export default function NewProject({
                         disabled={busy || !composeImportValid}
                         onClick={() => void submitImportPastedCompose()}
                       >
-                        {busy ? "Creating…" : "Create Pocket"}
+                        {operation?.action === "compose"
+                          ? "Creating…"
+                          : "Create Pocket"}
                       </button>
                     </div>
                   </div>
@@ -1882,11 +1982,6 @@ export default function NewProject({
                 aria-labelledby="new-project-tab-folder"
                 className="new-project-tabpanel"
               >
-                {pocketizeError && (
-                  <p role="alert" className="error">
-                    {pocketizeError}
-                  </p>
-                )}
                 {pocketizePlan === null ? (
                   <>
                     <p className="hint">
@@ -1900,7 +1995,9 @@ export default function NewProject({
                         disabled={busy}
                         onClick={() => void chooseLocalFolder()}
                       >
-                        {busy ? "Checking folder…" : "Choose local folder…"}
+                        {operation?.action === "inspectFolder"
+                          ? "Checking folder…"
+                          : "Choose local folder…"}
                       </button>
                     </div>
                   </>
@@ -2005,7 +2102,9 @@ export default function NewProject({
                             disabled={busy || pocketizePlan.blockers.length > 0}
                             onClick={() => void submitLinkFolder()}
                           >
-                            {busy ? "Linking…" : "Link folder"}
+                            {operation?.action === "link"
+                              ? "Linking…"
+                              : "Link folder"}
                           </button>
                         </div>
                       </div>
@@ -2021,7 +2120,7 @@ export default function NewProject({
                         <div className="new-project-pocketize-fields">
                           <label className="new-project-field">
                             <span className="new-project-field-label">
-                              Project name
+                              Pocket name
                             </span>
                             <input
                               type="text"
@@ -2129,8 +2228,8 @@ export default function NewProject({
                                     Best for forks or repos you want to publish
                                     to Pockets Hub. Adds{" "}
                                     <code>pocket.yaml</code> at the root and
-                                    links this top-level folder without
-                                    modifying your source files.
+                                    links this folder. Review the files to add
+                                    or update below.
                                   </>
                                 )}
                               </span>
@@ -2167,9 +2266,8 @@ export default function NewProject({
                                 )}
                               </span>
                               <span className="new-project-choice-desc">
-                                Best for recreating an app from scratch without
-                                touching the original repo. Scaffolds a fresh
-                                starter Pocket in a separate folder.
+                                Start fresh in a subfolder or choose another
+                                location. Existing files stay unchanged.
                               </span>
                             </span>
                           </label>
@@ -2239,14 +2337,17 @@ export default function NewProject({
                           </div>
                         ) : (
                           (() => {
-                            const insideSource = pocketizeCustomParent === null;
+                            const parent =
+                              pocketizeCustomParent ?? pocketizePlan.folderPath;
+                            const insideSource =
+                              parent === pocketizePlan.folderPath;
                             const targetSubfolder =
-                              pocketizePlan.suggestedSubfolder || "pocket";
+                              pocketizeCustomParent === null
+                                ? pocketizePlan.suggestedSubfolder || "pocket"
+                                : pocketizeId || pocketizePlan.suggestedId;
                             const targetPath = joinPathForDisplay(
-                              pocketizeCustomParent ?? pocketizePlan.folderPath,
-                              insideSource
-                                ? targetSubfolder
-                                : pocketizeId || pocketizePlan.suggestedId,
+                              parent,
+                              targetSubfolder,
                             );
                             return (
                               <div className="new-project-pocketize-destination">
@@ -2266,14 +2367,14 @@ export default function NewProject({
                                   <button
                                     type="button"
                                     className="new-project-link-button"
-                                    disabled={busy}
+                                    disabled={busy || !pocketizeIdValid}
                                     onClick={() =>
                                       void choosePocketizeLocation()
                                     }
                                   >
                                     Change location
                                   </button>
-                                  {!insideSource && (
+                                  {pocketizeCustomParent !== null && (
                                     <>
                                       <span
                                         className="new-project-folder-sep"
@@ -2289,7 +2390,7 @@ export default function NewProject({
                                           setPocketizeCustomParent(null)
                                         }
                                       >
-                                        Inside {pocketizePlan.folderName}
+                                        Use default subfolder
                                       </button>
                                     </>
                                   )}
@@ -2350,10 +2451,10 @@ export default function NewProject({
                             disabled={busy || !pocketizeValid}
                           >
                             {pocketizeMode === "in_place"
-                              ? busy
+                              ? operation?.action === "adapt"
                                 ? "Adapting…"
                                 : "Adapt & link folder"
-                              : busy
+                              : operation?.action === "separate"
                                 ? "Creating…"
                                 : "Create Pocket"}
                           </button>

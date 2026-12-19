@@ -24,8 +24,8 @@
     },
     "imageRef": {
       "type": "string",
-      "description": "Container image reference. Nonempty, no whitespace, must not start with a hyphen.",
-      "pattern": "^[^\\s-][^\\s]*$"
+      "description": "Container image reference with an optional registry, tag and lowercase SHA-256, SHA-384 or SHA-512 digest.",
+      "pattern": "^(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*|\\[[a-fA-F0-9:]+\\])(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?(?:@(?:sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128}))?$"
     },
     "containerPath": {
       "type": "string",
@@ -352,11 +352,7 @@
       "required": ["image", "architectures"],
       "additionalProperties": false,
       "properties": {
-        "image": {
-          "type": "string",
-          "description": "Container image reference. Nonempty, no whitespace, must not start with a hyphen.",
-          "pattern": "^[^\\s-][^\\s]*$"
-        },
+        "image": { "$ref": "#/$defs/imageRef" },
         "architectures": { "$ref": "#/$defs/architectures" }
       }
     },

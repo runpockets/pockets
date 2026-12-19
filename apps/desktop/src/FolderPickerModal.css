@@ -13,6 +13,7 @@
 .folder-picker-dialog {
   width: min(560px, 100%);
   height: min(620px, 90vh);
+  overflow: auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-14);
@@ -120,6 +121,18 @@ button.folder-picker-close:hover:not(:disabled) {
   gap: 2px;
 }
 
+.folder-picker-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
+}
+.folder-picker-list li {
+  min-width: 0;
+}
 button.folder-picker-row {
   width: 100%;
   flex-shrink: 0;

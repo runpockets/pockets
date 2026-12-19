@@ -774,7 +774,9 @@ export default function App() {
   const selectedInstalledUrl =
     selectedRunning && selectedStatus?.status === "ready"
       ? ((isRemoteHost
-          ? (selectedStatus.value.tailscale?.url ?? selectedStatus.value.url)
+          ? (selectedStatus.value.tailscale?.directUrl ??
+            selectedStatus.value.tailscale?.url ??
+            null)
           : selectedStatus.value.url) ?? null)
       : null;
   const [runtimeOverview, setRuntimeOverview] =
@@ -1039,7 +1041,7 @@ export default function App() {
       if (pocketizeSource?.kind === "example") {
         setGuidedWalkthrough({
           projectId: project.id,
-          phase: "waiting_for_copy",
+          phase: "waiting_for_start",
         });
         expandPreview();
       } else {
@@ -1472,6 +1474,9 @@ export default function App() {
                         </>
                       ) : inTauri && routeProjectId === null ? (
                         <NewProject
+                          remoteHost={
+                            isRemoteHost ? window.location.hostname : undefined
+                          }
                           sidebarCollapsed={layout.sidebarCollapsed}
                           previewCollapsed={layout.previewCollapsed}
                           activeEngine={
@@ -1556,7 +1561,7 @@ export default function App() {
                                 : current,
                             );
                           }}
-                          onStarterPromptCopied={() => {
+                          onStartWalkthrough={() => {
                             setGuidedWalkthrough({
                               projectId: selectedProject.id,
                               phase: "active",
@@ -1827,7 +1832,10 @@ export default function App() {
               </div>
             </div>
           </main>
-          <FolderPickerModal />
+          <FolderPickerModal
+            onManage={selectProject}
+            remoteHost={isRemoteHost ? window.location.hostname : undefined}
+          />
           <AuthGateModal />
           <AppUpdateModal
             open={updateModalOpen}

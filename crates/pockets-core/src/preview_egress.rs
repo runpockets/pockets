@@ -108,7 +108,7 @@ fn safe_id(id: &str) -> bool {
 async fn remove_owned(rt: &ContainerRuntime, scope: &Scope) -> Result<(), String> {
     let filter = format!("^{}$", scope.container);
     let rows = rt.list_containers(Some(&filter)).await?;
-    if rows.iter().any(|c| c.has_name(&scope.container)) {
+    if let Some(row) = rows.iter().find(|c| c.has_name(&scope.container)) {
         let raw = rt.inspect_container_raw(&scope.container).await?;
         let entries: Vec<Container> = serde_json::from_slice(&raw).map_err(|_| {
             "Container engine returned unexpected HTTPS gateway metadata.".to_owned()
@@ -121,6 +121,12 @@ async fn remove_owned(rt: &ContainerRuntime, scope: &Scope) -> Result<(), String
             || !owned(&container.config.labels, scope)
         {
             return Err("Pockets refused to remove a foreign HTTPS gateway container.".into());
+        }
+        // Podman can spend the full command budget waiting for PID 1 to
+        // handle SIGTERM during forced removal. Stop this disposable gateway
+        // with the same zero grace period as the preview before removing it.
+        if row.state.eq_ignore_ascii_case("running") {
+            rt.stop_container(&container.id, 0).await?;
         }
         rt.remove_container(&container.id, true).await?;
     }

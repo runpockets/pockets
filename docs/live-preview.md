@@ -3,7 +3,7 @@
 ## External project workflow
 
 Linked projects now have a project-owned development workspace and preview.
-Choose **Link project** (or run `pockets link .`), open **Manage** on the Pocket
+Choose **New pocket → Local folder → Link folder** (or run `pockets link .`), open **Manage** on the Pocket
 card, and choose **Start** in **Live Preview Workspace**. Edit the linked folder in
 any coding tool. The daemon watches saved files even while that tool has focus.
 **Open in browser** uses the same loopback proxy as the embedded pane.

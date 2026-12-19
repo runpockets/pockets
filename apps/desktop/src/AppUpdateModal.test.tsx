@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import AppUpdateModal, { type AppUpdateStatus } from "./AppUpdateModal";
+import appUpdateCss from "./AppUpdateModal.css?raw";
 
 const mockInvoke = vi.fn();
 
@@ -185,5 +186,21 @@ describe("AppUpdateModal", () => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("keeps high-contrast on-accent text and matching spinner on disabled primary button", () => {
+    const disabledRule = appUpdateCss.match(
+      /\.app-update-primary:disabled\s*\{[^}]*\}/,
+    )?.[0];
+    expect(disabledRule).toBeTruthy();
+    expect(disabledRule).toContain("color: var(--on-accent)");
+    expect(disabledRule).toContain("border-color:");
+
+    const spinnerRule = appUpdateCss.match(
+      /\.app-update-primary\s+\.spinner\s*\{[^}]*\}/,
+    )?.[0];
+    expect(spinnerRule).toBeTruthy();
+    expect(spinnerRule).toContain("border-color: currentColor");
+    expect(spinnerRule).toContain("border-right-color: transparent");
   });
 });

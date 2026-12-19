@@ -159,7 +159,7 @@ export default function ExternalWorkspace({
   pocketizeSource,
   setupPromptDismissed = false,
   onDismissPocketizeSource,
-  onStarterPromptCopied,
+  onStartWalkthrough,
   previewApiAccess,
   previewApis,
   building,
@@ -188,7 +188,7 @@ export default function ExternalWorkspace({
   pocketizeSource?: PocketizeSourceInfo;
   setupPromptDismissed?: boolean;
   onDismissPocketizeSource?: () => void;
-  onStarterPromptCopied?: () => void;
+  onStartWalkthrough?: () => void;
   previewApiAccess: PreviewApiAccess;
   previewApis?: PreviewApi[];
   building: boolean;
@@ -205,6 +205,7 @@ export default function ExternalWorkspace({
   const [promptCopied, setPromptCopied] = useState(false);
   const [promptCopyError, setPromptCopyError] = useState<string | null>(null);
   const [devStatus, setDevStatus] = useState<DevelopmentStatus | null>(null);
+  const promptRef = useRef<HTMLPreElement>(null);
   const promptCopyTimer = useRef<number | null>(null);
   const linkedFolderPath = devStatus?.folder ?? devStatus?.fullPath ?? null;
 
@@ -256,33 +257,32 @@ export default function ExternalWorkspace({
   async function copyPocketizePrompt() {
     if (!pocketizePrompt) return;
     setPromptCopyError(null);
-    let copied = false;
+    setPromptCopied(false);
+    if (promptCopyTimer.current !== null)
+      window.clearTimeout(promptCopyTimer.current);
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(pocketizePrompt);
-        copied = true;
-      }
-    } catch {
-      if (!isExampleHandoff) {
-        setPromptCopyError(
-          "Could not access clipboard automatically — select and copy the prompt above.",
-        );
-      }
-    }
-    if (copied || isExampleHandoff) {
+      if (!navigator.clipboard?.writeText)
+        throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(pocketizePrompt);
       setPromptCopied(true);
-      if (promptCopyTimer.current !== null) {
-        window.clearTimeout(promptCopyTimer.current);
-      }
       promptCopyTimer.current = window.setTimeout(() => {
         promptCopyTimer.current = null;
         setPromptCopied(false);
       }, 2000);
-    }
-    if (isExampleHandoff) {
-      onStarterPromptCopied?.();
+    } catch {
+      const selection = window.getSelection();
+      if (promptRef.current && selection) {
+        const range = document.createRange();
+        range.selectNodeContents(promptRef.current);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      setPromptCopyError(
+        "Could not access the clipboard. Copy the prompt above manually.",
+      );
     }
   }
+
   async function readLogs() {
     setLoadingLogs(true);
     setLogError(null);
@@ -380,7 +380,7 @@ export default function ExternalWorkspace({
                   {isExampleHandoff ? (
                     <>
                       <li>
-                        Click <strong>Copy AI prompt</strong> below to launch
+                        Click <strong>Start walkthrough</strong> below to launch
                         the guided <strong>claudex</strong> preview walkthrough
                         on the right.
                       </li>
@@ -526,13 +526,29 @@ export default function ExternalWorkspace({
                 <code>Containerfile</code> for your stack.
               </p>
             )}
-            <pre className="external-workspace-pocketize-prompt">
+            <pre
+              ref={promptRef}
+              className="external-workspace-pocketize-prompt"
+            >
               {pocketizePrompt}
             </pre>
             <div className="external-workspace-pocketize-actions">
+              {isExampleHandoff && (
+                <button
+                  type="button"
+                  className="button-primary"
+                  onClick={onStartWalkthrough}
+                >
+                  Start walkthrough
+                </button>
+              )}
               <button
                 type="button"
-                className="button-primary external-workspace-pocketize-copy"
+                className={
+                  isExampleHandoff
+                    ? "external-workspace-pocketize-copy"
+                    : "button-primary external-workspace-pocketize-copy"
+                }
                 onClick={() => void copyPocketizePrompt()}
               >
                 {promptCopied ? (

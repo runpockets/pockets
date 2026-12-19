@@ -1045,7 +1045,23 @@ pub(crate) async fn export_volume_with_runtime(
     target: &Target,
     destination: &Path,
 ) -> Result<(), String> {
-    export_volume_with_limit(rt, target, destination, Some(MAX_BACKUP_ARCHIVE_BYTES)).await
+    export_volume_with_runtime_cancellable(rt, target, destination, None).await
+}
+
+pub(crate) async fn export_volume_with_runtime_cancellable(
+    rt: &ContainerRuntime,
+    target: &Target,
+    destination: &Path,
+    cancel: Option<&crate::CancelToken>,
+) -> Result<(), String> {
+    export_volume_with_limit_cancellable(
+        rt,
+        target,
+        destination,
+        Some(MAX_BACKUP_ARCHIVE_BYTES),
+        cancel,
+    )
+    .await
 }
 
 /// Exports the target's Pockets-owned volume with a custom size cap
@@ -1082,17 +1098,31 @@ async fn export_volume_with_limit(
     destination: &Path,
     max_bytes: Option<u64>,
 ) -> Result<(), String> {
+    export_volume_with_limit_cancellable(rt, target, destination, max_bytes, None).await
+}
+
+async fn export_volume_with_limit_cancellable(
+    rt: &ContainerRuntime,
+    target: &Target,
+    destination: &Path,
+    max_bytes: Option<u64>,
+    cancel: Option<&crate::CancelToken>,
+) -> Result<(), String> {
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(runtime::BACKUP_EXPORT_CANCELLED.to_owned());
+    }
     if !volume_exists(rt, target, "export").await? {
         return Err(
             "This Pocket has no saved data volume yet. Start it at least once before exporting a backup."
                 .to_owned(),
         );
     }
-    rt.volume_export(
+    rt.volume_export_cancellable(
         &target.volume(),
         destination,
         BACKUP_TRANSFER_TIMEOUT,
         max_bytes,
+        cancel,
     )
     .await
 }

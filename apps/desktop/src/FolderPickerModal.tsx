@@ -11,6 +11,7 @@ import "./FolderPickerModal.css";
 
 interface ActivePick {
   request: FolderPickRequest;
+  opener: HTMLElement | null;
   resolve: (path: string | null) => void;
 }
 
@@ -20,7 +21,13 @@ function splitDestinationPath(parent: string, child: string) {
   return { prefix, separator, child };
 }
 
-export default function FolderPickerModal() {
+export default function FolderPickerModal({
+  onManage,
+  remoteHost,
+}: {
+  onManage?: (id: string) => void;
+  remoteHost?: string;
+}) {
   const { setOverlay } = useOverlay();
   const [active, setActive] = useState<ActivePick | null>(null);
   const [listing, setListing] = useState<DirectoryListing | null>(null);
@@ -29,28 +36,37 @@ export default function FolderPickerModal() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const createSubfolder = active?.request.createSubfolder?.trim() || undefined;
 
-  const loadPath = useCallback(async (target?: string, hidden = false) => {
-    const seq = ++loadSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await invoke<DirectoryListing>("browse_directory", {
-        path: target ?? null,
-        showHidden: hidden,
-      });
-      if (loadSeqRef.current !== seq) return;
-      setListing(next);
-      setPathInput(next.currentPath);
-    } catch (failure) {
-      if (loadSeqRef.current !== seq) return;
-      setError(failure instanceof Error ? failure.message : String(failure));
-    } finally {
-      if (loadSeqRef.current === seq) {
-        setLoading(false);
+  const loadPath = useCallback(
+    async (target?: string, hidden = false) => {
+      const seq = ++loadSeqRef.current;
+      setListing(null);
+      if (target !== undefined) setPathInput(target);
+      setLoading(true);
+      setError(null);
+      try {
+        const next = await invoke<DirectoryListing>("browse_directory", {
+          path: target ?? null,
+          showHidden: hidden,
+          createSubfolder,
+        });
+        if (loadSeqRef.current !== seq) return;
+        setListing(next);
+        setPathInput(next.currentPath);
+      } catch (failure) {
+        if (loadSeqRef.current !== seq) return;
+        setError(failure instanceof Error ? failure.message : String(failure));
+      } finally {
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
-    }
-  }, []);
+    },
+    [createSubfolder],
+  );
 
   useEffect(() => {
     if (active === null) return;
@@ -61,7 +77,11 @@ export default function FolderPickerModal() {
   useEffect(() => {
     registerFolderPicker((request) => {
       return new Promise<string | null>((resolve) => {
-        setActive({ request, resolve });
+        const opener =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        setActive({ request, resolve, opener });
       });
     });
     return () => registerFolderPicker(null);
@@ -69,6 +89,7 @@ export default function FolderPickerModal() {
 
   useEffect(() => {
     if (active !== null) {
+      inputRef.current?.focus();
       setShowHidden(false);
       setListing(null);
       setPathInput("");
@@ -79,10 +100,24 @@ export default function FolderPickerModal() {
   useEffect(() => {
     if (active === null) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Tab") {
+        const controls = dialogRef.current?.querySelectorAll<HTMLElement>(
+          "button:enabled,input:enabled",
+        );
+        if (!controls?.length) return;
+        const first = controls[0],
+          last = controls[controls.length - 1];
+        if (
+          !dialogRef.current?.contains(document.activeElement) ||
+          document.activeElement === (event.shiftKey ? first : last)
+        ) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
       if (event.key === "Escape") {
         event.preventDefault();
-        active.resolve(null);
-        setActive(null);
+        close(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -91,14 +126,21 @@ export default function FolderPickerModal() {
 
   if (active === null) return null;
 
-  const close = (result: string | null) => {
-    const resolver = active.resolve;
+  function close(result: string | null) {
+    if (!active) return;
+    ++loadSeqRef.current;
+    const { resolve: resolver, opener } = active;
     setActive(null);
     resolver(result);
-  };
+    // The form enables its submit button after the picker promise resolves.
+    if (result === null)
+      window.setTimeout(() => {
+        if (!dialogRef.current && opener?.isConnected) opener.focus();
+      }, 0);
+  }
 
-  const selectedParent = listing?.currentPath ?? pathInput.trim();
-  const createSubfolder = active.request.createSubfolder?.trim() || undefined;
+  const selectedParent = listing?.currentPath ?? "";
+  const enclosing = listing?.enclosingPocket;
   const destination =
     createSubfolder && selectedParent !== ""
       ? splitDestinationPath(selectedParent, createSubfolder)
@@ -119,6 +161,7 @@ export default function FolderPickerModal() {
       }}
     >
       <div
+        ref={dialogRef}
         className="folder-picker-dialog"
         role="dialog"
         aria-modal="true"
@@ -136,6 +179,11 @@ export default function FolderPickerModal() {
               <IconClose size={14} />
             </button>
           </div>
+          {remoteHost && (
+            <p className="hint">
+              Browsing folders on <strong>{remoteHost}</strong>
+            </p>
+          )}
           {active.request.description && (
             <p className="hint">{active.request.description}</p>
           )}
@@ -145,26 +193,35 @@ export default function FolderPickerModal() {
           className="folder-picker-pathbar"
           onSubmit={(event) => {
             event.preventDefault();
-            void loadPath(pathInput, showHidden);
+            if (pathInput.trim() && !loading)
+              void loadPath(pathInput, showHidden);
           }}
         >
           <input
             type="text"
             value={pathInput}
+            ref={inputRef}
             aria-label="Folder path"
-            onChange={(event) => setPathInput(event.target.value)}
+            onChange={(event) => {
+              ++loadSeqRef.current;
+              setLoading(false);
+              setListing(null);
+              setError(null);
+              setPathInput(event.target.value);
+            }}
             placeholder="/path/to/folder"
           />
-          <button type="submit" disabled={loading}>
+          <button type="submit" disabled={loading || !pathInput.trim()}>
             Go
           </button>
           {listing?.parentPath && (
             <button
               type="button"
               disabled={loading}
-              onClick={() =>
-                void loadPath(listing.parentPath ?? undefined, showHidden)
-              }
+              onClick={() => {
+                inputRef.current?.focus();
+                void loadPath(listing.parentPath ?? undefined, showHidden);
+              }}
             >
               Up
             </button>
@@ -195,7 +252,18 @@ export default function FolderPickerModal() {
           </p>
         )}
 
-        <div className="folder-picker-list" role="list" aria-busy={loading}>
+        {!listing && !loading && !error && (
+          <p className="hint" role="status">
+            Press Enter or choose Go to check this path.
+          </p>
+        )}
+        {listing?.truncated && (
+          <p className="hint" role="status">
+            Showing the first {listing.entries.length} folders. Enter a full
+            path to open another folder.
+          </p>
+        )}
+        <div className="folder-picker-list" aria-busy={loading}>
           {loading && listing === null && (
             <p className="hint folder-picker-empty">Reading folders…</p>
           )}
@@ -204,33 +272,81 @@ export default function FolderPickerModal() {
               No subfolders here. You can still choose this folder.
             </p>
           )}
-          {listing?.entries.map((entry) => (
-            <button
-              key={entry.path}
-              type="button"
-              role="listitem"
-              className="folder-picker-row"
-              onClick={() => void loadPath(entry.path, showHidden)}
-            >
-              <span className="folder-picker-row-main">
-                <IconFolderOpen
-                  size={14}
-                  className={
-                    entry.hasPocketYaml
-                      ? "folder-picker-icon folder-picker-icon-pocket"
-                      : "folder-picker-icon"
-                  }
-                />
-                <span className="folder-picker-name">{entry.name}</span>
-              </span>
-              {entry.hasPocketYaml && (
-                <span className="folder-picker-badge">pocket.yaml</span>
-              )}
-            </button>
-          ))}
+          <ul>
+            {listing?.entries.map((entry) => (
+              <li key={entry.path}>
+                <button
+                  type="button"
+                  className="folder-picker-row"
+                  onClick={() => {
+                    inputRef.current?.focus();
+                    void loadPath(entry.path, showHidden);
+                  }}
+                >
+                  <span className="folder-picker-row-main">
+                    <IconFolderOpen
+                      size={14}
+                      className={
+                        entry.hasPocketYaml
+                          ? "folder-picker-icon folder-picker-icon-pocket"
+                          : "folder-picker-icon"
+                      }
+                    />
+                    <span className="folder-picker-name">{entry.name}</span>
+                  </span>
+                  {entry.hasPocketYaml && (
+                    <span className="folder-picker-badge">pocket.yaml</span>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
         </div>
 
-        {destination && (
+        {enclosing && (
+          <div className="folder-picker-destination folder-picker-destination-conflict">
+            <p className="folder-picker-destination-warning" role="alert">
+              {enclosing.exact ? (
+                <>
+                  This path is already linked to “{enclosing.name}”. Choose
+                  another folder or manage the existing Pocket.
+                </>
+              ) : (
+                <>
+                  This folder is inside “{enclosing.name}”. A nested Pocket
+                  would be included in its source snapshot. Choose a separate
+                  folder.
+                </>
+              )}
+            </p>
+            {enclosing.exact && onManage && (
+              <button
+                type="button"
+                onClick={() => {
+                  close(null);
+                  onManage(enclosing.id);
+                }}
+              >
+                Manage existing Pocket
+              </button>
+            )}
+            {!enclosing.exact && enclosing.siblingParent && (
+              <button
+                type="button"
+                onClick={() => {
+                  inputRef.current?.focus();
+                  void loadPath(
+                    enclosing.siblingParent ?? undefined,
+                    showHidden,
+                  );
+                }}
+              >
+                Choose a sibling folder in {enclosing.siblingParent}
+              </button>
+            )}
+          </div>
+        )}
+        {destination && !enclosing && (
           <div
             className={
               conflictingEntry
@@ -238,7 +354,7 @@ export default function FolderPickerModal() {
                 : "folder-picker-destination"
             }
           >
-            <div className="folder-picker-destination-row">
+            <div className="folder-picker-destination-row" aria-live="polite">
               <span className="folder-picker-destination-label">
                 Will create
               </span>
@@ -269,7 +385,11 @@ export default function FolderPickerModal() {
             type="button"
             className="button-primary"
             disabled={
-              loading || pathInput.trim() === "" || Boolean(conflictingEntry)
+              loading ||
+              Boolean(error) ||
+              !selectedParent ||
+              pathInput !== selectedParent ||
+              Boolean(enclosing || conflictingEntry)
             }
             onClick={() => close(selectedParent)}
           >

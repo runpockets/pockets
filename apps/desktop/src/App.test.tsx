@@ -518,7 +518,7 @@ describe("App shell in the browser (no Tauri runtime)", () => {
     // The browser-hosted Pockets dashboard connects directly to the daemon
     // with no "cannot reach local runtime" notice.
     expect(screen.queryByText(/cannot reach the local runtime/i)).toBeNull();
-    expect(screen.getByText("Create a project")).toBeTruthy();
+    expect(screen.getByText("Create a Pocket")).toBeTruthy();
 
     const sidebar = screen.getByTestId("pocket-sidebar");
     expect(sidebar.getAttribute("data-page")).toBe("workspace");
@@ -590,7 +590,7 @@ describe("App shell in the browser (no Tauri runtime)", () => {
     expect(sidebar().getAttribute("data-page")).toBe("workspace");
     expect(screen.queryByRole("toolbar", { name: "Management" })).toBeNull();
     expect(container.querySelector("h1.page-head-title")).toBeNull();
-    expect(screen.getByText("Create a project")).toBeTruthy();
+    expect(screen.getByText("Create a Pocket")).toBeTruthy();
   });
 
   it("moves between the pages and a new pocket on ⌘1/⌘2/⌘3/⌘N", () => {
@@ -641,7 +641,7 @@ describe("App shell in the browser (no Tauri runtime)", () => {
     expect(screen.queryByTestId("pocket-sidebar")).toBeNull();
     expect(container.querySelector(".sidebar")).toBeNull();
     expect(shell?.getAttribute("data-sidebar-collapsed")).toBe("true");
-    const newProjectRow = screen.getByRole("toolbar", { name: "New project" });
+    const newProjectRow = screen.getByRole("toolbar", { name: "New pocket" });
     fireEvent.click(
       within(newProjectRow).getByRole("button", { name: "Toggle sidebar" }),
     );
@@ -848,7 +848,7 @@ describe("App shell in the native workspace", () => {
     expect(container.querySelector(".head-status")).toBeNull();
 
     expect(
-      screen.getByRole("heading", { name: "Create a project" }),
+      screen.getByRole("heading", { name: "Create a Pocket" }),
     ).toBeTruthy();
     expect(screen.queryByTestId("pocket-chat")).toBeNull();
     fireEvent.click(
@@ -1051,7 +1051,7 @@ describe("App shell in the native workspace", () => {
     expect(container.querySelector(".sidebar")).toBeNull();
     expect(shell?.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(
-      within(screen.getByRole("toolbar", { name: "New project" })).getByRole(
+      within(screen.getByRole("toolbar", { name: "New pocket" })).getByRole(
         "button",
         {
           name: "Toggle sidebar",
@@ -1074,7 +1074,7 @@ describe("App shell in the native workspace", () => {
     ).toBeNull();
     expect(workspace?.getAttribute("data-preview-collapsed")).toBe("true");
     expect(
-      within(screen.getByRole("toolbar", { name: "New project" })).getByRole(
+      within(screen.getByRole("toolbar", { name: "New pocket" })).getByRole(
         "button",
         {
           name: "Toggle preview",
@@ -1096,7 +1096,7 @@ describe("App shell in the native workspace", () => {
 
     // …and expanding from the chat header brings both columns back.
     fireEvent.click(
-      within(screen.getByRole("toolbar", { name: "New project" })).getByRole(
+      within(screen.getByRole("toolbar", { name: "New pocket" })).getByRole(
         "button",
         {
           name: "Toggle sidebar",
@@ -1104,7 +1104,7 @@ describe("App shell in the native workspace", () => {
       ),
     );
     fireEvent.click(
-      within(screen.getByRole("toolbar", { name: "New project" })).getByRole(
+      within(screen.getByRole("toolbar", { name: "New pocket" })).getByRole(
         "button",
         {
           name: "Toggle preview",
@@ -1198,7 +1198,7 @@ describe("App shell in the native workspace", () => {
       }),
     ).toBeTruthy();
     expect(
-      within(screen.getByRole("toolbar", { name: "New project" })).queryByRole(
+      within(screen.getByRole("toolbar", { name: "New pocket" })).queryByRole(
         "button",
         {
           name: "Toggle preview",
@@ -1258,15 +1258,15 @@ describe("App shell in the native workspace", () => {
     expect(window.location.hash).toBe("#/");
     expect(screen.queryByTestId("pocket-chat")).toBeNull();
     expect(
-      screen.getByRole("heading", { name: "Create a project" }),
+      screen.getByRole("heading", { name: "Create a Pocket" }),
     ).toBeTruthy();
 
     const refreshKeyBefore = (fixtures.creationProps as { refreshKey: number })
       .refreshKey;
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "Recipe Box" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Create project…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
     await screen.findByText("Develop in your coding tool");
 
     // The catalog refetches in place (refreshKey bumped, no remount), and
@@ -1331,10 +1331,10 @@ describe("App shell in the native workspace", () => {
           })
         : original(command, args),
     );
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    fireEvent.change(screen.getByLabelText("Pocket name"), {
       target: { value: "Tracker" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Create project…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
     fireEvent.click(
       within(screen.getByTestId("pocket-sidebar")).getByRole("button", {
         name: "Live pockets",

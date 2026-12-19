@@ -387,6 +387,7 @@ async fn drive_lifecycle(bin: &Path, root: &Path, project_id: &str) -> Result<()
 /// attempted on every path — a failed assertion is an `Err` that still
 /// reaches cleanup, unlike a panic.
 async fn managed_live_round_trip() -> Result<(), String> {
+    let _ports = crate::local_sites::lock_live_test_ports()?;
     let Some(bin) = runtime::find_podman() else {
         return Err("podman was not found on this computer".to_owned());
     };

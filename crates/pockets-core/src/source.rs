@@ -133,6 +133,15 @@ pub fn import_project(store: &Store, selected_dir: &Path) -> Result<Project, Str
     // Read everything before allocating anything: failures while
     // capturing leave the store completely untouched.
     let (files, manifest, summary) = capture_approved(selected_dir, "the selected folder")?;
+    if let Some(compose) = manifest.v2.as_ref().and_then(|v2| v2.compose.as_ref()) {
+        for path in std::iter::once(&compose.file).chain(&compose.override_files) {
+            let raw = utf8_file(&files, path.trim_start_matches("./"))
+                .ok_or_else(|| format!("Missing Compose file {path}"))?;
+            crate::compose::check_inline_secrets(&crate::compose::parse_bounded_yaml_str(
+                raw, path,
+            )?)?;
+        }
+    }
     let project = store.create(manifest, summary)?;
 
     let source_dir = store.source_path(&project.id)?;

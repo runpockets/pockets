@@ -1563,22 +1563,39 @@ fn validate_v2(v2: &ManifestV2, runtime_variables: &[RuntimeVariable]) -> Result
     Ok(())
 }
 
-/// Schema `^[^\s-][^\s]*$`: nonempty, no whitespace, no leading hyphen.
+/// Use the same image grammar as the manifest tools for Compose and Containerfiles.
 pub(crate) fn validate_image(field: &str, value: &str) -> Result<(), String> {
-    if value.is_empty() {
-        return Err(format!("{field} must not be empty"));
+    static IMAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../packages/pocket-spec/pocket.schema.json"
+        ))
+        .expect("valid embedded Pocket schema");
+        regex::Regex::new(
+            schema["$defs"]["imageRef"]["pattern"]
+                .as_str()
+                .expect("image pattern"),
+        )
+        .expect("valid image pattern")
+    });
+    if IMAGE.is_match(value) {
+        return Ok(());
     }
-    if value.starts_with('-') {
-        return Err(format!(
-            "{field} must not start with a hyphen, found {value:?}"
-        ));
+    if let Some((_, digest)) = value.split_once('@') {
+        if let Some(hex) = digest.strip_prefix("sha256:") {
+            if hex.len() != 64
+                || !hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(format!(
+                    "{field} has an invalid SHA-256 digest. Expected sha256: followed by exactly 64 lowercase hexadecimal characters."
+                ));
+            }
+        }
     }
-    if value.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "{field} must not contain whitespace, found {value:?}"
-        ));
-    }
-    Ok(())
+    Err(format!(
+        "{field} is not a valid container image reference. Expected [registry[:port]/]repository[:tag][@digest] with a lowercase repository name."
+    ))
 }
 
 /// Nonempty, unique list; membership in the supported set is guaranteed by

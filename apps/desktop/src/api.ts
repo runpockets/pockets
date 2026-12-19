@@ -18,6 +18,12 @@ export interface DirectoryListing {
   hasPocketYaml: boolean;
   entries: DirectoryEntry[];
   truncated: boolean;
+  enclosingPocket?: {
+    id: string;
+    exact: boolean;
+    name: string;
+    siblingParent: string | null;
+  };
 }
 
 export interface FolderPickRequest {
@@ -188,43 +194,107 @@ function parseFilename(contentDisposition: string | null): string {
   return "pocket-backup.tar";
 }
 
+interface ActiveBackupExport {
+  controller: AbortController;
+  cancelPromise: Promise<void> | null;
+}
+
+const activeBackupExports = new Map<string, ActiveBackupExport>();
+
 async function downloadBackup(id: string): Promise<string | null> {
-  const response = await fetch(
-    `/api/projects/${encodeURIComponent(id)}/backup`,
-    {
-      method: "GET",
-      credentials: "include",
-      headers: authHeaders(),
-    },
-  );
-  if (response.status === 401) {
-    writeSessionToken(null);
-    authRequiredHandler?.();
-  }
-  if (!response.ok) {
-    let message = `Could not export backup (HTTP ${response.status}).`;
-    try {
-      const payload = (await response.json()) as { error?: string };
-      if (payload.error) message = payload.error;
-    } catch {
-      // keep default message
-    }
-    throw new Error(message);
-  }
-  const fileName = parseFilename(response.headers.get("Content-Disposition"));
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
+  const controller = new AbortController();
+  const active: ActiveBackupExport = { controller, cancelPromise: null };
+  activeBackupExports.set(id, active);
+
   try {
-    const anchor = document.createElement("a");
-    anchor.href = objectUrl;
-    anchor.download = fileName;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
+    const response = await fetch(
+      `/api/projects/${encodeURIComponent(id)}/backup`,
+      {
+        method: "GET",
+        credentials: "include",
+        headers: authHeaders(),
+        signal: controller.signal,
+      },
+    );
+    if (response.status === 401) {
+      writeSessionToken(null);
+      authRequiredHandler?.();
+    }
+    if (!response.ok) {
+      let message = `Could not export backup (HTTP ${response.status}).`;
+      let cancelled = response.status === 499;
+      try {
+        const payload = (await response.json()) as {
+          error?: string;
+          cancelled?: boolean;
+        };
+        if (payload.cancelled) cancelled = true;
+        if (payload.error) message = payload.error;
+      } catch {
+        // keep default message
+      }
+      if (cancelled || controller.signal.aborted) {
+        await active.cancelPromise;
+        return null;
+      }
+      throw new Error(message);
+    }
+    const fileName = parseFilename(response.headers.get("Content-Disposition"));
+    const blob = await response.blob();
+    if (controller.signal.aborted) {
+      await active.cancelPromise;
+      return null;
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    }
+    return fileName;
+  } catch (err) {
+    if (
+      controller.signal.aborted ||
+      (err instanceof DOMException && err.name === "AbortError") ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
+      await active.cancelPromise;
+      return null;
+    }
+    throw err;
   } finally {
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    if (activeBackupExports.get(id) === active) {
+      activeBackupExports.delete(id);
+    }
   }
-  return fileName;
+}
+
+async function cancelBackupExport(id: string): Promise<boolean> {
+  const active = activeBackupExports.get(id);
+  if (active?.cancelPromise) {
+    await active.cancelPromise;
+    return true;
+  }
+  let cancelledOnServer = false;
+  const cancelPromise = rpcCall<boolean>("cancel_export_project_data", { id })
+    .then((result) => {
+      cancelledOnServer = Boolean(result);
+    })
+    .catch(() => {
+      // Best effort: aborting the fetch still disconnects the download even if
+      // the daemon is temporarily unreachable.
+    });
+  if (active) {
+    active.cancelPromise = cancelPromise;
+    active.controller.abort();
+  }
+  await cancelPromise;
+  return Boolean(active) || cancelledOnServer;
 }
 
 function selectBackupFile(): Promise<File | null> {
@@ -385,7 +455,7 @@ export async function invoke<T = unknown>(
     const folderPath = await pickFolder({
       title: "Choose project folder",
       description:
-        "Select a Pocket folder to link, or any project folder to convert into a Pocket (creates a fresh starter subfolder without touching your existing files).",
+        "Select a Pocket folder to link or a project to review. You can adapt it in place or choose a separate starter folder.",
       confirmLabel: "Choose folder",
       preferPocketFolder: true,
     });
@@ -443,6 +513,10 @@ export async function invoke<T = unknown>(
 
   if (command === "export_project_data") {
     return downloadBackup(String(args?.id ?? "")) as Promise<T>;
+  }
+
+  if (command === "cancel_export_project_data") {
+    return cancelBackupExport(String(args?.id ?? "")) as Promise<T>;
   }
 
   if (command === "restore_project_data") {

@@ -229,12 +229,25 @@ impl PodmanAdapter {
         timeout: Duration,
         max_bytes: Option<u64>,
     ) -> Result<(), String> {
-        runtime::run_to_file(
+        self.volume_export_cancellable(name, destination, timeout, max_bytes, None)
+            .await
+    }
+
+    pub async fn volume_export_cancellable(
+        &self,
+        name: &str,
+        destination: &Path,
+        timeout: Duration,
+        max_bytes: Option<u64>,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<(), String> {
+        runtime::run_to_file_cancellable(
             &self.bin,
             &["volume", "export", name],
             destination,
             timeout,
             max_bytes,
+            cancel,
         )
         .await
     }

@@ -7,8 +7,10 @@ compile_error!(
     "Pockets supports macOS and Linux. On Windows, run Pockets inside WSL2 using the Linux installer."
 );
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
@@ -86,6 +88,155 @@ impl Controller {
     }
 }
 
+/// Cooperative cancellation handle shared between an active operation and
+/// callers that may cancel it (such as an explicit cancel RPC or dropped HTTP
+/// request).
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    inner: Arc<CancelTokenInner>,
+}
+
+#[derive(Default)]
+struct CancelTokenInner {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+struct ActiveBackupExport {
+    export_id: u64,
+    cancel: CancelToken,
+    finished: AtomicBool,
+    done: tokio::sync::Notify,
+}
+
+impl ActiveBackupExport {
+    fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+        self.done.notify_waiters();
+    }
+
+    async fn wait_finished(&self) {
+        let notified = self.done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Tracks active backup exports per Pocket so an in-flight export can be
+/// cancelled cleanly and callers can await cleanup completion.
+#[derive(Clone, Default)]
+pub struct BackupExports {
+    inner: Arc<BackupExportsInner>,
+}
+
+#[derive(Default)]
+struct BackupExportsInner {
+    next_id: std::sync::atomic::AtomicU64,
+    active: Mutex<HashMap<String, Vec<Arc<ActiveBackupExport>>>>,
+}
+
+/// Unregisters an active backup export and wakes any waiting cancel requests
+/// when dropped.
+pub struct BackupExportRegistration {
+    inner: Arc<BackupExportsInner>,
+    project_id: String,
+    entry: Arc<ActiveBackupExport>,
+}
+
+impl Drop for BackupExportRegistration {
+    fn drop(&mut self) {
+        {
+            let mut map = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = map.get_mut(&self.project_id) {
+                entries.retain(|e| e.export_id != self.entry.export_id);
+                if entries.is_empty() {
+                    map.remove(&self.project_id);
+                }
+            }
+        }
+        self.entry.mark_finished();
+    }
+}
+
+impl BackupExports {
+    pub fn register(&self, project_id: &str) -> (CancelToken, BackupExportRegistration) {
+        let export_id = self
+            .inner
+            .next_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let cancel = CancelToken::new();
+        let entry = Arc::new(ActiveBackupExport {
+            export_id,
+            cancel: cancel.clone(),
+            finished: AtomicBool::new(false),
+            done: tokio::sync::Notify::new(),
+        });
+        {
+            let mut map = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(project_id.to_owned())
+                .or_default()
+                .push(entry.clone());
+        }
+        let registration = BackupExportRegistration {
+            inner: self.inner.clone(),
+            project_id: project_id.to_owned(),
+            entry,
+        };
+        (cancel, registration)
+    }
+
+    /// Cancels all active backup exports for `project_id` and waits for their
+    /// cleanup (killing helper processes, deleting temp files, and restarting
+    /// quiesced v2 services) to finish. Returns `true` if at least one active
+    /// export was found.
+    pub async fn cancel(&self, project_id: &str) -> bool {
+        let entries: Vec<Arc<ActiveBackupExport>> = {
+            let map = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(project_id).cloned().unwrap_or_default()
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        for entry in &entries {
+            entry.cancel.cancel();
+        }
+        for entry in &entries {
+            entry.wait_finished().await;
+        }
+        true
+    }
+}
+
 /// Process-wide Pockets runtime context shared by the CLI and HTTP daemon.
 #[derive(Clone)]
 pub struct AppContext {
@@ -95,6 +246,7 @@ pub struct AppContext {
     pub build_jobs: Arc<creation::BuildJobs>,
     pub previews: preview::Previews,
     pub project_previews: project_preview::ProjectPreviews,
+    pub backup_exports: BackupExports,
     pub tailscale_portal: Arc<tailscale_portal::TailscalePortal>,
     pub tailscale_preview_shares: tailscale::PreviewShares,
 }
@@ -106,6 +258,7 @@ impl AppContext {
         let build_jobs = Arc::new(creation::BuildJobs::default());
         let previews = preview::Previews::default();
         let project_previews = project_preview::ProjectPreviews::default();
+        let backup_exports = BackupExports::default();
         let tailscale_portal = Arc::new(tailscale_portal::TailscalePortal::default());
         let tailscale_preview_shares = tailscale::PreviewShares::default();
 
@@ -116,6 +269,7 @@ impl AppContext {
         let cb_build_jobs = Arc::clone(&build_jobs);
         let cb_previews = previews.clone();
         let cb_project_previews = project_previews.clone();
+        let cb_backup_exports = backup_exports.clone();
         let cb_preview_shares = tailscale_preview_shares.clone();
         tailscale_portal.set_lifecycle_handler(Arc::new(move |project_id, action| {
             let weak_portal = weak_portal.clone();
@@ -125,6 +279,7 @@ impl AppContext {
             let build_jobs = Arc::clone(&cb_build_jobs);
             let previews = cb_previews.clone();
             let project_previews = cb_project_previews.clone();
+            let backup_exports = cb_backup_exports.clone();
             let tailscale_preview_shares = cb_preview_shares.clone();
             Box::pin(async move {
                 let portal = weak_portal
@@ -137,6 +292,7 @@ impl AppContext {
                     build_jobs,
                     previews,
                     project_previews,
+                    backup_exports,
                     tailscale_portal: portal,
                     tailscale_preview_shares,
                 };
@@ -162,6 +318,7 @@ impl AppContext {
             build_jobs,
             previews,
             project_previews,
+            backup_exports,
             tailscale_portal,
             tailscale_preview_shares,
         }
@@ -398,6 +555,38 @@ mod tests {
         assert!(
             rollback.exists(),
             "manual rollback recovery archive must be preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_exports_cancel_signals_active_export_and_waits_for_cleanup() {
+        let exports = BackupExports::default();
+        assert!(
+            !exports.cancel("p-1").await,
+            "cancelling with no active export returns false"
+        );
+
+        let (cancel, registration) = exports.register("p-1");
+        let cleanup_done = Arc::new(AtomicBool::new(false));
+        let cleanup_flag = cleanup_done.clone();
+
+        let worker = tokio::spawn(async move {
+            let _reg = registration;
+            cancel.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cleanup_flag.store(true, Ordering::Release);
+        });
+
+        let cancelled = exports.cancel("p-1").await;
+        assert!(cancelled, "cancelling active export returns true");
+        assert!(
+            cleanup_done.load(Ordering::Acquire),
+            "cancel() must wait until export cleanup drops its registration"
+        );
+        worker.await.unwrap();
+        assert!(
+            !exports.cancel("p-1").await,
+            "completed export must be unregistered"
         );
     }
 }

@@ -147,7 +147,18 @@ Pick the simplest shape that fits what the user wants to build:
   Derive absolute URLs and CSRF origin checks dynamically from
   `X-Forwarded-Proto` + `X-Forwarded-Host` (falling back to `Host`) instead of
   asking users to set a static `PUBLIC_BASE_URL`. Both Preview's proxy and
-  Tailscale Serve forward these headers automatically.
+  Tailscale Serve forward these headers automatically. Keep `3xx` redirects
+  relative (such as `/login`) or built from the forwarded origin — never
+  redirect to `http://localhost:...` or `http://127.0.0.1:...`.
+- **Launcher & Preview iframe compatibility:** Both Live Preview
+  (`pockets.localhost:18786` → preview port) and the Tailscale mobile launcher
+  (`https://<node>.<tailnet>.ts.net` on port `443` → `:<port>`) embed Pockets
+  across ports (cross-origin). Do not send `X-Frame-Options: DENY` or
+  `X-Frame-Options: SAMEORIGIN`, or `Content-Security-Policy` with
+  `frame-ancestors 'none'` / `'self'` — Safari blocks those headers across
+  ports. Omit `X-Frame-Options` (for example, `helmet({ frameguard: false })`)
+  and either omit `frame-ancestors` or explicitly allow
+  `'self' http://pockets.localhost:* http://localhost:* https://*.ts.net`.
 - **Compression for snappy Tailscale/remote loads:** Because installed Pockets
   are served directly (and via Tailscale Serve) without a Pockets proxy in the
   data path, compress text/JS/CSS/JSON/SVG/WASM responses (Brotli/gzip) inside
@@ -277,7 +288,7 @@ When documenting this Pocket for visitors on GitHub or Pockets Hub:
     `pockets add <owner/repo>` (use the real `owner/repo` slug if a GitHub
     remote is configured, or keep `<owner/repo>` as a placeholder until
     published).
-  - **From a local clone:** run `pockets link .` (or choose **Link project** in
+  - **From a local clone:** run `pockets link .` (or choose **New pocket → Local folder → Link folder** in
     Pockets), then click **Build & start**.
 - Document what the app does, any `runtimeVariables`, `previewApis`, or
   `externalFolders` it uses, and optional local/container commands.

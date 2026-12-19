@@ -51,6 +51,7 @@ async fn http_get(client: &reqwest::Client, url: &str) -> Result<String, String>
 }
 
 async fn run_docker_lifecycle_test() -> Result<(), String> {
+    let _ports = crate::local_sites::lock_live_test_ports()?;
     // 1. Verify Docker is detected and Ready.
     let overview =
         engine::detect_overview(Path::new("/tmp/pockets-docker-probe-nonexistent")).await;

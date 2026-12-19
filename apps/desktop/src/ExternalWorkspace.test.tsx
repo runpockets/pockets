@@ -288,9 +288,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("shows the starter Copy AI prompt flow for a guided example Pocket and triggers onStarterPromptCopied", async () => {
+  it("starts the guided example independently of clipboard access", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
-    const onStarterPromptCopied = vi.fn();
+    const onStartWalkthrough = vi.fn();
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
@@ -306,7 +306,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
           folderPath: "",
           folderName: "my-todo-list",
         }}
-        onStarterPromptCopied={onStarterPromptCopied}
+        onStartWalkthrough={onStartWalkthrough}
         previewApiAccess={idleApiAccess}
         building={false}
         sidebarCollapsed={false}
@@ -328,7 +328,13 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     expect(writeText).toHaveBeenCalledWith(
       expect.stringContaining("My todo list"),
     );
-    expect(onStarterPromptCopied).toHaveBeenCalledTimes(1);
+    expect(onStartWalkthrough).not.toHaveBeenCalled();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start walkthrough" }));
+    expect(onStartWalkthrough).toHaveBeenCalledTimes(1);
   });
 
   it("tailors the recreation prompt when the pocket folder lives inside the selected project", async () => {
@@ -634,6 +640,45 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     );
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["missing", "denied"])(
+    "selects the prompt when clipboard access is %s",
+    async (mode) => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value:
+          mode === "missing"
+            ? undefined
+            : { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
+      });
+      render(
+        <ExternalWorkspace
+          projectId="p"
+          projectName="Notes"
+          linked
+          pocketizeSource={{
+            kind: "starter",
+            folderPath: "",
+            folderName: "notes",
+          }}
+          previewApiAccess={idleApiAccess}
+          building={false}
+          sidebarCollapsed={false}
+          previewCollapsed={false}
+          onToggleSidebar={vi.fn()}
+          onTogglePreview={vi.fn()}
+          onSourceChanged={vi.fn()}
+          controlsRef={vi.fn()}
+        />,
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Copy AI prompt" }));
+      });
+      expect(screen.getByRole("alert").textContent).toContain("manually");
+      expect(window.getSelection()?.toString()).toContain("build Notes here");
+      expect(screen.queryByText("Copied prompt")).toBeNull();
+    },
+  );
 
   it("tailors starter next steps for remote hosts with SSH guidance", () => {
     mockedDevStatus = {

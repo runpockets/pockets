@@ -187,7 +187,12 @@ export async function validateManifestFile(filePath) {
     return result;
   }
 
-  // The file may have changed between stat and read; recheck the bytes read.
+  return validateManifestText(text, resolved);
+}
+
+/** Validate generated YAML before allocating a project directory. */
+export async function validateManifestText(text, filePath) {
+  const result = { ok: false, filePath, errors: [] };
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > MAX_MANIFEST_BYTES) {
     result.errors.push(

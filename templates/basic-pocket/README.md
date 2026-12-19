@@ -16,7 +16,7 @@ an open-source, local-first platform for running personal web apps.
    - **From GitHub:** open **New pocket → GitHub** in Pockets (or run
      `pockets add <owner/repo>`).
    - **From a local clone:** run `pockets link .` in this folder (or choose
-     **Link project** in Pockets). If this project was created in Pockets, it is
+     **New pocket → Local folder → Link folder** in Pockets). If this project was created in Pockets, it is
      already registered.
 3. **Preview or install:** open **Manage** and click **Start** in **Workspace
    preview** (saved edits in your coding tool refresh automatically), or choose

@@ -52,6 +52,7 @@ pub fn compile_compose_app_plan(
         snapshot_root,
         runtime_values,
         mode,
+        mode,
         &BTreeMap::new(),
     )
 }
@@ -72,6 +73,7 @@ pub fn compile_build_plan(
         snapshot_root,
         &BTreeMap::new(),
         CompileMode::StaticValidation,
+        CompileMode::RuntimeExecution,
         image_values,
     )
 }
@@ -81,6 +83,7 @@ fn compile_with_image_values(
     snapshot_root: &Path,
     runtime_values: &BTreeMap<String, String>,
     mode: CompileMode,
+    image_mode: CompileMode,
     image_values: &BTreeMap<String, String>,
 ) -> Result<AppPlan, String> {
     let v2 = manifest
@@ -212,6 +215,7 @@ fn compile_with_image_values(
             &declared_networks,
             &compose_configs,
             mode,
+            image_mode,
             &mut referenced_volumes,
             &mut warnings,
         )?;
@@ -595,6 +599,74 @@ pub(crate) fn parse_bounded_yaml_str(raw: &str, label: &str) -> Result<Value, St
     Ok(value)
 }
 
+/// Check before importing source. Report environment keys only, never values.
+pub(crate) fn check_inline_secrets(document: &Value) -> Result<(), String> {
+    let Some(services) = document.get("services").and_then(Value::as_mapping) else {
+        return Ok(());
+    };
+    let mut keys = BTreeSet::new();
+    let mut inspect = |key: &str, value: &str| {
+        let key = key.trim();
+        let upper = key.to_ascii_uppercase().replace('-', "_");
+        let sensitive = [
+            "PASSWORD",
+            "PASSWD",
+            "SECRET",
+            "TOKEN",
+            "API_KEY",
+            "APIKEY",
+            "PRIVATE_KEY",
+            "ACCESS_KEY",
+        ]
+        .iter()
+        .any(|suffix| upper == *suffix || upper.ends_with(&format!("_{suffix}")));
+        let value = value.trim();
+        if !sensitive || value.is_empty() {
+            return;
+        }
+        // Bare and required references are safe. Defaults may contain credentials.
+        if let Some(reference) = value.strip_prefix('$') {
+            let name = reference
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .map(|s| {
+                    s.split_once('?')
+                        .map_or(s, |(key, _)| key.trim_end_matches(':'))
+                })
+                .unwrap_or(reference);
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return;
+            }
+        }
+        keys.insert(key.to_owned());
+    };
+    for service in services.values() {
+        match service.get("environment") {
+            Some(Value::Mapping(env)) => {
+                for (key, value) in env {
+                    if let Some(key) = key.as_str() {
+                        if !value.is_null() {
+                            inspect(key, value.as_str().unwrap_or("<literal>"));
+                        }
+                    }
+                }
+            }
+            Some(Value::Sequence(env)) => {
+                for item in env {
+                    if let Some((key, value)) = item.as_str().and_then(|s| s.split_once('=')) {
+                        inspect(key, value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    Err(format!("Possible inline secrets in {}. Replace each value with a variable reference such as ${{DB_PASSWORD}} before importing. Declare the variables as secrets in pocket.yaml and set them in Runtime variables.", keys.into_iter().collect::<Vec<_>>().join(", ")))
+}
+
 /// Scans raw YAML text before parsing to catch anchor-expansion bombs early.
 fn check_anchor_alias_budget(raw: &str, label: &str) -> Result<(), String> {
     let mut anchors = 0usize;
@@ -850,6 +922,7 @@ fn compile_service(
     declared_networks: &BTreeSet<String>,
     compose_configs: &BTreeMap<String, String>,
     mode: CompileMode,
+    image_mode: CompileMode,
     referenced_volumes: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<ServicePlan, String> {
@@ -914,28 +987,38 @@ fn compile_service(
         ));
     }
 
-    // 1. Source (`build` or `image`).
-    let source = if let Some(build_val) = map_get(svc_map, "build") {
-        parse_build_source(svc_name, build_val, interp_vars, declared_vars, mode)?
-    } else if let Some(img_val) = map_get(svc_map, "image") {
-        let raw_img = scalar_to_string(img_val, &format!("services.{svc_name}.image"))?;
-        if extract_referenced_vars(&raw_img)
-            .iter()
-            .any(|name| secret_vars.contains(name))
-        {
+    // Validate a declared image even when a local build takes precedence.
+    let image = if let Some(img_val) = map_get(svc_map, "image") {
+        let field = format!("services.{svc_name}.image");
+        let raw_img = scalar_to_string(img_val, &field)?;
+        let vars = extract_referenced_vars(&raw_img);
+        if vars.iter().any(|name| secret_vars.contains(name)) {
             return Err(format!(
-                "services.{svc_name}.image cannot reference secret runtime variables."
+                "{field} cannot reference secret runtime variables."
             ));
         }
-        let resolved = interpolate_string(
-            &raw_img,
-            image_vars,
-            declared_vars,
-            mode,
-            &format!("services.{svc_name}.image"),
-        )?;
-        manifest::validate_image(&format!("services.{svc_name}.image"), &resolved)?;
-        ServiceImageSource::Prebuilt { image: resolved }
+        let resolved = interpolate_string(&raw_img, image_vars, declared_vars, image_mode, &field)?;
+        // An unset declared tag can leave a trailing colon during review.
+        // Check the repository now and require a concrete tag before pulling.
+        if image_mode == CompileMode::StaticValidation
+            && resolved.ends_with(':')
+            && raw_img.contains(":$")
+            && vars
+                .iter()
+                .any(|name| declared_vars.contains(name) && !image_vars.contains_key(name))
+        {
+            manifest::validate_image(&field, &format!("{resolved}tag"))?;
+        } else {
+            manifest::validate_image(&field, &resolved)?;
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+    let source = if let Some(build_val) = map_get(svc_map, "build") {
+        parse_build_source(svc_name, build_val, interp_vars, declared_vars, mode)?
+    } else if let Some(image) = image {
+        ServiceImageSource::Prebuilt { image }
     } else {
         return Err(format!(
             "Compose service {svc_name:?} must specify either `image` or `build`."
@@ -2545,6 +2628,36 @@ services:
         let expected = (2 * 1024 + 4 * 1024 + 2 * 1024 + 512) * 1024 * 1024;
         assert_eq!(total, expected);
     }
+
+    #[test]
+    fn declared_image_tag_is_deferred_only_during_static_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = parse_manifest(
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata: {id: demo, name: Demo, version: "1", description: Test image tags.}
+compatibility: {architectures: [arm64, amd64]}
+compose:
+  file: compose.yaml
+  entrypoint: {service: web, port: 8080, healthcheck: /}
+runtimeVariables:
+  - {name: VERSION, kind: plain, purpose: Image tag}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("compose.yaml"),
+            "services:\n  web:\n    image: example/app:${VERSION:?Please set the tag}\n",
+        )
+        .unwrap();
+        let empty = BTreeMap::new();
+        compile_app_plan(&manifest, dir.path(), &empty, CompileMode::StaticValidation).unwrap();
+        assert!(compile_build_plan(&manifest, dir.path(), &empty).is_err());
+        let values = BTreeMap::from([("VERSION".to_owned(), "v1".to_owned())]);
+        let plan = compile_build_plan(&manifest, dir.path(), &values).unwrap();
+        assert_eq!(image_sources(&plan)["web"], "example/app:v1");
+    }
+
     #[test]
     fn declared_plain_image_selection_matches_launch_and_ignores_secret_inputs() {
         let dir = compose_fixture("immich");

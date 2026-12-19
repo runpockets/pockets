@@ -396,6 +396,15 @@ describe("PreviewPanel without a session", () => {
     ).toBe(false);
   });
 
+  it("explains the separate starter and Compose paths before creation", () => {
+    render(<PreviewPanel projectId={null} newProject />);
+    expect(
+      screen.getByText(/Compose Pockets skip Live Preview/).textContent,
+    ).toContain("Build & start");
+    expect(screen.getByText(/For a starter/)).toBeTruthy();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("renders a calm placeholder and invokes nothing", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       throw new Error(`Unexpected command: ${cmd}`);
@@ -1423,6 +1432,27 @@ describe("preview layout contract", () => {
     expect(screen.getByText("Installed · Stopped")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Start Pocket" }));
     expect(onStart).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains when a running installed Pocket has no remote URL instead of claiming it is stopped", () => {
+    render(
+      <PreviewPanel
+        projectId={null}
+        previewUnavailableReason="Compose Pockets run directly via Build & start — once running, the live app appears here."
+        installedView={{
+          built: true,
+          running: true,
+          url: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Remote URL unavailable")).toBeTruthy();
+    expect(
+      screen.getByText(/Enable Tailscale sharing on this Pocket/i),
+    ).toBeTruthy();
+    expect(screen.queryByText("Installed Pocket is stopped")).toBeNull();
+    expect(screen.queryByTitle("Installed Pocket preview")).toBeNull();
   });
 
   it("lets a linked and running Pocket toggle between isolated Live Preview and Installed view", async () => {

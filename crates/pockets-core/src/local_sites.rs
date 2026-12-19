@@ -265,6 +265,21 @@ fn port_available(port: u16) -> Result<bool, String> {
     }
 }
 
+/// Live test stores have independent address registries but share the host's
+/// ports. Keep the lock across restarts, when a pinned port briefly looks
+/// free to another fixture, including tests in a separate cargo invocation.
+#[cfg(test)]
+pub(crate) fn lock_live_test_ports() -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("pockets-live-test-ports.lock"))
+        .map_err(|e| format!("Cannot open live test port lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("Cannot lock live test ports: {e}"))?;
+    Ok(lock)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

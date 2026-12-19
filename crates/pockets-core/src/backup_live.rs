@@ -13,10 +13,40 @@ use crate::backup_v2::{
 use crate::engine::{self, ContainerRuntime, EngineKind};
 use crate::orchestrator;
 use crate::pocket::PocketState;
+use crate::runtime_settings::{change_project_runtime_settings, Change, Environment, VariableKind};
 use crate::{creation, project_lifecycle, runtime, source, AppContext};
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgres-backup-demo")
+}
+
+// Keep the fixture on the normal import path even on CI without either engine.
+#[test]
+fn postgres_fixture_imports_and_requires_a_runtime_secret() {
+    use crate::compose::{compile_app_plan, CompileMode};
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::projects::Store::new(temp.path().join("projects"));
+    let project = source::import_project(&store, &fixture_dir()).unwrap();
+    let source = store.source_path(&project.id).unwrap();
+    let compile = |values: &BTreeMap<String, String>| {
+        compile_app_plan(
+            &project.manifest,
+            &source,
+            values,
+            CompileMode::RuntimeExecution,
+        )
+    };
+    let key = "POSTGRES_PASSWORD";
+    let missing = compile(&BTreeMap::new()).unwrap_err();
+    assert!(missing.contains(key), "{missing}");
+
+    let values = BTreeMap::from([(key.to_owned(), "fixture-only".to_owned())]);
+    let plan = compile(&values).unwrap();
+    let database = &plan.services["database"];
+    assert!(database.secret_env_keys.contains(key));
+    assert_eq!(database.environment[key], values[key]);
 }
 
 async fn psql(rt: &ContainerRuntime, project_id: &str, sql: &str) -> Result<String, String> {
@@ -32,6 +62,7 @@ async fn psql(rt: &ContainerRuntime, project_id: &str, sql: &str) -> Result<Stri
 }
 
 async fn run_cross_engine_postgres_suite() -> Result<(), String> {
+    let _ports = crate::local_sites::lock_live_test_ports()?;
     let (docker_rt, _) = engine::resolve_runtime(EngineKind::Docker).await?;
     let (podman_rt, _) = engine::resolve_runtime(EngineKind::Podman).await?;
 
@@ -81,6 +112,25 @@ async fn drive_cross_engine_steps(
     podman_id: &str,
     tmp_root: &Path,
 ) -> Result<(), String> {
+    // Both temporary stores need the same credential when the database
+    // moves between engines. Use the normal runtime settings path so the
+    // automatic restart after backup also has access to the secret.
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    for (ctx, id) in [(docker_ctx, docker_id), (podman_ctx, podman_id)] {
+        change_project_runtime_settings(
+            ctx,
+            id.to_owned(),
+            Environment::Installed,
+            Change::Set {
+                name: "POSTGRES_PASSWORD".to_owned(),
+                kind: VariableKind::Secret,
+                value: password.clone(),
+                replace: false,
+            },
+        )
+        .await?;
+    }
+
     // 1. Build & start Postgres 17 multi-volume Pocket on Docker.
     let _ = creation::build_project(docker_ctx, docker_id.to_owned()).await?;
     let started_d = project_lifecycle::start_project(docker_ctx, docker_id.to_owned()).await?;

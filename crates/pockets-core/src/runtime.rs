@@ -657,11 +657,15 @@ pub(crate) async fn run_with_env(
     Ok(output)
 }
 
+/// Canonical error message returned when a backup export is cancelled.
+pub(crate) const BACKUP_EXPORT_CANCELLED: &str = "Backup export cancelled.";
+
 /// Run a runtime command and stream its stdout directly into `destination` via
 /// a sibling temporary file with owner-only (`0600` on Unix) permissions,
 /// atomically replacing `destination` only after the command succeeds. Cleans
 /// up the temp file on any spawn, I/O, size-limit, timeout, or non-zero exit
 /// error so a failed export never leaves a half-written backup.
+#[allow(dead_code)]
 pub(crate) async fn run_to_file(
     bin: &Path,
     args: &[&str],
@@ -669,7 +673,24 @@ pub(crate) async fn run_to_file(
     timeout: Duration,
     max_bytes: Option<u64>,
 ) -> Result<(), String> {
+    run_to_file_cancellable(bin, args, destination, timeout, max_bytes, None).await
+}
+
+/// Like [`run_to_file`], additionally aborting immediately when `cancel` is
+/// triggered: kills and reaps the child process and removes the temporary file.
+pub(crate) async fn run_to_file_cancellable(
+    bin: &Path,
+    args: &[&str],
+    destination: &Path,
+    timeout: Duration,
+    max_bytes: Option<u64>,
+    cancel: Option<&crate::CancelToken>,
+) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(BACKUP_EXPORT_CANCELLED.to_owned());
+    }
 
     let label = command_label(bin, args);
     let parent = destination
@@ -714,91 +735,121 @@ pub(crate) async fn run_to_file(
         .map_err(|err| format!("Could not create the backup file: {err}"))?;
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
 
-    let work = async {
-        let err_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                if buf.len() < MAX_USER_MESSAGE_BYTES * 2 {
-                    let take = (MAX_USER_MESSAGE_BYTES * 2 - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
+    let mut err_task = Some(tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
             }
-            buf
-        });
+            if buf.len() < MAX_USER_MESSAGE_BYTES * 2 {
+                let take = (MAX_USER_MESSAGE_BYTES * 2 - buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        buf
+    }));
 
-        let copy_res: Result<u64, String> = async {
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut written: u64 = 0;
-            loop {
-                let n = stdout
-                    .read(&mut buf)
-                    .await
-                    .map_err(|err| format!("Could not read exported backup data: {err}"))?;
-                if n == 0 {
-                    break;
-                }
-                let next = written.saturating_add(n as u64);
-                if let Some(limit) = max_bytes {
-                    if next > limit {
-                        return Err(format!(
-                            "Backup archive exceeds the maximum supported size of {limit} bytes."
-                        ));
+    let result: Result<(), String> = {
+        let work = async {
+            let copy_res: Result<u64, String> = async {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut written: u64 = 0;
+                loop {
+                    let n = stdout
+                        .read(&mut buf)
+                        .await
+                        .map_err(|err| format!("Could not read exported backup data: {err}"))?;
+                    if n == 0 {
+                        break;
                     }
+                    let next = written.saturating_add(n as u64);
+                    if let Some(limit) = max_bytes {
+                        if next > limit {
+                            return Err(format!(
+                                "Backup archive exceeds the maximum supported size of {limit} bytes."
+                            ));
+                        }
+                    }
+                    file.write_all(&buf[..n])
+                        .await
+                        .map_err(|err| format!("Could not write the backup file: {err}"))?;
+                    written = next;
                 }
-                file.write_all(&buf[..n])
-                    .await
-                    .map_err(|err| format!("Could not write the backup file: {err}"))?;
-                written = next;
+                Ok(written)
             }
-            Ok(written)
-        }
-        .await;
+            .await;
 
-        if let Err(err) = copy_res {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            err_task.abort();
-            return Err(err);
-        }
+            if let Err(err) = copy_res {
+                let _ = child.kill().await;
+                if let Some(task) = err_task.take() {
+                    task.abort();
+                }
+                return Err(err);
+            }
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|err| format!("{label} failed while finishing: {err}"))?;
-        let err_bytes = err_task.await.unwrap_or_default();
-        if !status.success() {
-            let output = Output {
-                status,
-                stdout: Vec::new(),
-                stderr: err_bytes,
+            let status = child
+                .wait()
+                .await
+                .map_err(|err| format!("{label} failed while finishing: {err}"))?;
+            let err_bytes = match err_task.take() {
+                Some(task) => task.await.unwrap_or_default(),
+                None => Vec::new(),
             };
-            return Err(failure_message(&label, &output));
+            if !status.success() {
+                let output = Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: err_bytes,
+                };
+                return Err(failure_message(&label, &output));
+            }
+            file.flush()
+                .await
+                .map_err(|err| format!("Could not flush the backup file: {err}"))?;
+            file.sync_all()
+                .await
+                .map_err(|err| format!("Could not sync the backup file: {err}"))?;
+            Ok(())
+        };
+
+        let cancel_fut = async {
+            if let Some(token) = cancel {
+                token.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = cancel_fut => Err(BACKUP_EXPORT_CANCELLED.to_owned()),
+            timed = tokio::time::timeout(timeout, work) => match timed {
+                Ok(inner) => inner,
+                Err(_) => Err(format!(
+                    "{label} timed out after {} seconds.",
+                    timeout.as_secs()
+                )),
+            },
         }
-        file.flush()
-            .await
-            .map_err(|err| format!("Could not flush the backup file: {err}"))?;
-        file.sync_all()
-            .await
-            .map_err(|err| format!("Could not sync the backup file: {err}"))?;
-        Ok(())
     };
 
-    let result = match tokio::time::timeout(timeout, work).await {
-        Ok(inner) => inner,
-        Err(_) => Err(format!(
-            "{label} timed out after {} seconds.",
-            timeout.as_secs()
-        )),
-    };
+    if result.is_err() {
+        if let Some(task) = err_task.take() {
+            task.abort();
+        }
+        let _ = child.kill().await;
+    }
     drop(file);
 
     if let Err(err) = result {
         let _ = tokio::fs::remove_file(&temp_path).await;
         return Err(err);
+    }
+
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(BACKUP_EXPORT_CANCELLED.to_owned());
     }
 
     if let Err(err) = tokio::fs::rename(&temp_path, destination).await {
@@ -1271,6 +1322,59 @@ mod tests {
             "symlink target dir must be in PATH so credential helpers resolve: {parts:?}"
         );
         assert!(parts.contains(&PathBuf::from("/usr/bin")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_to_file_cancellable_kills_child_and_removes_temp_files() {
+        let dir = temp_dir("run-to-file-cancel");
+        let script = write_script_podman(&dir, "#!/bin/sh\nprintf 'partial-data'\nsleep 30\n");
+        let dest = dir.join("backup.tar");
+        let cancel = crate::CancelToken::new();
+        let cancel_trigger = cancel.clone();
+
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let err = run_to_file_cancellable(
+            &script,
+            &[],
+            &dest,
+            Duration::from_secs(30),
+            None,
+            Some(&cancel),
+        )
+        .await
+        .expect_err("export should abort when cancelled");
+        killer.await.unwrap();
+
+        assert_eq!(err, BACKUP_EXPORT_CANCELLED);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation must abort promptly instead of waiting for child exit"
+        );
+        assert!(
+            !dest.exists(),
+            "cancelled export must not create destination"
+        );
+        let leftover_temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".pockets-export-"))
+            })
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "cancelled export must clean up temp files: {leftover_temps:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

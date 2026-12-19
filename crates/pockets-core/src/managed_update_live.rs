@@ -283,6 +283,7 @@ async fn drive_updates(bin: &Path, store: &Store, parent: &Path, pid: &str) -> R
 /// [`cleanup_engine`] runs on every path — a failed assertion is an `Err`
 /// that still reaches cleanup, unlike a panic.
 async fn managed_update_and_restore_cycle() -> Result<(), String> {
+    let _ports = crate::local_sites::lock_live_test_ports()?;
     let Some(bin) = runtime::find_podman() else {
         return Err("podman was not found on this computer".to_owned());
     };

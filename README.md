@@ -96,7 +96,7 @@ pockets doctor [--bootstrap] [--json]  # Check Docker/Podman, Tailscale, data di
 pockets url [--rotate]      # Print a one-time sign-in URL for another browser (--rotate revokes old sessions)
 pockets auth rotate         # Rotate the session key and revoke all existing browser sessions
 pockets list [--json]       # List registered Pockets
-pockets validate [path]     # Validate pocket.yaml, Containerfile, and folder hygiene (--json for agents)
+pockets validate [path] [--json]  # Check manifest, image references, build inputs, and snapshot hygiene offline
 pockets new <name>          # Create and register a new Pocket starter folder
 pockets init [path]         # Pocketize an existing project folder in place and link it
 pockets link [path]         # Link an existing Pocket folder (defaults to .)

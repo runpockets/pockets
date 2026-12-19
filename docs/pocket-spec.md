@@ -21,7 +21,20 @@ storage:
   path: /data
 ```
 
-All fields above are required. Unknown fields are rejected. IDs and storage names are lowercase alphanumeric words separated by hyphens, at most 63 characters. Metadata strings must not be empty. Images must be nonempty, contain no whitespace, and not start with `-`. Architectures must be a nonempty, unique subset of `arm64` and `amd64`; execution must match the host architecture. Ports are integers from 1 through 65535.
+All fields above are required. Unknown fields are rejected. IDs and storage names are lowercase alphanumeric words separated by hyphens, at most 63 characters. Metadata strings must not be empty. Architectures must be a nonempty, unique subset of `arm64` and `amd64`; execution must match the host architecture. Ports are integers from 1 through 65535.
+
+Image references use `[registry[:port]/]repository[:tag][@digest]`. Repository
+paths must be lowercase. A SHA-256 pin requires `@sha256:` followed by exactly
+64 lowercase hexadecimal characters. SHA-384 and SHA-512 pins require 96 and
+128 lowercase hexadecimal characters, respectively.
+
+`pockets validate` checks image syntax in manifests, active Compose services
+and literal `FROM` and `COPY --from` references. It checks local `COPY` and
+`ADD` sources against each build context in the captured snapshot. Missing
+ordinary files and directories fail validation. Hidden or excluded paths
+and unmatched patterns produce warnings. The validator skips dynamic paths
+and files copied from other stages. It runs offline, so a valid reference
+does not guarantee registry availability or architecture support.
 
 The optional `previewApis` array declares up to 16 distinct public HTTPS
 hostnames for Pockets preview. Each entry has an exact lowercase `host`, a

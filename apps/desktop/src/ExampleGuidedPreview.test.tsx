@@ -17,17 +17,17 @@ describe("ExampleGuidedPreview", () => {
     cleanup();
   });
 
-  it("shows waiting instructions requiring Copy AI prompt without a skip button", () => {
+  it("shows waiting instructions for starting the walkthrough without a skip button", () => {
     render(
       <ExampleGuidedPreview
         projectName="My todo list"
-        phase="waiting_for_copy"
+        phase="waiting_for_start"
         starterPrompt={STARTER_PROMPT}
         onFinish={vi.fn()}
       />,
     );
 
-    expect(screen.getByText("Copy the starter AI prompt")).toBeTruthy();
+    expect(screen.getByText("Start the guided example")).toBeTruthy();
     expect(screen.getByText(/mock coding tool/i)).toBeTruthy();
     expect(
       screen.queryByRole("button", { name: /open claudex walkthrough/i }),

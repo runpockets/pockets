@@ -371,6 +371,8 @@ struct BrowseDirectoryArgs {
     path: Option<String>,
     #[serde(default)]
     show_hidden: bool,
+    #[serde(default)]
+    create_subfolder: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -466,6 +468,7 @@ pub async fn dispatch(
         | "stop_project"
         | "delete_project"
         | "reset_project_data"
+        | "cancel_export_project_data"
         | "open_project"
         | "set_project_tailscale"
         | "project_logs"
@@ -859,6 +862,10 @@ async fn dispatch_lifecycle(
             let args: IdArg = parse_args(body)?;
             to_json(project_lifecycle::project_backup_coverage(ctx, args.id).await?)
         }
+        "cancel_export_project_data" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(project_lifecycle::cancel_project_data_export(ctx, args.id).await)
+        }
         "restore_project_data_snapshot" => {
             let args: RestoreDataSnapshotArgs = parse_args(body)?;
             to_json(
@@ -1131,8 +1138,23 @@ async fn dispatch_hub_and_upstream(
 
         "browse_directory" => {
             let args: BrowseDirectoryArgs = parse_args(body)?;
+            let store = ctx.store();
             tokio::task::spawn_blocking(move || {
-                fs_browser::browse_directory(args.path.as_deref(), args.show_hidden)
+                let listing = fs_browser::browse_directory(args.path.as_deref(), args.show_hidden)?;
+                let mut result = to_json(&listing)?;
+                if let Some(child) = args.create_subfolder {
+                    let path = fs_browser::expand_tilde(&listing.current_path).join(child);
+                    if let Some(root) = pockets_core::development::enclosing_project(&store, &path)?
+                    {
+                        result["enclosingPocket"] = json!({
+                            "name": root.name,
+                            "id": root.id,
+                            "exact": path == root.path,
+                            "siblingParent": root.path.parent().map(fs_browser::abbreviate_home_dir)
+                        });
+                    }
+                }
+                Ok::<_, String>(result)
             })
             .await
             .map_err(|_| "Reading folder contents was interrupted.".to_owned())??
@@ -1221,6 +1243,48 @@ fn ssh_target_hint(remote_hostname: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn picker_detects_nested_and_vacated_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("store"));
+        let project = development_commands::create_development_project(
+            &ctx,
+            temp.path().into(),
+            "Notes".into(),
+            "notes".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let root = temp.path().join("notes");
+        let nested = dispatch(
+            &ctx,
+            "browse_directory",
+            json!({"path": root.join("lib"), "createSubfolder":"new"}),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nested["enclosingPocket"]["exact"], false);
+        assert_eq!(
+            nested["enclosingPocket"]["siblingParent"],
+            fs_browser::abbreviate_home_dir(&std::fs::canonicalize(temp.path()).unwrap())
+        );
+        std::fs::rename(root, temp.path().join("moved")).unwrap();
+        let stale = dispatch(
+            &ctx,
+            "browse_directory",
+            json!({"path":temp.path(), "createSubfolder":"notes"}),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale["enclosingPocket"]["exact"], true);
+        assert_eq!(stale["enclosingPocket"]["id"], project.id);
+    }
 
     #[test]
     fn strip_host_port_handles_ipv4_hostname_and_ipv6() {

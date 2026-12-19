@@ -857,9 +857,27 @@ impl ContainerRuntime {
         timeout: Duration,
         max_bytes: Option<u64>,
     ) -> Result<(), String> {
+        self.volume_export_cancellable(name, destination, timeout, max_bytes, None)
+            .await
+    }
+
+    pub async fn volume_export_cancellable(
+        &self,
+        name: &str,
+        destination: &Path,
+        timeout: Duration,
+        max_bytes: Option<u64>,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<(), String> {
         match self {
-            Self::Podman(a) => a.volume_export(name, destination, timeout, max_bytes).await,
-            Self::Docker(a) => a.volume_export(name, destination, timeout, max_bytes).await,
+            Self::Podman(a) => {
+                a.volume_export_cancellable(name, destination, timeout, max_bytes, cancel)
+                    .await
+            }
+            Self::Docker(a) => {
+                a.volume_export_cancellable(name, destination, timeout, max_bytes, cancel)
+                    .await
+            }
         }
     }
 

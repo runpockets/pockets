@@ -743,6 +743,9 @@ export default function CreationPanel({
   const [restoringData, setRestoringData] = useState(false);
   const [restoreDataError, setRestoreDataError] = useState<string | null>(null);
   const [exportingDataId, setExportingDataId] = useState<string | null>(null);
+  const [cancellingExportId, setCancellingExportId] = useState<string | null>(
+    null,
+  );
   const [dataFeedback, setDataFeedback] = useState<{
     id: string;
     tone: "ok" | "error";
@@ -1593,30 +1596,62 @@ export default function CreationPanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [deleteTarget, handleCloseDelete]);
 
-  const handleExportData = useCallback(async (project: Project) => {
-    setExportingDataId(project.id);
-    setDataFeedback(null);
-    try {
-      const savedName = await invoke<string | null>("export_project_data", {
-        id: project.id,
-      });
-      if (savedName !== null) {
+  const handleExportData = useCallback(
+    async (project: Project) => {
+      setExportingDataId(project.id);
+      setCancellingExportId(null);
+      setDataFeedback(null);
+      let shouldRefreshStatus = false;
+      try {
+        const savedName = await invoke<string | null>("export_project_data", {
+          id: project.id,
+        });
+        if (savedName !== null) {
+          setDataFeedback({
+            id: project.id,
+            tone: "ok",
+            message: `Backup saved to ${savedName}.`,
+          });
+        } else {
+          shouldRefreshStatus = true;
+          setDataFeedback({
+            id: project.id,
+            tone: "ok",
+            message: "Backup export cancelled.",
+          });
+        }
+      } catch (err) {
+        shouldRefreshStatus = true;
         setDataFeedback({
           id: project.id,
-          tone: "ok",
-          message: `Backup saved to ${savedName}.`,
+          tone: "error",
+          message: errorMessage(err),
         });
+      } finally {
+        if (shouldRefreshStatus) {
+          await loadStatus(project.id);
+        }
+        setExportingDataId(null);
+        setCancellingExportId(null);
       }
-    } catch (err) {
-      setDataFeedback({
-        id: project.id,
-        tone: "error",
-        message: errorMessage(err),
-      });
-    } finally {
-      setExportingDataId(null);
-    }
-  }, []);
+    },
+    [loadStatus],
+  );
+
+  const handleCancelExportData = useCallback(
+    async (project: Project) => {
+      if (exportingDataId !== project.id || cancellingExportId === project.id) {
+        return;
+      }
+      setCancellingExportId(project.id);
+      try {
+        await invoke("cancel_export_project_data", { id: project.id });
+      } catch {
+        // Best effort: the export call itself reports any real failure.
+      }
+    },
+    [cancellingExportId, exportingDataId],
+  );
 
   const handleAskResetData = useCallback((project: Project) => {
     resetReturnFocusRef.current =
@@ -2272,9 +2307,11 @@ export default function CreationPanel({
       onRestart={handleRestart}
       onAskDelete={handleAskDelete}
       onExportData={handleExportData}
+      onCancelExportData={handleCancelExportData}
       onAskRestoreData={handleAskRestoreData}
       onAskResetData={handleAskResetData}
       exportingData={exportingDataId === project.id}
+      cancellingExport={cancellingExportId === project.id}
       dataFeedback={
         dataFeedback && dataFeedback.id === project.id ? dataFeedback : null
       }
@@ -2844,9 +2881,11 @@ function ProjectCard({
   onRestart,
   onAskDelete,
   onExportData,
+  onCancelExportData,
   onAskRestoreData,
   onAskResetData,
   exportingData,
+  cancellingExport,
   dataFeedback,
   onDismissDataFeedback,
   tailscaleBusy,
@@ -2916,9 +2955,11 @@ function ProjectCard({
   onRestart: (project: Project) => Promise<boolean>;
   onAskDelete?: (project: Project) => void;
   onExportData: (project: Project) => void;
+  onCancelExportData: (project: Project) => void;
   onAskRestoreData: (project: Project) => void;
   onAskResetData: (project: Project) => void;
   exportingData: boolean;
+  cancellingExport: boolean;
   dataFeedback: { tone: "ok" | "error"; message: string } | null;
   onDismissDataFeedback: () => void;
   tailscaleBusy: boolean;
@@ -4146,20 +4187,37 @@ function ProjectCard({
                 {built && (
                   <>
                     <div className="creation-data-actions">
-                      <button
-                        type="button"
-                        disabled={busy || !runtimeReady}
-                        onClick={() => onExportData(project)}
-                      >
-                        {exportingData ? "Exporting…" : "Export backup…"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !runtimeReady}
-                        onClick={() => onAskRestoreData(project)}
-                      >
-                        Restore backup…
-                      </button>
+                      {exportingData ? (
+                        <>
+                          <button type="button" disabled>
+                            Exporting…
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cancellingExport}
+                            onClick={() => onCancelExportData(project)}
+                          >
+                            {cancellingExport ? "Cancelling…" : "Cancel export"}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy || !runtimeReady}
+                            onClick={() => onExportData(project)}
+                          >
+                            Export backup…
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || !runtimeReady}
+                            onClick={() => onAskRestoreData(project)}
+                          >
+                            Restore backup…
+                          </button>
+                        </>
+                      )}
                     </div>
                     <PreUpdateSnapshots
                       projectId={project.id}

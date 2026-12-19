@@ -2571,6 +2571,102 @@ describe("CreationPanel page modes", () => {
     });
     expect(within(card).getByText("Stopped")).toBeTruthy();
   });
+
+  it("lets the user cancel an in-progress backup export and restores controls cleanly", async () => {
+    let resolveExport!: (value: string | null) => void;
+    let resolveCancel!: (value: boolean) => void;
+    let statusCalls = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [INSTALLED];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        statusCalls += 1;
+        return {
+          state: "running",
+          ready: true,
+          url: "http://pocket-p2.localhost:18789",
+          message: "running",
+        };
+      }
+      if (cmd === "export_project_data") {
+        return new Promise<string | null>((resolve) => {
+          resolveExport = resolve;
+        });
+      }
+      if (cmd === "cancel_export_project_data") {
+        return new Promise<boolean>((resolve) => {
+          resolveCancel = resolve;
+        });
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const host = manageHost();
+    const { container } = render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        workspace={{ project: INSTALLED as Project, host }}
+      />,
+    );
+    const card = await within(container).findByRole("article", {
+      name: "Timer Pocket",
+    });
+    await within(card).findByText("Running");
+
+    const dataDetails = within(host).getByText("Data").closest("details")!;
+    dataDetails.open = true;
+    fireEvent(dataDetails, new Event("toggle"));
+
+    fireEvent.click(
+      within(dataDetails).getByRole("button", { name: "Export backup…" }),
+    );
+
+    // While exporting, the Export button is disabled and Cancel export is available.
+    const exportingBtn = within(dataDetails).getByRole<HTMLButtonElement>(
+      "button",
+      { name: "Exporting…" },
+    );
+    expect(exportingBtn.disabled).toBe(true);
+    const cancelBtn = within(dataDetails).getByRole<HTMLButtonElement>(
+      "button",
+      { name: "Cancel export" },
+    );
+    expect(cancelBtn.disabled).toBe(false);
+
+    const statusCallsBeforeCancel = statusCalls;
+    fireEvent.click(cancelBtn);
+
+    expect(invokeMock).toHaveBeenCalledWith("cancel_export_project_data", {
+      id: INSTALLED.id,
+    });
+    const cancellingBtn = within(dataDetails).getByRole<HTMLButtonElement>(
+      "button",
+      { name: "Cancelling…" },
+    );
+    expect(cancellingBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolveCancel(true);
+      resolveExport(null);
+    });
+
+    expect(
+      await within(dataDetails).findByText("Backup export cancelled."),
+    ).toBeTruthy();
+    expect(
+      within(dataDetails).getByRole<HTMLButtonElement>("button", {
+        name: "Export backup…",
+      }).disabled,
+    ).toBe(false);
+    expect(
+      within(dataDetails).getByRole<HTMLButtonElement>("button", {
+        name: "Restore backup…",
+      }).disabled,
+    ).toBe(false);
+    expect(statusCalls).toBeGreaterThan(statusCallsBeforeCancel);
+  });
 });
 
 /**

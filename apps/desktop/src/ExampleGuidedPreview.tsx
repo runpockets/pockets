@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { IconCheck } from "./Icons";
 import "./ExampleGuidedPreview.css";
 
-export type GuidedPreviewPhase = "waiting_for_copy" | "active";
+export type GuidedPreviewPhase = "waiting_for_start" | "active";
 
 type WalkthroughStage =
   | "r1_pointer_enter"
@@ -184,16 +184,16 @@ export default function ExampleGuidedPreview({
     };
   }, [phase, stage]);
 
-  if (phase === "waiting_for_copy") {
+  if (phase === "waiting_for_start") {
     return (
       <div className="guided-preview guided-preview--waiting">
         <div className="guided-waiting-card">
           <span className="guided-eyebrow">Guided example · Step 1 of 3</span>
-          <h3 className="guided-waiting-title">Copy the starter AI prompt</h3>
+          <h3 className="guided-waiting-title">Start the guided example</h3>
           <p className="guided-waiting-body">
-            Click <strong>Copy AI prompt</strong> in the workspace on the left.
-            We&rsquo;ll open <strong>claudex</strong> here and show how a mock
-            coding tool turns your prompt into a live Pocket.
+            Click <strong>Start walkthrough</strong> in the workspace on the
+            left. We&rsquo;ll open <strong>claudex</strong> here and show how a
+            mock coding tool turns your prompt into a live Pocket.
           </p>
         </div>
       </div>
