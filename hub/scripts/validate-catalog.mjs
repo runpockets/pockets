@@ -44,6 +44,11 @@ const PREVIEW_HOST_RE =
   /^(?!.*\.(?:localhost|local|internal|test|invalid)$)(?!.*\.home\.arpa$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const ENV_NAME_RE =
   /^(?!(?:HOST|PORT|DATA_DIR)$)(?!POCKETS_)[A-Za-z_][A-Za-z0-9_]*$/;
+const SOURCE_REPO_RE =
+  /^(?![A-Za-z0-9-]*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/(?!.*\.\.)(?:[A-Za-z0-9_]|[A-Za-z0-9_][A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])$/;
+const SOURCE_COMMIT_RE = /^[0-9a-f]{7,40}$/;
+const SOURCE_TAG_RE =
+  /^(?![-/])(?!.*\.\.)(?!.*\/$)[^\s\u0000-\u001f\u007f-\u009f?#%\\]+$/;
 const HIDDEN_DISPLAY_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069]/;
 
@@ -487,6 +492,7 @@ function validateV2ManifestBody(manifest, errors) {
       "previewApis",
       "runtimeVariables",
       "snapshot",
+      "sources",
     ]),
     "pocket.yaml",
     errors,
@@ -803,6 +809,90 @@ function validateV2ManifestBody(manifest, errors) {
   }
 }
 
+function validateSources(sources, errors) {
+  if (!sources || typeof sources !== "object" || Array.isArray(sources)) {
+    errors.push("sources must be a mapping.");
+    return;
+  }
+  const entries = Object.entries(sources);
+  if (entries.length > 16) {
+    errors.push("sources supports at most 16 repositories.");
+  }
+  const seenBuildArgs = new Set();
+  for (const [name, spec] of entries) {
+    const scope = `sources.${name}`;
+    if (!SERVICE_NAME_RE.test(name)) {
+      errors.push(`${scope}: invalid source name.`);
+    }
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      errors.push(`${scope} must be an object.`);
+      continue;
+    }
+    checkNoUnknownKeys(
+      spec,
+      new Set(["repo", "branch", "commit", "tag", "buildArg"]),
+      scope,
+      errors,
+    );
+    if (
+      typeof spec.repo !== "string" ||
+      spec.repo.endsWith(".git") ||
+      !SOURCE_REPO_RE.test(spec.repo)
+    ) {
+      errors.push(
+        `${scope}.repo must be a valid public GitHub repository in 'owner/repo' form.`,
+      );
+    }
+    if (spec.branch !== undefined && !isValidBranchRef(spec.branch)) {
+      errors.push(`${scope}.branch must be a valid Git branch name.`);
+    }
+    if (spec.commit !== undefined && spec.tag !== undefined) {
+      errors.push(
+        `${scope} cannot specify both 'commit' and 'tag'; choose one.`,
+      );
+    }
+    if (
+      spec.commit !== undefined &&
+      (typeof spec.commit !== "string" || !SOURCE_COMMIT_RE.test(spec.commit))
+    ) {
+      errors.push(
+        `${scope}.commit must be a 7 to 40 character lowercase hexadecimal Git commit SHA.`,
+      );
+    }
+    if (
+      spec.tag !== undefined &&
+      (typeof spec.tag !== "string" ||
+        spec.tag.length < 1 ||
+        spec.tag.length > 128 ||
+        !SOURCE_TAG_RE.test(spec.tag))
+    ) {
+      errors.push(
+        `${scope}.tag must be a valid Git tag or release name (1-128 chars, no whitespace or traversal).`,
+      );
+    }
+    if (spec.buildArg !== undefined) {
+      if (
+        typeof spec.buildArg !== "string" ||
+        spec.buildArg.length > 128 ||
+        !ENV_NAME_RE.test(spec.buildArg)
+      ) {
+        errors.push(
+          `${scope}.buildArg must be a valid non-reserved environment variable name (max 128 chars).`,
+        );
+      } else if (seenBuildArgs.has(spec.buildArg)) {
+        errors.push(
+          `${scope}.buildArg '${spec.buildArg}' must appear only once across sources.`,
+        );
+      } else {
+        seenBuildArgs.add(spec.buildArg);
+      }
+      if (spec.commit === undefined && spec.tag === undefined) {
+        errors.push(`${scope}.buildArg requires a pinned 'commit' or 'tag'.`);
+      }
+    }
+  }
+}
+
 export function validatePocketManifest(yamlText) {
   const errors = [];
   let manifest;
@@ -875,6 +965,7 @@ export function validatePocketManifest(yamlText) {
         "previewApis",
         "runtimeVariables",
         "snapshot",
+        "sources",
       ]),
       "pocket.yaml",
       errors,
@@ -1120,6 +1211,11 @@ export function validatePocketManifest(yamlText) {
         }
       }
     }
+  }
+
+  // sources (optional)
+  if (manifest.sources !== undefined) {
+    validateSources(manifest.sources, errors);
   }
 
   return { ok: errors.length === 0, errors, manifest };
