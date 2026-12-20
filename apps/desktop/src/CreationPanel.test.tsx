@@ -4916,4 +4916,10 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
       host.remove();
     }
   });
+
+  it("keeps catalog search input padding specific enough to clear the magnifying glass icon", () => {
+    expect(liveCss).toMatch(
+      /\.catalog-tools\s+\.creation-search-field\s+input\.creation-search\s*\{[^}]*padding:\s*0\s+10px\s+0\s+32px;/,
+    );
+  });
 });

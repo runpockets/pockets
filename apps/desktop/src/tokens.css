@@ -79,6 +79,8 @@
   --accent: #97c076; /* send fill, primary button, logo inner block */
   --on-accent: #0c0e11; /* icon/text on accent fills */
   --button-neutral: #20242a; /* "Open chat"-style action fill (v2 §8) */
+  --brand-mark-accent: var(--ok);
+  --brand-mark-muted: var(--text-dim);
 }
 
 :root[data-theme="light"] {
@@ -104,6 +106,8 @@
   --accent: #1a1a18;
   --on-accent: #f7f6f3;
   --button-neutral: #eceae5; /* action fill (v2 §8) */
+  --brand-mark-accent: #35a866; /* crisp brand green on light chrome */
+  --brand-mark-muted: #aca9a0; /* softer bottom bar so light mark separates cleanly */
 }
 
 /* Accent is a user option. Tested alternates — dark #8ab4f8 / #6bcb8b /

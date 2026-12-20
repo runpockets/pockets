@@ -22,12 +22,15 @@
 }
 .catalog-tools .creation-search-field svg {
   position: absolute;
-  left: 9px;
-  top: 8px;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
   pointer-events: none;
 }
-.catalog-tools .creation-search {
-  padding: 0 10px 0 31px;
+/* Outrank styles.css `input:not([type="checkbox"]):not([type="radio"])` (0,2,1)
+   so left padding clears the magnifying glass icon. */
+.catalog-tools .creation-search-field input.creation-search {
+  padding: 0 10px 0 32px;
   width: 100%;
   height: var(--control-height);
   background: var(--bg);

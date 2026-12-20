@@ -117,7 +117,7 @@ const HEAD_META_LINKS: &str = r##"<meta name="theme-color" content="#f7f6f3" med
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
 <link rel="manifest" href="/manifest.webmanifest" />"##;
 
-const SVG_POCKETS_MARK: &str = r##"<svg class="pockets-mark" width="18" height="18" viewBox="0 0 500 500" fill="none" aria-hidden="true" focusable="false"><path d="M0 0 H500 V228 H92 V500 H0 V136 H408 V92 H0 Z" fill="currentColor"/><rect x="136" y="272" width="364" height="92" fill="#6BCB8B"/><rect x="136" y="408" width="364" height="92" fill="currentColor" opacity="0.45"/></svg>"##;
+const SVG_POCKETS_MARK: &str = r##"<svg class="pockets-mark" width="18" height="18" viewBox="0 0 500 500" fill="none" aria-hidden="true" focusable="false"><path d="M0 0 H500 V228 H92 V500 H0 V136 H408 V92 H0 Z" fill="currentColor"/><rect x="136" y="272" width="364" height="92" fill="var(--brand-mark-accent, #6BCB8B)"/><rect x="136" y="408" width="364" height="92" fill="var(--brand-mark-muted, #7A7A76)"/></svg>"##;
 
 const SVG_CHEVRON_DOWN: &str = r#"<svg class="shell-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg>"#;
 
@@ -1746,6 +1746,8 @@ const BASE_CSS: &str = r#"
   --dim: #9b9b9b;
   --ok: #6bcb8b;
   --on-ok: #000000;
+  --brand-mark-accent: #6bcb8b;
+  --brand-mark-muted: #7a7a76;
   --bar-hover: rgba(255, 255, 255, 0.08);
   --scrim: rgba(0, 0, 0, 0.55);
   --shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
@@ -1764,6 +1766,8 @@ const BASE_CSS: &str = r#"
     --dim: #64615b;
     --ok: #2a7d47;
     --on-ok: #ffffff;
+    --brand-mark-accent: #35a866;
+    --brand-mark-muted: #aca9a0;
     --bar-hover: rgba(0, 0, 0, 0.06);
     --scrim: rgba(0, 0, 0, 0.35);
     --shadow: 0 12px 28px rgba(0, 0, 0, 0.14);
