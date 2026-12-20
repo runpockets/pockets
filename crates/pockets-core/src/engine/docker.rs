@@ -88,13 +88,21 @@ impl DockerAdapter {
     pub async fn pull_image_with_progress(
         &self,
         image_ref: &str,
-        timeout: Duration,
+        stall_timeout: Duration,
         service: Option<&str>,
+        manifest_hint: Option<&crate::engine::RemoteManifestSummary>,
         progress: &BuildProgressHandle,
     ) -> Result<(), String> {
         let args = vec!["pull".to_owned(), image_ref.to_owned()];
         builder::run_pull_command(
-            &self.bin, &args, timeout, "Docker", image_ref, service, progress,
+            &self.bin,
+            &args,
+            stall_timeout,
+            "Docker",
+            image_ref,
+            service,
+            manifest_hint,
+            progress,
         )
         .await
     }
@@ -102,6 +110,7 @@ impl DockerAdapter {
     pub async fn build_image(
         &self,
         spec: &BuildSpec,
+        base_image_manifests: &HashMap<String, crate::engine::RemoteManifestSummary>,
         progress: &BuildProgressHandle,
     ) -> Result<String, String> {
         let context = spec
@@ -143,6 +152,7 @@ impl DockerAdapter {
             &[("DOCKER_BUILDKIT", "1"), ("BUILDKIT_PROGRESS", "plain")],
             &spec.iidfile,
             "Docker",
+            base_image_manifests,
             progress,
         )
         .await
@@ -240,6 +250,18 @@ impl DockerAdapter {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect())
+    }
+
+    pub async fn volume_list_detailed(&self) -> Result<Vec<VolumeInspect>, String> {
+        let output = runtime::run(&self.bin, &["volume", "ls", "--format", "{{json .}}"]).await?;
+        parse_docker_volumes_detailed(&output.stdout)
+    }
+
+    pub async fn volume_sizes(&self) -> Result<HashMap<String, u64>, String> {
+        let output =
+            runtime::run_with_timeout(&self.bin, &["system", "df", "-v"], Duration::from_secs(30))
+                .await?;
+        crate::engine::parse_system_df_volume_sizes(&output.stdout, "Docker")
     }
 
     pub async fn volume_inspect(&self, name: &str) -> Result<VolumeInspect, String> {
@@ -1169,6 +1191,36 @@ pub(crate) fn parse_human_bytes(raw: &str) -> Option<u64> {
     } else {
         None
     }
+}
+
+#[derive(Deserialize)]
+struct DockerVolumeListRow {
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "Labels", default)]
+    labels: String,
+}
+
+pub(crate) fn parse_docker_volumes_detailed(stdout: &[u8]) -> Result<Vec<VolumeInspect>, String> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut volumes = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: DockerVolumeListRow = serde_json::from_str(trimmed)
+            .map_err(|err| format!("could not parse `docker volume ls` output: {err}"))?;
+        if row.name.is_empty() {
+            continue;
+        }
+        let labels = parse_docker_label_string(&row.labels).into_iter().collect();
+        volumes.push(VolumeInspect {
+            name: row.name,
+            labels,
+        });
+    }
+    Ok(volumes)
 }
 
 #[derive(Deserialize)]

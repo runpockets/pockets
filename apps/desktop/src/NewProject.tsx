@@ -78,7 +78,12 @@ export interface GitHubRepoInspection {
   detectedStack?: string | null;
   services?: string[];
   hasDockerfile?: boolean;
+  publishedImage?: string | null;
   adaptationNotes?: string[];
+}
+
+function prefersComposeWrapper(preview: GitHubRepoInspection): boolean {
+  return Boolean(preview.publishedImage) || !preview.composeFile;
 }
 
 export interface GitHubPocketPreview {
@@ -776,7 +781,9 @@ export default function NewProject({
       if (mounted.current) {
         setRepoPreview(preview);
         setGithubImportChoice(
-          preview.composeFile ? "source_snapshot" : "compose_wrapper",
+          prefersComposeWrapper(preview)
+            ? "compose_wrapper"
+            : "source_snapshot",
         );
         setWatchGithubUpstream(true);
       }
@@ -1589,6 +1596,25 @@ export default function NewProject({
                               scaffolds a draft <code>pocket.yaml</code> for
                               your coding tool to adapt.
                             </>
+                          ) : repoPreview.publishedImage ? (
+                            repoPreview.composeFile ? (
+                              <>
+                                Detected published container image{" "}
+                                <code>{repoPreview.publishedImage}</code> (
+                                <code>{repoPreview.composeFile}</code> builds
+                                from local source). Create wrapper is
+                                recommended to run the official image; download
+                                source to build or customize it locally:
+                              </>
+                            ) : (
+                              <>
+                                Detected published container image{" "}
+                                <code>{repoPreview.publishedImage}</code>.
+                                Create wrapper is recommended to run the
+                                official image; download source to build or
+                                customize it locally:
+                              </>
+                            )
                           ) : repoPreview.composeFile ? (
                             <>
                               Found <code>{repoPreview.composeFile}</code>,
@@ -1642,7 +1668,7 @@ export default function NewProject({
                                     <span className="new-project-choice-title">
                                       Create wrapper
                                     </span>
-                                    {!repoPreview.composeFile && (
+                                    {prefersComposeWrapper(repoPreview) && (
                                       <span className="new-project-choice-recommended">
                                         Recommended
                                       </span>
@@ -1684,7 +1710,7 @@ export default function NewProject({
                                     <span className="new-project-choice-title">
                                       Download source
                                     </span>
-                                    {Boolean(repoPreview.composeFile) && (
+                                    {!prefersComposeWrapper(repoPreview) && (
                                       <span className="new-project-choice-recommended">
                                         Recommended
                                       </span>

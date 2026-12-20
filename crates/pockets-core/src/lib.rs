@@ -65,6 +65,7 @@ pub mod storage_grants;
 #[cfg(test)]
 mod storage_live;
 pub mod storage_monitor;
+pub mod storage_usage;
 pub mod tailscale;
 pub mod tailscale_portal;
 pub mod uninstall;

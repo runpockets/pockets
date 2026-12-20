@@ -175,6 +175,9 @@ button.live-manage:hover {
   gap: 12px;
   flex-wrap: wrap;
 }
+[data-live-group] .creation-card-status-sep {
+  margin-inline: -4px;
+}
 [data-live-group]
   .creation-card-status:has(
     .creation-card-status-figure,
@@ -381,6 +384,16 @@ button.live-manage:hover {
   margin-top: 3px;
   font-size: 12px;
 }
+[data-live-group="stopped"]
+  .creation-card-status:has(.creation-card-status-figure) {
+  margin-top: 5px;
+  padding-left: 45px;
+  width: auto;
+}
+[data-live-group="stopped"] .creation-usage {
+  left: 45px;
+  right: auto;
+}
 .live-built {
   grid-area: 1/2;
   margin-right: 15px;
@@ -487,6 +500,13 @@ button.live-manage:hover {
   }
   [data-live-group] .creation-card-title-group {
     gap: 8px;
+  }
+  [data-live-group="stopped"]
+    .creation-card-status:has(.creation-card-status-figure) {
+    padding-left: 41px;
+  }
+  [data-live-group="stopped"] .creation-usage {
+    left: 41px;
   }
   [data-live-group="running"] .creation-card,
   [data-live-group="other"] .creation-card {

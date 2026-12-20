@@ -1056,6 +1056,106 @@ describe("New project", () => {
     );
   });
 
+  it("recommends Create wrapper over Download source when a build-only Compose repo also publishes a container image", async () => {
+    const mealieWrapperProject = {
+      ...project,
+      id: "mealie",
+      manifest: {
+        ...project.manifest,
+        apiVersion: "pockets.dev/v1alpha2",
+        metadata: {
+          ...project.manifest.metadata,
+          id: "mealie",
+          name: "Mealie",
+        },
+        v2: {
+          compatibility: { architectures: ["arm64", "amd64"] },
+          compose: { file: "compose.yaml" },
+        },
+      },
+    };
+
+    stubInvoke({
+      inspect_github_repo: () => ({
+        mode: "source_snapshot",
+        owner: "mealie-recipes",
+        repo: "mealie",
+        slug: "mealie-recipes/mealie",
+        repoUrl: "https://github.com/mealie-recipes/mealie",
+        defaultBranch: "mealie-next",
+        suggestedName: "Mealie",
+        suggestedId: "mealie",
+        hostSupported: true,
+        composeFile: "docker/docker-compose.yml",
+        detectedStack: "Compose",
+        services: ["mealie"],
+        hasDockerfile: true,
+        publishedImage: "ghcr.io/mealie-recipes/mealie",
+        adaptationNotes: [
+          "Compose file builds from local source (build:) — requires repo files.",
+        ],
+      }),
+      import_github_repo: () => ({
+        project: mealieWrapperProject,
+        filesAdded: ["pocket.yaml", "POCKETS.md"],
+        filesUpdated: [],
+        existingFilesKept: ["compose.yaml"],
+        aiPrompt:
+          "Use ghcr.io/mealie-recipes/mealie to configure Mealie as a pockets.dev/v1alpha2 Compose Pocket.",
+      }),
+    });
+
+    const { onCreated } = renderForm();
+
+    fireEvent.click(screen.getByRole("tab", { name: "GitHub" }));
+    fireEvent.change(screen.getByLabelText("GitHub repository"), {
+      target: { value: "https://github.com/mealie-recipes/mealie" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check repo" }));
+    });
+
+    const preview = await screen.findByRole("region", {
+      name: "Validated repository preview",
+    });
+    expect(preview.textContent).toContain("ghcr.io/mealie-recipes/mealie");
+
+    const wrapperRadio = within(preview).getByRole("radio", {
+      name: /Create wrapper/i,
+    }) as HTMLInputElement;
+    const sourceRadio = within(preview).getByRole("radio", {
+      name: /Download source/i,
+    }) as HTMLInputElement;
+    expect(wrapperRadio.checked).toBe(true);
+    expect(sourceRadio.checked).toBe(false);
+    expect(wrapperRadio.closest("label")?.textContent).toContain("Recommended");
+    expect(sourceRadio.closest("label")?.textContent).not.toContain(
+      "Recommended",
+    );
+
+    await act(async () => {
+      fireEvent.click(
+        within(preview).getByRole("button", { name: "Create wrapper" }),
+      );
+    });
+    expect(native).toHaveBeenCalledWith("import_github_repo", {
+      source: "mealie-recipes/mealie",
+      name: "Mealie",
+      id: "mealie",
+      folderName: "mealie",
+      strategy: "compose_wrapper",
+      watchUpstream: true,
+    });
+    expect(onCreated).toHaveBeenCalledWith(
+      { ...mealieWrapperProject, developmentLinked: true },
+      expect.objectContaining({
+        githubRepo: "mealie-recipes/mealie",
+        importMode: "compose_config",
+        composeFile: "compose.yaml",
+      }),
+    );
+  });
+
   it("shows a validation error for an invalid GitHub repo and clears it on edit", async () => {
     stubInvoke({
       inspect_github_repo: () =>

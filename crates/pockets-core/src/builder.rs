@@ -9,7 +9,7 @@
 //! and success is confirmed by reading back a `sha256:<64 hex>` image ID from
 //! the `--iidfile` rather than by parsing build logs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
@@ -20,8 +20,12 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
-/// Hard limit for a whole build: spawn, output streaming, exit and ID read.
-const BUILD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Inactivity limit for a build: only fails if the engine produces zero output
+/// for this long, so slow-but-progressing builds are never killed mid-way.
+const BUILD_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Generous absolute safety ceiling for any single build or pull command.
+const MAX_BUILD_WALL_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Interval after which a silent image pull emits a progress heartbeat line.
 const PULL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -62,13 +66,19 @@ pub struct PullProgress {
     pub image: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    /// Total image layers discovered so far when announced upfront (e.g. Docker).
+    /// Total image layers discovered so far when announced upfront (manifest or Docker).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_layers: Option<u32>,
     /// Layers downloaded / copied so far.
     pub downloaded_layers: u32,
     /// Layers fully extracted / ready so far.
     pub completed_layers: u32,
+    /// Estimated compressed download size in bytes from the remote manifest, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Compressed bytes downloaded so far across matched layers, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
     /// Latest meaningful engine status line for this pull.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
@@ -202,7 +212,12 @@ impl BuildProgressHandle {
         });
     }
 
-    pub(crate) fn start_pull(&self, image: &str, service: Option<&str>) {
+    pub(crate) fn start_pull(
+        &self,
+        image: &str,
+        service: Option<&str>,
+        manifest_hint: Option<&crate::engine::RemoteManifestSummary>,
+    ) {
         self.update_inner(|inner| {
             if inner.started_at.is_none() {
                 inner.started_at = Some(Instant::now());
@@ -211,9 +226,11 @@ impl BuildProgressHandle {
             inner.progress.pull = Some(PullProgress {
                 image: image.to_owned(),
                 service: service.map(str::to_owned),
-                total_layers: None,
+                total_layers: manifest_hint.map(|m| m.layer_count),
                 downloaded_layers: 0,
                 completed_layers: 0,
+                total_bytes: manifest_hint.map(|m| m.total_bytes),
+                downloaded_bytes: manifest_hint.map(|_| 0),
                 last_status: None,
             });
         });
@@ -502,6 +519,7 @@ pub(crate) async fn run_build_command(
     extra_env: &[(&str, &str)],
     iidfile: &Path,
     engine_label: &str,
+    base_image_manifests: &HashMap<String, crate::engine::RemoteManifestSummary>,
     progress: &BuildProgressHandle,
 ) -> Result<String, String> {
     let mut command = crate::runtime::command_for_bin(bin);
@@ -520,16 +538,19 @@ pub(crate) async fn run_build_command(
         .map_err(|err| format!("{engine_label} build could not be started: {err}"))?;
     progress.mark_running();
 
+    let mut tracker = PullTracker::for_build(base_image_manifests.clone());
+    let stream_res = stream_output(
+        &mut child,
+        progress,
+        Some(&mut tracker),
+        BUILD_STALL_TIMEOUT,
+        MAX_BUILD_WALL_TIMEOUT,
+    )
+    .await;
+    progress.finish_pull();
+
     let (status, cmd_log) =
-        tokio::time::timeout(BUILD_TIMEOUT, stream_output(&mut child, progress, None))
-            .await
-            .map_err(|_| {
-                format!(
-                    "{engine_label} build timed out after {} seconds and was stopped.",
-                    BUILD_TIMEOUT.as_secs()
-                )
-            })?
-            .map_err(|err| format!("{engine_label} build could not be run: {err}"))?;
+        stream_res.map_err(|err| format_stream_error(engine_label, "build", err))?;
 
     if !status.success() {
         return Err(failure_message(
@@ -544,13 +565,15 @@ pub(crate) async fn run_build_command(
 
 /// Shared bounded image pull helper that streams live stdout/stderr output,
 /// tracks layer progress, and emits quiet-stretch heartbeats for large layers.
+/// Uses an inactivity stall timeout so slow-but-progressing pulls finish cleanly.
 pub(crate) async fn run_pull_command(
     bin: &Path,
     args: &[String],
-    timeout: Duration,
+    stall_timeout: Duration,
     engine_label: &str,
     image_ref: &str,
     service: Option<&str>,
+    manifest_hint: Option<&crate::engine::RemoteManifestSummary>,
     progress: &BuildProgressHandle,
 ) -> Result<(), String> {
     let mut command = crate::runtime::command_for_bin(bin);
@@ -564,25 +587,21 @@ pub(crate) async fn run_pull_command(
     let mut child = command
         .spawn()
         .map_err(|err| format!("{engine_label} pull could not be started: {err}"))?;
-    progress.start_pull(image_ref, service);
+    progress.start_pull(image_ref, service, manifest_hint);
 
-    let mut tracker = PullTracker::new(image_ref, service);
+    let mut tracker = PullTracker::new(image_ref, service, manifest_hint.cloned());
     let started = Instant::now();
-    let result = tokio::time::timeout(
-        timeout,
-        stream_output(&mut child, progress, Some(&mut tracker)),
+    let result = stream_output(
+        &mut child,
+        progress,
+        Some(&mut tracker),
+        stall_timeout,
+        MAX_BUILD_WALL_TIMEOUT,
     )
     .await;
     progress.finish_pull();
 
-    let (status, cmd_log) = result
-        .map_err(|_| {
-            format!(
-                "{engine_label} pull timed out after {} seconds and was stopped.",
-                timeout.as_secs()
-            )
-        })?
-        .map_err(|err| format!("{engine_label} pull could not be run: {err}"))?;
+    let (status, cmd_log) = result.map_err(|err| format_stream_error(engine_label, "pull", err))?;
 
     if !status.success() {
         return Err(failure_message(
@@ -614,25 +633,75 @@ async fn run_build(
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    run_build_command(bin, &args, &[], &iidfile, "Podman", progress).await
+    run_build_command(
+        bin,
+        &args,
+        &[],
+        &iidfile,
+        "Podman",
+        &HashMap::new(),
+        progress,
+    )
+    .await
+}
+
+#[derive(Debug)]
+enum StreamError {
+    Io(std::io::Error),
+    Stalled(Duration),
+    MaxWall(Duration),
+}
+
+fn format_stream_error(engine_label: &str, op: &str, err: StreamError) -> String {
+    match err {
+        StreamError::Stalled(d) => {
+            let mins = d.as_secs() / 60;
+            if mins >= 1 && d.as_secs().is_multiple_of(60) {
+                let unit = if mins == 1 { "minute" } else { "minutes" };
+                format!("{engine_label} {op} made no progress for {mins} {unit} and was stopped.")
+            } else {
+                format!(
+                    "{engine_label} {op} made no progress for {} seconds and was stopped.",
+                    d.as_secs()
+                )
+            }
+        }
+        StreamError::MaxWall(d) => {
+            let hours = d.as_secs() / 3600;
+            if hours >= 1 {
+                let unit = if hours == 1 { "hour" } else { "hours" };
+                format!(
+                    "{engine_label} {op} exceeded the {hours}-{unit} safety limit and was stopped."
+                )
+            } else {
+                format!(
+                    "{engine_label} {op} timed out after {} seconds and was stopped.",
+                    d.as_secs()
+                )
+            }
+        }
+        StreamError::Io(io) => format!("{engine_label} {op} could not be run: {io}"),
+    }
 }
 
 /// Stream stdout and stderr in fixed-size reads into the shared progress log
-/// until both close, then reap the child. Returns both the exit status and a
-/// bounded log of this specific command's output for error reporting.
+/// until both close, then reap the child. Enforces an inactivity stall timeout
+/// (reset whenever the child emits output) plus an absolute wall-clock ceiling.
 async fn stream_output(
     child: &mut tokio::process::Child,
     progress: &BuildProgressHandle,
     mut pull_tracker: Option<&mut PullTracker>,
-) -> Result<(ExitStatus, BoundedLog), std::io::Error> {
+    stall_timeout: Duration,
+    max_wall_timeout: Duration,
+) -> Result<(ExitStatus, BoundedLog), StreamError> {
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| std::io::Error::other("stdout was not piped"))?;
+        .ok_or_else(|| StreamError::Io(std::io::Error::other("stdout was not piped")))?;
     let mut stderr = child
         .stderr
         .take()
-        .ok_or_else(|| std::io::Error::other("stderr was not piped"))?;
+        .ok_or_else(|| StreamError::Io(std::io::Error::other("stderr was not piped")))?;
 
     let mut cmd_log = BoundedLog::default();
     let mut out_buf = vec![0u8; READ_CHUNK_BYTES];
@@ -640,19 +709,25 @@ async fn stream_output(
     let (mut out_open, mut err_open) = (true, true);
     let heartbeat = tokio::time::sleep(PULL_HEARTBEAT_INTERVAL);
     tokio::pin!(heartbeat);
+    let stall = tokio::time::sleep(stall_timeout);
+    tokio::pin!(stall);
+    let max_wall = tokio::time::sleep(max_wall_timeout);
+    tokio::pin!(max_wall);
 
     // At least one branch is always enabled while the loop runs, and each
     // `read` is cancellation-safe, so switching between streams loses nothing.
     while out_open || err_open {
-        let heartbeat_enabled = pull_tracker.is_some();
+        let heartbeat_enabled = pull_tracker.as_deref().is_some_and(PullTracker::is_active);
         tokio::select! {
             result = stdout.read(&mut out_buf), if out_open => {
                 match result {
                     Ok(0) => out_open = false,
                     Ok(n) => {
                         record(&mut cmd_log, &out_buf[..n], progress, pull_tracker.as_deref_mut());
-                        if heartbeat_enabled {
-                            heartbeat.as_mut().reset(tokio::time::Instant::now() + PULL_HEARTBEAT_INTERVAL);
+                        let now = tokio::time::Instant::now();
+                        stall.as_mut().reset(now + stall_timeout);
+                        if pull_tracker.as_deref().is_some_and(PullTracker::is_active) {
+                            heartbeat.as_mut().reset(now + PULL_HEARTBEAT_INTERVAL);
                         }
                     }
                     Err(_) => out_open = false,
@@ -663,8 +738,10 @@ async fn stream_output(
                     Ok(0) => err_open = false,
                     Ok(n) => {
                         record(&mut cmd_log, &err_buf[..n], progress, pull_tracker.as_deref_mut());
-                        if heartbeat_enabled {
-                            heartbeat.as_mut().reset(tokio::time::Instant::now() + PULL_HEARTBEAT_INTERVAL);
+                        let now = tokio::time::Instant::now();
+                        stall.as_mut().reset(now + stall_timeout);
+                        if pull_tracker.as_deref().is_some_and(PullTracker::is_active) {
+                            heartbeat.as_mut().reset(now + PULL_HEARTBEAT_INTERVAL);
                         }
                     }
                     Err(_) => err_open = false,
@@ -676,6 +753,14 @@ async fn stream_output(
                 }
                 heartbeat.as_mut().reset(tokio::time::Instant::now() + PULL_HEARTBEAT_INTERVAL);
             }
+            () = &mut stall => {
+                let _ = child.start_kill();
+                return Err(StreamError::Stalled(stall_timeout));
+            }
+            () = &mut max_wall => {
+                let _ = child.start_kill();
+                return Err(StreamError::MaxWall(max_wall_timeout));
+            }
         }
     }
 
@@ -683,7 +768,7 @@ async fn stream_output(
         tracker.flush(progress);
     }
 
-    let status = child.wait().await?;
+    let status = child.wait().await.map_err(StreamError::Io)?;
     Ok((status, cmd_log))
 }
 
@@ -713,50 +798,204 @@ pub(crate) fn format_elapsed(duration: Duration) -> String {
     }
 }
 
-/// Tracks layer and blob progress lines emitted by `docker pull` and `podman pull`.
+/// Formats a byte count cleanly in binary units for build logs (e.g. `52.4 MiB`, `1.2 GiB`).
+pub(crate) fn format_download_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Extracts external base image references from `FROM` instructions in a
+/// Containerfile, skipping `scratch`, local multi-stage aliases, and unresolved
+/// build-arg variables, while preserving first-seen order.
+pub(crate) fn extract_containerfile_base_images(containerfile: &str) -> Vec<String> {
+    let mut stages: HashSet<String> = HashSet::new();
+    let mut images: Vec<String> = Vec::new();
+    for raw_line in containerfile.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let Some(keyword) = tokens.next() else {
+            continue;
+        };
+        if !keyword.eq_ignore_ascii_case("FROM") {
+            continue;
+        }
+        let mut image_ref: Option<&str> = None;
+        let mut alias: Option<&str> = None;
+        while let Some(tok) = tokens.next() {
+            if tok.starts_with("--") {
+                continue;
+            }
+            if image_ref.is_none() {
+                image_ref = Some(tok);
+            } else if tok.eq_ignore_ascii_case("AS") {
+                alias = tokens.next();
+                break;
+            }
+        }
+        if let Some(img) = image_ref {
+            let lower = img.to_ascii_lowercase();
+            let is_local_stage = stages.contains(&lower);
+            if !is_local_stage
+                && lower != "scratch"
+                && !img.contains('$')
+                && !images.iter().any(|existing| existing == img)
+            {
+                images.push(img.to_owned());
+            }
+        }
+        if let Some(stage_name) = alias {
+            stages.insert(stage_name.to_ascii_lowercase());
+        }
+    }
+    images
+}
+
+/// Tracks layer and blob progress lines emitted by `docker pull`, `podman pull`,
+/// and base-image pulls inside `podman build` / `docker build`.
 struct PullTracker {
     image: String,
     service: Option<String>,
+    build_mode: bool,
+    active: bool,
     started_at: Instant,
     partial_line: String,
     known_layers: HashSet<String>,
     downloaded_layers: HashSet<String>,
     completed_layers: HashSet<String>,
     total_layers_known: bool,
+    manifest_hint: Option<crate::engine::RemoteManifestSummary>,
+    base_image_manifests: HashMap<String, crate::engine::RemoteManifestSummary>,
+    in_flight_layer_bytes: HashMap<String, u64>,
     last_status: Option<String>,
 }
 
 impl PullTracker {
-    fn new(image: &str, service: Option<&str>) -> Self {
+    fn new(
+        image: &str,
+        service: Option<&str>,
+        manifest_hint: Option<crate::engine::RemoteManifestSummary>,
+    ) -> Self {
+        let total_layers_known = manifest_hint.is_some();
         Self {
             image: image.to_owned(),
             service: service.map(str::to_owned),
+            build_mode: false,
+            active: true,
+            started_at: Instant::now(),
+            partial_line: String::new(),
+            known_layers: HashSet::new(),
+            downloaded_layers: HashSet::new(),
+            completed_layers: HashSet::new(),
+            total_layers_known,
+            manifest_hint,
+            base_image_manifests: HashMap::new(),
+            in_flight_layer_bytes: HashMap::new(),
+            last_status: None,
+        }
+    }
+
+    fn for_build(
+        base_image_manifests: HashMap<String, crate::engine::RemoteManifestSummary>,
+    ) -> Self {
+        Self {
+            image: String::new(),
+            service: None,
+            build_mode: true,
+            active: false,
             started_at: Instant::now(),
             partial_line: String::new(),
             known_layers: HashSet::new(),
             downloaded_layers: HashSet::new(),
             completed_layers: HashSet::new(),
             total_layers_known: false,
+            manifest_hint: None,
+            base_image_manifests,
+            in_flight_layer_bytes: HashMap::new(),
             last_status: None,
         }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn begin_detected_pull(&mut self, image: &str, status_line: &str) {
+        let normalized_image = image.trim().trim_end_matches("...").trim().to_owned();
+        if self.active && self.image == normalized_image {
+            self.last_status = Some(status_line.to_owned());
+            return;
+        }
+        let hint = self.lookup_manifest_hint(&normalized_image);
+        self.image = normalized_image;
+        self.active = true;
+        self.started_at = Instant::now();
+        self.known_layers.clear();
+        self.downloaded_layers.clear();
+        self.completed_layers.clear();
+        self.in_flight_layer_bytes.clear();
+        self.total_layers_known = hint.is_some();
+        self.manifest_hint = hint;
+        self.last_status = Some(status_line.to_owned());
+    }
+
+    fn lookup_manifest_hint(&self, image: &str) -> Option<crate::engine::RemoteManifestSummary> {
+        if let Some(exact) = self.base_image_manifests.get(image) {
+            return Some(exact.clone());
+        }
+        let short = image
+            .strip_prefix("docker.io/library/")
+            .or_else(|| image.strip_prefix("docker.io/"))
+            .unwrap_or(image);
+        for (key, val) in &self.base_image_manifests {
+            let key_short = key
+                .strip_prefix("docker.io/library/")
+                .or_else(|| key.strip_prefix("docker.io/"))
+                .unwrap_or(key);
+            if key == image || key_short == short {
+                return Some(val.clone());
+            }
+        }
+        None
     }
 
     fn feed(&mut self, chunk: &str, progress: &BuildProgressHandle) {
         let cleaned = sanitize_stream_chunk(chunk);
         let mut changed = false;
+        let mut deactivated = false;
         for ch in cleaned.chars() {
             if ch == '\n' || ch == '\r' {
                 if !self.partial_line.is_empty() {
                     let line = std::mem::take(&mut self.partial_line);
-                    if self.observe_line(&line) {
-                        changed = true;
+                    match self.observe_line(&line, progress) {
+                        LineObservation::Updated => changed = true,
+                        LineObservation::Deactivated => {
+                            deactivated = true;
+                            changed = false;
+                        }
+                        LineObservation::Ignored => {}
                     }
                 }
             } else if self.partial_line.len() < 512 {
                 self.partial_line.push(ch);
             }
         }
-        if changed {
+        if deactivated {
+            progress.finish_pull();
+        } else if changed && self.active {
             progress.update_pull(self.snapshot());
         }
     }
@@ -764,14 +1003,77 @@ impl PullTracker {
     fn flush(&mut self, progress: &BuildProgressHandle) {
         if !self.partial_line.is_empty() {
             let line = std::mem::take(&mut self.partial_line);
-            if self.observe_line(&line) {
-                progress.update_pull(self.snapshot());
+            match self.observe_line(&line, progress) {
+                LineObservation::Updated if self.active => progress.update_pull(self.snapshot()),
+                LineObservation::Deactivated => progress.finish_pull(),
+                _ => {}
             }
         }
     }
 
+    fn canonical_layer_key(&self, id: &str) -> String {
+        let hex = id
+            .strip_prefix("sha256:")
+            .unwrap_or(id)
+            .to_ascii_lowercase();
+        if let Some(hint) = &self.manifest_hint {
+            if hint.layer_sizes.contains_key(&hex) {
+                return hex;
+            }
+            if hex.len() >= 6 {
+                if let Some(full) = hint
+                    .layer_sizes
+                    .keys()
+                    .find(|k| k.starts_with(&hex) || hex.starts_with(k.as_str()))
+                {
+                    return full.clone();
+                }
+            }
+        }
+        hex
+    }
+
+    fn lookup_layer_size(&self, id: &str) -> Option<u64> {
+        let hint = self.manifest_hint.as_ref()?;
+        let hex = id
+            .strip_prefix("sha256:")
+            .unwrap_or(id)
+            .to_ascii_lowercase();
+        if hex.len() < 6 {
+            return None;
+        }
+        if let Some(&exact) = hint.layer_sizes.get(&hex) {
+            return Some(exact);
+        }
+        hint.layer_sizes
+            .iter()
+            .find(|(k, _)| k.starts_with(&hex) || hex.starts_with(k.as_str()))
+            .map(|(_, &size)| size)
+    }
+
+    fn compute_downloaded_bytes(&self) -> Option<u64> {
+        let hint = self.manifest_hint.as_ref()?;
+        let mut total = 0u64;
+        for id in &self.downloaded_layers {
+            if let Some(sz) = self.lookup_layer_size(id) {
+                total = total.saturating_add(sz);
+            }
+        }
+        for (id, &partial) in &self.in_flight_layer_bytes {
+            if !self.downloaded_layers.contains(id) {
+                let capped = self
+                    .lookup_layer_size(id)
+                    .map_or(partial, |max_sz| partial.min(max_sz));
+                total = total.saturating_add(capped);
+            }
+        }
+        Some(total.min(hint.total_bytes))
+    }
+
     fn snapshot(&self) -> PullProgress {
-        let total_layers = if self.total_layers_known && !self.known_layers.is_empty() {
+        let total_layers = if let Some(hint) = &self.manifest_hint {
+            Some(hint.layer_count.max(self.known_layers.len() as u32))
+        } else if self.total_layers_known && !self.known_layers.is_empty() {
             Some(self.known_layers.len() as u32)
         } else {
             None
@@ -782,6 +1084,8 @@ impl PullTracker {
             total_layers,
             downloaded_layers: self.downloaded_layers.len() as u32,
             completed_layers: self.completed_layers.len() as u32,
+            total_bytes: self.manifest_hint.as_ref().map(|h| h.total_bytes),
+            downloaded_bytes: self.compute_downloaded_bytes(),
             last_status: self.last_status.clone(),
         }
     }
@@ -790,63 +1094,183 @@ impl PullTracker {
         let elapsed = format_elapsed(self.started_at.elapsed());
         let completed = self.completed_layers.len();
         let downloaded = self.downloaded_layers.len();
-        if self.total_layers_known && !self.known_layers.is_empty() {
-            let total = self.known_layers.len();
+        let total_layers = self
+            .manifest_hint
+            .as_ref()
+            .map(|h| h.layer_count as usize)
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                (self.total_layers_known && !self.known_layers.is_empty())
+                    .then_some(self.known_layers.len())
+            });
+        let size_note = match (
+            self.compute_downloaded_bytes(),
+            self.manifest_hint.as_ref().map(|h| h.total_bytes),
+        ) {
+            (Some(done), Some(total)) if total > 0 => {
+                format!(
+                    "; {} / {}",
+                    format_download_bytes(done),
+                    format_download_bytes(total)
+                )
+            }
+            (None, Some(total)) if total > 0 => {
+                format!("; ~{}", format_download_bytes(total))
+            }
+            _ => String::new(),
+        };
+        if let Some(total) = total_layers {
             if downloaded > completed {
                 format!(
-                    "[pockets] Still pulling {}... ({elapsed} elapsed; {completed}/{total} layers complete, {downloaded}/{total} downloaded)",
+                    "[pockets] Still pulling {}... ({elapsed} elapsed; {completed}/{total} layers complete, {downloaded}/{total} downloaded{size_note})",
                     self.image
                 )
             } else {
                 format!(
-                    "[pockets] Still pulling {}... ({elapsed} elapsed; {completed}/{total} layers complete)",
+                    "[pockets] Still pulling {}... ({elapsed} elapsed; {completed}/{total} layers complete{size_note})",
                     self.image
                 )
             }
         } else if completed > 0 {
             format!(
-                "[pockets] Still pulling {}... ({elapsed} elapsed; {completed} layers copied)",
+                "[pockets] Still pulling {}... ({elapsed} elapsed; {completed} layers copied{size_note})",
                 self.image
             )
         } else {
             format!(
-                "[pockets] Still pulling {}... ({elapsed} elapsed)",
+                "[pockets] Still pulling {}... ({elapsed} elapsed{size_note})",
                 self.image
             )
         }
     }
 
-    fn observe_line(&mut self, raw_line: &str) -> bool {
+    fn observe_line(&mut self, raw_line: &str, progress: &BuildProgressHandle) -> LineObservation {
         let trimmed = raw_line.trim().trim_end_matches('|').trim();
         if trimmed.is_empty() {
-            return false;
+            return LineObservation::Ignored;
+        }
+
+        // In build mode, track Containerfile build steps and deactivate pull UI
+        // once the engine moves on from `FROM` image pulls to build instructions.
+        if self.build_mode {
+            if let Some(step_rest) = trimmed.strip_prefix("STEP ") {
+                if let Some((step_num, instr)) = step_rest.split_once(':') {
+                    let instr_trimmed = instr.trim();
+                    let upper = instr_trimmed.to_ascii_uppercase();
+                    if upper.starts_with("FROM ") {
+                        let base_img = instr_trimmed
+                            .split_whitespace()
+                            .skip(1)
+                            .find(|t| !t.starts_with("--"))
+                            .unwrap_or("");
+                        if !base_img.is_empty() && !base_img.eq_ignore_ascii_case("scratch") {
+                            progress.set_step(&format!("Step {step_num}: FROM {base_img}"));
+                        }
+                    } else {
+                        let short_instr: String = instr_trimmed.chars().take(64).collect();
+                        progress.set_step(&format!("Step {step_num}: {short_instr}"));
+                        if self.active {
+                            self.active = false;
+                            return LineObservation::Deactivated;
+                        }
+                    }
+                }
+            }
+            if trimmed.starts_with("COMMIT ") && self.active {
+                self.active = false;
+                return LineObservation::Deactivated;
+            }
+            // Podman build base-image pull detection: "Trying to pull <image>..."
+            if let Some(rest) = trimmed.strip_prefix("Trying to pull ") {
+                let image = rest.trim_end_matches("...").trim();
+                if !image.is_empty() {
+                    self.begin_detected_pull(image, trimmed);
+                    return LineObservation::Updated;
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("Resolving \"") {
+                if let Some((image, _)) = rest.split_once('"') {
+                    if !image.is_empty() {
+                        self.begin_detected_pull(image, trimmed);
+                        return LineObservation::Updated;
+                    }
+                }
+            }
+            // Docker BuildKit plain progress: `#N [stage 1/4] FROM docker.io/library/node:24-alpine`
+            if trimmed.starts_with('#') {
+                if let Some(idx) = trimmed.find(" FROM ") {
+                    let after_from = trimmed[idx + 6..].trim();
+                    let image = after_from.split_whitespace().next().unwrap_or("");
+                    if !image.is_empty() && !image.eq_ignore_ascii_case("scratch") {
+                        self.begin_detected_pull(image, trimmed);
+                        return LineObservation::Updated;
+                    }
+                }
+                if self.active
+                    && (trimmed.contains("] RUN ")
+                        || trimmed.contains("] COPY ")
+                        || trimmed.contains("] WORKDIR ")
+                        || trimmed.contains("exporting to image"))
+                {
+                    self.active = false;
+                    return LineObservation::Deactivated;
+                }
+            }
         }
 
         // Podman format: "Copying blob <id> ..." / "Copying config <id> ..." / "Trying to pull ..."
         if let Some(rest) = trimmed.strip_prefix("Copying blob ") {
+            if self.build_mode && !self.active {
+                self.begin_detected_pull("base image", trimmed);
+            }
             let mut parts = rest.split_whitespace();
             if let Some(id) = parts.next() {
-                let id_owned = id.to_owned();
-                self.known_layers.insert(id_owned.clone());
+                let id_norm = self.canonical_layer_key(id);
+                self.known_layers.insert(id_norm.clone());
+                let trailing = parts.next();
                 let lower = rest.to_ascii_lowercase();
-                if lower.contains("done")
+                // In non-TTY piped mode Podman prints bare `Copying blob sha256:<hex>`
+                // without a trailing `done` token; count each bare blob line as copied.
+                if trailing.is_none()
+                    || lower.contains("done")
                     || lower.contains("skipped")
                     || lower.contains("already exists")
                 {
-                    self.downloaded_layers.insert(id_owned.clone());
-                    self.completed_layers.insert(id_owned);
+                    self.downloaded_layers.insert(id_norm.clone());
+                    self.completed_layers.insert(id_norm.clone());
+                    self.in_flight_layer_bytes.remove(&id_norm);
+                } else if let Some(done_bytes) = parse_inline_progress_bytes(rest) {
+                    self.in_flight_layer_bytes.insert(id_norm, done_bytes);
                 }
             }
             self.last_status = Some(trimmed.to_owned());
-            return true;
+            return LineObservation::Updated;
+        }
+        if trimmed.starts_with("Copying config ") || trimmed.starts_with("Writing manifest ") {
+            if self.active {
+                // Once Podman starts copying the config or writing the manifest,
+                // every image layer blob (including cached layers skipped silently) is done.
+                if let Some(hint) = &self.manifest_hint {
+                    for hex in hint.layer_sizes.keys() {
+                        self.known_layers.insert(hex.clone());
+                        self.downloaded_layers.insert(hex.clone());
+                        self.completed_layers.insert(hex.clone());
+                    }
+                    self.in_flight_layer_bytes.clear();
+                }
+                self.last_status = Some(trimmed.to_owned());
+                return LineObservation::Updated;
+            }
+            return LineObservation::Ignored;
         }
         if trimmed.starts_with("Trying to pull ")
             || trimmed.starts_with("Getting image source signatures")
-            || trimmed.starts_with("Copying config ")
-            || trimmed.starts_with("Writing manifest ")
         {
-            self.last_status = Some(trimmed.to_owned());
-            return true;
+            if self.active {
+                self.last_status = Some(trimmed.to_owned());
+                return LineObservation::Updated;
+            }
+            return LineObservation::Ignored;
         }
 
         // Docker format: "<layer-hex-id>: <status>"
@@ -854,30 +1278,78 @@ impl PullTracker {
             let id = prefix.trim();
             let status = rest.trim();
             if is_docker_layer_id(id) && !status.is_empty() {
-                let id_owned = id.to_owned();
+                if self.build_mode && !self.active {
+                    self.begin_detected_pull("base image", trimmed);
+                }
+                let id_norm = self.canonical_layer_key(id);
                 let lower = status.to_ascii_lowercase();
-                self.known_layers.insert(id_owned.clone());
+                self.known_layers.insert(id_norm.clone());
                 self.total_layers_known = true;
                 if lower.starts_with("already exists") || lower.starts_with("pull complete") {
-                    self.downloaded_layers.insert(id_owned.clone());
-                    self.completed_layers.insert(id_owned);
+                    self.downloaded_layers.insert(id_norm.clone());
+                    self.completed_layers.insert(id_norm.clone());
+                    self.in_flight_layer_bytes.remove(&id_norm);
                 } else if lower.starts_with("download complete")
                     || lower.starts_with("verifying checksum")
                     || lower.starts_with("extracting")
                 {
-                    self.downloaded_layers.insert(id_owned);
+                    self.downloaded_layers.insert(id_norm.clone());
+                    self.in_flight_layer_bytes.remove(&id_norm);
+                } else if lower.starts_with("downloading") {
+                    if let Some(done_bytes) = parse_inline_progress_bytes(status) {
+                        self.in_flight_layer_bytes.insert(id_norm, done_bytes);
+                    }
                 }
                 self.last_status = Some(trimmed.to_owned());
-                return true;
+                return LineObservation::Updated;
             }
-            if id == "Digest" || id == "Status" || status.starts_with("Pulling from ") {
+            if self.active
+                && (id == "Digest" || id == "Status" || status.starts_with("Pulling from "))
+            {
                 self.last_status = Some(trimmed.to_owned());
-                return true;
+                return LineObservation::Updated;
             }
         }
 
-        false
+        // Docker BuildKit blob transfer line: `#4 sha256:abcd... 12.3MB / 54.2MB`
+        if self.build_mode && self.active && trimmed.starts_with('#') {
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(sha_tok) = tokens.iter().find(|t| t.starts_with("sha256:")) {
+                let id_norm = self.canonical_layer_key(sha_tok);
+                self.known_layers.insert(id_norm.clone());
+                if trimmed.ends_with("done") {
+                    self.downloaded_layers.insert(id_norm.clone());
+                    self.completed_layers.insert(id_norm.clone());
+                    self.in_flight_layer_bytes.remove(&id_norm);
+                } else if let Some(done_bytes) = parse_inline_progress_bytes(trimmed) {
+                    self.in_flight_layer_bytes.insert(id_norm, done_bytes);
+                }
+                self.last_status = Some(trimmed.to_owned());
+                return LineObservation::Updated;
+            }
+        }
+
+        LineObservation::Ignored
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineObservation {
+    Updated,
+    Deactivated,
+    Ignored,
+}
+
+/// Parses the completed-bytes side of an inline progress fragment like
+/// `42.3MiB / 184.5MiB` or `42.3MB/184.5MB`.
+fn parse_inline_progress_bytes(text: &str) -> Option<u64> {
+    let slash_idx = text.rfind('/')?;
+    let before = text[..slash_idx].trim_end();
+    let after = text[slash_idx + 1..].trim_start();
+    let total_token = after.split_whitespace().next()?;
+    crate::engine::docker::parse_human_bytes(total_token)?;
+    let done_token = before.split_whitespace().last()?;
+    crate::engine::docker::parse_human_bytes(done_token)
 }
 
 fn is_docker_layer_id(value: &str) -> bool {
@@ -1055,7 +1527,7 @@ fn is_lower_hex(value: &str) -> bool {
 }
 
 /// Byte log that retains only its last [`MAX_LOG_BYTES`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct BoundedLog {
     bytes: Vec<u8>,
     truncated: bool,
@@ -1181,9 +1653,16 @@ mod tests {
     #[test]
     fn pull_tracker_tracks_docker_layer_lifecycle() {
         let handle = BuildProgressHandle::new();
-        handle.start_pull("ghcr.io/open-webui/open-webui:main", Some("open-webui"));
-        let mut tracker =
-            PullTracker::new("ghcr.io/open-webui/open-webui:main", Some("open-webui"));
+        handle.start_pull(
+            "ghcr.io/open-webui/open-webui:main",
+            Some("open-webui"),
+            None,
+        );
+        let mut tracker = PullTracker::new(
+            "ghcr.io/open-webui/open-webui:main",
+            Some("open-webui"),
+            None,
+        );
 
         tracker.feed(
             "main: Pulling from open-webui/open-webui\n\
@@ -1220,9 +1699,16 @@ mod tests {
     #[test]
     fn pull_tracker_tracks_podman_blob_progress() {
         let handle = BuildProgressHandle::new();
-        handle.start_pull("ghcr.io/open-webui/open-webui:main", Some("open-webui"));
-        let mut tracker =
-            PullTracker::new("ghcr.io/open-webui/open-webui:main", Some("open-webui"));
+        handle.start_pull(
+            "ghcr.io/open-webui/open-webui:main",
+            Some("open-webui"),
+            None,
+        );
+        let mut tracker = PullTracker::new(
+            "ghcr.io/open-webui/open-webui:main",
+            Some("open-webui"),
+            None,
+        );
 
         tracker.feed(
             "Trying to pull ghcr.io/open-webui/open-webui:main...\n\
@@ -1276,6 +1762,7 @@ mod tests {
             "Docker",
             "ghcr.io/open-webui/open-webui:main",
             Some("open-webui"),
+            None,
             &progress,
         )
         .await
@@ -1291,5 +1778,170 @@ mod tests {
         assert!(snap
             .log
             .contains("[pockets] Pulled ghcr.io/open-webui/open-webui:main in "));
+    }
+
+    #[test]
+    fn pull_tracker_uses_manifest_hint_and_detects_containerfile_base_pulls() {
+        let mut layer_sizes = HashMap::new();
+        layer_sizes.insert(
+            "7cf63256a31a0000000000000000000000000000000000000000000000000000".to_owned(),
+            20_000_000,
+        );
+        layer_sizes.insert(
+            "bf9f8a6e24c10000000000000000000000000000000000000000000000000000".to_owned(),
+            30_000_000,
+        );
+        let hint = crate::engine::RemoteManifestSummary {
+            total_bytes: 50_000_000,
+            layer_count: 2,
+            layer_sizes,
+        };
+        let mut base_map = HashMap::new();
+        base_map.insert("docker.io/library/node:24-alpine".to_owned(), hint);
+
+        let handle = BuildProgressHandle::new();
+        handle.mark_running();
+        let mut tracker = PullTracker::for_build(base_map);
+        assert!(!tracker.is_active());
+
+        tracker.feed(
+            "STEP 1/4: FROM docker.io/library/node:24-alpine AS builder\n\
+             Trying to pull docker.io/library/node:24-alpine...\n\
+             Copying blob sha256:7cf63256a31a done   | \n",
+            &handle,
+        );
+        assert!(tracker.is_active());
+        let pull = handle.snapshot().pull.expect("build pull active");
+        assert_eq!(pull.image, "docker.io/library/node:24-alpine");
+        assert_eq!(pull.total_layers, Some(2));
+        assert_eq!(pull.completed_layers, 1);
+        assert_eq!(pull.total_bytes, Some(50_000_000));
+        assert_eq!(pull.downloaded_bytes, Some(20_000_000));
+
+        // Moving to the next Containerfile instruction clears the pull bar.
+        tracker.feed("STEP 2/4: WORKDIR /src\n", &handle);
+        assert!(!tracker.is_active());
+        let after = handle.snapshot();
+        assert!(after.pull.is_none());
+        assert_eq!(after.step.as_deref(), Some("Step 2/4: WORKDIR /src"));
+    }
+
+    #[test]
+    fn pull_tracker_counts_podman_non_tty_bare_copying_blob_lines() {
+        let mut layer_sizes = HashMap::new();
+        let d1 = "0aeae9e5c96856ad8a51ac2a81bf4ce73766c2199992b92fd9302dd7ec7a38de";
+        let d2 = "a256293a339f59a399bb0126b219ddd25982df5b4768e7f982ba375c45fe65b7";
+        let d3 = "53b09a7a417e364cb33e023380b3a2ac7f9f9f2fa9924b4c5280accde3d454b4";
+        layer_sizes.insert(d1.to_owned(), 4_000_000);
+        layer_sizes.insert(d2.to_owned(), 110_000_000);
+        layer_sizes.insert(d3.to_owned(), 80_000_000);
+        let hint = crate::engine::RemoteManifestSummary {
+            total_bytes: 194_000_000,
+            layer_count: 3,
+            layer_sizes,
+        };
+
+        let handle = BuildProgressHandle::new();
+        handle.start_pull("imresamu/postgis:17-3.5-alpine", Some("db"), Some(&hint));
+        let mut tracker =
+            PullTracker::new("imresamu/postgis:17-3.5-alpine", Some("db"), Some(hint));
+
+        tracker.feed(
+            &format!("Copying blob sha256:{d1}\nCopying blob sha256:{d2}\n"),
+            &handle,
+        );
+        let mid = handle.snapshot().pull.expect("pull active");
+        assert_eq!(mid.total_layers, Some(3));
+        assert_eq!(mid.completed_layers, 2);
+        assert_eq!(mid.total_bytes, Some(194_000_000));
+        assert_eq!(mid.downloaded_bytes, Some(114_000_000));
+
+        // Copying config marks remaining cached layers done without double-counting.
+        tracker.feed("Copying config sha256:a660d251af34be704bccfd6cc73c691106ca4f4a0306c35fc277b67c56d29ad4\n", &handle);
+        let done = handle.snapshot().pull.expect("pull active");
+        assert_eq!(done.total_layers, Some(3));
+        assert_eq!(done.completed_layers, 3);
+        assert_eq!(done.downloaded_bytes, Some(194_000_000));
+    }
+
+    #[test]
+    fn extracts_external_base_images_from_multistage_containerfile() {
+        let cf = "\
+# comment
+FROM --platform=$BUILDPLATFORM docker.io/library/node:24-alpine AS builder
+WORKDIR /src
+FROM builder AS tester
+RUN npm test
+FROM docker.io/library/nginx:alpine
+FROM scratch
+FROM docker.io/library/node:24-alpine
+";
+        assert_eq!(
+            extract_containerfile_base_images(cf),
+            vec![
+                "docker.io/library/node:24-alpine".to_owned(),
+                "docker.io/library/nginx:alpine".to_owned(),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stall_timeout_allows_slow_progress_and_stops_silent_hang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        // Progressing script: emits output every 200ms for ~1.2s total (> 800ms stall limit).
+        let progressing = dir.path().join("progressing");
+        std::fs::write(
+            &progressing,
+            "#!/bin/sh\n\
+             for i in 1 2 3 4 5 6; do\n\
+               echo \"tick $i\"\n\
+               sleep 0.2\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&progressing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let progress = BuildProgressHandle::new();
+        progress.mark_running();
+        let mut child = crate::runtime::command_for_bin(&progressing)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (status, _) = stream_output(
+            &mut child,
+            &progress,
+            None,
+            Duration::from_millis(800),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("progressing command must not hit stall timeout");
+        assert!(status.success());
+
+        // Silent hung script: emits one line then sleeps 5s (> 250ms stall limit).
+        let hung = dir.path().join("hung");
+        std::fs::write(&hung, "#!/bin/sh\necho start\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child2 = crate::runtime::command_for_bin(&hung)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let err = stream_output(
+            &mut child2,
+            &progress,
+            None,
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("silent hung command must hit stall timeout");
+        assert!(matches!(err, StreamError::Stalled(_)));
     }
 }

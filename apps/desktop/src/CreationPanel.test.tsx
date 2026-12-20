@@ -4547,4 +4547,373 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
       host.remove();
     }
   });
+
+  it("shows Pocket storage inline and in the usage tooltip for both running and stopped cards", async () => {
+    const runningProject: Project = {
+      ...INSTALLED,
+      phase: "installed",
+      installed: {
+        imageId: INSTALLED.builtImageId,
+        sourceDigest: INSTALLED.sourceDigest,
+        manifest: INSTALLED.manifest,
+      },
+    };
+    const stoppedManifest = {
+      ...INSTALLED.manifest,
+      metadata: {
+        ...INSTALLED.manifest.metadata,
+        id: "notes-pocket",
+        name: "Notes Pocket",
+      },
+    };
+    const stoppedProject: Project = {
+      ...runningProject,
+      id: "cccccccccccccccccccccccccccccccc",
+      manifest: stoppedManifest,
+      installed: {
+        imageId: INSTALLED.builtImageId,
+        sourceDigest: INSTALLED.sourceDigest,
+        manifest: stoppedManifest,
+      },
+    };
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "list_projects") return [runningProject, stoppedProject];
+        if (cmd === "project_status") {
+          if (args?.id === INSTALLED.id) {
+            return {
+              state: "running",
+              url: "http://127.0.0.1:4100",
+              message: "Running",
+              ready: true,
+            };
+          }
+          return {
+            state: "stopped",
+            url: null,
+            message: "Stopped",
+            ready: false,
+          };
+        }
+        if (cmd === "pocket_thumb") return null;
+        return [];
+      },
+    );
+
+    const MIB = 1024 * 1024;
+    render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        usageByProject={{
+          [INSTALLED.id]: {
+            id: INSTALLED.id,
+            name: INSTALLED.manifest.metadata.name,
+            state: "running",
+            cpuPercent: 1.5,
+            memoryBytes: 64 * MIB,
+            memoryLimitBytes: 512 * MIB,
+          },
+        }}
+        storageByProject={{
+          [INSTALLED.id]: {
+            id: INSTALLED.id,
+            dataBytes: 100 * MIB,
+            imageBytes: 200 * MIB,
+            imageCount: 1,
+            backupsBytes: 20 * MIB,
+            backupCount: 2,
+            totalBytes: 320 * MIB,
+            volumes: [
+              {
+                name: `pockets-project-${INSTALLED.id}-data`,
+                label: "data",
+                bytes: 100 * MIB,
+              },
+            ],
+          },
+          [stoppedProject.id]: {
+            id: stoppedProject.id,
+            dataBytes: 50 * MIB,
+            imageBytes: 150 * MIB,
+            imageCount: 1,
+            backupsBytes: 0,
+            backupCount: 0,
+            totalBytes: 200 * MIB,
+            volumes: [
+              {
+                name: `pockets-project-${stoppedProject.id}-data`,
+                label: "data",
+                bytes: 50 * MIB,
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    const runningCard = await screen.findByRole("article", {
+      name: INSTALLED.manifest.metadata.name,
+    });
+    const stoppedCard = await screen.findByRole("article", {
+      name: "Notes Pocket",
+    });
+
+    await waitFor(() => {
+      expect(
+        runningCard.querySelector(".creation-card-status-storage")?.textContent,
+      ).toContain("320.0 MiB");
+      const runningTooltip = within(runningCard).getByRole("tooltip", {
+        hidden: true,
+      });
+      expect(runningTooltip.textContent).toContain("Memory");
+      expect(runningTooltip.textContent).toContain("Storage");
+      expect(runningTooltip.textContent).toContain("320.0 MiB");
+      expect(runningTooltip.textContent).toContain("App data");
+      expect(runningTooltip.textContent).toContain("100.0 MiB");
+      expect(runningTooltip.textContent).toContain("Image");
+      expect(runningTooltip.textContent).toContain("200.0 MiB");
+      expect(runningTooltip.textContent).toContain("Backups");
+      expect(runningTooltip.textContent).toContain("20.0 MiB");
+    });
+
+    expect(
+      stoppedCard.querySelector(".creation-card-status-storage")?.textContent,
+    ).toContain("200.0 MiB");
+    const stoppedTooltip = within(stoppedCard).getByRole("tooltip", {
+      hidden: true,
+    });
+    expect(stoppedTooltip.textContent).toContain("Storage");
+    expect(stoppedTooltip.textContent).toContain("200.0 MiB");
+    expect(stoppedTooltip.textContent).toContain("50.0 MiB");
+    expect(stoppedTooltip.textContent).toContain("150.0 MiB");
+    expect(stoppedTooltip.textContent).not.toContain("Backups");
+  });
+
+  it("shows the storage breakdown in the Data section and wires Refresh", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [INSTALLED];
+        case "project_status":
+          return {
+            state: "stopped",
+            url: null,
+            message: "Stopped",
+            ready: false,
+          };
+        case "list_project_data_snapshots":
+        case "list_project_revisions":
+        case "list_project_versions":
+        case "list_storage_slots":
+        case "list_storage_grants":
+        case "check_storage_health":
+          return [];
+        case "project_backup_coverage":
+          return {
+            autoVolumes: ["data"],
+            manualVolumes: [],
+            excludedVolumes: [],
+            externalFolders: [],
+            hasDatabaseWorkload: false,
+            notes: [],
+          };
+        case "detect_tailscale":
+          return { state: "missing", message: "Not installed." };
+        case "pocket_thumb":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    const workspaceProject: Project = {
+      ...INSTALLED,
+      phase: "installed",
+      installed: {
+        imageId: INSTALLED.builtImageId,
+        sourceDigest: INSTALLED.sourceDigest,
+        manifest: INSTALLED.manifest,
+      },
+    };
+    const onRefreshStorage = vi.fn();
+    const MIB = 1024 * 1024;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    try {
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="live"
+          workspace={{ project: workspaceProject, host }}
+          onRefreshStorage={onRefreshStorage}
+          storageByProject={{
+            [INSTALLED.id]: {
+              id: INSTALLED.id,
+              dataBytes: 300 * MIB,
+              imageBytes: 500 * MIB,
+              imageCount: 2,
+              backupsBytes: 25 * MIB,
+              backupCount: 1,
+              totalBytes: 825 * MIB,
+              volumes: [
+                {
+                  name: `pockets-project-${INSTALLED.id}-cache`,
+                  label: "cache",
+                  bytes: 100 * MIB,
+                },
+                {
+                  name: `pockets-project-${INSTALLED.id}-postgres-data`,
+                  label: "postgres-data",
+                  bytes: 200 * MIB,
+                },
+              ],
+            },
+          }}
+        />,
+      );
+
+      const card = await within(host).findByRole("article", {
+        name: "Installed app",
+      });
+      await within(card).findByText("Stopped");
+
+      const dataDetails = card.querySelector(
+        "details.creation-data",
+      ) as HTMLDetailsElement;
+      expect(dataDetails).toBeTruthy();
+      expect(dataDetails.textContent).toContain("825.0 MiB");
+      dataDetails.open = true;
+
+      expect(within(dataDetails).getByText("Storage on disk")).toBeTruthy();
+      expect(within(dataDetails).getByText("App data")).toBeTruthy();
+      expect(within(dataDetails).getByText("300.0 MiB")).toBeTruthy();
+      expect(within(dataDetails).getByText("postgres-data")).toBeTruthy();
+      expect(within(dataDetails).getByText("200.0 MiB")).toBeTruthy();
+      expect(within(dataDetails).getByText("cache")).toBeTruthy();
+      expect(within(dataDetails).getByText("100.0 MiB")).toBeTruthy();
+      expect(
+        within(dataDetails).getByText("Container images (2)"),
+      ).toBeTruthy();
+      expect(within(dataDetails).getByText("500.0 MiB")).toBeTruthy();
+      expect(
+        within(dataDetails).getByText("Pre-update backups (1)"),
+      ).toBeTruthy();
+      expect(within(dataDetails).getByText("25.0 MiB")).toBeTruthy();
+
+      fireEvent.click(
+        within(dataDetails).getByRole("button", {
+          name: "Refresh storage usage",
+        }),
+      );
+      expect(onRefreshStorage).toHaveBeenCalledTimes(1);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it("shows pre-build download estimate before starting and live pull byte progress at the top of Technical details", async () => {
+    const MIB = 1024 * 1024;
+    const draftProject: Project = {
+      ...DRAFT,
+      phase: "draft",
+      installed: null,
+    };
+    const buildDeferred: { resolve?: (value: unknown) => void } = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [draftProject];
+        case "estimate_project_pull_size":
+          return {
+            images: [
+              {
+                image: "docker.io/library/node:24-alpine",
+                cached: false,
+                downloadBytes: 120 * MIB,
+                layerCount: 4,
+              },
+            ],
+            uncachedCount: 1,
+            totalDownloadBytes: 120 * MIB,
+            complete: true,
+          };
+        case "build_project":
+          return new Promise((resolve) => {
+            buildDeferred.resolve = resolve;
+          });
+        case "project_build_status":
+          return {
+            state: "running",
+            log: "[pockets] Base image docker.io/library/node:24-alpine requires ~120.0 MiB download (4 layers).\nCopying blob sha256:abcd1234 done\n",
+            truncated: false,
+            error: null,
+            step: "Step 1/4: FROM docker.io/library/node:24-alpine",
+            elapsedSecs: 14,
+            pull: {
+              image: "docker.io/library/node:24-alpine",
+              totalLayers: 4,
+              downloadedLayers: 2,
+              completedLayers: 2,
+              totalBytes: 120 * MIB,
+              downloadedBytes: 60 * MIB,
+              lastStatus: "Copying blob sha256:abcd1234 done",
+            },
+          };
+        case "list_project_revisions":
+          return [];
+        case "pocket_thumb":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    try {
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="drafts"
+          workspace={{ project: draftProject, host }}
+        />,
+      );
+
+      // Before starting: estimated download size is shown cleanly.
+      await waitFor(() => {
+        expect(host.textContent).toContain("Estimated image download:");
+        expect(host.textContent).toContain("~120.0 MiB");
+      });
+
+      // Start the build and expand Technical details.
+      fireEvent.click(
+        within(host).getByRole("button", { name: "Build and start" }),
+      );
+      fireEvent.click(
+        within(host).getByRole("button", { name: "Technical details" }),
+      );
+
+      await waitFor(() => {
+        const review = host.querySelector(".creation-review");
+        expect(review?.firstElementChild?.className).toContain(
+          "creation-build-log-block",
+        );
+        const bar = within(host).getByRole("progressbar", {
+          name: "Pulling docker.io/library/node:24-alpine",
+        });
+        expect(bar.getAttribute("aria-valuenow")).toBe("50");
+        expect(review?.firstElementChild?.textContent).toContain(
+          "60.0 MiB / 120.0 MiB",
+        );
+        expect(review?.firstElementChild?.textContent).toContain(
+          "2/4 layers complete",
+        );
+      });
+
+      buildDeferred.resolve?.({ ...draftProject, phase: "installed" });
+    } finally {
+      host.remove();
+    }
+  });
 });

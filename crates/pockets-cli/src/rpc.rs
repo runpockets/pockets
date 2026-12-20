@@ -415,12 +415,14 @@ pub async fn dispatch(
         | "disable_podman_external_drives"
         | "set_podman_machine_memory"
         | "detect_tailscale"
-        | "resource_snapshot" => Box::pin(dispatch_runtime(ctx, command, body)).await,
+        | "resource_snapshot"
+        | "storage_snapshot" => Box::pin(dispatch_runtime(ctx, command, body)).await,
 
         "list_projects"
         | "import_project"
         | "build_project"
         | "project_build_status"
+        | "estimate_project_pull_size"
         | "development_status"
         | "create_development_project"
         | "create_example_pocket"
@@ -572,6 +574,7 @@ async fn dispatch_runtime(ctx: &AppContext, command: &str, body: Value) -> Resul
         }
         "detect_tailscale" => to_json(pockets_core::detect_tailscale(ctx).await?),
         "resource_snapshot" => to_json(resource_monitor::resource_snapshot(ctx).await?),
+        "storage_snapshot" => to_json(pockets_core::storage_usage::storage_snapshot(ctx).await?),
         other => Err(format!("Unknown Pockets command '{other}'.")),
     }
 }
@@ -598,6 +601,10 @@ async fn dispatch_development(
         "project_build_status" => {
             let args: IdArg = parse_args(body)?;
             to_json(creation::project_build_status(ctx, args.id).await?)
+        }
+        "estimate_project_pull_size" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(creation::estimate_project_pull_size(ctx, args.id).await?)
         }
         "development_status" => {
             let args: IdArg = parse_args(body)?;

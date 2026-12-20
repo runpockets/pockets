@@ -7,7 +7,9 @@ import FolderPickerModal from "./FolderPickerModal";
 import CreationPanel, {
   type LoadState,
   type PocketCatalog,
+  type PocketStorageUsage,
   type Project,
+  type StorageSnapshot,
 } from "./CreationPanel";
 import PocketSidebar, {
   type PocketUsage,
@@ -26,6 +28,7 @@ import {
 
 const UPSTREAM_INITIAL_DELAY_MS = 5_000;
 const UPSTREAM_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const STORAGE_POLL_INTERVAL_MS = 60_000;
 
 const POCKETIZE_HANDOFF_STORAGE_KEY = "pockets:pocketize-handoff";
 const DISMISSED_SETUP_PROMPTS_STORAGE_KEY = "pockets:dismissed-setup-prompts";
@@ -547,6 +550,11 @@ export default function App() {
   const [usageByProject, setUsageByProject] = useState<
     Record<string, PocketUsage>
   >({});
+  const [storageByProject, setStorageByProject] = useState<
+    Record<string, PocketStorageUsage>
+  >({});
+  const [storageRefreshing, setStorageRefreshing] = useState(false);
+  const storageInFlightRef = useRef(false);
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -639,9 +647,63 @@ export default function App() {
     setUsageByProject(next);
   }, []);
 
+  const refreshStorage = useCallback(async () => {
+    if (!inTauri || storageInFlightRef.current) return;
+    storageInFlightRef.current = true;
+    setStorageRefreshing(true);
+    try {
+      const snapshot = await invoke<StorageSnapshot>("storage_snapshot");
+      if (snapshot && Array.isArray(snapshot.pockets)) {
+        const next: Record<string, PocketStorageUsage> = {};
+        for (const entry of snapshot.pockets) {
+          next[entry.id] = entry;
+        }
+        setStorageByProject(next);
+      }
+    } catch {
+      // Deliberately silent: unmeasured disk figures stay absent.
+    } finally {
+      storageInFlightRef.current = false;
+      setStorageRefreshing(false);
+    }
+  }, [inTauri]);
+
   const busy = refreshingRuntime;
   const runtimeReady =
     detection.status === "ready" && detection.value.state === "ready";
+
+  const installedStorageKey = useMemo(
+    () =>
+      catalog.projects
+        .filter((p) => p.phase === "installed")
+        .map(
+          (p) =>
+            `${p.id}:${p.installed?.imageId ?? p.builtImageId ?? ""}:${p.installed?.sourceDigest ?? ""}`,
+        )
+        .sort()
+        .join("|"),
+    [catalog.projects],
+  );
+
+  useEffect(() => {
+    if (!inTauri || !runtimeReady || installedStorageKey === "") return;
+    void refreshStorage();
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshStorage();
+      }
+    }, STORAGE_POLL_INTERVAL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void refreshStorage();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [inTauri, runtimeReady, installedStorageKey, refreshStorage]);
 
   // Latest route for callbacks that may fire after the user has moved on
   // (a generation finishing while the workspace shows another page).
@@ -1695,6 +1757,9 @@ export default function App() {
                           onNewPocket={newPocket}
                           refreshKey={refreshKey}
                           usageByProject={usageByProject}
+                          storageByProject={storageByProject}
+                          storageRefreshing={storageRefreshing}
+                          onRefreshStorage={() => void refreshStorage()}
                           cpuCores={sidebarCapacity.cpuCores}
                           upstreamByProject={upstreamByProject}
                           onUpstreamStatusChange={handleUpstreamStatusChange}

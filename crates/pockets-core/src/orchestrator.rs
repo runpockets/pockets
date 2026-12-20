@@ -37,7 +37,9 @@ const MULTI_SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(90);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const READY_INSPECT_EVERY_POLLS: u32 = 4;
 const CRASH_LOOP_RESTART_THRESHOLD: u32 = 2;
-const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Inactivity stall timeout for an image pull: resets whenever the engine emits
+/// output so large multi-GB images on slower links are never killed while progressing.
+const IMAGE_PULL_STALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Per-service runtime status surfaced inside [`crate::PocketView::services`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +113,40 @@ pub async fn prepare_plan_images(
     validate_project_id(project_id)?;
     let mut service_images = BTreeMap::new();
 
+    // Pre-inspect uncached prebuilt images so we can report total expected download
+    // size before starting pulls and feed layer sizes into live pull progress.
+    let mut prebuilt_manifests = HashMap::new();
+    let mut uncached_prebuilt: Vec<String> = Vec::new();
+    for svc_name in &plan.startup_order {
+        if let Some(svc) = plan.services.get(svc_name) {
+            if let ServiceImageSource::Prebuilt { image } = &svc.source {
+                if !uncached_prebuilt.contains(image)
+                    && !rt.image_exists(image).await.unwrap_or(false)
+                {
+                    uncached_prebuilt.push(image.clone());
+                }
+            }
+        }
+    }
+    if !uncached_prebuilt.is_empty() {
+        let mut total_download = 0u64;
+        let mut known_images = 0usize;
+        for img in &uncached_prebuilt {
+            if let Some(summary) = rt.inspect_remote_image_manifest(img).await {
+                total_download = total_download.saturating_add(summary.total_bytes);
+                known_images += 1;
+                prebuilt_manifests.insert(img.clone(), summary);
+            }
+        }
+        if known_images > 1 && total_download > 0 {
+            progress.append_line(&format!(
+                "[pockets] Estimated download: ~{} across {} images.",
+                crate::builder::format_download_bytes(total_download),
+                known_images
+            ));
+        }
+    }
+
     let total_services = plan.startup_order.len();
     for (idx, svc_name) in plan.startup_order.iter().enumerate() {
         let svc_index = idx + 1;
@@ -131,12 +167,24 @@ pub async fn prepare_plan_images(
                         "[pockets] Image {image} is already cached locally."
                     ));
                 } else {
-                    progress.set_step(&format!("Pulling `{svc_name}` ({image})"));
-                    progress.append_line(&format!("[pockets] Pulling {image}..."));
+                    let manifest_hint = prebuilt_manifests.get(image);
+                    if let Some(hint) = manifest_hint {
+                        let size_text = crate::builder::format_download_bytes(hint.total_bytes);
+                        progress
+                            .set_step(&format!("Pulling `{svc_name}` ({image} · ~{size_text})"));
+                        progress.append_line(&format!(
+                            "[pockets] Pulling {image} (~{size_text}, {} layers)...",
+                            hint.layer_count
+                        ));
+                    } else {
+                        progress.set_step(&format!("Pulling `{svc_name}` ({image})"));
+                        progress.append_line(&format!("[pockets] Pulling {image}..."));
+                    }
                     rt.pull_image_with_progress(
                         image,
-                        IMAGE_PULL_TIMEOUT,
+                        IMAGE_PULL_STALL_TIMEOUT,
                         Some(svc_name.as_str()),
+                        manifest_hint,
                         progress,
                     )
                     .await

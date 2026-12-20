@@ -27,6 +27,7 @@ import { Spinner, type PipTone } from "./Status";
 import {
   IconArrowUpRight,
   IconExternalLink,
+  IconHardDrive,
   IconMemory,
   IconNetwork,
   IconPlus,
@@ -53,6 +54,32 @@ import {
 } from "./TailscaleShare";
 import "./CreationPanel.css";
 import "./LivePockets.css";
+
+/** Per-volume disk usage inside one Pocket's managed container storage. */
+export interface VolumeStorageUsage {
+  name: string;
+  label: string;
+  bytes: number | null;
+}
+
+/** Disk footprint of one installed Pocket returned by `storage_snapshot`. */
+export interface PocketStorageUsage {
+  id: string;
+  dataBytes: number | null;
+  imageBytes: number | null;
+  imageCount: number;
+  backupsBytes: number;
+  backupCount: number;
+  totalBytes: number | null;
+  volumes?: VolumeStorageUsage[];
+}
+
+/** Read-only storage snapshot returned by the native `storage_snapshot` command. */
+export interface StorageSnapshot {
+  sampledAtMs: number;
+  pockets: PocketStorageUsage[];
+  warnings: string[];
+}
 
 /** Source-controlled preview API declaration from `pocket.yaml`. */
 export interface PreviewApi {
@@ -227,7 +254,24 @@ interface PullProgress {
   totalLayers?: number | null;
   downloadedLayers: number;
   completedLayers: number;
+  totalBytes?: number | null;
+  downloadedBytes?: number | null;
   lastStatus?: string | null;
+}
+
+interface ImagePullEstimate {
+  image: string;
+  service?: string | null;
+  cached: boolean;
+  downloadBytes?: number | null;
+  layerCount?: number | null;
+}
+
+interface ProjectPullEstimate {
+  images: ImagePullEstimate[];
+  uncachedCount: number;
+  totalDownloadBytes?: number | null;
+  complete: boolean;
 }
 
 /**
@@ -254,14 +298,31 @@ function formatElapsedSecs(secs: number): string {
 }
 
 function formatPullSummary(pull: PullProgress): string {
+  const parts: string[] = [];
+  if (typeof pull.totalBytes === "number" && pull.totalBytes > 0) {
+    if (typeof pull.downloadedBytes === "number" && pull.downloadedBytes > 0) {
+      parts.push(
+        `${formatBytes(pull.downloadedBytes)} / ${formatBytes(pull.totalBytes)}`,
+      );
+    } else {
+      parts.push(`~${formatBytes(pull.totalBytes)}`);
+    }
+  }
   if (typeof pull.totalLayers === "number" && pull.totalLayers > 0) {
     if (pull.downloadedLayers > pull.completedLayers) {
-      return `${pull.completedLayers}/${pull.totalLayers} layers complete (${pull.downloadedLayers} downloaded)`;
+      parts.push(
+        `${pull.completedLayers}/${pull.totalLayers} layers complete (${pull.downloadedLayers} downloaded)`,
+      );
+    } else {
+      parts.push(`${pull.completedLayers}/${pull.totalLayers} layers complete`);
     }
-    return `${pull.completedLayers}/${pull.totalLayers} layers complete`;
+  } else if (pull.completedLayers > 0) {
+    parts.push(
+      `${pull.completedLayers} ${pull.completedLayers === 1 ? "layer" : "layers"} copied`,
+    );
   }
-  if (pull.completedLayers > 0) {
-    return `${pull.completedLayers} ${pull.completedLayers === 1 ? "layer" : "layers"} copied`;
+  if (parts.length > 0) {
+    return parts.join(" · ");
   }
   return "Downloading image…";
 }
@@ -636,6 +697,14 @@ export interface CreationPanelProps {
    *  the shell's shared `resource_snapshot` poll. Absent entries render no
    *  metrics — never fabricated zeros. */
   usageByProject?: Record<string, PocketUsage>;
+  /** Latest measured per-Pocket disk usage keyed by project id, fed from
+   *  the shell's `storage_snapshot` poll. Absent entries stay hidden. */
+  storageByProject?: Record<string, PocketStorageUsage>;
+  /** True while a `storage_snapshot` refresh is in flight. */
+  storageRefreshing?: boolean;
+  /** Triggers a fresh `storage_snapshot` measurement (e.g. after data
+   *  reset/restore or from the Data section's Refresh button). */
+  onRefreshStorage?: () => void;
   /** Number of virtual CPU cores available to the container runtime, used to
    *  normalize per-Pocket CPU into a 0–100% share of total capacity. */
   cpuCores?: number | null;
@@ -684,6 +753,9 @@ export default function CreationPanel({
   onNewPocket,
   refreshKey = 0,
   usageByProject,
+  storageByProject,
+  storageRefreshing = false,
+  onRefreshStorage,
   cpuCores,
   runtimeOverview,
   onRuntimeOverviewUpdated,
@@ -1689,6 +1761,7 @@ export default function CreationPanel({
         message:
           "Data reset. A fresh volume will be created the next time this Pocket starts.",
       });
+      onRefreshStorage?.();
       const opener = resetReturnFocusRef.current;
       resetReturnFocusRef.current = null;
       if (opener && opener.isConnected) opener.focus();
@@ -1698,7 +1771,7 @@ export default function CreationPanel({
     } finally {
       setResetting(false);
     }
-  }, [applyStatus, loadStatus, resetTarget, resetting]);
+  }, [applyStatus, loadStatus, onRefreshStorage, resetTarget, resetting]);
 
   useEffect(() => {
     if (resetTarget === null) return;
@@ -1755,6 +1828,7 @@ export default function CreationPanel({
         tone: "ok",
         message: restoreMessage(result),
       });
+      onRefreshStorage?.();
       const opener = restoreReturnFocusRef.current;
       restoreReturnFocusRef.current = null;
       if (opener && opener.isConnected) opener.focus();
@@ -1764,7 +1838,7 @@ export default function CreationPanel({
     } finally {
       setRestoringData(false);
     }
-  }, [applyStatus, loadStatus, restoreTarget, restoringData]);
+  }, [applyStatus, loadStatus, onRefreshStorage, restoreTarget, restoringData]);
 
   useEffect(() => {
     if (restoreTarget === null) return;
@@ -2272,6 +2346,9 @@ export default function CreationPanel({
       status={statuses[project.id]}
       usage={usageByProject?.[project.id] ?? null}
       usageByProject={usageByProject}
+      storage={storageByProject?.[project.id] ?? null}
+      storageRefreshing={storageRefreshing}
+      onRefreshStorage={onRefreshStorage}
       otherRunningContext={getOtherRunningContext()}
       runtimeOverview={runtimeOverview}
       cpuCores={cpuCores ?? null}
@@ -2352,6 +2429,7 @@ export default function CreationPanel({
           tone: "ok",
           message: restoreMessage(result),
         });
+        onRefreshStorage?.();
       }}
     />
   );
@@ -2865,6 +2943,9 @@ function ProjectCard({
   status,
   usage,
   usageByProject,
+  storage,
+  storageRefreshing,
+  onRefreshStorage,
   otherRunningContext,
   runtimeOverview,
   cpuCores,
@@ -2928,6 +3009,9 @@ function ProjectCard({
   status: LoadState<PocketStatus> | undefined;
   usage: PocketUsage | null;
   usageByProject?: Record<string, PocketUsage>;
+  storage: PocketStorageUsage | null;
+  storageRefreshing: boolean;
+  onRefreshStorage?: () => void;
   otherRunningContext?: { projects?: Project[]; runningProjectIds?: string[] };
   runtimeOverview?: MemoryRuntimeOverview | null;
   cpuCores: number | null;
@@ -2980,6 +3064,9 @@ function ProjectCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [dataOpen, setDataOpen] = useState(false);
+  const [pullEstimate, setPullEstimate] = useState<ProjectPullEstimate | null>(
+    null,
+  );
   // The ⋯ menu (rarely needed and destructive actions live there, so the
   // main action row never wraps) and the address copy confirmation.
   const [menuOpen, setMenuOpen] = useState(false);
@@ -3082,6 +3169,30 @@ function ProjectCard({
   const canSyncUpdate =
     inWorkspace && built && project.developmentLinked === true;
   const canBuild = !built || hasChanges || canSyncUpdate;
+  const canEstimatePull =
+    inWorkspace && canBuild && runtimeReady && build?.running !== true;
+
+  useEffect(() => {
+    if (!canEstimatePull) {
+      setPullEstimate(null);
+      return;
+    }
+    let cancelled = false;
+    void invoke<ProjectPullEstimate>("estimate_project_pull_size", {
+      id: project.id,
+    })
+      .then((res) => {
+        if (!cancelled && res && Array.isArray(res.images)) {
+          setPullEstimate(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPullEstimate(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canEstimatePull, project.id, project.sourceDigest]);
   const buildPrimary = !built || hasChanges;
   const builtImage = installedImageId(project);
   // Legacy built records have no pin yet: assume the installed snapshot is
@@ -3186,8 +3297,38 @@ function ProjectCard({
         : formatBytes(usageMemory)
       : null;
 
+  const storageTotal =
+    built &&
+    typeof storage?.totalBytes === "number" &&
+    Number.isFinite(storage.totalBytes) &&
+    storage.totalBytes >= 0
+      ? storage.totalBytes
+      : null;
+  const storageData =
+    built &&
+    typeof storage?.dataBytes === "number" &&
+    Number.isFinite(storage.dataBytes) &&
+    storage.dataBytes >= 0
+      ? storage.dataBytes
+      : null;
+  const storageImage =
+    built &&
+    typeof storage?.imageBytes === "number" &&
+    Number.isFinite(storage.imageBytes) &&
+    storage.imageBytes >= 0
+      ? storage.imageBytes
+      : null;
+  const storageBackups =
+    built &&
+    typeof storage?.backupsBytes === "number" &&
+    Number.isFinite(storage.backupsBytes) &&
+    storage.backupsBytes >= 0
+      ? storage.backupsBytes
+      : null;
+
   const highCpu = usageCpu !== null && usageCpu >= HIGH_CPU_PERCENT;
-  const hasUsage = usageCpu !== null || usageMemory !== null;
+  const hasUsage =
+    usageCpu !== null || usageMemory !== null || storageTotal !== null;
   const usageId = `creation-usage-${id}`;
   const tailscale = statusValue?.tailscale ?? null;
   const tailscaleEnabled = tailscale?.enabled === true;
@@ -3248,11 +3389,18 @@ function ProjectCard({
   // under Manage.
   const showUpdateBanner = hasWaitingUpdate && !liveUpdate;
   const showInstalledActions = built && !liveUpdate;
+  const showPullEstimate =
+    canEstimatePull &&
+    pullEstimate !== null &&
+    pullEstimate.uncachedCount > 0 &&
+    typeof pullEstimate.totalDownloadBytes === "number" &&
+    pullEstimate.totalDownloadBytes > 0;
   const showBuildSection =
     !liveUpdate &&
     ((inWorkspace && hasChanges && built) ||
       build !== null ||
-      (canBuild && !runtimeReady));
+      (canBuild && !runtimeReady) ||
+      showPullEstimate);
   const bannerHostsBuild = showUpdateBanner && hasLocalUpdate && canBuild;
   const updateBannerText = [
     hasLocalUpdate
@@ -3545,6 +3693,25 @@ function ProjectCard({
                 {live ? memoryFigure : `· ${memoryFigure}`}
               </span>
             ) : null}
+            {storageTotal !== null && (
+              <>
+                {(!live ||
+                  header.tone === "warn" ||
+                  memoryFigure !== null ||
+                  (usageCpu !== null && (highCpu || live))) && (
+                  <span className="creation-card-status-sep" aria-hidden="true">
+                    ·
+                  </span>
+                )}
+                <span
+                  className="creation-card-status-figure creation-card-status-storage"
+                  title="Total Pocket storage on disk"
+                >
+                  <IconHardDrive size={12} />
+                  <span>{formatBytes(storageTotal)}</span>
+                </span>
+              </>
+            )}
             {hasUsage && (
               <dl
                 id={usageId}
@@ -3571,6 +3738,34 @@ function ProjectCard({
                     <dd>{memoryFigure}</dd>
                   </div>
                 )}
+                {storageTotal !== null && (
+                  <div className="creation-usage-item">
+                    <dt>Storage</dt>
+                    <dd>{formatBytes(storageTotal)}</dd>
+                  </div>
+                )}
+                {storageTotal !== null && storageData !== null && (
+                  <div className="creation-usage-item creation-usage-subitem">
+                    <dt>App data</dt>
+                    <dd>{formatBytes(storageData)}</dd>
+                  </div>
+                )}
+                {storageTotal !== null && storageImage !== null && (
+                  <div className="creation-usage-item creation-usage-subitem">
+                    <dt>
+                      {storage && storage.imageCount > 1 ? "Images" : "Image"}
+                    </dt>
+                    <dd>{formatBytes(storageImage)}</dd>
+                  </div>
+                )}
+                {storageTotal !== null &&
+                  storageBackups !== null &&
+                  storageBackups > 0 && (
+                    <div className="creation-usage-item creation-usage-subitem">
+                      <dt>Backups</dt>
+                      <dd>{formatBytes(storageBackups)}</dd>
+                    </div>
+                  )}
               </dl>
             )}
           </span>
@@ -3679,6 +3874,19 @@ function ProjectCard({
           {canBuild && !runtimeReady && (
             <p className="hint">
               Building is available once the container runtime is ready.
+            </p>
+          )}
+
+          {showPullEstimate && pullEstimate !== null && (
+            <p className="hint creation-pull-estimate">
+              Estimated image download:{" "}
+              <span className="creation-pull-estimate-size">
+                {pullEstimate.complete ? "~" : "at least ~"}
+                {formatBytes(pullEstimate.totalDownloadBytes!)}
+              </span>
+              {pullEstimate.uncachedCount > 1
+                ? ` (${pullEstimate.uncachedCount} images)`
+                : ""}
             </p>
           )}
         </section>
@@ -4155,11 +4363,25 @@ function ProjectCard({
             )}
             <details
               className="creation-data"
-              onToggle={(event) => setDataOpen(event.currentTarget.open)}
+              onToggle={(event) => {
+                const isOpen = event.currentTarget.open;
+                setDataOpen(isOpen);
+                if (isOpen && built && !storage && onRefreshStorage) {
+                  onRefreshStorage();
+                }
+              }}
             >
               <summary className="section-disclosure">
                 Data
                 <span className="creation-disclosure-meta">
+                  {storageTotal !== null && (
+                    <>
+                      <span className="creation-data-meta-size">
+                        {formatBytes(storageTotal)}
+                      </span>
+                      {" · "}
+                    </>
+                  )}
                   <span>
                     {built
                       ? project.runtimeBinding?.engine === "docker"
@@ -4177,6 +4399,98 @@ function ProjectCard({
                 </span>
               </summary>
               <div className="creation-data-body">
+                {built &&
+                  (storage !== null || onRefreshStorage !== undefined) && (
+                    <div className="creation-data-storage">
+                      <div className="creation-data-storage-header">
+                        <span className="creation-data-storage-title">
+                          <IconHardDrive size={13} />
+                          <span>Storage on disk</span>
+                        </span>
+                        <div className="creation-data-storage-header-right">
+                          <span className="creation-data-storage-total">
+                            {storageTotal !== null
+                              ? formatBytes(storageTotal)
+                              : storageRefreshing
+                                ? "Measuring…"
+                                : "—"}
+                          </span>
+                          {onRefreshStorage && (
+                            <button
+                              type="button"
+                              className="creation-data-storage-refresh"
+                              aria-label="Refresh storage usage"
+                              disabled={storageRefreshing || !runtimeReady}
+                              onClick={onRefreshStorage}
+                            >
+                              <IconReload size={12} />
+                              <span>
+                                {storageRefreshing ? "Refreshing…" : "Refresh"}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {storage !== null && (
+                        <>
+                          <dl className="creation-data-storage-list">
+                            <div className="creation-data-storage-row">
+                              <dt>App data</dt>
+                              <dd>
+                                {storageData !== null
+                                  ? formatBytes(storageData)
+                                  : "—"}
+                              </dd>
+                            </div>
+                            {storage.volumes && storage.volumes.length > 1 && (
+                              <div className="creation-data-storage-volumes">
+                                {storage.volumes.map((vol) => (
+                                  <div
+                                    key={vol.name}
+                                    className="creation-data-storage-subrow"
+                                  >
+                                    <dt>
+                                      <code>{vol.label}</code>
+                                    </dt>
+                                    <dd>
+                                      {vol.bytes !== null
+                                        ? formatBytes(vol.bytes)
+                                        : "—"}
+                                    </dd>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <div className="creation-data-storage-row">
+                              <dt>
+                                {storage.imageCount > 1
+                                  ? `Container images (${storage.imageCount})`
+                                  : "Container image"}
+                              </dt>
+                              <dd>
+                                {storageImage !== null
+                                  ? formatBytes(storageImage)
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div className="creation-data-storage-row">
+                              <dt>
+                                Pre-update backups
+                                {storage.backupCount > 0
+                                  ? ` (${storage.backupCount})`
+                                  : ""}
+                              </dt>
+                              <dd>{formatBytes(storage.backupsBytes)}</dd>
+                            </div>
+                          </dl>
+                          <p className="hint creation-data-storage-footnote">
+                            Image layers may be shared across Pockets. External
+                            folders and drives are not included.
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  )}
                 <p className="hint creation-data-note">
                   {built
                     ? project.runtimeBinding?.engine === "docker"
@@ -4325,82 +4639,6 @@ function ProjectCard({
 
               {expanded && (
                 <div id={detailsId} className="creation-review">
-                  <ul className="creation-notes">
-                    <li>
-                      Building runs the app&apos;s generated Containerfile
-                      instructions and can download packages from the internet.
-                      Build code you trust.
-                    </li>
-                    <li>
-                      Imports are filtered snapshots: local data,{" "}
-                      <code>.env</code> files, and dependency caches are not
-                      included.
-                    </li>
-                    <li>
-                      The installed Pocket runs from a snapshot. Link a
-                      development folder and use Build and start or Update to
-                      sync and apply later edits into the same Pocket.
-                    </li>
-                    <li>
-                      Each Pocket keeps its data in its own volume; your
-                      original folder is never modified.
-                    </li>
-                  </ul>
-
-                  <div className="creation-review-section">
-                    <h5 className="creation-review-title">Containerfile</h5>
-                    {/* Rendered as a text child, so React escapes the untrusted
-                      Containerfile; it is never interpreted as markup. */}
-                    <pre className="creation-containerfile">
-                      {project.containerfile}
-                    </pre>
-                  </div>
-
-                  <div className="creation-review-section">
-                    <h5 className="creation-review-title">
-                      Snapshot files{" "}
-                      <span className="creation-meta">
-                        ({project.files.length} files ·{" "}
-                        {formatBytes(project.totalBytes)})
-                      </span>
-                    </h5>
-                    <ul className="creation-files">
-                      {project.files.map((file) => (
-                        <li key={file}>
-                          <FileIcon path={file} />
-                          <code>{file}</code>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  <p className="creation-digest">
-                    Working source digest{" "}
-                    <code>{shortDigest(project.sourceDigest)}</code>
-                  </p>
-
-                  {project.installed != null && (
-                    <p className="creation-digest">
-                      Installed source digest{" "}
-                      <code>{shortDigest(project.installed.sourceDigest)}</code>{" "}
-                      {pending
-                        ? "— waiting on Update"
-                        : "— matches the working source"}
-                    </p>
-                  )}
-
-                  {builtImage !== null && (
-                    <p className="creation-digest">
-                      Built image <code>{shortImageId(builtImage)}</code>
-                    </p>
-                  )}
-
-                  {statusValue && (
-                    <p className="creation-digest">
-                      Status message {statusValue.message}
-                    </p>
-                  )}
-
                   {build?.status &&
                     (() => {
                       const status = build.status;
@@ -4409,6 +4647,31 @@ function ProjectCard({
                         typeof status.elapsedSecs === "number"
                           ? formatElapsedSecs(status.elapsedSecs)
                           : null;
+                      const pullBytePercent =
+                        pull &&
+                        typeof pull.totalBytes === "number" &&
+                        pull.totalBytes > 0 &&
+                        typeof pull.downloadedBytes === "number" &&
+                        pull.downloadedBytes > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (pull.downloadedBytes / pull.totalBytes) * 100,
+                              ),
+                            )
+                          : null;
+                      const pullLayerPercent =
+                        pull &&
+                        typeof pull.totalLayers === "number" &&
+                        pull.totalLayers > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (pull.completedLayers / pull.totalLayers) * 100,
+                              ),
+                            )
+                          : null;
+                      const pullPercent = pullBytePercent ?? pullLayerPercent;
                       const buildMeta =
                         build.running && status.state === "running"
                           ? pull
@@ -4421,25 +4684,31 @@ function ProjectCard({
                               ? `Completed in ${elapsed}`
                               : `Finished in ${elapsed}`
                             : null;
-                      const pullPercent =
-                        pull &&
-                        typeof pull.totalLayers === "number" &&
-                        pull.totalLayers > 0
-                          ? Math.min(
-                              100,
-                              Math.round(
-                                (pull.completedLayers / pull.totalLayers) * 100,
-                              ),
-                            )
-                          : null;
                       const progressDetail =
                         pull?.lastStatus ?? status.step ?? null;
+                      const terminalTone =
+                        build.running && status.state === "running"
+                          ? "warn"
+                          : status.state === "succeeded"
+                            ? "ok"
+                            : status.state === "failed"
+                              ? "danger"
+                              : "idle";
                       return (
-                        <div className="creation-build-log-block">
-                          <div className="creation-build-log-header">
-                            <h5 className="creation-review-title">
-                              Build output
-                            </h5>
+                        <div className="creation-terminal creation-build-log-block">
+                          <div className="creation-terminal-bar creation-build-log-header">
+                            <div className="creation-terminal-title-group">
+                              <span
+                                className="creation-terminal-dot"
+                                data-tone={terminalTone}
+                                aria-hidden="true"
+                              />
+                              <h5 className="creation-review-title">
+                                {pull
+                                  ? `Pulling ${pull.image}`
+                                  : "Build output"}
+                              </h5>
+                            </div>
                             {buildMeta && (
                               <span className="creation-build-meta">
                                 {buildMeta}
@@ -4450,30 +4719,37 @@ function ProjectCard({
                             status.state === "running" &&
                             (pull || status.step) && (
                               <div className="creation-build-progress">
-                                <div
-                                  className="creation-build-progress-track"
-                                  role="progressbar"
-                                  aria-label={
-                                    pull
-                                      ? `Pulling ${pull.image}`
-                                      : (status.step ?? "Build progress")
-                                  }
-                                  aria-valuemin={0}
-                                  aria-valuemax={100}
-                                  aria-valuenow={pullPercent ?? undefined}
-                                >
+                                <div className="creation-build-progress-row">
                                   <div
-                                    className={
-                                      pullPercent !== null
-                                        ? "creation-build-progress-fill"
-                                        : "creation-build-progress-fill is-indeterminate"
+                                    className="creation-build-progress-track"
+                                    role="progressbar"
+                                    aria-label={
+                                      pull
+                                        ? `Pulling ${pull.image}`
+                                        : (status.step ?? "Build progress")
                                     }
-                                    style={
-                                      pullPercent !== null
-                                        ? { width: `${pullPercent}%` }
-                                        : undefined
-                                    }
-                                  />
+                                    aria-valuemin={0}
+                                    aria-valuemax={100}
+                                    aria-valuenow={pullPercent ?? undefined}
+                                  >
+                                    <div
+                                      className={
+                                        pullPercent !== null
+                                          ? "creation-build-progress-fill"
+                                          : "creation-build-progress-fill is-indeterminate"
+                                      }
+                                      style={
+                                        pullPercent !== null
+                                          ? { width: `${pullPercent}%` }
+                                          : undefined
+                                      }
+                                    />
+                                  </div>
+                                  {pullPercent !== null && (
+                                    <span className="creation-build-progress-pct">
+                                      {pullPercent}%
+                                    </span>
+                                  )}
                                 </div>
                                 {progressDetail && (
                                   <p className="creation-build-progress-detail">
@@ -4509,6 +4785,91 @@ function ProjectCard({
                         </div>
                       );
                     })()}
+
+                  <ul className="creation-notes">
+                    <li>
+                      Building runs the app&apos;s generated Containerfile
+                      instructions and can download packages from the internet.
+                      Build code you trust.
+                    </li>
+                    <li>
+                      Imports are filtered snapshots: local data,{" "}
+                      <code>.env</code> files, and dependency caches are not
+                      included.
+                    </li>
+                    <li>
+                      The installed Pocket runs from a snapshot. Link a
+                      development folder and use Build and start or Update to
+                      sync and apply later edits into the same Pocket.
+                    </li>
+                    <li>
+                      Each Pocket keeps its data in its own volume; your
+                      original folder is never modified.
+                    </li>
+                  </ul>
+
+                  <div className="creation-review-section creation-terminal">
+                    <div className="creation-terminal-bar">
+                      <h5 className="creation-review-title">Containerfile</h5>
+                      <span className="creation-meta">
+                        {project.containerfile.split(/\r?\n/).length} lines
+                      </span>
+                    </div>
+                    {/* Rendered as a text child, so React escapes the untrusted
+                      Containerfile; it is never interpreted as markup. */}
+                    <pre className="creation-containerfile">
+                      {project.containerfile}
+                    </pre>
+                  </div>
+
+                  <div className="creation-review-section creation-terminal">
+                    <div className="creation-terminal-bar">
+                      <h5 className="creation-review-title">Snapshot files</h5>
+                      <span className="creation-meta">
+                        {project.files.length} files ·{" "}
+                        {formatBytes(project.totalBytes)}
+                      </span>
+                    </div>
+                    <ul className="creation-files">
+                      {project.files.map((file) => (
+                        <li key={file}>
+                          <FileIcon path={file} />
+                          <code>{file}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="creation-digest-list">
+                    <p className="creation-digest">
+                      Working source digest{" "}
+                      <code>{shortDigest(project.sourceDigest)}</code>
+                    </p>
+
+                    {project.installed != null && (
+                      <p className="creation-digest">
+                        Installed source digest{" "}
+                        <code>
+                          {shortDigest(project.installed.sourceDigest)}
+                        </code>{" "}
+                        {pending
+                          ? "— waiting on Update"
+                          : "— matches the working source"}
+                      </p>
+                    )}
+
+                    {builtImage !== null && (
+                      <p className="creation-digest">
+                        Built image <code>{shortImageId(builtImage)}</code>
+                      </p>
+                    )}
+
+                    {statusValue && (
+                      <p className="creation-digest">
+                        Status message {statusValue.message}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

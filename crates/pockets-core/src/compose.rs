@@ -599,46 +599,121 @@ pub(crate) fn parse_bounded_yaml_str(raw: &str, label: &str) -> Result<Value, St
     Ok(value)
 }
 
-/// Check before importing source. Report environment keys only, never values.
-pub(crate) fn check_inline_secrets(document: &Value) -> Result<(), String> {
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase().replace('-', "_");
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+    ]
+    .iter()
+    .any(|suffix| upper == *suffix || upper.ends_with(&format!("_{suffix}")))
+}
+
+fn is_safe_secret_ref(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return true;
+    }
+    // Bare and required references are safe. Defaults may contain credentials.
+    if let Some(reference) = value.strip_prefix('$') {
+        let name = reference
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .map(|s| {
+                s.split_once('?')
+                    .map_or(s, |(key, _)| key.trim_end_matches(':'))
+            })
+            .unwrap_or(reference);
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_inline_secret_entry(key: &str, value: &str) -> bool {
+    is_sensitive_env_key(key) && !is_safe_secret_ref(value)
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Builds a safe `${VAR}` placeholder reference for a flagged inline secret.
+/// When the original value is a `${VAR:-default}` or `${VAR-default}` expression,
+/// preserves the referenced variable name so services sharing one variable stay linked.
+fn replacement_secret_ref(key: &str, value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        // Ensure this is a single `${...}` expression rather than `${A:-x}${B:-y}`.
+        let mut depth = 1usize;
+        let mut closed_early = false;
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    closed_early = true;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !closed_early {
+            if let Some((var_part, _)) = inner.split_once('-') {
+                let name = var_part.trim_end_matches(':');
+                if is_valid_env_var_name(name) {
+                    return format!("${{{name}}}");
+                }
+            }
+        }
+    }
+    let normalized: String = key
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if is_valid_env_var_name(&normalized) {
+        normalized
+    } else {
+        format!("SECRET_{normalized}")
+    };
+    format!("${{{name}}}")
+}
+
+/// Returns sorted environment variable keys that appear to contain inline secrets
+/// or secret default values. Never returns secret values.
+pub(crate) fn find_inline_secret_keys(document: &Value) -> Vec<String> {
     let Some(services) = document.get("services").and_then(Value::as_mapping) else {
-        return Ok(());
+        return Vec::new();
     };
     let mut keys = BTreeSet::new();
     let mut inspect = |key: &str, value: &str| {
         let key = key.trim();
-        let upper = key.to_ascii_uppercase().replace('-', "_");
-        let sensitive = [
-            "PASSWORD",
-            "PASSWD",
-            "SECRET",
-            "TOKEN",
-            "API_KEY",
-            "APIKEY",
-            "PRIVATE_KEY",
-            "ACCESS_KEY",
-        ]
-        .iter()
-        .any(|suffix| upper == *suffix || upper.ends_with(&format!("_{suffix}")));
-        let value = value.trim();
-        if !sensitive || value.is_empty() {
-            return;
+        if is_inline_secret_entry(key, value) {
+            keys.insert(key.to_owned());
         }
-        // Bare and required references are safe. Defaults may contain credentials.
-        if let Some(reference) = value.strip_prefix('$') {
-            let name = reference
-                .strip_prefix('{')
-                .and_then(|s| s.strip_suffix('}'))
-                .map(|s| {
-                    s.split_once('?')
-                        .map_or(s, |(key, _)| key.trim_end_matches(':'))
-                })
-                .unwrap_or(reference);
-            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return;
-            }
-        }
-        keys.insert(key.to_owned());
     };
     for service in services.values() {
         match service.get("environment") {
@@ -661,10 +736,285 @@ pub(crate) fn check_inline_secrets(document: &Value) -> Result<(), String> {
             _ => {}
         }
     }
+    keys.into_iter().collect()
+}
+
+/// Check before importing source. Report environment keys only, never values.
+pub(crate) fn check_inline_secrets(document: &Value) -> Result<(), String> {
+    let keys = find_inline_secret_keys(document);
     if keys.is_empty() {
         return Ok(());
     }
-    Err(format!("Possible inline secrets in {}. Replace each value with a variable reference such as ${{DB_PASSWORD}} before importing. Declare the variables as secrets in pocket.yaml and set them in Runtime variables.", keys.into_iter().collect::<Vec<_>>().join(", ")))
+    Err(format!(
+        "Possible inline secrets in {}. Replace each value with a variable reference such as ${{DB_PASSWORD}} before importing. Declare the variables as secrets in pocket.yaml and set them in Runtime variables.",
+        keys.join(", ")
+    ))
+}
+
+fn split_single_line_yaml_scalar(raw: &str) -> Option<(String, &str)> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let first = trimmed.as_bytes()[0];
+    if first == b'"' {
+        let bytes = trimmed.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let quoted = &trimmed[..=i];
+                let rest = &trimmed[i + 1..];
+                if !rest.trim().is_empty() && !rest.trim_start().starts_with('#') {
+                    return None;
+                }
+                let val: String = serde_yaml_ng::from_str(quoted).ok()?;
+                return Some((val, rest));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if first == b'\'' {
+        let bytes = trimmed.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                let quoted = &trimmed[..=i];
+                let rest = &trimmed[i + 1..];
+                if !rest.trim().is_empty() && !rest.trim_start().starts_with('#') {
+                    return None;
+                }
+                let val: String = serde_yaml_ng::from_str(quoted).ok()?;
+                return Some((val, rest));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if matches!(
+        first,
+        b'|' | b'>' | b'{' | b'[' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`'
+    ) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut comment_start = None;
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
+            let mut ws = i;
+            while ws > 0 && bytes[ws - 1].is_ascii_whitespace() {
+                ws -= 1;
+            }
+            comment_start = Some(ws);
+            break;
+        }
+    }
+    let (val_part, rest) = match comment_start {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed.trim_end(), ""),
+    };
+    Some((val_part.trim_end().to_owned(), rest))
+}
+
+fn try_sanitize_inline_secrets_preserving_lines(
+    raw: &str,
+    flagged_keys: &BTreeSet<String>,
+) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut changed = false;
+
+    for raw_line in raw.split_inclusive('\n') {
+        let (line_body, line_ending) = if let Some(body) = raw_line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = raw_line.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        let indent_len = line_body.len() - line_body.trim_start_matches([' ', '\t']).len();
+        let indent = &line_body[..indent_len];
+        let content = &line_body[indent_len..];
+
+        let mut replaced_line: Option<String> = None;
+
+        if !content.is_empty() && !content.starts_with('#') {
+            if let Some(after_dash) = content.strip_prefix('-') {
+                let ws_len = after_dash.len() - after_dash.trim_start_matches([' ', '\t']).len();
+                if ws_len > 0 {
+                    let dash_prefix = &content[..1 + ws_len];
+                    let item_raw = &after_dash[ws_len..];
+                    if let Some((scalar, trailing)) = split_single_line_yaml_scalar(item_raw) {
+                        if let Some((key, val)) = scalar.split_once('=') {
+                            let key_trimmed = key.trim();
+                            if flagged_keys.contains(key_trimmed)
+                                && is_inline_secret_entry(key_trimmed, val)
+                            {
+                                let replacement = replacement_secret_ref(key_trimmed, val);
+                                replaced_line = Some(format!(
+                                    "{indent}{dash_prefix}{key_trimmed}={replacement}{trailing}{line_ending}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if let Some((key_raw, after_colon)) = content.split_once(':') {
+                if after_colon.starts_with(' ') || after_colon.starts_with('\t') {
+                    let key_trimmed = key_raw.trim();
+                    if flagged_keys.contains(key_trimmed) {
+                        if let Some((val, trailing)) = split_single_line_yaml_scalar(after_colon) {
+                            if is_inline_secret_entry(key_trimmed, &val) {
+                                let replacement = replacement_secret_ref(key_trimmed, &val);
+                                replaced_line = Some(format!(
+                                    "{indent}{key_raw}: {replacement}{trailing}{line_ending}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(new_line) = replaced_line {
+            out.push_str(&new_line);
+            changed = true;
+        } else {
+            out.push_str(raw_line);
+        }
+    }
+
+    changed.then_some(out)
+}
+
+fn sanitize_env_value(env_val: &mut Value) {
+    match env_val {
+        Value::Mapping(env) => {
+            for (k, v) in env.iter_mut() {
+                if let Some(key) = k.as_str() {
+                    if !v.is_null() {
+                        let raw_val = v.as_str().unwrap_or("<literal>");
+                        if is_inline_secret_entry(key, raw_val) {
+                            *v = Value::String(replacement_secret_ref(key, raw_val));
+                        }
+                    }
+                }
+            }
+        }
+        Value::Sequence(env) => {
+            for item in env.iter_mut() {
+                if let Some(s) = item.as_str() {
+                    if let Some((key, val)) = s.split_once('=') {
+                        let key_trimmed = key.trim();
+                        if is_inline_secret_entry(key_trimmed, val) {
+                            let replacement = replacement_secret_ref(key_trimmed, val);
+                            *item = Value::String(format!("{key_trimmed}={replacement}"));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_extension_value(val: &mut Value, flagged_keys: &BTreeSet<String>) {
+    match val {
+        Value::Mapping(map) => {
+            for (k, v) in map.iter_mut() {
+                if let Some(key) = k.as_str() {
+                    if key == "environment" {
+                        sanitize_env_value(v);
+                        continue;
+                    }
+                    if flagged_keys.contains(key.trim()) && !v.is_null() {
+                        let raw_val = v.as_str().unwrap_or("<literal>");
+                        if is_inline_secret_entry(key, raw_val) {
+                            *v = Value::String(replacement_secret_ref(key, raw_val));
+                            continue;
+                        }
+                    }
+                }
+                sanitize_extension_value(v, flagged_keys);
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq.iter_mut() {
+                if let Some(s) = item.as_str() {
+                    if let Some((key, raw_val)) = s.split_once('=') {
+                        let key_trimmed = key.trim();
+                        if flagged_keys.contains(key_trimmed)
+                            && is_inline_secret_entry(key_trimmed, raw_val)
+                        {
+                            let replacement = replacement_secret_ref(key_trimmed, raw_val);
+                            *item = Value::String(format!("{key_trimmed}={replacement}"));
+                            continue;
+                        }
+                    }
+                }
+                sanitize_extension_value(item, flagged_keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replaces inline secret literals and `${VAR:-default}` fallbacks in an upstream
+/// Compose YAML string with safe `${VAR}` variable references.
+///
+/// Returns `(sanitized_yaml, sanitized_keys)`. When no inline secrets are present,
+/// returns the original YAML verbatim with an empty key list.
+pub(crate) fn sanitize_inline_secrets_yaml(
+    raw: &str,
+    label: &str,
+) -> Result<(String, Vec<String>), String> {
+    let mut doc = parse_bounded_yaml_str(raw, label)?;
+    let keys = find_inline_secret_keys(&doc);
+    if keys.is_empty() {
+        return Ok((raw.to_owned(), Vec::new()));
+    }
+
+    let flagged: BTreeSet<String> = keys.iter().cloned().collect();
+    if let Some(candidate) = try_sanitize_inline_secrets_preserving_lines(raw, &flagged) {
+        if let Ok(reparsed) = parse_bounded_yaml_str(&candidate, label) {
+            if find_inline_secret_keys(&reparsed).is_empty() {
+                return Ok((candidate, keys));
+            }
+        }
+    }
+
+    if let Some(root) = doc.as_mapping_mut() {
+        if let Some(services) = root
+            .get_mut(Value::String("services".into()))
+            .and_then(Value::as_mapping_mut)
+        {
+            for service in services.values_mut() {
+                if let Some(env_val) = service
+                    .as_mapping_mut()
+                    .and_then(|smap| smap.get_mut(Value::String("environment".into())))
+                {
+                    sanitize_env_value(env_val);
+                }
+            }
+        }
+        for (k, v) in root.iter_mut() {
+            if k.as_str().is_some_and(|name| name.starts_with("x-")) {
+                sanitize_extension_value(v, &flagged);
+            }
+        }
+    }
+
+    let serialized = serde_yaml_ng::to_string(&doc)
+        .map_err(|e| format!("Could not serialize sanitized Compose YAML {label:?}: {e}"))?;
+    check_inline_secrets(&parse_bounded_yaml_str(&serialized, label)?)?;
+    Ok((serialized, keys))
 }
 
 /// Scans raw YAML text before parsing to catch anchor-expansion bombs early.
@@ -2684,5 +3034,102 @@ runtimeVariables:
         assert!(compile_build_plan(&m, &dir, &vars)
             .unwrap_err()
             .contains("secret runtime variables"));
+    }
+
+    #[test]
+    fn sanitize_inline_secrets_preserves_comments_and_linked_var_names() {
+        let yaml = r#"# Dawarich upstream compose
+services:
+  dawarich_db:
+    image: postgis/postgis:17-3.5-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-super-dev-pass} # db secret
+      ALREADY_SAFE: ${ALREADY_SAFE}
+      REQUIRED_TOKEN: ${REQUIRED_TOKEN:?must be set}
+  dawarich_app:
+    image: freikin/dawarich:0.25.0
+    environment:
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-super-dev-pass}
+      APP_SECRET: "hardcoded#secret-val" # keep comment
+      - API_TOKEN=demo-token-value # seq comment
+      - "JWT_SECRET=${CUSTOM_JWT:-fallback-jwt}"
+"#;
+        // Split mapping and sequence across separate services for valid YAML.
+        let yaml = yaml.replace(
+            "      APP_SECRET: \"hardcoded#secret-val\" # keep comment\n      - API_TOKEN=demo-token-value # seq comment\n      - \"JWT_SECRET=${CUSTOM_JWT:-fallback-jwt}\"",
+            "      APP_SECRET: \"hardcoded#secret-val\" # keep comment\n  dawarich_worker:\n    image: freikin/dawarich:0.25.0\n    environment:\n      - API_TOKEN=demo-token-value # seq comment\n      - \"JWT_SECRET=${CUSTOM_JWT:-fallback-jwt}\"",
+        );
+
+        let (sanitized, keys) =
+            sanitize_inline_secrets_yaml(&yaml, "docker/docker-compose.yml").expect("sanitizes");
+        assert_eq!(
+            keys,
+            vec![
+                "API_TOKEN",
+                "APP_SECRET",
+                "DATABASE_PASSWORD",
+                "JWT_SECRET",
+                "POSTGRES_PASSWORD",
+            ]
+        );
+        assert!(sanitized.contains("# Dawarich upstream compose"));
+        assert!(sanitized.contains("POSTGRES_PASSWORD: ${POSTGRES_PASSWORD} # db secret"));
+        assert!(sanitized.contains("DATABASE_PASSWORD: ${POSTGRES_PASSWORD}"));
+        assert!(sanitized.contains("APP_SECRET: ${APP_SECRET} # keep comment"));
+        assert!(sanitized.contains("- API_TOKEN=${API_TOKEN} # seq comment"));
+        assert!(sanitized.contains("- JWT_SECRET=${CUSTOM_JWT}"));
+        assert!(sanitized.contains("POSTGRES_USER: postgres"));
+        assert!(sanitized.contains("ALREADY_SAFE: ${ALREADY_SAFE}"));
+        assert!(sanitized.contains("REQUIRED_TOKEN: ${REQUIRED_TOKEN:?must be set}"));
+        for leaked in [
+            "super-dev-pass",
+            "hardcoded#secret-val",
+            "demo-token-value",
+            "fallback-jwt",
+        ] {
+            assert!(!sanitized.contains(leaked), "leaked {leaked}: {sanitized}");
+        }
+        let reparsed = parse_bounded_yaml_str(&sanitized, "docker/docker-compose.yml").unwrap();
+        check_inline_secrets(&reparsed).expect("sanitized yaml passes check");
+    }
+
+    #[test]
+    fn sanitize_inline_secrets_falls_back_to_ast_for_flow_and_anchors() {
+        let yaml = r#"x-common-env: &common_env
+  DB_PASSWORD: anchor-secret-value
+services:
+  db:
+    image: postgres:17
+    environment:
+      <<: *common_env
+      POSTGRES_USER: postgres
+  api:
+    image: nginx:1.28
+    environment: {API_KEY: "flow-secret-value"}
+  worker:
+    image: nginx:1.28
+    environment: ["ACCESS_KEY=seq-flow-secret"]
+"#;
+        let (sanitized, keys) =
+            sanitize_inline_secrets_yaml(yaml, "compose.yaml").expect("sanitizes via AST");
+        assert_eq!(keys, vec!["ACCESS_KEY", "API_KEY", "DB_PASSWORD"]);
+        for leaked in [
+            "anchor-secret-value",
+            "flow-secret-value",
+            "seq-flow-secret",
+        ] {
+            assert!(!sanitized.contains(leaked), "leaked {leaked}: {sanitized}");
+        }
+        let reparsed = parse_bounded_yaml_str(&sanitized, "compose.yaml").unwrap();
+        check_inline_secrets(&reparsed).expect("sanitized yaml passes check");
+    }
+
+    #[test]
+    fn sanitize_inline_secrets_returns_unchanged_when_clean() {
+        let yaml = "services:\n  web:\n    image: nginx:1.28\n    environment:\n      DB_PASSWORD: ${DB_PASSWORD}\n";
+        let (sanitized, keys) = sanitize_inline_secrets_yaml(yaml, "compose.yaml").unwrap();
+        assert!(keys.is_empty());
+        assert_eq!(sanitized, yaml);
     }
 }

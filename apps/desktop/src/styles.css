@@ -560,7 +560,7 @@ button.button-primary:disabled {
   border-color: var(--border);
 }
 
-input,
+input:not([type="checkbox"]):not([type="radio"]),
 select,
 textarea {
   font: inherit;

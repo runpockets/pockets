@@ -25,9 +25,11 @@ use crate::{AppContext, APP_VERSION};
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(60);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
+const IMAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ROOT_FILE_BYTES: usize = 128 * 1024;
 const RAW_GITHUB_BASE: &str = "https://raw.githubusercontent.com";
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const GHCR_BASE: &str = "https://ghcr.io";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRepo {
@@ -186,6 +188,8 @@ pub struct GitHubRepoInspection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
     pub has_dockerfile: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_image: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adaptation_notes: Vec<String>,
 }
@@ -1148,6 +1152,326 @@ fn looks_like_published_image(image: &str) -> bool {
         && !first_segment.to_ascii_lowercase().starts_with("localhost:")
 }
 
+fn normalize_published_image_ref(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '.'
+                | '{'
+                | '}'
+                | '*'
+        )
+    });
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        return None;
+    }
+    let without_digest = trimmed.split('@').next().unwrap_or(trimmed);
+    let last_slash = without_digest.rfind('/')?;
+    let repo_part = match without_digest[last_slash..].find(':') {
+        Some(colon_rel) => &without_digest[..last_slash + colon_rel],
+        None => without_digest,
+    };
+    let normalized = repo_part.trim_end_matches('/').to_ascii_lowercase();
+    if !looks_like_published_image(&normalized) {
+        return None;
+    }
+    let segments: Vec<&str> = normalized.split('/').collect();
+    let has_registry = segments[0].contains('.');
+    let valid_len = if has_registry {
+        segments.len() == 3 || segments.len() == 4
+    } else {
+        segments.len() == 2
+    };
+    if !valid_len {
+        return None;
+    }
+    for seg in &segments {
+        if seg.is_empty()
+            || seg.starts_with('.')
+            || seg.ends_with('.')
+            || seg.starts_with('-')
+            || seg.ends_with('-')
+            || !seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+fn image_matches_repo(image: &str, owner: &str, repo: &str) -> bool {
+    let owner_l = owner.to_ascii_lowercase();
+    let repo_l = repo.to_ascii_lowercase();
+    let segments: Vec<&str> = image.split('/').collect();
+    let (ns, pkg) = if segments.first().is_some_and(|s| s.contains('.')) {
+        if segments.len() < 3 {
+            return false;
+        }
+        (segments[1], segments[segments.len() - 1])
+    } else if segments.len() == 2 {
+        (segments[0], segments[1])
+    } else {
+        return false;
+    };
+
+    const GENERIC_INFRA: &[&str] = &[
+        "postgres",
+        "postgresql",
+        "postgis",
+        "redis",
+        "valkey",
+        "mariadb",
+        "mysql",
+        "mongo",
+        "mongodb",
+        "nginx",
+        "caddy",
+        "traefik",
+        "memcached",
+        "rabbitmq",
+        "minio",
+        "elasticsearch",
+        "opensearch",
+        "busybox",
+        "alpine",
+        "ubuntu",
+        "debian",
+        "node",
+        "python",
+        "golang",
+        "rust",
+    ];
+    if GENERIC_INFRA.contains(&pkg) && repo_l != pkg {
+        return false;
+    }
+
+    if ns == owner_l || pkg == repo_l {
+        return true;
+    }
+    if repo_l.len() >= 4
+        && (ns == repo_l
+            || pkg.starts_with(&format!("{repo_l}-"))
+            || pkg.starts_with(&format!("{repo_l}_")))
+    {
+        return true;
+    }
+    false
+}
+
+fn image_match_rank(image: &str, owner: &str, repo: &str) -> u8 {
+    let owner_l = owner.to_ascii_lowercase();
+    let repo_l = repo.to_ascii_lowercase();
+    let segments: Vec<&str> = image.split('/').collect();
+    let (ns, pkg) = if segments.first().is_some_and(|s| s.contains('.')) {
+        (segments[1], segments[segments.len() - 1])
+    } else {
+        (segments[0], segments[1])
+    };
+    if ns == owner_l && pkg == repo_l {
+        0
+    } else if ns == owner_l {
+        1
+    } else {
+        2
+    }
+}
+
+/// Scans a repository README for an explicit published container image belonging
+/// to this project (e.g. `ghcr.io/mealie-recipes/mealie`, `lscr.io/linuxserver/...`,
+/// `hub.docker.com/r/...`, `docker pull ...`, or a Compose `image:` entry).
+fn extract_published_image_from_readme(readme: &str, owner: &str, repo: &str) -> Option<String> {
+    let mut best: Option<(u8, String)> = None;
+    let mut consider = |raw: &str| {
+        let Some(norm) = normalize_published_image_ref(raw) else {
+            return;
+        };
+        if !image_matches_repo(&norm, owner, repo) {
+            return;
+        }
+        let rank = image_match_rank(&norm, owner, repo);
+        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            best = Some((rank, norm));
+        }
+    };
+
+    const REGISTRIES: &[&str] = &[
+        "ghcr.io/",
+        "lscr.io/",
+        "quay.io/",
+        "docker.io/",
+        "registry.gitlab.com/",
+    ];
+
+    for line in readme.lines() {
+        let lower = line.to_ascii_lowercase();
+
+        // 1. Direct registry references anywhere in the line.
+        for reg in REGISTRIES {
+            let mut search_from = 0;
+            while let Some(rel) = lower[search_from..].find(reg) {
+                let start = search_from + rel;
+                let rest = &line[start..];
+                let end = rest
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | '{' | '}'
+                            )
+                    })
+                    .unwrap_or(rest.len());
+                consider(&rest[..end]);
+                search_from = start + reg.len();
+            }
+        }
+
+        // 2. Docker Hub repository URLs (`hub.docker.com/r/<ns>/<name>`).
+        let mut hub_from = 0;
+        while let Some(rel) = lower[hub_from..].find("hub.docker.com/r/") {
+            let start = hub_from + rel + "hub.docker.com/r/".len();
+            let rest = &line[start..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | '?' | '#'
+                        )
+                })
+                .unwrap_or(rest.len());
+            let path = rest[..end].trim_end_matches('/');
+            let mut parts = path.split('/');
+            if let (Some(ns), Some(pkg)) = (parts.next(), parts.next()) {
+                consider(&format!("{ns}/{pkg}"));
+            }
+            hub_from = start;
+        }
+
+        // 3. `docker pull <image>` / `podman pull <image>` / Compose `image: <image>`.
+        let trimmed = line.trim();
+        let trimmed_lower = trimmed.to_ascii_lowercase();
+        for prefix in ["docker pull ", "podman pull "] {
+            if let Some(pos) = trimmed_lower.find(prefix) {
+                let after = trimmed[pos + prefix.len()..].trim_start();
+                for token in after.split_whitespace() {
+                    if token.starts_with('-') {
+                        continue;
+                    }
+                    consider(token);
+                    break;
+                }
+            }
+        }
+        if let Some(rest) = trimmed_lower.strip_prefix("image:") {
+            let offset = trimmed.len() - rest.len();
+            let val = trimmed[offset..].trim();
+            if let Some(token) = val.split_whitespace().next() {
+                consider(token);
+            }
+        }
+    }
+
+    best.map(|(_, img)| img)
+}
+
+#[derive(Deserialize)]
+struct GhcrTokenResponse {
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhcrTagsResponse {
+    tags: Option<Vec<String>>,
+}
+
+/// Best-effort anonymous OCI check against GHCR (`ghcr.io/<owner>/<repo>`) to
+/// detect published container images when a repo's Compose file only builds
+/// from source or its README links out to external docs.
+async fn probe_ghcr_published_image(ghcr_base: &str, owner: &str, repo: &str) -> Option<String> {
+    let client = http_client(IMAGE_PROBE_TIMEOUT).ok()?;
+    let owner_l = owner.to_ascii_lowercase();
+    let repo_l = repo.to_ascii_lowercase();
+
+    let token_url = format!("{ghcr_base}/token?scope=repository:{owner_l}/{repo_l}:pull");
+    let token_resp = client.get(&token_url).send().await.ok()?;
+    if !token_resp.status().is_success() {
+        return None;
+    }
+    let token_bytes = read_response_bounded(
+        token_resp,
+        32 * 1024,
+        "GHCR token response too large",
+        "Could not read GHCR token",
+    )
+    .await
+    .ok()?;
+    let token = serde_json::from_slice::<GhcrTokenResponse>(&token_bytes)
+        .ok()?
+        .token
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())?;
+
+    let tags_url = format!("{ghcr_base}/v2/{owner_l}/{repo_l}/tags/list?n=1");
+    let tags_resp = client
+        .get(&tags_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .ok()?;
+    if !tags_resp.status().is_success() {
+        return None;
+    }
+    let tags_bytes = read_response_bounded(
+        tags_resp,
+        32 * 1024,
+        "GHCR tags response too large",
+        "Could not read GHCR tags",
+    )
+    .await
+    .ok()?;
+    let tags = serde_json::from_slice::<GhcrTagsResponse>(&tags_bytes)
+        .ok()?
+        .tags?;
+    if tags.is_empty() {
+        return None;
+    }
+    Some(format!("ghcr.io/{owner_l}/{repo_l}"))
+}
+
+async fn fetch_optional_readme(
+    client: &reqwest::Client,
+    raw_base: &str,
+    repo: &GitHubRepo,
+    git_ref: &str,
+) -> Option<String> {
+    let url = format!(
+        "{raw_base}/{}/{}/{git_ref}/README.md",
+        repo.owner, repo.repo
+    );
+    match fetch_bounded_raw_file(client, &url, "README.md").await {
+        Ok(RawFileResult::Found(text)) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
 fn map_lookup<'a>(map: &'a serde_yaml_ng::Mapping, key: &str) -> Option<&'a serde_yaml_ng::Value> {
     map.get(serde_yaml_ng::Value::String(key.to_owned()))
 }
@@ -1347,6 +1671,24 @@ fn analyze_remote_compose(compose_path: &str, raw_yaml: &str) -> RemoteComposeAn
             format!(
                 "Disallowed directives ({}) must be removed for Pockets' sandbox.",
                 disallowed_directives.join(", ")
+            ),
+        );
+    }
+    let inline_secret_keys = crate::compose::find_inline_secret_keys(&val);
+    if !inline_secret_keys.is_empty() {
+        let preview = if inline_secret_keys.len() > 4 {
+            format!(
+                "{} (+{} more)",
+                inline_secret_keys[..4].join(", "),
+                inline_secret_keys.len() - 4
+            )
+        } else {
+            inline_secret_keys.join(", ")
+        };
+        push_unique_note(
+            &mut notes,
+            format!(
+                "Inline secret defaults in {preview} will be replaced with variable references on import — declare them as secrets under runtimeVariables."
             ),
         );
     }
@@ -1596,6 +1938,7 @@ async fn probe_remote_stack(
     ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn inspect_github_repo_from_bases(
     ctx: &AppContext,
     raw_base: &str,
@@ -1603,13 +1946,14 @@ async fn inspect_github_repo_from_bases(
     source: &str,
 ) -> Result<(GitHubRepoInspection, Option<(String, String)>), String> {
     let repo = parse_github_repo(source)?;
-    inspect_github_repo_for_ref(ctx, raw_base, api_base, &repo).await
+    inspect_github_repo_for_ref(ctx, raw_base, api_base, None, &repo).await
 }
 
 async fn inspect_github_repo_for_ref(
     ctx: &AppContext,
     raw_base: &str,
     api_base: &str,
+    ghcr_base: Option<&str>,
     repo: &GitHubRepo,
 ) -> Result<(GitHubRepoInspection, Option<(String, String)>), String> {
     let client = http_client(INSPECT_TIMEOUT)?;
@@ -1695,6 +2039,7 @@ async fn inspect_github_repo_for_ref(
                 detected_stack: None,
                 services: Vec::new(),
                 has_dockerfile: false,
+                published_image: None,
                 adaptation_notes: Vec::new(),
             },
             None,
@@ -1702,7 +2047,9 @@ async fn inspect_github_repo_for_ref(
     }
 
     // Non-Pocket repository: probe root and `docker/` Compose paths.
-    let mut found_compose: Option<(String, String)> = None;
+    // Prefer an image-only `ComposeConfig` candidate over a dev `build:` file
+    // when a repository ships both.
+    let mut selected_compose: Option<(String, String, RemoteComposeAnalysis)> = None;
     for candidate in crate::pocketize::COMPOSE_CANDIDATE_PATHS {
         let url = format!(
             "{raw_base}/{}/{}/{git_ref}/{candidate}",
@@ -1711,44 +2058,59 @@ async fn inspect_github_repo_for_ref(
         if let RawFileResult::Found(text) = fetch_bounded_raw_file(&client, &url, candidate).await?
         {
             if !text.trim().is_empty() {
-                found_compose = Some(((*candidate).to_owned(), text));
-                break;
+                let analysis = analyze_remote_compose(candidate, &text);
+                let is_image_only = analysis.mode == GitHubImportMode::ComposeConfig;
+                if is_image_only || selected_compose.is_none() {
+                    selected_compose = Some(((*candidate).to_owned(), text, analysis));
+                }
+                if is_image_only {
+                    break;
+                }
             }
         }
     }
 
-    let (mode, compose_file, detected_stack, services, has_dockerfile, adaptation_notes) =
-        if let Some((ref cf, ref raw_yaml)) = found_compose {
-            let analysis = analyze_remote_compose(cf, raw_yaml);
-            let df_url = format!(
-                "{raw_base}/{}/{}/{git_ref}/Dockerfile",
+    let mut fetched_readme: Option<Option<String>> = None;
+    let (
+        mode,
+        compose_file,
+        detected_stack,
+        services,
+        has_dockerfile,
+        adaptation_notes,
+        found_compose,
+    ) = if let Some((cf, raw_yaml, analysis)) = selected_compose {
+        let df_url = format!(
+            "{raw_base}/{}/{}/{git_ref}/Dockerfile",
+            repo.owner, repo.repo
+        );
+        let has_df = matches!(
+            fetch_bounded_raw_file(&client, &df_url, "Dockerfile").await?,
+            RawFileResult::Found(_)
+        );
+        (
+            analysis.mode,
+            Some(cf.clone()),
+            Some("Compose".to_owned()),
+            analysis.services,
+            has_df,
+            analysis.adaptation_notes,
+            Some((cf, raw_yaml)),
+        )
+    } else {
+        let (has_df, stack) = probe_remote_stack(&client, raw_base, repo, &git_ref).await?;
+        // If we got neither default_branch nor any recognizable repo files (or an explicit branch had no recognizable files), verify the branch/repo exists.
+        if (default_branch.is_none() || repo.branch.is_some()) && !has_df && stack.is_none() {
+            let readme_url = format!(
+                "{raw_base}/{}/{}/{git_ref}/README.md",
                 repo.owner, repo.repo
             );
-            let has_df = matches!(
-                fetch_bounded_raw_file(&client, &df_url, "Dockerfile").await?,
-                RawFileResult::Found(_)
-            );
-            (
-                analysis.mode,
-                Some(cf.clone()),
-                Some("Compose".to_owned()),
-                analysis.services,
-                has_df,
-                analysis.adaptation_notes,
-            )
-        } else {
-            let (has_df, stack) = probe_remote_stack(&client, raw_base, repo, &git_ref).await?;
-            // If we got neither default_branch nor any recognizable repo files (or an explicit branch had no recognizable files), verify the branch/repo exists.
-            if (default_branch.is_none() || repo.branch.is_some()) && !has_df && stack.is_none() {
-                let readme_url = format!(
-                    "{raw_base}/{}/{}/{git_ref}/README.md",
-                    repo.owner, repo.repo
-                );
-                let has_readme = matches!(
-                    fetch_bounded_raw_file(&client, &readme_url, "README.md").await?,
-                    RawFileResult::Found(_)
-                );
-                if !has_readme {
+            let readme_res = fetch_bounded_raw_file(&client, &readme_url, "README.md").await?;
+            match readme_res {
+                RawFileResult::Found(text) => {
+                    fetched_readme = Some((!text.trim().is_empty()).then_some(text));
+                }
+                RawFileResult::NotFound => {
                     if let Some(ref b) = repo.branch {
                         return Err(format!(
                             "Could not inspect branch '{b}' of {}. Make sure the branch exists and is public.",
@@ -1761,27 +2123,51 @@ async fn inspect_github_repo_for_ref(
                     ));
                 }
             }
-            let mut notes = Vec::new();
-            if has_df {
-                notes.push(
-                    "Found Dockerfile — your coding agent will adapt it into a non-root Containerfile."
-                        .to_owned(),
-                );
-            } else {
-                notes.push(
-                    "No pocket.yaml or Compose file found — your coding agent will configure Containerfile and pocket.yaml."
-                        .to_owned(),
-                );
-            }
-            (
-                GitHubImportMode::SourceSnapshot,
-                None,
-                stack,
-                Vec::new(),
-                has_df,
-                notes,
-            )
+        }
+        let mut notes = Vec::new();
+        if has_df {
+            notes.push(
+                "Found Dockerfile — your coding agent will adapt it into a non-root Containerfile."
+                    .to_owned(),
+            );
+        } else {
+            notes.push(
+                "No pocket.yaml or Compose file found — your coding agent will configure Containerfile and pocket.yaml."
+                    .to_owned(),
+            );
+        }
+        (
+            GitHubImportMode::SourceSnapshot,
+            None,
+            stack,
+            Vec::new(),
+            has_df,
+            notes,
+            None,
+        )
+    };
+
+    // For SourceSnapshot repos (e.g. a dev `build:` Compose file or no Compose
+    // file at all), detect whether upstream publishes an official container
+    // image so the UI recommends Create wrapper instead of Download source.
+    let published_image = if mode == GitHubImportMode::SourceSnapshot {
+        let readme = match fetched_readme {
+            Some(existing) => existing,
+            None => fetch_optional_readme(&client, raw_base, repo, &git_ref).await,
         };
+        let from_readme = readme
+            .as_deref()
+            .and_then(|text| extract_published_image_from_readme(text, &repo.owner, &repo.repo));
+        match from_readme {
+            Some(img) => Some(img),
+            None => match ghcr_base {
+                Some(base) => probe_ghcr_published_image(base, &repo.owner, &repo.repo).await,
+                None => None,
+            },
+        }
+    } else {
+        None
+    };
 
     let ctx_clone = ctx.clone();
     let repo_clone = repo.clone();
@@ -1813,6 +2199,7 @@ async fn inspect_github_repo_for_ref(
             detected_stack,
             services,
             has_dockerfile,
+            published_image,
             adaptation_notes,
         },
         found_compose,
@@ -1828,9 +2215,15 @@ pub async fn inspect_github_repo(
     branch: Option<&str>,
 ) -> Result<GitHubRepoInspection, String> {
     let repo = parse_github_repo(source)?.with_branch(branch)?;
-    inspect_github_repo_for_ref(ctx, RAW_GITHUB_BASE, GITHUB_API_BASE, &repo)
-        .await
-        .map(|(inspection, _)| inspection)
+    inspect_github_repo_for_ref(
+        ctx,
+        RAW_GITHUB_BASE,
+        GITHUB_API_BASE,
+        Some(GHCR_BASE),
+        &repo,
+    )
+    .await
+    .map(|(inspection, _)| inspection)
 }
 
 /// How the user chooses to import a non-Pocket GitHub repository.
@@ -1849,11 +2242,19 @@ pub enum GitHubImportStrategy {
     SourceSnapshot,
 }
 
-fn build_ai_wrapper_prompt(name: &str, repo_url: &str) -> String {
+fn build_ai_wrapper_prompt(name: &str, repo_url: &str, published_image: Option<&str>) -> String {
+    let step_one = match published_image {
+        Some(img) => format!(
+            "use the official published container image `{img}` (look up its latest pinned release \
+             tag and recommended Docker Compose configuration in README.md here or the project's docs)"
+        ),
+        None => "look up its official published container image and recommended Docker \
+                 Compose configuration (check README.md here or the project's docs)"
+            .to_owned(),
+    };
     format!(
         "Read AGENTS.md and POCKETS.md first, then set up {name} ({repo_url}) as a pockets.dev/v1alpha2 Compose Pocket \
-         in this folder: (1) look up its official published container image and recommended Docker \
-         Compose configuration (check README.md here or the project's docs); (2) replace the \
+         in this folder: (1) {step_one}; (2) replace the \
          placeholder compose.yaml (removing the # POCKETS-WRAPPER-PLACEHOLDER header) with a \
          pinned release image tag, non-root user where supported (or \
          `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]` on official database/cache \
@@ -1897,10 +2298,11 @@ pub async fn import_github_repo(
     let repo = parse_github_repo(source)?.with_branch(branch)?;
     let clone_url = repo.clone_url();
     let canonical_source = repo.source_spec();
-    import_github_repo_from_bases(
+    import_github_repo_from_bases_with_ghcr(
         ctx,
         RAW_GITHUB_BASE,
         GITHUB_API_BASE,
+        Some(GHCR_BASE),
         &canonical_source,
         &clone_url,
         dest_parent,
@@ -1975,6 +2377,7 @@ fn sanitize_imported_snapshot_symlinks(root: &Path) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 async fn import_github_repo_from_bases(
     ctx: &AppContext,
     raw_base: &str,
@@ -1988,8 +2391,41 @@ async fn import_github_repo_from_bases(
     strategy: GitHubImportStrategy,
     watch_upstream: bool,
 ) -> Result<crate::pocketize::PocketizeResult, String> {
+    import_github_repo_from_bases_with_ghcr(
+        ctx,
+        raw_base,
+        api_base,
+        None,
+        source,
+        clone_url,
+        dest_parent,
+        name,
+        id,
+        folder_name,
+        strategy,
+        watch_upstream,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_github_repo_from_bases_with_ghcr(
+    ctx: &AppContext,
+    raw_base: &str,
+    api_base: &str,
+    ghcr_base: Option<&str>,
+    source: &str,
+    clone_url: &str,
+    dest_parent: PathBuf,
+    name: Option<String>,
+    id: Option<String>,
+    folder_name: Option<String>,
+    strategy: GitHubImportStrategy,
+    watch_upstream: bool,
+) -> Result<crate::pocketize::PocketizeResult, String> {
+    let repo = parse_github_repo(source)?;
     let (inspection, found_compose) =
-        inspect_github_repo_from_bases(ctx, raw_base, api_base, source).await?;
+        inspect_github_repo_for_ref(ctx, raw_base, api_base, ghcr_base, &repo).await?;
 
     if inspection.mode == GitHubImportMode::ExistingPocket {
         return Err(format!(
@@ -2055,19 +2491,27 @@ async fn import_github_repo_from_bases(
         GitHubImportStrategy::SourceSnapshot => GitHubImportMode::SourceSnapshot,
         GitHubImportStrategy::Auto => inspection.mode,
     };
+    let mut sanitized_secret_keys: Vec<String> = Vec::new();
 
     if use_wrapper {
         std::fs::create_dir_all(&staging)
             .map_err(|err| format!("Could not prepare staging folder: {err}"))?;
+        let image_hint_comment = inspection
+            .published_image
+            .as_deref()
+            .map(|img| format!("# Detected upstream container image: {img}\n"))
+            .unwrap_or_default();
         let stub = format!(
             "{}\n\
              # Ask your coding tool (using the Pockets AI prompt) to replace this stub\n\
              # with the official pinned Docker Compose configuration for {}.\n\
+             {}\
              services:\n\
              \x20\x20app:\n\
              \x20\x20\x20\x20image: placeholder/replace-me:0.0.0\n",
             crate::compose::PLACEHOLDER_COMPOSE_MARKER,
-            inspection.slug
+            inspection.slug,
+            image_hint_comment
         );
         std::fs::write(staging.join("compose.yaml"), stub.as_bytes())
             .map_err(|err| format!("Could not write placeholder compose.yaml: {err}"))?;
@@ -2113,7 +2557,10 @@ async fn import_github_repo_from_bases(
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("compose.yaml");
-                std::fs::write(staging.join(target_filename), compose_yaml.as_bytes())
+                let (sanitized_yaml, sanitized_keys) =
+                    crate::compose::sanitize_inline_secrets_yaml(&compose_yaml, &compose_path)?;
+                sanitized_secret_keys = sanitized_keys;
+                std::fs::write(staging.join(target_filename), sanitized_yaml.as_bytes())
                     .map_err(|err| format!("Could not write {target_filename}: {err}"))?;
 
                 // Best-effort fetch README and .env.example/.env.sample to give the coding agent context.
@@ -2191,6 +2638,21 @@ async fn import_github_repo_from_bases(
                     })?;
                 }
                 sanitize_imported_snapshot_symlinks(&staging)?;
+                if let Some(cf) = crate::pocketize::detect_compose_file(&staging) {
+                    let cf_path = staging.join(cf);
+                    if let Ok(raw) = std::fs::read_to_string(&cf_path) {
+                        if let Ok((sanitized_yaml, sanitized_keys)) =
+                            crate::compose::sanitize_inline_secrets_yaml(&raw, cf)
+                        {
+                            if !sanitized_keys.is_empty() {
+                                std::fs::write(&cf_path, sanitized_yaml.as_bytes()).map_err(
+                                    |err| format!("Could not write sanitized {cf}: {err}"),
+                                )?;
+                                sanitized_secret_keys = sanitized_keys;
+                            }
+                        }
+                    }
+                }
             }
             GitHubImportMode::ExistingPocket => unreachable!(),
         }
@@ -2235,7 +2697,16 @@ async fn import_github_repo_from_bases(
     match pocketized {
         Ok(mut result) => {
             if use_wrapper {
-                result.ai_prompt = build_ai_wrapper_prompt(&final_name, &inspection.repo_url);
+                result.ai_prompt = build_ai_wrapper_prompt(
+                    &final_name,
+                    &inspection.repo_url,
+                    inspection.published_image.as_deref(),
+                );
+            } else if !sanitized_secret_keys.is_empty() {
+                result.ai_prompt.push_str(&format!(
+                    " Note: inline secret placeholders in {} were replaced with variable references during import; declare the corresponding variables as secrets under runtimeVariables in pocket.yaml (sharing one variable where services expect the same credential).",
+                    sanitized_secret_keys.join(", ")
+                ));
             }
             if watch_upstream {
                 let repo_ref = GitHubRepo {
@@ -3484,5 +3955,312 @@ services:
             crate::git::run_text(&git_bin, &cloned_dir, &["symbolic-ref", "--short", "HEAD"])
                 .unwrap();
         assert_eq!(checked_out, "pockets");
+    }
+
+    #[tokio::test]
+    async fn github_compose_import_sanitizes_inline_secrets_and_notes_in_preview() {
+        let compose = r#"services:
+  dawarich_db:
+    image: postgis/postgis:17-3.5-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dawarich-default-pass}
+  dawarich_app:
+    image: freikin/dawarich:latest
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_PASSWORD: dawarich-inline-pass
+"#;
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/Freika/dawarich",
+                200,
+                r#"{"default_branch":"master"}"#,
+            ),
+            (
+                "/Freika/dawarich/master/docker/docker-compose.yml",
+                200,
+                compose,
+            ),
+            ("/Freika/dawarich/master/README.md", 200, "# Dawarich\n"),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+
+        let (inspection, _) = inspect_github_repo_from_bases(&ctx, &base, &base, "Freika/dawarich")
+            .await
+            .expect("inspect must succeed");
+        assert_eq!(inspection.mode, GitHubImportMode::ComposeConfig);
+        assert!(
+            inspection.adaptation_notes.iter().any(|n| {
+                n.contains("DATABASE_PASSWORD")
+                    && n.contains("POSTGRES_PASSWORD")
+                    && n.contains("replaced with variable references on import")
+                    && !n.contains("dawarich-default-pass")
+                    && !n.contains("dawarich-inline-pass")
+            }),
+            "expected inline secret adaptation note, got: {:?}",
+            inspection.adaptation_notes
+        );
+
+        let dest_parent = temp.path().join("workspace");
+        let result = import_github_repo_from_bases(
+            &ctx,
+            &base,
+            &base,
+            "Freika/dawarich",
+            "https://github.com/Freika/dawarich.git",
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+            GitHubImportStrategy::Auto,
+            false,
+        )
+        .await
+        .expect("compose import must sanitize inline secrets and succeed");
+
+        let imported_compose =
+            std::fs::read_to_string(dest_parent.join("dawarich").join("docker-compose.yml"))
+                .unwrap();
+        assert!(imported_compose.contains("POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}"));
+        assert!(imported_compose.contains("DATABASE_PASSWORD: ${DATABASE_PASSWORD}"));
+        assert!(!imported_compose.contains("dawarich-default-pass"));
+        assert!(!imported_compose.contains("dawarich-inline-pass"));
+
+        let snapshot_compose = std::fs::read_to_string(
+            ctx.store()
+                .source_path(&result.project.id)
+                .unwrap()
+                .join("docker-compose.yml"),
+        )
+        .unwrap();
+        assert!(!snapshot_compose.contains("dawarich-default-pass"));
+        assert!(!snapshot_compose.contains("dawarich-inline-pass"));
+
+        assert!(result.ai_prompt.contains("DATABASE_PASSWORD"));
+        assert!(result.ai_prompt.contains("POSTGRES_PASSWORD"));
+    }
+
+    #[tokio::test]
+    async fn github_source_snapshot_import_sanitizes_compose_inline_secrets() {
+        let Some(git_bin) = crate::git::find_git() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin-compose-app");
+        std::fs::create_dir_all(&origin).unwrap();
+
+        let compose = r#"services:
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      POSTGRES_PASSWORD: local-dev-only-secret
+"#;
+        std::fs::write(origin.join("docker-compose.yml"), compose).unwrap();
+        std::fs::write(origin.join("Dockerfile"), "FROM alpine:3.21\n").unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new(&git_bin)
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&origin, &["init", "-b", "main"]);
+        run_git(&origin, &["add", "."]);
+        run_git(&origin, &["commit", "-m", "init"]);
+
+        let base = spawn_mock_http(vec![
+            ("/repos/acme/snap-app", 200, r#"{"default_branch":"main"}"#),
+            ("/acme/snap-app/main/docker-compose.yml", 200, compose),
+        ])
+        .await;
+
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let dest_parent = temp.path().join("workspace");
+        let result = import_github_repo_from_bases(
+            &ctx,
+            &base,
+            &base,
+            "acme/snap-app",
+            origin.to_str().unwrap(),
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+            GitHubImportStrategy::Auto,
+            false,
+        )
+        .await
+        .expect("source snapshot import must sanitize compose inline secrets and succeed");
+
+        let imported_compose =
+            std::fs::read_to_string(dest_parent.join("snap-app").join("docker-compose.yml"))
+                .unwrap();
+        assert!(imported_compose.contains("POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}"));
+        assert!(!imported_compose.contains("local-dev-only-secret"));
+        assert!(result.ai_prompt.contains("POSTGRES_PASSWORD"));
+    }
+
+    #[test]
+    fn extract_published_image_from_readme_finds_matching_images_and_ignores_infra() {
+        assert_eq!(
+            extract_published_image_from_readme(
+                "Run with `docker pull ghcr.io/mealie-recipes/mealie:v3.33.0`",
+                "mealie-recipes",
+                "mealie"
+            )
+            .as_deref(),
+            Some("ghcr.io/mealie-recipes/mealie")
+        );
+        assert_eq!(
+            extract_published_image_from_readme(
+                "Docker Hub: https://hub.docker.com/r/freikin/dawarich",
+                "Freika",
+                "dawarich"
+            )
+            .as_deref(),
+            Some("freikin/dawarich")
+        );
+        // Prefers official org image over third-party linuxserver mirror.
+        assert_eq!(
+            extract_published_image_from_readme(
+                "Third-party: lscr.io/linuxserver/mealie:latest\nOfficial: ghcr.io/mealie-recipes/mealie:v3.33.0",
+                "mealie-recipes",
+                "mealie"
+            )
+            .as_deref(),
+            Some("ghcr.io/mealie-recipes/mealie")
+        );
+        // Ignores unrelated infrastructure images.
+        assert_eq!(
+            extract_published_image_from_readme(
+                "services:\n  db:\n    image: docker.io/library/postgres:16\n  cache:\n    image: redis:7\n",
+                "example",
+                "custom-app"
+            ),
+            None
+        );
+        // Ignores unrelated third-party org images.
+        assert_eq!(
+            extract_published_image_from_readme(
+                "Uses ghcr.io/other-org/unrelated-tool:1.0 in CI",
+                "example",
+                "custom-app"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn detects_ghcr_published_image_for_build_compose_repo_and_passes_hint_to_wrapper() {
+        let base = spawn_mock_http(vec![
+            (
+                "/repos/mealie-recipes/mealie",
+                200,
+                r#"{"default_branch":"mealie-next"}"#,
+            ),
+            (
+                "/mealie-recipes/mealie/mealie-next/docker/docker-compose.yml",
+                200,
+                "services:\n  mealie:\n    build: .\n    ports:\n      - \"9000:9000\"\n",
+            ),
+            (
+                "/mealie-recipes/mealie/mealie-next/README.md",
+                200,
+                "# Mealie\nSee https://docs.mealie.io for installation.\n",
+            ),
+            (
+                "/token?scope=repository:mealie-recipes/mealie:pull",
+                200,
+                r#"{"token":"anon-test-token"}"#,
+            ),
+            (
+                "/v2/mealie-recipes/mealie/tags/list?n=1",
+                200,
+                r#"{"name":"mealie-recipes/mealie","tags":["v3.33.0"]}"#,
+            ),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let repo = parse_github_repo("mealie-recipes/mealie").unwrap();
+        let (inspection, _) = inspect_github_repo_for_ref(&ctx, &base, &base, Some(&base), &repo)
+            .await
+            .expect("mealie repo must inspect");
+        assert_eq!(inspection.mode, GitHubImportMode::SourceSnapshot);
+        assert_eq!(
+            inspection.compose_file.as_deref(),
+            Some("docker/docker-compose.yml")
+        );
+        assert_eq!(
+            inspection.published_image.as_deref(),
+            Some("ghcr.io/mealie-recipes/mealie")
+        );
+
+        let dest_parent = temp.path().join("workspace");
+        let result = import_github_repo_from_bases_with_ghcr(
+            &ctx,
+            &base,
+            &base,
+            Some(&base),
+            "mealie-recipes/mealie",
+            "file:///must-not-clone",
+            dest_parent.clone(),
+            None,
+            None,
+            None,
+            GitHubImportStrategy::ComposeWrapper,
+            false,
+        )
+        .await
+        .expect("compose wrapper setup must succeed");
+
+        let stub = std::fs::read_to_string(dest_parent.join("mealie").join("compose.yaml"))
+            .expect("wrapper compose.yaml");
+        assert!(stub.contains("ghcr.io/mealie-recipes/mealie"));
+        assert!(result.ai_prompt.contains("ghcr.io/mealie-recipes/mealie"));
+    }
+
+    #[tokio::test]
+    async fn prefers_image_only_compose_candidate_over_earlier_build_compose_file() {
+        let base = spawn_mock_http(vec![
+            ("/repos/acme/dual-compose", 200, r#"{"default_branch":"main"}"#),
+            (
+                "/acme/dual-compose/main/docker-compose.yml",
+                200,
+                "services:\n  app:\n    build: .\n    ports:\n      - \"8080:8080\"\n",
+            ),
+            (
+                "/acme/dual-compose/main/docker/docker-compose.yml",
+                200,
+                "services:\n  app:\n    image: ghcr.io/acme/dual-compose:v1.2.3\n    ports:\n      - \"8080:8080\"\n",
+            ),
+        ])
+        .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("app-data"));
+        let (inspection, _) =
+            inspect_github_repo_from_bases(&ctx, &base, &base, "acme/dual-compose")
+                .await
+                .expect("dual compose repo must inspect");
+        assert_eq!(inspection.mode, GitHubImportMode::ComposeConfig);
+        assert_eq!(
+            inspection.compose_file.as_deref(),
+            Some("docker/docker-compose.yml")
+        );
     }
 }

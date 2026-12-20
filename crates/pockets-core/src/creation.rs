@@ -503,6 +503,166 @@ pub async fn project_build_status(ctx: &AppContext, id: String) -> Result<BuildP
     Ok(BuildProgress::default())
 }
 
+/// Pre-build download estimate for one container image referenced by a Pocket.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePullEstimate {
+    pub image: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer_count: Option<u32>,
+}
+
+/// Pre-build download summary returned by `estimate_project_pull_size`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPullEstimate {
+    pub images: Vec<ImagePullEstimate>,
+    pub uncached_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_download_bytes: Option<u64>,
+    pub complete: bool,
+}
+
+/// Inspects which images a Pocket build/update will need to pull and returns
+/// their estimated compressed download size before starting.
+pub async fn estimate_project_pull_size(
+    ctx: &AppContext,
+    id: String,
+) -> Result<ProjectPullEstimate, String> {
+    let store = ctx.store();
+    let project = load_record(&store, &id).await?;
+    let source_dir = store.source_path(&project.id)?;
+
+    let mut refs: Vec<(String, Option<String>)> = Vec::new();
+    let mut push_unique = |image: String, service: Option<String>| {
+        if !refs.iter().any(|(existing, _)| existing == &image) {
+            refs.push((image, service));
+        }
+    };
+
+    if project.manifest.is_v2() {
+        let manifest = project.manifest.clone();
+        let dir = source_dir.clone();
+        let plan_opt = tokio::task::spawn_blocking(move || {
+            crate::compose::compile_app_plan(
+                &manifest,
+                &dir,
+                &std::collections::BTreeMap::new(),
+                crate::compose::CompileMode::StaticValidation,
+            )
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(plan) = plan_opt {
+            for svc_name in &plan.startup_order {
+                let Some(svc) = plan.services.get(svc_name) else {
+                    continue;
+                };
+                match &svc.source {
+                    crate::app_plan::ServiceImageSource::Prebuilt { image } => {
+                        push_unique(image.clone(), Some(svc_name.clone()));
+                    }
+                    crate::app_plan::ServiceImageSource::LocalBuild {
+                        context,
+                        containerfile,
+                        ..
+                    } => {
+                        let ctx_clean = context.trim_start_matches("./").trim_end_matches('/');
+                        let ctx_dir = if ctx_clean.is_empty() || ctx_clean == "." {
+                            source_dir.clone()
+                        } else {
+                            source_dir.join(ctx_clean)
+                        };
+                        let cf_name = containerfile.as_deref().unwrap_or("Containerfile");
+                        if let Ok(cf_text) = std::fs::read_to_string(ctx_dir.join(cf_name)) {
+                            for img in crate::builder::extract_containerfile_base_images(&cf_text) {
+                                push_unique(img, Some(svc_name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for img in crate::builder::extract_containerfile_base_images(&project.containerfile) {
+            push_unique(img, None);
+        }
+    }
+
+    if refs.is_empty() {
+        return Ok(ProjectPullEstimate {
+            images: Vec::new(),
+            uncached_count: 0,
+            total_download_bytes: Some(0),
+            complete: true,
+        });
+    }
+
+    let engine_kind = project.effective_runtime_binding().engine;
+    let (rt, _) = crate::engine::resolve_runtime(engine_kind).await?;
+
+    let mut images = Vec::with_capacity(refs.len());
+    let mut uncached_count = 0usize;
+    let mut total_download_bytes = 0u64;
+    let mut any_known = false;
+    let mut complete = true;
+
+    for (image, service) in refs {
+        let cached = rt.image_exists(&image).await.unwrap_or(false);
+        if cached {
+            images.push(ImagePullEstimate {
+                image,
+                service,
+                cached: true,
+                download_bytes: Some(0),
+                layer_count: None,
+            });
+            continue;
+        }
+        uncached_count += 1;
+        if let Some(summary) = rt.inspect_remote_image_manifest(&image).await {
+            any_known = true;
+            total_download_bytes = total_download_bytes.saturating_add(summary.total_bytes);
+            images.push(ImagePullEstimate {
+                image,
+                service,
+                cached: false,
+                download_bytes: Some(summary.total_bytes),
+                layer_count: Some(summary.layer_count),
+            });
+        } else {
+            complete = false;
+            images.push(ImagePullEstimate {
+                image,
+                service,
+                cached: false,
+                download_bytes: None,
+                layer_count: None,
+            });
+        }
+    }
+
+    Ok(ProjectPullEstimate {
+        images,
+        uncached_count,
+        total_download_bytes: if uncached_count == 0 {
+            Some(0)
+        } else if any_known {
+            Some(total_download_bytes)
+        } else {
+            None
+        },
+        complete,
+    })
+}
+
 /// Builds the image for draft `id` end to end and returns the persisted
 /// record, installed with its verified image id. A successful build
 /// installs the record (phase `Installed`) without launching the app or

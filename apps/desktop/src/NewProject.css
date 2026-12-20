@@ -422,11 +422,20 @@
   background: var(--bg);
   border: 1px solid var(--border);
   cursor: pointer;
+  transition: border-color 120ms ease;
+}
+
+.new-project-watch-option:hover:not(:has(input:disabled)) {
+  border-color: var(--border-input);
 }
 
 .new-project-watch-option input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
   margin: 2px 0 0;
-  accent-color: var(--text);
+  padding: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .new-project-watch-option:has(input:disabled) {
@@ -949,7 +958,7 @@
   max-width: 42rem;
 }
 
-.new-project input {
+.new-project input:not([type="checkbox"]):not([type="radio"]) {
   width: 100%;
   min-width: 0;
 }

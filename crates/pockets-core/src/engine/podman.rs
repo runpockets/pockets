@@ -53,13 +53,21 @@ impl PodmanAdapter {
     pub async fn pull_image_with_progress(
         &self,
         image_ref: &str,
-        timeout: Duration,
+        stall_timeout: Duration,
         service: Option<&str>,
+        manifest_hint: Option<&crate::engine::RemoteManifestSummary>,
         progress: &BuildProgressHandle,
     ) -> Result<(), String> {
         let args = vec!["pull".to_owned(), image_ref.to_owned()];
         builder::run_pull_command(
-            &self.bin, &args, timeout, "Podman", image_ref, service, progress,
+            &self.bin,
+            &args,
+            stall_timeout,
+            "Podman",
+            image_ref,
+            service,
+            manifest_hint,
+            progress,
         )
         .await
     }
@@ -67,6 +75,7 @@ impl PodmanAdapter {
     pub async fn build_image(
         &self,
         spec: &BuildSpec,
+        base_image_manifests: &HashMap<String, crate::engine::RemoteManifestSummary>,
         progress: &BuildProgressHandle,
     ) -> Result<String, String> {
         let context = spec
@@ -105,7 +114,16 @@ impl PodmanAdapter {
             args.push(format!("{k}={v}"));
         }
         args.push(context.to_owned());
-        builder::run_build_command(&self.bin, &args, &[], &spec.iidfile, "Podman", progress).await
+        builder::run_build_command(
+            &self.bin,
+            &args,
+            &[],
+            &spec.iidfile,
+            "Podman",
+            base_image_manifests,
+            progress,
+        )
+        .await
     }
 
     pub async fn list_containers(
@@ -194,6 +212,18 @@ impl PodmanAdapter {
         args.extend(["--format", "json"]);
         let output = runtime::run(&self.bin, &args).await?;
         parse_podman_volume_names(&output.stdout)
+    }
+
+    pub async fn volume_list_detailed(&self) -> Result<Vec<VolumeInspect>, String> {
+        let output = runtime::run(&self.bin, &["volume", "ls", "--format", "json"]).await?;
+        parse_podman_volumes_detailed(&output.stdout)
+    }
+
+    pub async fn volume_sizes(&self) -> Result<HashMap<String, u64>, String> {
+        let output =
+            runtime::run_with_timeout(&self.bin, &["system", "df", "-v"], Duration::from_secs(30))
+                .await?;
+        crate::engine::parse_system_df_volume_sizes(&output.stdout, "Podman")
     }
 
     pub async fn volume_inspect(&self, name: &str) -> Result<VolumeInspect, String> {
@@ -837,6 +867,13 @@ struct PodmanVolumeEntry {
 }
 
 fn parse_podman_volume_names(stdout: &[u8]) -> Result<Vec<String>, String> {
+    Ok(parse_podman_volumes_detailed(stdout)?
+        .into_iter()
+        .map(|v| v.name)
+        .collect())
+}
+
+fn parse_podman_volumes_detailed(stdout: &[u8]) -> Result<Vec<VolumeInspect>, String> {
     let text = String::from_utf8_lossy(stdout);
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed == "null" {
@@ -844,7 +881,14 @@ fn parse_podman_volume_names(stdout: &[u8]) -> Result<Vec<String>, String> {
     }
     let entries: Vec<PodmanVolumeEntry> = serde_json::from_str(trimmed)
         .map_err(|err| format!("could not parse `podman volume ls` output: {err}"))?;
-    Ok(entries.into_iter().map(|e| e.name).collect())
+    Ok(entries
+        .into_iter()
+        .filter(|e| !e.name.is_empty())
+        .map(|e| VolumeInspect {
+            name: e.name,
+            labels: e.labels.unwrap_or_default(),
+        })
+        .collect())
 }
 
 fn parse_podman_volume_inspect(stdout: &[u8], expected: &str) -> Result<VolumeInspect, String> {
