@@ -13,11 +13,29 @@ pub async fn create_development_project(
     folder_name: String,
     id: Option<String>,
 ) -> Result<Project, String> {
+    create_development_project_with_options(ctx, parent, name, folder_name, id, false).await
+}
+
+pub async fn create_development_project_with_options(
+    ctx: &AppContext,
+    parent: PathBuf,
+    name: String,
+    folder_name: String,
+    id: Option<String>,
+    include_edition_brand: bool,
+) -> Result<Project, String> {
     let manifest_id = id.unwrap_or_else(|| folder_name.clone());
     crate::scaffold::inputs(&name, &manifest_id)?;
     crate::scaffold::inputs(&name, &folder_name)?;
     mutate(ctx, None, false, move |store| {
-        crate::scaffold::create_with_id(&store, &parent, &name, &manifest_id, &folder_name)
+        crate::scaffold::create_with_options(
+            &store,
+            &parent,
+            &name,
+            &manifest_id,
+            &folder_name,
+            include_edition_brand,
+        )
     })
     .await
 }

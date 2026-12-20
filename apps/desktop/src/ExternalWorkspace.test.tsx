@@ -234,6 +234,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       expect.stringContaining("previewApis"),
     );
     expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("pockets-brand/"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
       expect.stringContaining("pockets validate"),
     );
     expect(screen.getByText("Copied prompt")).toBeTruthy();
@@ -375,6 +378,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     });
     expect(writeText).toHaveBeenCalledWith(
       expect.stringContaining("recreate Dabn (Rust) inside pocket/"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining("pocket/pockets-brand/"),
     );
     expect(writeText).toHaveBeenCalledWith(
       expect.stringContaining("pockets validate"),
@@ -632,6 +638,9 @@ describe("ExternalWorkspace pocketize handoff card", () => {
       expect.stringContaining(
         "Read AGENTS.md and POCKETS.md in this folder first so you know Pockets' runtime contract, security rules, and when to use v1alpha1 (single container / Live Preview) vs v1alpha2 (multi-service / Compose). Then help me plan and build Habit Tracker here.",
       ),
+    );
+    expect(writeText).not.toHaveBeenCalledWith(
+      expect.stringContaining("Pockets Edition"),
     );
     expect(screen.getByText("Copied prompt")).toBeTruthy();
 

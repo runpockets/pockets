@@ -496,6 +496,7 @@ describe("New project", () => {
         name: "Dabn App",
         id: "dabn-app",
         folderName: subfolder,
+        includeEditionBrand: true,
       });
       expect(onCreated).toHaveBeenCalledWith(
         {

@@ -1,10 +1,11 @@
 //! Non-destructive in-place "Pocketize" for existing local project folders.
 //!
 //! Adds only the missing Pocket contract files (`pocket.yaml`, `Containerfile`,
-//! `POCKETS.md`, `POCKETS_CHANGES.md`, `.containerignore`, and `AGENTS.md` —
-//! appending a Pocket section if `AGENTS.md` already exists without referencing
-//! `POCKETS.md`), never overwrites existing source code, executes no code, and
-//! rolls back every file change if linking fails.
+//! `POCKETS.md`, `POCKETS_CHANGES.md`, `.containerignore`, `pockets-brand/`
+//! Pockets Edition badge SVGs, and `AGENTS.md` — appending a Pocket section if
+//! `AGENTS.md` already exists without referencing `POCKETS.md`), never
+//! overwrites existing source code, executes no code, and rolls back every file
+//! change if linking fails.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,12 +21,70 @@ use crate::{development, fs_browser, scaffold, source};
 /// repository's actual stack.
 pub const PLACEHOLDER_CONTAINERFILE_MARKER: &str = "# POCKETS-PLACEHOLDER-CONTAINERFILE";
 
+/// Relative directory and SVG paths copied into adapted repositories for the
+/// canonical Pockets Edition header badge.
+pub(crate) const EDITION_BRAND_DIR: &str = "pockets-brand";
+pub(crate) const EDITION_BADGE_DARK_REL: &str = "pockets-brand/pockets-edition-dark.svg";
+pub(crate) const EDITION_BADGE_LIGHT_REL: &str = "pockets-brand/pockets-edition-light.svg";
+pub(crate) const EDITION_BADGE_DARK_SVG: &str =
+    include_str!("../../../brand/pockets-edition-dark.svg");
+pub(crate) const EDITION_BADGE_LIGHT_SVG: &str =
+    include_str!("../../../brand/pockets-edition-light.svg");
+
+pub(crate) const EDITION_AGENTS_NOTE: &str = "When adapting an existing repository with customizable UI, display the **Pockets Edition** badge from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`, keeping the dark icon tile in both modes) next to the app title (see `POCKETS.md`).\n";
+
+pub(crate) const POCKETS_EDITION_BRANDING_SECTION: &str = "\n\
+## Pockets Edition branding (adapted repositories)\n\
+\n\
+This Pocket was adapted from an existing repository. Whenever this Pocket builds\n\
+or customizes the application's UI/frontend from source, display the **Pockets\n\
+Edition** badge next to the application's main title in the header (and\n\
+optionally in the footer or about section):\n\
+\n\
+- **Bundled SVG assets:** `pockets-brand/pockets-edition-dark.svg` (for dark\n\
+  headers/themes) and `pockets-brand/pockets-edition-light.svg` (for light\n\
+  headers/themes). Both variants intentionally keep the **dark** `#111111`\n\
+  rounded Pockets icon tile (`#ECECEC` mark, `#6BCB8B` green bar, `#7A7A76`\n\
+  muted bar) and adapt only the adjacent text (`Pockets` in semibold monospace\n\
+  `#ECECEC` dark / `#1A1A18` light; `Edition` in medium `#6BCB8B` dark /\n\
+  `#2A7D47` light).\n\
+- **Usage:** Copy the SVG asset(s) into the app's public/static directory (and\n\
+  make sure `Containerfile` copies them into the final image), or render the\n\
+  same dark icon tile + adaptive text inline so it responds cleanly to light/dark\n\
+  theme toggles. Link the badge to this Pocket's repository (or\n\
+  `https://github.com/runpockets/pockets`) with `target=\"_blank\"\n\
+  rel=\"noopener noreferrer\"` and accessible label `\"Pockets Edition\"`.\n\
+- **Prebuilt container images:** If this Pocket wraps an unmodified prebuilt\n\
+  upstream image (for example via `compose.yaml`), only apply header branding\n\
+  when the upstream app offers a clean built-in customization/CSS hook; do not\n\
+  add a fragile reverse proxy solely to inject a badge.\n";
+
 const MAX_AGENTS_BYTES: u64 = 512 * 1024;
 
-const AGENTS_APPEND_SECTION: &str = "## Working on this Pocket\n\
+const AGENTS_APPEND_SECTION_BASE: &str = "## Working on this Pocket\n\
 \n\
 Read `POCKETS.md` for the Pockets runtime requirements and verification steps.\n\
 Work in this folder and preserve `metadata.id` in `pocket.yaml`.\n\
+\n\
+When documenting this Pocket, write `POCKETS_README.md` (preferred for forks of\n\
+upstream repos so `README.md` stays merge-conflict-free) or update `README.md`,\n\
+linking back to [Pockets](https://github.com/runpockets/pockets) and including\n\
+instructions for installing this Pocket (via **New pocket → GitHub**,\n\
+`pockets add <owner/repo>`, or `pockets link .`) so visitors know how to run it.\n\
+\n\
+When you finish a change, add one line to the end of `POCKETS_CHANGES.md`\n\
+saying what changed, written like a commit message (for example\n\
+`- Add price alerts to the watchlist`). Pockets uses these lines to name the\n\
+next version the user makes live, so keep each to one short line.\n";
+
+const AGENTS_APPEND_SECTION_WITH_EDITION: &str = "## Working on this Pocket\n\
+\n\
+Read `POCKETS.md` for the Pockets runtime requirements and verification steps.\n\
+Work in this folder and preserve `metadata.id` in `pocket.yaml`.\n\
+\n\
+When adapting an existing repository with customizable UI, display the **Pockets Edition**\n\
+badge from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`,\n\
+keeping the dark icon tile in both modes) next to the app title (see `POCKETS.md`).\n\
 \n\
 When documenting this Pocket, write `POCKETS_README.md` (preferred for forks of\n\
 upstream repos so `README.md` stays merge-conflict-free) or update `README.md`,\n\
@@ -214,7 +273,7 @@ pub(crate) const COMPOSE_CANDIDATE_PATHS: &[&str] = &[
 ];
 
 /// Detects an upstream Compose file at the project root or under `docker/`.
-fn detect_compose_file(dir: &Path) -> Option<&'static str> {
+pub(crate) fn detect_compose_file(dir: &Path) -> Option<&'static str> {
     for rel in COMPOSE_CANDIDATE_PATHS {
         if let Some((parent, _)) = rel.split_once('/') {
             let parent_path = dir.join(parent);
@@ -345,14 +404,66 @@ fn detect_stack(dir: &Path) -> Option<&'static str> {
     }
 }
 
+/// Returns `true` when an adapted folder contains customizable source code
+/// (rather than an image-only Compose wrapper) and should receive the
+/// `pockets-brand/` Pockets Edition badge SVGs and branding instructions.
+fn should_include_edition_brand(dir: &Path, compose_file: Option<&str>) -> bool {
+    let Some(cf) = compose_file else {
+        return true;
+    };
+    if let Ok(raw) = std::fs::read_to_string(dir.join(cf)) {
+        if let Ok(doc) = crate::compose::parse_bounded_yaml_str(&raw, cf) {
+            if let Some(services) = doc
+                .as_mapping()
+                .and_then(|m| m.get(serde_yaml_ng::Value::String("services".into())))
+                .and_then(|v| v.as_mapping())
+            {
+                let has_build = services.values().any(|svc| {
+                    svc.as_mapping()
+                        .is_some_and(|s| s.contains_key(serde_yaml_ng::Value::String("build".into())))
+                });
+                if has_build {
+                    return true;
+                }
+            }
+        }
+    }
+    const SOURCE_FILE_MARKERS: &[&str] = &[
+        "Dockerfile",
+        "Containerfile",
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "Pipfile",
+        "go.mod",
+        "Cargo.toml",
+        "Gemfile",
+        "composer.json",
+        "index.html",
+    ];
+    const SOURCE_DIR_MARKERS: &[&str] = &["src", "frontend", "apps", "web", "client"];
+    SOURCE_FILE_MARKERS
+        .iter()
+        .any(|name| dir.join(name).is_file())
+        || SOURCE_DIR_MARKERS.iter().any(|name| dir.join(name).is_dir())
+}
+
 /// Builds a concise, tailored handoff prompt for the user's coding tool.
 pub fn build_ai_prompt(
     name: &str,
     has_dockerfile: bool,
     has_existing_containerfile: bool,
     detected_stack: Option<&str>,
+    include_edition_brand: bool,
 ) -> String {
     if detected_stack == Some("Compose") {
+        let edition_step = if include_edition_brand {
+            "(6) if this Pocket builds or customizes the app's UI, add the Pockets Edition badge \
+             from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`, \
+             keeping the dark icon tile in both modes) next to the app title; (7) "
+        } else {
+            "(6) "
+        };
         return format!(
             "Read AGENTS.md and POCKETS.md first, then walk me through adapting this existing {name} (Compose) project \
              as a pockets.dev/v1alpha2 Pocket: (1) inspect the Compose file and pocket.yaml and \
@@ -371,7 +482,7 @@ pub fn build_ai_prompt(
              `depends_on` with `condition: service_healthy` where supported, remove any unused \
              build: blocks when running published images, and remove any disallowed directives \
              (privileged, network_mode: host, engine sockets); \
-             (6) keep metadata.id in pocket.yaml unchanged, verify with `pockets validate`, and \
+             {edition_step}keep metadata.id in pocket.yaml unchanged, verify with `pockets validate`, and \
              record a one-line summary in POCKETS_CHANGES.md when done."
         );
     }
@@ -391,7 +502,10 @@ pub fn build_ai_prompt(
          ensure the HTTP server binds 0.0.0.0 on PORT (matching web.port in pocket.yaml), \
          serves GET /health returning 200, persists app state under DATA_DIR (/data), \
          declares any required environment variables under runtimeVariables and any external \
-         read-only HTTPS hosts under previewApis in pocket.yaml, and {container_step}. \
+         read-only HTTPS hosts under previewApis in pocket.yaml, {container_step}, and display \
+         the Pockets Edition badge from `pockets-brand/` (`pockets-edition-dark.svg` / \
+         `pockets-edition-light.svg`, keeping the dark icon tile in both modes) next to the app \
+         title in the header. \
          Keep metadata.id in pocket.yaml unchanged, verify with `pockets validate` and tests \
          when done, and record a one-line summary in POCKETS_CHANGES.md."
     )
@@ -451,10 +565,32 @@ fn render_pocket_yaml(name: &str, id: &str) -> Result<String, String> {
     Ok(rendered)
 }
 
-fn render_pockets_md() -> Result<String, String> {
+fn render_pockets_md(include_edition_brand: bool) -> Result<String, String> {
     let base =
         scaffold::template_file("POCKETS.md").ok_or("Bundled starter POCKETS.md is missing.")?;
-    Ok(format!("{base}{POCKETIZE_GUIDE_SECTION}"))
+    if include_edition_brand {
+        Ok(format!(
+            "{base}{POCKETIZE_GUIDE_SECTION}{POCKETS_EDITION_BRANDING_SECTION}"
+        ))
+    } else {
+        Ok(format!("{base}{POCKETIZE_GUIDE_SECTION}"))
+    }
+}
+
+pub(crate) fn render_adapted_agents_md(include_edition_brand: bool) -> Result<String, String> {
+    let starter =
+        scaffold::template_file("AGENTS.md").ok_or("Bundled starter AGENTS.md is missing.")?;
+    if !include_edition_brand {
+        return Ok(starter.to_owned());
+    }
+    let sep = if starter.ends_with("\n\n") {
+        ""
+    } else if starter.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Ok(format!("{starter}{sep}{EDITION_AGENTS_NOTE}"))
 }
 
 fn render_containerignore() -> String {
@@ -642,6 +778,24 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
             }
         }
 
+        if should_include_edition_brand(&canonical, compose_file.as_deref()) {
+            let brand_dir = canonical.join(EDITION_BRAND_DIR);
+            let can_add_brand_files = match std::fs::symlink_metadata(&brand_dir) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => true,
+                _ => false,
+            };
+            if can_add_brand_files {
+                for rel in [EDITION_BADGE_DARK_REL, EDITION_BADGE_LIGHT_REL] {
+                    if path_exists_any(&canonical.join(rel)) {
+                        existing_files_kept.push(rel.to_owned());
+                    } else {
+                        files_to_add.push(rel.to_owned());
+                    }
+                }
+            }
+        }
+
         match classify_agents_md(&canonical) {
             AgentsPlan::Create => files_to_add.push("AGENTS.md".to_owned()),
             AgentsPlan::Append => files_to_update.push("AGENTS.md".to_owned()),
@@ -786,6 +940,7 @@ fn write_atomic_replace(
 fn rollback(
     mut error: String,
     created: &[PathBuf],
+    created_dirs: &[PathBuf],
     agents_backup: &Option<(PathBuf, Vec<u8>, std::fs::Permissions)>,
 ) -> String {
     if let Some((path, original, permissions)) = agents_backup {
@@ -797,6 +952,13 @@ fn rollback(
         if let Err(err) = std::fs::remove_file(path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 error.push_str(&format!(" Could not remove {}. {err}", path.display()));
+            }
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        if let Err(err) = std::fs::remove_dir(dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                error.push_str(&format!(" Could not remove {}. {err}", dir.display()));
             }
         }
     }
@@ -850,6 +1012,7 @@ pub fn pocketize(
     let compose_file = detect_compose_file(&canonical);
     let has_dockerfile = canonical.join("Dockerfile").is_file();
     let has_containerfile = canonical.join("Containerfile").is_file();
+    let include_edition_brand = should_include_edition_brand(&canonical, compose_file);
 
     let manifest_text = if let Some(cf) = compose_file {
         let raw = inspect_local_compose(&canonical, cf)?;
@@ -858,12 +1021,12 @@ pub fn pocketize(
     } else {
         render_pocket_yaml(name, id)?
     };
-    let pockets_md = render_pockets_md()?;
+    let pockets_md = render_pockets_md(include_edition_brand)?;
     let containerignore = render_containerignore();
-    let starter_agents =
-        scaffold::template_file("AGENTS.md").ok_or("Bundled starter AGENTS.md is missing.")?;
+    let starter_agents = render_adapted_agents_md(include_edition_brand)?;
 
     let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut agents_backup = None;
     let mut files_added: Vec<String> = Vec::new();
     let mut files_updated: Vec<String> = Vec::new();
@@ -944,7 +1107,12 @@ pub fn pocketize(
                 } else {
                     "\n\n"
                 };
-                let updated = format!("{existing_text}{separator}{AGENTS_APPEND_SECTION}");
+                let append_section = if include_edition_brand {
+                    AGENTS_APPEND_SECTION_WITH_EDITION
+                } else {
+                    AGENTS_APPEND_SECTION_BASE
+                };
+                let updated = format!("{existing_text}{separator}{append_section}");
                 write_atomic_replace(&agents_path, updated.as_bytes(), &permissions)
                     .map_err(|err| format!("Could not update AGENTS.md: {err}"))?;
                 agents_backup = Some((agents_path, original, permissions));
@@ -955,17 +1123,48 @@ pub fn pocketize(
             }
         }
 
+        // 7. Pockets Edition brand SVGs (`pockets-brand/pockets-edition-{dark,light}.svg`)
+        //    Only copied for source-backed adaptations, never for image-only Compose wrappers.
+        if include_edition_brand {
+            let brand_dir = canonical.join(EDITION_BRAND_DIR);
+            let brand_dir_ready = match std::fs::symlink_metadata(&brand_dir) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&brand_dir).map_err(|err| {
+                        format!("Could not create {}: {err}", brand_dir.display())
+                    })?;
+                    created_dirs.push(brand_dir.clone());
+                    true
+                }
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => true,
+                _ => false,
+            };
+            if brand_dir_ready {
+                for (rel, svg) in [
+                    (EDITION_BADGE_DARK_REL, EDITION_BADGE_DARK_SVG),
+                    (EDITION_BADGE_LIGHT_REL, EDITION_BADGE_LIGHT_SVG),
+                ] {
+                    let target = canonical.join(rel);
+                    if path_exists_any(&target) {
+                        existing_files_kept.push(rel.to_owned());
+                    } else {
+                        write_new_file(&target, svg.as_bytes(), &mut created_paths)?;
+                        files_added.push(rel.to_owned());
+                    }
+                }
+            }
+        }
+
         Ok(())
     })();
 
     if let Err(err) = write_outcome {
-        return Err(rollback(err, &created_paths, &agents_backup));
+        return Err(rollback(err, &created_paths, &created_dirs, &agents_backup));
     }
 
     let project = match development::register_new(store, &canonical) {
         Ok(project) => project,
         Err(err) => {
-            return Err(rollback(err, &created_paths, &agents_backup));
+            return Err(rollback(err, &created_paths, &created_dirs, &agents_backup));
         }
     };
 
@@ -975,6 +1174,7 @@ pub fn pocketize(
         has_dockerfile,
         has_containerfile,
         detected_stack,
+        include_edition_brand,
     );
     if git_is_non_default_branch {
         ai_prompt.push_str(
@@ -1044,7 +1244,7 @@ mod tests {
                 fail
             );
             assert!(
-                rollback("failure".into(), std::slice::from_ref(&repo), &None)
+                rollback("failure".into(), std::slice::from_ref(&repo), &[], &None)
                     .contains(repo.to_str().unwrap())
             );
         }
@@ -1092,6 +1292,12 @@ mod tests {
         assert!(preflight.blockers.is_empty(), "{:?}", preflight.blockers);
         assert!(preflight.files_to_add.contains(&"pocket.yaml".to_owned()));
         assert!(preflight.files_to_add.contains(&"Containerfile".to_owned()));
+        assert!(preflight
+            .files_to_add
+            .contains(&"pockets-brand/pockets-edition-dark.svg".to_owned()));
+        assert!(preflight
+            .files_to_add
+            .contains(&"pockets-brand/pockets-edition-light.svg".to_owned()));
         assert_eq!(preflight.files_to_update, vec!["AGENTS.md".to_owned()]);
 
         let result = pocketize(&store, &repo, "Budget Tracker", "budget-tracker").unwrap();
@@ -1100,10 +1306,18 @@ mod tests {
         assert!(is_placeholder_containerfile(&result.project.containerfile));
         assert!(ensure_containerfile_adapted(&result.project.containerfile).is_err());
         assert_eq!(result.files_updated, vec!["AGENTS.md".to_owned()]);
+        assert!(result
+            .files_added
+            .contains(&"pockets-brand/pockets-edition-dark.svg".to_owned()));
+        assert!(result
+            .files_added
+            .contains(&"pockets-brand/pockets-edition-light.svg".to_owned()));
         assert!(result.ai_prompt.contains("Python"));
         assert!(result.ai_prompt.contains("AGENTS.md"));
         assert!(result.ai_prompt.contains("POCKETS.md"));
         assert!(result.ai_prompt.contains("previewApis"));
+        assert!(result.ai_prompt.contains("pockets-brand/"));
+        assert!(result.ai_prompt.contains("Pockets Edition"));
         assert!(result.ai_prompt.contains("pockets validate"));
 
         // Existing app code is untouched and AGENTS.md kept its original content.
@@ -1114,12 +1328,26 @@ mod tests {
         let agents = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
         assert!(agents.starts_with("# Repo rules\nUse pytest.\n\n## Working on this Pocket"));
         assert!(agents.contains("POCKETS.md"));
+        assert!(agents.contains("Pockets Edition"));
         assert!(agents.contains("https://github.com/runpockets/pockets"));
         let pockets_md = std::fs::read_to_string(repo.join("POCKETS.md")).unwrap();
         assert!(pockets_md.contains("Adapting an existing project"));
+        assert!(pockets_md.contains("Pockets Edition branding"));
+        assert!(pockets_md.contains("pockets-brand/pockets-edition-dark.svg"));
+        assert!(pockets_md.contains("pockets-brand/pockets-edition-light.svg"));
         assert!(pockets_md.contains("LAN & Mobile HTTP Compatibility"));
         assert!(pockets_md.contains("crypto.getRandomValues()"));
         assert!(pockets_md.contains("https://github.com/runpockets/pockets"));
+        let dark_svg =
+            std::fs::read_to_string(repo.join("pockets-brand/pockets-edition-dark.svg")).unwrap();
+        let light_svg =
+            std::fs::read_to_string(repo.join("pockets-brand/pockets-edition-light.svg")).unwrap();
+        assert!(dark_svg.contains("fill=\"#111111\""));
+        assert!(dark_svg.contains("fill=\"#ECECEC\""));
+        assert!(dark_svg.contains("fill=\"#6BCB8B\""));
+        assert!(light_svg.contains("fill=\"#111111\""));
+        assert!(light_svg.contains("fill=\"#1A1A18\""));
+        assert!(light_svg.contains("fill=\"#2A7D47\""));
     }
 
     #[test]
@@ -1173,11 +1401,12 @@ mod tests {
         let err = pocketize(&store, &repo, "Broken", "broken").unwrap_err();
         assert!(err.contains("Containerfile"), "unexpected error: {err}");
 
-        // Every created file must be rolled back and AGENTS.md restored verbatim.
+        // Every created file and directory must be rolled back and AGENTS.md restored verbatim.
         assert!(!repo.join("pocket.yaml").exists());
         assert!(!repo.join("POCKETS.md").exists());
         assert!(!repo.join("POCKETS_CHANGES.md").exists());
         assert!(!repo.join(".containerignore").exists());
+        assert!(!repo.join("pockets-brand").exists());
         assert_eq!(
             std::fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
             original_agents
@@ -1268,9 +1497,17 @@ mod tests {
         assert_eq!(preflight.compose_file.as_deref(), Some("compose.yaml"));
         assert!(preflight.files_to_add.contains(&"pocket.yaml".to_owned()));
         assert!(!preflight.files_to_add.contains(&"Containerfile".to_owned()));
+        assert!(!preflight
+            .files_to_add
+            .contains(&"pockets-brand/pockets-edition-dark.svg".to_owned()));
 
         let result = pocketize(&store, &repo, "My Media Stack", "my-media-stack").unwrap();
         assert!(!repo.join("Containerfile").exists());
+        assert!(!repo.join("pockets-brand").exists());
+        assert!(!result.ai_prompt.contains("pockets-brand/"));
+        assert!(!std::fs::read_to_string(repo.join("POCKETS.md"))
+            .unwrap()
+            .contains("Pockets Edition branding"));
         assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
         let v2 = result
             .project
@@ -1302,6 +1539,30 @@ mod tests {
         // Resulting folder must also pass validate_path cleanly.
         let report = crate::validate::validate_path(&repo);
         assert!(report.ok, "validate_path errors: {:?}", report.errors);
+
+        // Source-backed Compose repo (with `build:`) DOES receive Pockets Edition brand assets.
+        let built_repo = temp.path().join("custom_stack");
+        std::fs::create_dir(&built_repo).unwrap();
+        std::fs::write(
+            built_repo.join("compose.yaml"),
+            "services:\n  web:\n    build: .\n    ports:\n      - \"8080:8080\"\n",
+        )
+        .unwrap();
+        let built_preflight = inspect(&store, &built_repo).unwrap();
+        assert!(built_preflight
+            .files_to_add
+            .contains(&"pockets-brand/pockets-edition-dark.svg".to_owned()));
+        let built_result = pocketize(&store, &built_repo, "Custom Stack", "custom-stack").unwrap();
+        assert!(built_repo
+            .join("pockets-brand/pockets-edition-dark.svg")
+            .is_file());
+        assert!(built_repo
+            .join("pockets-brand/pockets-edition-light.svg")
+            .is_file());
+        assert!(built_result.ai_prompt.contains("pockets-brand/"));
+        assert!(std::fs::read_to_string(built_repo.join("POCKETS.md"))
+            .unwrap()
+            .contains("Pockets Edition branding"));
     }
 
     #[test]

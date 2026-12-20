@@ -3507,6 +3507,7 @@ services:
         assert!(imported.join("compose.yaml").is_file());
         assert!(imported.join("pocket.yaml").is_file());
         assert!(imported.join("POCKETS.md").is_file());
+        assert!(!imported.join("pockets-brand").exists());
         assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
         assert_eq!(result.project.manifest.metadata.id, "my-jellyfin");
         assert_eq!(result.project.manifest.web.port, 8096);
@@ -3559,6 +3560,8 @@ services:
         assert!(imported.join("pocket.yaml").is_file());
         assert!(imported.join("README.md").is_file());
         assert!(!imported.join(".git").exists());
+        assert!(!imported.join("pockets-brand").exists());
+        assert!(!result.ai_prompt.contains("pockets-brand/"));
         assert_eq!(result.project.manifest.api_version, "pockets.dev/v1alpha2");
         assert!(result.ai_prompt.contains("AGENTS.md"));
         assert!(result.ai_prompt.contains("POCKETS.md"));

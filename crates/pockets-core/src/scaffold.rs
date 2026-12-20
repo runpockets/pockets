@@ -108,6 +108,7 @@ pub(crate) fn create(
 /// Create source in `selected_parent/<folder_name>` using `id` as the Pocket's
 /// manifest ID (`metadata.id` and image tag). Allows creating a clean `pocket/`
 /// subfolder inside an existing project while keeping the project's own ID.
+#[cfg(test)]
 pub(crate) fn create_with_id(
     store: &Store,
     selected_parent: &Path,
@@ -115,9 +116,47 @@ pub(crate) fn create_with_id(
     id: &str,
     folder_name: &str,
 ) -> Result<Project, String> {
+    create_with_options(store, selected_parent, name, id, folder_name, false)
+}
+
+/// Create source in `selected_parent/<folder_name>` using `id` as the Pocket's
+/// manifest ID (`metadata.id` and image tag). When `include_edition_brand` is
+/// `true` (converting an existing repository into a separate Pocket folder),
+/// also bundles `pockets-brand/pockets-edition-{dark,light}.svg` and the
+/// Pockets Edition branding instructions.
+pub(crate) fn create_with_options(
+    store: &Store,
+    selected_parent: &Path,
+    name: &str,
+    id: &str,
+    folder_name: &str,
+    include_edition_brand: bool,
+) -> Result<Project, String> {
     inputs(name, id)?;
     inputs(name, folder_name)?;
-    let files = render(name, id)?;
+    let mut files = render(name, id)?;
+    if include_edition_brand {
+        if let Some(pockets_md) = files.get_mut("POCKETS.md") {
+            pockets_md.push_str(crate::pocketize::POCKETS_EDITION_BRANDING_SECTION);
+        }
+        if let Some(agents_md) = files.get_mut("AGENTS.md") {
+            if !agents_md.ends_with("\n\n") {
+                if !agents_md.ends_with('\n') {
+                    agents_md.push('\n');
+                }
+                agents_md.push('\n');
+            }
+            agents_md.push_str(crate::pocketize::EDITION_AGENTS_NOTE);
+        }
+        files.insert(
+            crate::pocketize::EDITION_BADGE_DARK_REL.to_owned(),
+            crate::pocketize::EDITION_BADGE_DARK_SVG.to_owned(),
+        );
+        files.insert(
+            crate::pocketize::EDITION_BADGE_LIGHT_REL.to_owned(),
+            crate::pocketize::EDITION_BADGE_LIGHT_SVG.to_owned(),
+        );
+    }
     let destination = write_new_folder(
         store,
         selected_parent,
@@ -308,6 +347,9 @@ mod tests {
         assert!(folder.join("test/cache.test.js").is_file());
         assert!(folder.join("test/server.test.js").is_file());
         assert!(folder.join(".gitignore").is_file());
+        assert!(!folder.join("pockets-brand").exists());
+        assert!(!runtime_instructions.contains("Pockets Edition"));
+        assert!(!agent_instructions.contains("Pockets Edition"));
         assert!(!folder.join("node_modules").exists());
         assert!(!folder.join("data").exists());
         assert!(!temp.path().join("app-data/ai").exists());
@@ -461,6 +503,30 @@ mod tests {
         assert!(linked.ends_with("dabn/pocket"));
         assert!(linked.join("pocket.yaml").is_file());
         assert!(linked.join("server.js").is_file());
+        assert!(!linked.join("pockets-brand").exists());
+
+        let adapted = create_with_options(
+            &store,
+            &repo,
+            "Dabn Edition",
+            "dabn-edition",
+            "pocket-edition",
+            true,
+        )
+        .unwrap();
+        let adapted_dir = crate::development::folder(&store, &adapted.id).unwrap();
+        assert!(adapted_dir
+            .join("pockets-brand/pockets-edition-dark.svg")
+            .is_file());
+        assert!(adapted_dir
+            .join("pockets-brand/pockets-edition-light.svg")
+            .is_file());
+        assert!(std::fs::read_to_string(adapted_dir.join("POCKETS.md"))
+            .unwrap()
+            .contains("Pockets Edition branding"));
+        assert!(std::fs::read_to_string(adapted_dir.join("AGENTS.md"))
+            .unwrap()
+            .contains("Pockets Edition"));
     }
 
     #[test]

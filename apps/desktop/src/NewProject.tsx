@@ -738,6 +738,11 @@ export default function NewProject({
         pocketizeCustomParent === null
           ? pocketizePlan.suggestedSubfolder || "pocket"
           : pocketizeId;
+      const includeEditionBrand =
+        !pocketizePlan.composeFile ||
+        pocketizePlan.filesToAdd.some((file) =>
+          file.startsWith("pockets-brand/"),
+        );
       const created = await invoke<Project | null>(
         "create_development_project",
         {
@@ -745,6 +750,7 @@ export default function NewProject({
           name: pocketizeName.trim(),
           id: pocketizeId,
           folderName: targetFolderName,
+          ...(includeEditionBrand ? { includeEditionBrand: true } : {}),
         },
       );
       if (created !== null) {

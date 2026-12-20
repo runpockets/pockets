@@ -57,6 +57,8 @@ struct CreateDevArgs {
     folder_name: String,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    include_edition_brand: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -622,12 +624,13 @@ async fn dispatch_development(
         "create_development_project" => {
             let args: CreateDevArgs = parse_args(body)?;
             to_json(
-                development_commands::create_development_project(
+                development_commands::create_development_project_with_options(
                     ctx,
                     fs_browser::expand_tilde(&args.parent_path),
                     args.name,
                     args.folder_name,
                     args.id,
+                    args.include_edition_brand,
                 )
                 .await?,
             )
