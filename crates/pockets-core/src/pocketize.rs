@@ -419,8 +419,9 @@ fn should_include_edition_brand(dir: &Path, compose_file: Option<&str>) -> bool 
                 .and_then(|v| v.as_mapping())
             {
                 let has_build = services.values().any(|svc| {
-                    svc.as_mapping()
-                        .is_some_and(|s| s.contains_key(serde_yaml_ng::Value::String("build".into())))
+                    svc.as_mapping().is_some_and(|s| {
+                        s.contains_key(serde_yaml_ng::Value::String("build".into()))
+                    })
                 });
                 if has_build {
                     return true;
@@ -445,7 +446,9 @@ fn should_include_edition_brand(dir: &Path, compose_file: Option<&str>) -> bool 
     SOURCE_FILE_MARKERS
         .iter()
         .any(|name| dir.join(name).is_file())
-        || SOURCE_DIR_MARKERS.iter().any(|name| dir.join(name).is_dir())
+        || SOURCE_DIR_MARKERS
+            .iter()
+            .any(|name| dir.join(name).is_dir())
 }
 
 /// Builds a concise, tailored handoff prompt for the user's coding tool.

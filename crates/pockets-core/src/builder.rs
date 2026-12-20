@@ -566,6 +566,7 @@ pub(crate) async fn run_build_command(
 /// Shared bounded image pull helper that streams live stdout/stderr output,
 /// tracks layer progress, and emits quiet-stretch heartbeats for large layers.
 /// Uses an inactivity stall timeout so slow-but-progressing pulls finish cleanly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_pull_command(
     bin: &Path,
     args: &[String],
