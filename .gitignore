@@ -7,3 +7,7 @@ target/
 
 # OS
 .DS_Store
+
+# Local notes
+.private/
+*.private.md
