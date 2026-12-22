@@ -16,6 +16,7 @@ import {
   IconFolderOpen,
   IconPanelLeft,
   IconPanelRight,
+  IconPocketsMark,
 } from "./Icons";
 import { formatMemoryCap } from "./formatBytes";
 import { formatVersionTag } from "./formatVersion";
@@ -26,6 +27,7 @@ import {
   type MemoryRuntimeOverview,
 } from "./memoryBudget";
 import "./NewProject.css";
+import { useScrollFade } from "./useScrollFade";
 
 const FOLDER_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -1008,6 +1010,8 @@ export default function NewProject({
     pocketizeName.length <= 80 &&
     pocketizeIdValid;
 
+  const contentScrollRef = useScrollFade<HTMLDivElement>([exampleMode]);
+
   return (
     <div className="new-project">
       <TitleBar
@@ -1033,7 +1037,7 @@ export default function NewProject({
           ) : undefined
         }
       />
-      <div className="new-project-content">
+      <div ref={contentScrollRef} className="new-project-content scroll-fade">
         <div className="new-project-inner">
           {error && (
             <p role="alert" className="error">
@@ -1052,7 +1056,11 @@ export default function NewProject({
                 <div className="new-project-intro">
                   <div className="new-project-heading-row">
                     <h2 className="new-project-heading">
-                      Create Example Pocket
+                      <IconPocketsMark
+                        size={20}
+                        className="new-project-heading-mark"
+                      />
+                      <span>Create Example Pocket</span>
                     </h2>
                     <button
                       type="button"
@@ -1130,7 +1138,13 @@ export default function NewProject({
               <>
                 <div className="new-project-intro">
                   <div className="new-project-heading-row">
-                    <h2 className="new-project-heading">Create a Pocket</h2>
+                    <h2 className="new-project-heading">
+                      <IconPocketsMark
+                        size={20}
+                        className="new-project-heading-mark"
+                      />
+                      <span>Create a Pocket</span>
+                    </h2>
                     <button
                       type="button"
                       className="new-project-link-button new-project-mode-link"

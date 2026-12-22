@@ -639,14 +639,17 @@ describe("PocketSidebar callbacks and states", () => {
       makeCatalog({ projects: [makeProject("notes")] }),
       { page: "live" },
     );
-    const button = screen.getByRole("button", { name: "New pocket" });
+    const button = screen.getByRole("button", { name: "New" });
     expect(button.getAttribute("title")).toBe("New pocket ⌘N");
     expect(button.getAttribute("aria-current")).toBeNull();
     expect(button.classList.contains("pocket-sidebar-section")).toBe(true);
     expect(button.querySelector(".pocket-sidebar-section-count")).toBeNull();
     expect(
+      container.querySelector(".pocket-sidebar-body")?.firstElementChild,
+    ).toBe(button);
+    expect(
       container.querySelector(
-        '.pocket-sidebar-titlebar button[aria-label="New pocket"]',
+        '.pocket-sidebar-titlebar button[aria-label="New"]',
       ),
     ).toBeNull();
 
@@ -654,40 +657,32 @@ describe("PocketSidebar callbacks and states", () => {
     expect(props.onNewPocket).toHaveBeenCalledTimes(1);
     expect(props.onSelectProject).not.toHaveBeenCalled();
     expect(screen.queryByText(/\+ new/)).toBeNull();
-    expect(screen.getAllByRole("button", { name: /new pocket/i })).toHaveLength(
-      1,
-    );
+    expect(screen.getAllByRole("button", { name: /^new$/i })).toHaveLength(1);
   });
 
-  it("marks the top section New pocket row current only when on the new-pocket workspace view", () => {
+  it("marks the top section New row current only when on the new-pocket workspace view", () => {
     const { rerender, props } = renderSidebar(
       makeCatalog({ projects: [makeProject("notes")] }),
       { page: "workspace", selectedProjectId: null },
     );
     expect(
-      screen
-        .getByRole("button", { name: "New pocket" })
-        .getAttribute("aria-current"),
+      screen.getByRole("button", { name: "New" }).getAttribute("aria-current"),
     ).toBe("page");
 
     rerender(
       <PocketSidebar {...props} page="workspace" selectedProjectId="notes" />,
     );
     expect(
-      screen
-        .getByRole("button", { name: "New pocket" })
-        .getAttribute("aria-current"),
+      screen.getByRole("button", { name: "New" }).getAttribute("aria-current"),
     ).toBeNull();
 
     rerender(<PocketSidebar {...props} page="live" selectedProjectId={null} />);
     expect(
-      screen
-        .getByRole("button", { name: "New pocket" })
-        .getAttribute("aria-current"),
+      screen.getByRole("button", { name: "New" }).getAttribute("aria-current"),
     ).toBeNull();
   });
 
-  it("renders the title row with a pressed toggle that collapses the column", () => {
+  it("renders the title row with a leading pressed toggle and text-only Pockets wordmark", () => {
     const { props, container } = renderSidebar(
       makeCatalog({ projects: [makeProject("notes")] }),
     );
@@ -701,9 +696,14 @@ describe("PocketSidebar callbacks and states", () => {
     expect(titlebar.getAttribute("data-reserve-lights")).toBeNull();
     expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
 
-    // The column is open — that is what the toggle's pressed state says.
+    // The column is open — toggle sits leading on the left before the brand text.
     const toggle = screen.getByRole("button", { name: "Toggle sidebar" });
+    const brand = container.querySelector(".pocket-sidebar-brand");
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(brand?.querySelector("svg")).toBeNull();
+    expect(
+      toggle.compareDocumentPosition(brand!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0);
     fireEvent.click(toggle);
     expect(props.onToggleCollapsed).toHaveBeenCalledTimes(1);
   });
@@ -862,7 +862,7 @@ describe("PocketSidebar footer meters", () => {
       1,
     );
     expect(container.querySelectorAll(".pocket-sidebar-meter")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "New pocket" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "New" })).toBeTruthy();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);

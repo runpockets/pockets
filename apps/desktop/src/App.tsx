@@ -25,6 +25,7 @@ import {
   type UpstreamStatus,
   type UpstreamSummary,
 } from "./UpstreamUpdates";
+import { useScrollFade } from "./useScrollFade";
 
 const UPSTREAM_INITIAL_DELAY_MS = 5_000;
 const UPSTREAM_POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -544,6 +545,10 @@ export default function App() {
   const [catalogToolbar, setCatalogToolbar] = useState<HTMLDivElement | null>(
     null,
   );
+  const catalogScrollRef = useScrollFade<HTMLDivElement>([
+    route.page,
+    catalog.projects.length,
+  ]);
   const [resourceMonitorOpen, setResourceMonitorOpen] = useState(false);
   const [tailscaleReport, setTailscaleReport] = useState<
     | { status: "idle" }
@@ -1755,7 +1760,11 @@ export default function App() {
             workspace (hidden, not unmounted) so CreationPanel keeps active
             builds, lifecycle polls and dialogs alive and keeps publishing
             the catalog; only its visibility follows the route. */}
-                <div className="pockets-host" hidden={!isCatalogPage}>
+                <div
+                  ref={catalogScrollRef}
+                  className="pockets-host scroll-fade"
+                  hidden={!isCatalogPage}
+                >
                   <div className="pockets-page">
                     <div className="pockets-primary">
                       {inTauri ? (

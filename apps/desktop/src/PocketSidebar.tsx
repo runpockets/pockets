@@ -19,12 +19,12 @@ import {
   IconMoon,
   IconPanelLeft,
   IconPlus,
-  IconPocketsMark,
   IconSun,
 } from "./Icons";
 import { IconButton, Spinner, StatusPip, type PipTone } from "./Status";
 import { ProjectLogo } from "./PocketLogo";
 import { TitleBar } from "./TitleBar";
+import { useScrollFade } from "./useScrollFade";
 import "./PocketSidebar.css";
 
 /**
@@ -388,6 +388,10 @@ export default function PocketSidebar({
   // selection": a group opens by itself while one of its drafts is the
   // selected pocket, and stays folded otherwise.
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  const listScrollRef = useScrollFade<HTMLUListElement>([
+    projects.length,
+    openGroups,
+  ]);
 
   const displayName = (project: Project) => {
     const name = project.manifest.metadata.name.trim();
@@ -542,12 +546,6 @@ export default function PocketSidebar({
         className="pocket-sidebar-titlebar"
         reserveTrafficLights
         leading={
-          <span className="pocket-sidebar-brand">
-            <IconPocketsMark size={18} />
-            <span className="pocket-sidebar-brand-name">Pockets</span>
-          </span>
-        }
-        trailing={
           <IconButton
             label="Toggle sidebar"
             title="Toggle sidebar ⌘B"
@@ -557,9 +555,22 @@ export default function PocketSidebar({
             <IconPanelLeft />
           </IconButton>
         }
+        title={
+          <span className="pocket-sidebar-brand">
+            <span className="pocket-sidebar-brand-name">Pockets</span>
+          </span>
+        }
       />
 
       <div className="pocket-sidebar-body">
+        {sectionRow(
+          "New",
+          <IconPlus />,
+          null,
+          page === "workspace" && selectedProjectId === null,
+          onNewPocket,
+          "New pocket ⌘N",
+        )}
         {sectionRow(
           "Live pockets",
           <IconGrid />,
@@ -576,18 +587,10 @@ export default function PocketSidebar({
           onShowDrafts,
           "Drafts ⌘3",
         )}
-        {sectionRow(
-          "New pocket",
-          <IconPlus />,
-          null,
-          page === "workspace" && selectedProjectId === null,
-          onNewPocket,
-          "New pocket ⌘N",
-        )}
 
         <div className="pocket-sidebar-divider" aria-hidden="true" />
 
-        <ul className="pocket-sidebar-list">
+        <ul ref={listScrollRef} className="pocket-sidebar-list scroll-fade">
           {catalog.error !== null && (
             <li className="pocket-sidebar-note pocket-sidebar-tone-warn">
               {`Could not load pockets: ${catalog.error}`}

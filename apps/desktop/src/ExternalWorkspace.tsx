@@ -16,6 +16,7 @@ import {
   IconPanelRight,
 } from "./Icons";
 import "./ExternalWorkspace.css";
+import { useScrollFade } from "./useScrollFade";
 
 export const PLACEHOLDER_CONTAINERFILE_MARKER =
   "# POCKETS-PLACEHOLDER-CONTAINERFILE";
@@ -295,6 +296,8 @@ export default function ExternalWorkspace({
     }
   }
 
+  const contentScrollRef = useScrollFade<HTMLDivElement>([projectId]);
+
   return (
     <div className="external-workspace">
       <TitleBar
@@ -328,7 +331,10 @@ export default function ExternalWorkspace({
           ) : undefined
         }
       />
-      <div className="external-workspace-content">
+      <div
+        ref={contentScrollRef}
+        className="external-workspace-content scroll-fade"
+      >
         {pocketizePrompt && (
           <section
             className="external-workspace-pocketize"

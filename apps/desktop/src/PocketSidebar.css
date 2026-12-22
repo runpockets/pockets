@@ -25,11 +25,14 @@
   color: var(--text);
 }
 
+.pocket-sidebar > .titlebar {
+  gap: 0;
+}
+
 .pocket-sidebar-brand {
   display: inline-flex;
   align-items: center;
   gap: var(--space-8);
-  padding-left: var(--space-8);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--font-size-wordmark);
@@ -144,7 +147,7 @@
 .pocket-sidebar-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 0 var(--space-12);
   flex: 1;
   min-height: 0;
   overflow-y: auto;

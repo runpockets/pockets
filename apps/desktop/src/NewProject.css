@@ -43,7 +43,7 @@
 
 .new-project-heading-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-12);
@@ -60,11 +60,18 @@
 }
 
 .new-project-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-10);
   font-size: 20px;
   font-weight: 600;
   line-height: 1.25;
   letter-spacing: -0.02em;
   color: var(--text);
+}
+
+.new-project-heading-mark {
+  flex: none;
 }
 
 .new-project-subheading {
