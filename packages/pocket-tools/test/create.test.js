@@ -110,7 +110,7 @@ test("create renders a valid project into a parent directory whose name contains
   assert.match(runtimeInstructions, /stale-while-revalidate/);
   assert.match(runtimeInstructions, /fetchApi/);
   assert.match(runtimeInstructions, /read-only/i);
-  assert.match(runtimeInstructions, /LAN & Mobile HTTP Compatibility/);
+  assert.match(runtimeInstructions, /Plain HTTP Compatibility/);
   assert.match(runtimeInstructions, /window\.isSecureContext/);
   assert.match(runtimeInstructions, /crypto\.getRandomValues\(\)/);
   assert.match(runtimeInstructions, /SameSite=Lax/);

@@ -46,14 +46,14 @@ Pick the simplest shape that fits what the user wants to build:
   escape untrusted text in HTML responses, never use `GET` for state-changing
   mutations, and protect browser write endpoints against cross-origin requests
   (for example, verify `Origin` / `Sec-Fetch-Site` or require `application/json`).
-- **LAN & Mobile HTTP Compatibility:** Installed Pockets are often accessed
-  over plain HTTP on a LAN IP (for example `http://192.168.x.x:<port>` on
-  phones or tablets where `window.isSecureContext === false`), even though Live
-  Preview and local dev run on `localhost` (`window.isSecureContext === true`).
+- **Plain HTTP Compatibility:** Loopback (`http://<name>.localhost:<port>`)
+  and opt-in Tailscale HTTPS (`*.ts.net`) are Secure Contexts. Keep apps
+  working on non-secure origins (`window.isSecureContext === false`) too,
+  including opt-in LAN sharing over plain HTTP and user-managed HTTP proxies.
   - Never call Secure-Context-only browser APIs without guards (`crypto.randomUUID`,
     `crypto.subtle`, `navigator.clipboard`, `navigator.serviceWorker`,
     `window.caches`, `navigator.locks`, `navigator.storage`,
-    `window.cookieStore`) — they are `undefined` on plain HTTP LAN origins and
+    `window.cookieStore`) — they are `undefined` on non-secure HTTP origins and
     an unguarded call during app boot or hydration will crash with a blank white
     screen. Use `crypto.getRandomValues()` for client-side UUIDs (with
     `crypto.randomUUID?.()` only as an optional fast path), use `document.cookie`
@@ -62,7 +62,7 @@ Pick the simplest shape that fits what the user wants to build:
   - Only set the `Secure` cookie attribute when the incoming request (or
     `X-Forwarded-Proto`) is actually HTTPS; never set `Secure` unconditionally
     on plain HTTP responses (otherwise browsers silently drop session/auth
-    cookies on LAN IPs).
+    cookies on non-secure origins).
   - Include a root error boundary / fallback UI so startup or render errors
     display a readable message instead of a silent white screen.
   - Verify client apps still boot and work when `window.isSecureContext` is
@@ -183,9 +183,9 @@ Pick the simplest shape that fits what the user wants to build:
   `crypto.randomUUID`, `crypto.subtle`, `navigator.clipboard`,
   `navigator.serviceWorker`, `window.caches`, `navigator.locks`,
   `navigator.storage`, `window.cookieStore`, OPFS, Notifications) work on
-  `localhost` and Tailscale HTTPS (`*.ts.net`), but are `undefined` on plain
-  `http://<lan-ip>` — follow the **LAN & Mobile HTTP Compatibility** contract
-  above.
+  `localhost` and Tailscale HTTPS (`*.ts.net`), but are `undefined` on any
+  non-secure plain-HTTP origin — follow the **Plain HTTP Compatibility**
+  contract above.
 
 ## Lifecycle, builds & stateful app safety
 

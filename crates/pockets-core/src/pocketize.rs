@@ -115,8 +115,9 @@ Pockets can build and run it cleanly:\n\
 4. **Declare environment variables and APIs** under `runtimeVariables` and\n\
    `previewApis` in `pocket.yaml` (never commit `.env` values; `.env*` files\n\
    are excluded from snapshots).\n\
-5. **Check LAN & Mobile HTTP Compatibility** (plain `http://<lan-ip>:<port>`\n\
-   has `window.isSecureContext === false`): guard Secure-Context-only browser\n\
+5. **Check Plain HTTP Compatibility** (non-secure origins such as opt-in LAN\n\
+   sharing over HTTP have `window.isSecureContext === false`).\n\
+   Guard Secure-Context-only browser\n\
    APIs (such as `crypto.randomUUID()`, `crypto.subtle`, `navigator.clipboard`,\n\
    `navigator.serviceWorker`, `window.caches`, `navigator.locks`,\n\
    `navigator.storage`, `window.cookieStore`) with fallbacks like\n\
@@ -1339,7 +1340,7 @@ mod tests {
         assert!(pockets_md.contains("Pockets Edition branding"));
         assert!(pockets_md.contains("pockets-brand/pockets-edition-dark.svg"));
         assert!(pockets_md.contains("pockets-brand/pockets-edition-light.svg"));
-        assert!(pockets_md.contains("LAN & Mobile HTTP Compatibility"));
+        assert!(pockets_md.contains("Plain HTTP Compatibility"));
         assert!(pockets_md.contains("crypto.getRandomValues()"));
         assert!(pockets_md.contains("https://github.com/runpockets/pockets"));
         let dark_svg =

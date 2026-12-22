@@ -312,7 +312,7 @@ mod tests {
         assert!(runtime_instructions.contains("lib/cache.js"));
         assert!(runtime_instructions.contains("stale-while-revalidate"));
         assert!(runtime_instructions.contains("https://github.com/runpockets/pockets"));
-        assert!(runtime_instructions.contains("LAN & Mobile HTTP Compatibility"));
+        assert!(runtime_instructions.contains("Plain HTTP Compatibility"));
         assert!(runtime_instructions.contains("window.isSecureContext"));
         assert!(runtime_instructions.contains("crypto.getRandomValues()"));
         assert!(runtime_instructions.contains("document.cookie"));

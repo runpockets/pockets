@@ -496,7 +496,8 @@ enum SecureContextApi {
 /// Scans captured client/frontend source files for likely unguarded
 /// Secure-Context-only browser API calls (such as `crypto.randomUUID()` and
 /// `navigator.serviceWorker.register()`) that throw and white-screen apps when
-/// opened over plain HTTP on a LAN IP (`window.isSecureContext === false`).
+/// opened on a non-secure plain-HTTP origin (`window.isSecureContext === false`),
+/// such as behind a user-managed HTTP reverse proxy or self-hosted outside Pockets.
 ///
 /// Emits warnings only (never hard errors) and skips server-only files,
 /// build outputs, dependencies, configs, and test files to minimize false
@@ -543,17 +544,17 @@ fn warn_unguarded_secure_context_apis(files: &[(String, Vec<u8>)]) -> Vec<String
     for (rel_path, line, api) in unique.into_iter().take(MAX_SECURE_CONTEXT_WARNINGS) {
         let msg = match api {
             SecureContextApi::CryptoRandomUuid => format!(
-                "Client file '{rel_path}:{line}' calls 'crypto.randomUUID()' without a Secure Context guard. Browsers leave crypto.randomUUID undefined on plain HTTP LAN IPs (for example http://192.168.x.x on mobile), which can crash the app with a blank white screen. Guard with optional chaining / feature detection and fall back to crypto.getRandomValues(), or serve over HTTPS (such as Tailscale)."
+                "Client file '{rel_path}:{line}' calls 'crypto.randomUUID()' without a Secure Context guard. Browsers leave crypto.randomUUID undefined on non-secure plain-HTTP origins (for example behind an HTTP reverse proxy or when self-hosted outside Pockets), which can crash the app with a blank white screen. Guard with optional chaining / feature detection and fall back to crypto.getRandomValues(), or serve over HTTPS (such as Tailscale)."
             ),
             SecureContextApi::ServiceWorkerRegister => format!(
-                "Client file '{rel_path}:{line}' calls 'navigator.serviceWorker.register()' without a Secure Context guard. Browsers leave navigator.serviceWorker undefined on plain HTTP LAN IPs (for example http://192.168.x.x on mobile), which can crash the app with a blank white screen. Guard with `'serviceWorker' in navigator` or `navigator.serviceWorker?.register(...)`, or serve over HTTPS (such as Tailscale)."
+                "Client file '{rel_path}:{line}' calls 'navigator.serviceWorker.register()' without a Secure Context guard. Browsers leave navigator.serviceWorker undefined on non-secure plain-HTTP origins (for example behind an HTTP reverse proxy or when self-hosted outside Pockets), which can crash the app with a blank white screen. Guard with `'serviceWorker' in navigator` or `navigator.serviceWorker?.register(...)`, or serve over HTTPS (such as Tailscale)."
             ),
         };
         warnings.push(msg);
     }
     if total > MAX_SECURE_CONTEXT_WARNINGS {
         warnings.push(format!(
-            "Found {} additional unguarded Secure-Context browser API call(s) across client files. Guard them with feature detection / crypto.getRandomValues() fallbacks so plain HTTP LAN access does not white-screen.",
+            "Found {} additional unguarded Secure-Context browser API call(s) across client files. Guard them with feature detection / crypto.getRandomValues() fallbacks so non-secure plain-HTTP access does not white-screen.",
             total - MAX_SECURE_CONTEXT_WARNINGS
         ));
     }
@@ -2104,7 +2105,7 @@ compose:
                 .warnings
                 .iter()
                 .any(|w| w.contains("src/utils/id.ts:8") && w.contains("crypto.randomUUID()")),
-            "expected crypto?.randomUUID() warning at id.ts:8 (crypto exists on HTTP LAN), got {:?}",
+            "expected crypto?.randomUUID() warning at id.ts:8 (crypto exists on plain HTTP), got {:?}",
             report.warnings
         );
         assert!(
@@ -2184,7 +2185,7 @@ compose:
         // Properly guarded client helpers, comments, strings, and non-JS script tags must not warn.
         std::fs::write(
             dir.path().join("src/lib/safe-client.ts"),
-            r#"// Avoid unguarded crypto.randomUUID() on plain HTTP LAN IPs!
+            r#"// Avoid unguarded crypto.randomUUID() on plain HTTP origins!
 const helpText = "Never call crypto.randomUUID() or navigator.serviceWorker.register('/sw.js') unguarded";
 
 export function safeOptionalChain(): string {
