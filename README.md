@@ -86,6 +86,14 @@ Open the Pocket folder in your preferred coding tool and click **Start** in **Li
 - Export and restore `.tar` data volume backups right from the browser (plus automatic pre-update data volume snapshots before every Update, up to 500 MiB, last 3 kept), inspect version diffs, roll back installed versions, and monitor per-Pocket CPU & memory.
 - Toggle **Share on your tailnet** to publish a Pocket privately over HTTPS via `tailscale serve` (plus a port `443` Pocket Launcher and scannable QR code). Containers stay strictly on `127.0.0.1` and `tailscale funnel` is never used.
 
+### Share an installed Pocket on your local network
+
+On the computer running Pockets, start the Pocket and open **Manage → LAN sharing**. Choose a private IPv4 address and TCP port, then select **Share on LAN**. Friends on that subnet can scan the QR code or open the web URL without installing anything. For the Docker Minecraft Server Pocket, port `25565` serves both the dashboard and the Java game. Paste the server address (without `http://`) into Minecraft. Stop any existing forwarder on that port first or choose another port.
+
+Use a trusted network. Anyone on the subnet can connect, and the Pocket is responsible for access controls. Pockets adds no encryption. Guest Wi-Fi isolation and host firewalls can block connections. The listener forwards the installed entrypoint only. It supports TCP, including WebSockets, and excludes UDP, previews and the Pockets control panel.
+
+**Turn off LAN sharing** disconnects clients. Stopping the Pocket pauses sharing until it starts again. Closing the browser leaves sharing on. Restarting the daemon or detecting a change to the selected interface, IP or subnet ends approval. Turn sharing off before moving between networks that could use identical addresses.
+
 ---
 
 ## CLI Quick Reference
@@ -123,7 +131,7 @@ Stops the background service, cleans up any Pockets Tailscale Serve routes, unin
 
 ## Security Model
 
-- **Authenticated loopback control plane:** The daemon binds strictly to `127.0.0.1:18786`, redirects ambiguous `127.0.0.1` / `localhost` browser visits to `pockets.localhost` so session cookies stay isolated from preview and app ports, enforces `Host` and `Origin` checks against DNS rebinding and cross-port attacks, and protects `/api/*` with a per-machine 256-bit `HttpOnly; SameSite=Strict` session token (`0600`).
+- **Authenticated loopback control plane:** The dashboard listener binds strictly to `127.0.0.1:18786`, redirects ambiguous `127.0.0.1` / `localhost` browser visits to `pockets.localhost` so session cookies stay isolated from preview and app ports, enforces `Host` and `Origin` checks against DNS rebinding and cross-port attacks, and protects `/api/*` with a per-machine 256-bit `HttpOnly; SameSite=Strict` session token (`0600`).
 - **Least-privilege, bounded containers:** No privileged mode, no host networking, no arbitrary host directory mounts, dropped Linux capabilities, `no-new-privileges`, default memory/PID/CPU limits, optional offline internal-bridge networking, and no engine socket exposure to Pockets.
 - **Explicit approval boundaries:** Creating or linking source runs no code; previewing and building/installing are explicit user actions; secrets never enter snapshots, build contexts, or container CLI args; backup and rollback staging stays inside an owner-only (`0700`) directory under Pockets' data directory.
 

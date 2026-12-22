@@ -969,6 +969,13 @@ pub async fn run_daemon(
             self.0.abort();
         }
     }
+    let lan_ctx = ctx.clone();
+    let lan_monitor = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            pockets_core::project_lifecycle::refresh_lan_shares(&lan_ctx).await;
+        }
+    }));
     let storage_monitor_ctx = ctx.clone();
     let _storage_monitor_guard = AbortOnDrop(tokio::spawn(async move {
         let mut monitor = pockets_core::storage_monitor::StorageDisconnectMonitor::default();
@@ -1033,7 +1040,9 @@ pub async fn run_daemon(
     }
 
     drop(_storage_monitor_guard);
+    drop(lan_monitor);
     drop(listener);
+    ctx.controller.lan.shutdown().await;
     ctx.tailscale_preview_shares.clear_all().await;
     ctx.tailscale_portal.stop().await;
 

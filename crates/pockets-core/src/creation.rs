@@ -457,6 +457,7 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
             .await?;
             let staging_dir = ctx.staging_dir()?;
             let _lifecycle = ctx.controller.lifecycle_guard().await;
+            ctx.controller.lan.pause(&project.id).await;
             let committed = Box::pin(crate::project_updates::apply_candidate_with_progress(
                 &store,
                 &rt,

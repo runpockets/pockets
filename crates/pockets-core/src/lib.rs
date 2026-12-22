@@ -34,6 +34,7 @@ pub mod git;
 pub mod github_install;
 pub mod health;
 pub mod hub;
+pub mod lan;
 pub mod local_sites;
 #[cfg(test)]
 mod managed_live;
@@ -81,6 +82,7 @@ pub const APP_VERSION: &str = env!("POCKETS_APP_VERSION");
 #[derive(Clone, Default)]
 pub struct Controller {
     lifecycle: Arc<tokio::sync::RwLock<()>>,
+    pub lan: lan::LanShares,
 }
 
 impl Controller {

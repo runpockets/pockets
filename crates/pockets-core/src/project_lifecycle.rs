@@ -47,6 +47,7 @@ use std::path::Path;
 
 use crate::engine::{self, ContainerRuntime, EngineKind, PocketRuntimeBinding, RuntimeIdentity};
 use crate::health;
+use crate::lan::{Endpoint, Owner, Settings as LanSettings};
 use crate::local_sites::{self, Site};
 use crate::pocket::{self, PocketState, PocketStatus, Target};
 use crate::projects::{NetworkMode, Project, Store};
@@ -111,6 +112,87 @@ pub async fn project_status(ctx: &AppContext, id: String) -> Result<PocketView, 
             .await?,
     );
     Ok(view)
+}
+
+fn lan_endpoint(
+    rt: &ContainerRuntime,
+    project: &Project,
+    view: &PocketView,
+    port: Option<u16>,
+) -> Result<Endpoint, String> {
+    let port = port.ok_or("Start the Pocket and wait until it is ready before sharing.")?;
+    let owner = if project.installed_manifest().is_v2() {
+        let service = view
+            .services
+            .iter()
+            .find(|s| s.is_entrypoint)
+            .ok_or("Missing installed entrypoint.")?;
+        Owner::Service {
+            project_id: project.id.clone(),
+            name: service.name.clone(),
+        }
+    } else {
+        Owner::Single(managed_target(project, require_built(project)?)?)
+    };
+    Ok(Endpoint {
+        runtime: rt.clone(),
+        owner,
+        port,
+    })
+}
+
+async fn ready_lan_endpoint(store: &Store, project: &Project) -> Result<Endpoint, String> {
+    require_built(project)?;
+    let (rt, _) = resolve_project_runtime(project).await?;
+    let mut view = status_for_project_with_runtime(store, &rt, project).await?;
+    let (port, _) = apply_managed_site(&mut view, store, project)?;
+    lan_endpoint(&rt, project, &view, port)
+}
+
+pub async fn set_project_lan(
+    ctx: &AppContext,
+    id: String,
+    settings: Option<LanSettings>,
+) -> Result<(), String> {
+    crate::projects::validate_project_id(&id)?;
+    let Some(settings) = settings else {
+        // Revocation must work even if the engine or the project is gone.
+        ctx.controller.lan.disable(&id).await;
+        return Ok(());
+    };
+    settings.validate()?;
+    let _guard = ctx.controller.lifecycle_guard().await;
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    let endpoint = ready_lan_endpoint(&store, &project).await?;
+    ctx.controller.lan.enable(id, settings, endpoint).await
+}
+
+/// Reconcile changes made by separate CLI processes or the container engine.
+pub async fn refresh_lan_shares(ctx: &AppContext) {
+    let lan = &ctx.controller.lan;
+    lan.check_networks().await;
+    for (id, share) in lan.list().await {
+        let Ok(_guard) = ctx.controller.lifecycle.try_read() else {
+            return;
+        };
+        let store = ctx.store();
+        let Ok(project) = store.load(&id) else {
+            lan.disable(&id).await;
+            continue;
+        };
+        if share.message.is_some() {
+            continue;
+        }
+        if share.active {
+            // An already running Pocket can predate the desired_running flag.
+            lan.check_owner(&id).await;
+        } else if project.desired_running {
+            if let Ok(endpoint) = ready_lan_endpoint(&store, &project).await {
+                lan.resume(&id, endpoint).await;
+            }
+        }
+    }
 }
 
 pub async fn set_project_tailscale(
@@ -244,6 +326,9 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
     }
     let mut view = view;
     let (port, slug) = apply_managed_site(&mut view, &store, &project)?;
+    if let Ok(endpoint) = lan_endpoint(&rt, &project, &view, port) {
+        ctx.controller.lan.resume(&id, endpoint).await;
+    }
     view.tailscale = Some(match port {
         Some(port) => {
             tailscale::restore_on_start(&store, &ctx.tailscale_portal, &project.id, &slug, port)
@@ -269,6 +354,7 @@ pub async fn stop_project(ctx: &AppContext, id: String) -> Result<PocketView, St
     let store = ctx.store();
     let project = store.load(&id)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
+    ctx.controller.lan.pause(&id).await;
     let mut view = stop_with_runtime(&store, &rt, &id).await?;
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
@@ -749,6 +835,7 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
     };
     let cleanup_store = store.clone();
     let rt_for_secrets = rt.clone();
+    ctx.controller.lan.disable(&id).await;
     delete_with_runtime(&store, rt.as_ref(), &id, async {
         if let Some(rt) = &rt_for_secrets {
             if rt.kind() == EngineKind::Podman {
@@ -873,6 +960,7 @@ pub async fn export_project_data_to_path_cancellable(
         }
         let staging_dir = ctx.staging_dir().map_err(BackupExportError::Failed)?;
         let mut stopped_for_export = false;
+        ctx.controller.lan.pause(&id).await;
         let export_res = crate::backup_v2::export_plan_backup_cancellable(
             &rt,
             &id,
@@ -1003,6 +1091,7 @@ async fn restore_project_data_locked(
     let (rt, _) = resolve_project_runtime(&project).await?;
     let staging_dir = ctx.staging_dir()?;
 
+    ctx.controller.lan.pause(&id).await;
     let mut skipped_volumes = Vec::new();
     if project.installed_manifest().is_v2() {
         let plan = compile_installed_plan(
@@ -1105,6 +1194,7 @@ pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketVi
     crate::backup_v2::require_recovered(&store, &id)?;
     let project = store.load(&id)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
+    ctx.controller.lan.pause(&id).await;
     let mut view = reset_data_with_runtime(&store, &rt, &id).await?;
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");

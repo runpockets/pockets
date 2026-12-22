@@ -1,0 +1,50 @@
+.lan-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-10);
+  align-items: end;
+}
+.lan-fields label {
+  display: grid;
+  gap: var(--space-4);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.lan-fields label:first-child {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.lan-fields input,
+.lan-fields select {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-inset);
+  padding: 0 var(--space-8);
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  height: 32px;
+}
+.lan-fields input {
+  width: 90px;
+}
+.creation-lan p {
+  margin: 0;
+}
+.creation-lan code {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.creation-lan .creation-tailscale-qr-block,
+.creation-lan .creation-tailscale-row {
+  flex-wrap: wrap;
+}
+.creation-lan .creation-tailscale-qr-copy,
+.creation-lan .creation-tailscale-label {
+  flex: 1 1 190px;
+}
+.lan-indicator {
+  color: var(--ok);
+  font-size: 12px;
+  font-weight: 600;
+}

@@ -397,6 +397,13 @@ struct BootstrapRuntimeEngineArgs {
     engine: Option<pockets_core::engine::EngineKind>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetLanArgs {
+    id: String,
+    settings: Option<pockets_core::lan::Settings>,
+}
+
 pub async fn dispatch(
     ctx: &AppContext,
     command: &str,
@@ -405,6 +412,24 @@ pub async fn dispatch(
     request_host: Option<&str>,
 ) -> Result<Value, String> {
     match command {
+        "lan_interfaces" if remote_client => {
+            Err("Choose a LAN on the computer running Pockets.".into())
+        }
+        "lan_interfaces" => to_json(pockets_core::lan::interfaces()?),
+        "list_lan_shares" => to_json(ctx.controller.lan.list().await),
+        "set_project_lan" => {
+            let args: SetLanArgs = parse_args(body)?;
+            if remote_client && args.settings.is_some() {
+                return Err("Turn on LAN sharing on the computer running Pockets.".into());
+            }
+            Box::pin(project_lifecycle::set_project_lan(
+                ctx,
+                args.id,
+                args.settings,
+            ))
+            .await?;
+            to_json(ctx.controller.lan.list().await)
+        }
         "check_app_update"
         | "apply_app_update"
         | "detect_runtime"
@@ -1253,6 +1278,48 @@ fn ssh_target_hint(remote_hostname: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lan_approval_requires_local_dashboard_and_revocation_works_without_engine() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().join("store"));
+        let id = "a".repeat(32);
+        let settings =
+            json!({"port":25565,"network":{"name":"en0","ip":"172.20.10.3","prefix":28}});
+        let result = dispatch(
+            &ctx,
+            "set_project_lan",
+            json!({"id":id,"settings":settings}),
+            true,
+            None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("computer running Pockets"));
+        assert!(dispatch(&ctx, "lan_interfaces", json!({}), true, None)
+            .await
+            .is_err());
+        assert!(dispatch(
+            &ctx,
+            "set_project_lan",
+            json!({"id":id,"settings":settings,"target":18786}),
+            false,
+            None
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            dispatch(
+                &ctx,
+                "set_project_lan",
+                json!({"id":id,"settings":null}),
+                true,
+                None
+            )
+            .await
+            .unwrap(),
+            json!({})
+        );
+    }
 
     #[tokio::test]
     async fn picker_detects_nested_and_vacated_paths() {

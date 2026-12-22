@@ -6,6 +6,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { invoke, listen } from "./api";
+import { LanShare, useLanShares } from "./LanShare";
 import { createPortal } from "react-dom";
 import RevisionHistory from "./RevisionHistory";
 import UpstreamUpdates, {
@@ -835,6 +836,10 @@ export default function CreationPanel({
     tone: "ok" | "error";
     message: string;
   } | null>(null);
+  const lan = useLanShares(
+    projects.status === "ready" && projects.value.length > 0,
+    lifecycle !== null,
+  );
   const [tailscaleBusyId, setTailscaleBusyId] = useState<string | null>(null);
   const [tailscaleError, setTailscaleError] = useState<{
     id: string;
@@ -2409,6 +2414,7 @@ export default function CreationPanel({
           current && current.id === project.id ? null : current,
         )
       }
+      lan={lan}
       tailscaleBusy={tailscaleBusyId === project.id}
       tailscaleError={
         tailscaleError && tailscaleError.id === project.id
@@ -2986,6 +2992,7 @@ function ProjectCard({
   onDismissTailscaleError,
   tailscaleReport,
   onCheckTailscale,
+  lan,
   onToggleTailscale,
   onShowTailscaleQr,
   onSelectProject,
@@ -3063,6 +3070,7 @@ function ProjectCard({
   onDismissTailscaleError: () => void;
   tailscaleReport: TailscaleReportState;
   onCheckTailscale: () => void;
+  lan: ReturnType<typeof useLanShares>;
   onToggleTailscale: (project: Project, enabled: boolean) => void;
   onShowTailscaleQr: (project: Project, url: string) => void;
   onSelectProject?: (id: string) => void;
@@ -3680,6 +3688,14 @@ function ProjectCard({
               />
               <span className="creation-card-status-word">{header.word}</span>
             </span>
+            {lan.shares[project.id]?.active && (
+              <span
+                className="lan-indicator"
+                title="Shared on the local network"
+              >
+                LAN
+              </span>
+            )}
             {live &&
               usageMemory !== null &&
               usageMemoryLimit !== null &&
@@ -4157,6 +4173,19 @@ function ProjectCard({
             one place to change settings or run backups and resets. */}
         {inWorkspace && (
           <div className="creation-card-disclosures">
+            {built && (
+              <LanShare
+                key={project.id}
+                lan={lan}
+                id={project.id}
+                minecraft={
+                  project.manifest.metadata.id === "docker-minecraft-server"
+                }
+                ready={runtimeReady && running && statusValue.ready}
+                busy={busy}
+                url={statusValue?.url}
+              />
+            )}
             {built && (
               <details
                 className="creation-tailscale"

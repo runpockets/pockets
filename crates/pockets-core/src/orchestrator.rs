@@ -1704,6 +1704,21 @@ struct RawPortBinding {
     host_port: Option<String>,
 }
 
+/// Re-check only the installed entrypoint before forwarding a new LAN connection.
+pub(crate) async fn owns_entrypoint_port(
+    rt: &ContainerRuntime,
+    project_id: &str,
+    service: &str,
+    port: u16,
+) -> bool {
+    let name = service_container_name(project_id, service);
+    inspect_owned_service(rt, &name, &project_ownership_value(project_id))
+        .await
+        .is_ok_and(|info| {
+            info.is_some_and(|s| s.running && !s.restarting && s.loopback_port == Some(port))
+        })
+}
+
 async fn inspect_owned_service(
     rt: &ContainerRuntime,
     container_name: &str,
