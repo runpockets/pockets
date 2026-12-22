@@ -66,13 +66,18 @@ pub struct PullProgress {
     pub image: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    /// Total image layers discovered so far when announced upfront (manifest or Docker).
+    /// Total unique image layers discovered so far when announced upfront (manifest or Docker).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_layers: Option<u32>,
-    /// Layers downloaded / copied so far.
+    /// Layers that have started transferring (e.g. Podman non-TTY `Copying blob` lines).
+    pub started_layers: u32,
+    /// Layers confirmed downloaded so far.
     pub downloaded_layers: u32,
-    /// Layers fully extracted / ready so far.
+    /// Layers confirmed extracted / ready so far.
     pub completed_layers: u32,
+    /// True once layer blobs have finished and the engine is writing config/manifest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub finalizing: bool,
     /// Estimated compressed download size in bytes from the remote manifest, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
@@ -227,8 +232,10 @@ impl BuildProgressHandle {
                 image: image.to_owned(),
                 service: service.map(str::to_owned),
                 total_layers: manifest_hint.map(|m| m.layer_count),
+                started_layers: 0,
                 downloaded_layers: 0,
                 completed_layers: 0,
+                finalizing: false,
                 total_bytes: manifest_hint.map(|m| m.total_bytes),
                 downloaded_bytes: manifest_hint.map(|_| 0),
                 last_status: None,
@@ -875,8 +882,10 @@ struct PullTracker {
     started_at: Instant,
     partial_line: String,
     known_layers: HashSet<String>,
+    started_layers: HashSet<String>,
     downloaded_layers: HashSet<String>,
     completed_layers: HashSet<String>,
+    finalizing: bool,
     total_layers_known: bool,
     manifest_hint: Option<crate::engine::RemoteManifestSummary>,
     base_image_manifests: HashMap<String, crate::engine::RemoteManifestSummary>,
@@ -899,8 +908,10 @@ impl PullTracker {
             started_at: Instant::now(),
             partial_line: String::new(),
             known_layers: HashSet::new(),
+            started_layers: HashSet::new(),
             downloaded_layers: HashSet::new(),
             completed_layers: HashSet::new(),
+            finalizing: false,
             total_layers_known,
             manifest_hint,
             base_image_manifests: HashMap::new(),
@@ -920,8 +931,10 @@ impl PullTracker {
             started_at: Instant::now(),
             partial_line: String::new(),
             known_layers: HashSet::new(),
+            started_layers: HashSet::new(),
             downloaded_layers: HashSet::new(),
             completed_layers: HashSet::new(),
+            finalizing: false,
             total_layers_known: false,
             manifest_hint: None,
             base_image_manifests,
@@ -945,8 +958,10 @@ impl PullTracker {
         self.active = true;
         self.started_at = Instant::now();
         self.known_layers.clear();
+        self.started_layers.clear();
         self.downloaded_layers.clear();
         self.completed_layers.clear();
+        self.finalizing = false;
         self.in_flight_layer_bytes.clear();
         self.total_layers_known = hint.is_some();
         self.manifest_hint = hint;
@@ -1083,8 +1098,10 @@ impl PullTracker {
             image: self.image.clone(),
             service: self.service.clone(),
             total_layers,
+            started_layers: self.started_layers.len() as u32,
             downloaded_layers: self.downloaded_layers.len() as u32,
             completed_layers: self.completed_layers.len() as u32,
+            finalizing: self.finalizing,
             total_bytes: self.manifest_hint.as_ref().map(|h| h.total_bytes),
             downloaded_bytes: self.compute_downloaded_bytes(),
             last_status: self.last_status.clone(),
@@ -1093,12 +1110,13 @@ impl PullTracker {
 
     fn heartbeat_line(&self) -> String {
         let elapsed = format_elapsed(self.started_at.elapsed());
+        let started = self.started_layers.len();
         let completed = self.completed_layers.len();
         let downloaded = self.downloaded_layers.len();
         let total_layers = self
             .manifest_hint
             .as_ref()
-            .map(|h| h.layer_count as usize)
+            .map(|h| h.layer_count.max(self.known_layers.len() as u32) as usize)
             .filter(|&n| n > 0)
             .or_else(|| {
                 (self.total_layers_known && !self.known_layers.is_empty())
@@ -1108,33 +1126,53 @@ impl PullTracker {
             self.compute_downloaded_bytes(),
             self.manifest_hint.as_ref().map(|h| h.total_bytes),
         ) {
-            (Some(done), Some(total)) if total > 0 => {
+            (Some(done), Some(total)) if total > 0 && done > 0 => {
                 format!(
                     "; {} / {}",
                     format_download_bytes(done),
                     format_download_bytes(total)
                 )
             }
-            (None, Some(total)) if total > 0 => {
+            (_, Some(total)) if total > 0 => {
                 format!("; ~{}", format_download_bytes(total))
             }
             _ => String::new(),
         };
+        let finalizing_prefix = if self.finalizing {
+            "finalizing image; "
+        } else {
+            ""
+        };
         if let Some(total) = total_layers {
             if downloaded > completed {
                 format!(
-                    "[pockets] Still pulling {}... ({elapsed} elapsed; {completed}/{total} layers complete, {downloaded}/{total} downloaded{size_note})",
+                    "[pockets] Still pulling {}... ({elapsed} elapsed; {finalizing_prefix}{completed}/{total} layers complete, {downloaded}/{total} downloaded{size_note})",
+                    self.image
+                )
+            } else if completed > 0 || started == 0 {
+                format!(
+                    "[pockets] Still pulling {}... ({elapsed} elapsed; {finalizing_prefix}{completed}/{total} layers complete{size_note})",
                     self.image
                 )
             } else {
                 format!(
-                    "[pockets] Still pulling {}... ({elapsed} elapsed; {completed}/{total} layers complete{size_note})",
+                    "[pockets] Still pulling {}... ({elapsed} elapsed; {finalizing_prefix}copying {started}/{total} layers{size_note})",
                     self.image
                 )
             }
         } else if completed > 0 {
             format!(
-                "[pockets] Still pulling {}... ({elapsed} elapsed; {completed} layers copied{size_note})",
+                "[pockets] Still pulling {}... ({elapsed} elapsed; {finalizing_prefix}{completed} layers copied{size_note})",
+                self.image
+            )
+        } else if started > 0 {
+            format!(
+                "[pockets] Still pulling {}... ({elapsed} elapsed; {finalizing_prefix}copying {started} layers{size_note})",
+                self.image
+            )
+        } else if self.finalizing {
+            format!(
+                "[pockets] Still pulling {}... ({elapsed} elapsed; finalizing image{size_note})",
                 self.image
             )
         } else {
@@ -1228,12 +1266,16 @@ impl PullTracker {
             if let Some(id) = parts.next() {
                 let id_norm = self.canonical_layer_key(id);
                 self.known_layers.insert(id_norm.clone());
-                let trailing = parts.next();
+                self.started_layers.insert(id_norm.clone());
                 let lower = rest.to_ascii_lowercase();
-                // In non-TTY piped mode Podman prints bare `Copying blob sha256:<hex>`
-                // without a trailing `done` token; count each bare blob line as copied.
-                if trailing.is_none()
-                    || lower.contains("done")
+                // Only count a blob as downloaded/completed when Podman explicitly
+                // reports completion (`done`, `skipped`, `already exists`). In
+                // non-TTY / podman-remote mode, Podman prints bare
+                // `Copying blob sha256:<hex>` when a transfer *starts* (often up
+                // to 6 concurrently) without per-blob `done` lines, so counting
+                // bare lines as complete would falsely hit 100% while blobs are
+                // still downloading or extracting.
+                if lower.contains("done")
                     || lower.contains("skipped")
                     || lower.contains("already exists")
                 {
@@ -1251,11 +1293,19 @@ impl PullTracker {
             if self.active {
                 // Once Podman starts copying the config or writing the manifest,
                 // every image layer blob (including cached layers skipped silently) is done.
+                self.finalizing = true;
                 if let Some(hint) = &self.manifest_hint {
                     for hex in hint.layer_sizes.keys() {
                         self.known_layers.insert(hex.clone());
+                        self.started_layers.insert(hex.clone());
                         self.downloaded_layers.insert(hex.clone());
                         self.completed_layers.insert(hex.clone());
+                    }
+                    self.in_flight_layer_bytes.clear();
+                } else {
+                    for id in &self.started_layers {
+                        self.downloaded_layers.insert(id.clone());
+                        self.completed_layers.insert(id.clone());
                     }
                     self.in_flight_layer_bytes.clear();
                 }
@@ -1287,6 +1337,7 @@ impl PullTracker {
                 self.known_layers.insert(id_norm.clone());
                 self.total_layers_known = true;
                 if lower.starts_with("already exists") || lower.starts_with("pull complete") {
+                    self.started_layers.insert(id_norm.clone());
                     self.downloaded_layers.insert(id_norm.clone());
                     self.completed_layers.insert(id_norm.clone());
                     self.in_flight_layer_bytes.remove(&id_norm);
@@ -1294,9 +1345,11 @@ impl PullTracker {
                     || lower.starts_with("verifying checksum")
                     || lower.starts_with("extracting")
                 {
+                    self.started_layers.insert(id_norm.clone());
                     self.downloaded_layers.insert(id_norm.clone());
                     self.in_flight_layer_bytes.remove(&id_norm);
                 } else if lower.starts_with("downloading") {
+                    self.started_layers.insert(id_norm.clone());
                     if let Some(done_bytes) = parse_inline_progress_bytes(status) {
                         self.in_flight_layer_bytes.insert(id_norm, done_bytes);
                     }
@@ -1307,6 +1360,9 @@ impl PullTracker {
             if self.active
                 && (id == "Digest" || id == "Status" || status.starts_with("Pulling from "))
             {
+                if id == "Digest" || id == "Status" {
+                    self.finalizing = true;
+                }
                 self.last_status = Some(trimmed.to_owned());
                 return LineObservation::Updated;
             }
@@ -1318,6 +1374,7 @@ impl PullTracker {
             if let Some(sha_tok) = tokens.iter().find(|t| t.starts_with("sha256:")) {
                 let id_norm = self.canonical_layer_key(sha_tok);
                 self.known_layers.insert(id_norm.clone());
+                self.started_layers.insert(id_norm.clone());
                 if trimmed.ends_with("done") {
                     self.downloaded_layers.insert(id_norm.clone());
                     self.completed_layers.insert(id_norm.clone());
@@ -1828,7 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_tracker_counts_podman_non_tty_bare_copying_blob_lines() {
+    fn pull_tracker_tracks_podman_non_tty_bare_copying_blob_lines_as_in_progress() {
         let mut layer_sizes = HashMap::new();
         let d1 = "0aeae9e5c96856ad8a51ac2a81bf4ce73766c2199992b92fd9302dd7ec7a38de";
         let d2 = "a256293a339f59a399bb0126b219ddd25982df5b4768e7f982ba375c45fe65b7";
@@ -1847,22 +1904,37 @@ mod tests {
         let mut tracker =
             PullTracker::new("imresamu/postgis:17-3.5-alpine", Some("db"), Some(hint));
 
+        // Bare `Copying blob sha256:<hex>` lines in non-TTY / podman-remote mode
+        // indicate blobs have *started* copying, not that they are complete.
         tracker.feed(
-            &format!("Copying blob sha256:{d1}\nCopying blob sha256:{d2}\n"),
+            &format!(
+                "Copying blob sha256:{d1}\nCopying blob sha256:{d2}\nCopying blob sha256:{d3}\n"
+            ),
             &handle,
         );
         let mid = handle.snapshot().pull.expect("pull active");
         assert_eq!(mid.total_layers, Some(3));
-        assert_eq!(mid.completed_layers, 2);
+        assert_eq!(mid.started_layers, 3);
+        assert_eq!(mid.downloaded_layers, 0);
+        assert_eq!(mid.completed_layers, 0);
+        assert!(!mid.finalizing);
         assert_eq!(mid.total_bytes, Some(194_000_000));
-        assert_eq!(mid.downloaded_bytes, Some(114_000_000));
+        assert_eq!(mid.downloaded_bytes, Some(0));
+        let mid_hb = tracker.heartbeat_line();
+        assert!(mid_hb.contains("copying 3/3 layers"), "got: {mid_hb}");
+        assert!(mid_hb.contains("~185.0 MiB"), "got: {mid_hb}");
+        assert!(!mid_hb.contains("complete"), "got: {mid_hb}");
 
-        // Copying config marks remaining cached layers done without double-counting.
+        // Copying config confirms all layer blobs finished and enters finalizing.
         tracker.feed("Copying config sha256:a660d251af34be704bccfd6cc73c691106ca4f4a0306c35fc277b67c56d29ad4\n", &handle);
         let done = handle.snapshot().pull.expect("pull active");
         assert_eq!(done.total_layers, Some(3));
+        assert_eq!(done.started_layers, 3);
         assert_eq!(done.completed_layers, 3);
+        assert!(done.finalizing);
         assert_eq!(done.downloaded_bytes, Some(194_000_000));
+        let done_hb = tracker.heartbeat_line();
+        assert!(done_hb.contains("finalizing image"), "got: {done_hb}");
     }
 
     #[test]

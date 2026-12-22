@@ -1806,17 +1806,23 @@ fn summarize_manifest_layers(layers: &[serde_json::Value]) -> Option<RemoteManif
         let Some(size) = layer.get("size").and_then(serde_json::Value::as_u64) else {
             continue;
         };
-        total_bytes = total_bytes.saturating_add(size);
-        layer_count = layer_count.saturating_add(1);
         if let Some(digest) = layer.get("digest").and_then(serde_json::Value::as_str) {
             let hex = digest
                 .strip_prefix("sha256:")
                 .unwrap_or(digest)
                 .to_ascii_lowercase();
             if hex.len() >= 12 {
+                // Container engines download each unique content-addressed blob digest once.
+                // Duplicate layer digests (e.g. repeated 32-byte empty tar layers) would
+                // otherwise make `layer_count` unreachable and over-count `total_bytes`.
+                if layer_sizes.contains_key(&hex) {
+                    continue;
+                }
                 layer_sizes.insert(hex, size);
             }
         }
+        total_bytes = total_bytes.saturating_add(size);
+        layer_count = layer_count.saturating_add(1);
     }
     (layer_count > 0).then_some(RemoteManifestSummary {
         total_bytes,
@@ -2253,13 +2259,17 @@ CACHE ID   CACHE TYPE   SIZE   CREATED   LAST USED   USAGE   SHARED\n\
             "schemaVersion": 2,
             "layers": [
                 { "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "size": 1000000 },
-                { "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "size": 2500000 }
+                { "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "size": 2500000 },
+                { "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "size": 1000000 }
             ]
         }"#;
         match parse_remote_manifest_inspect(single_json, "arm64") {
             Some(ParsedRemoteManifest::Summary(s)) => {
+                // Duplicate layer digests are deduplicated so layer_count and total_bytes
+                // match the unique blobs a container engine actually downloads.
                 assert_eq!(s.total_bytes, 3_500_000);
                 assert_eq!(s.layer_count, 2);
+                assert_eq!(s.layer_sizes.len(), 2);
                 assert_eq!(
                     s.layer_sizes
                         .get("1111111111111111111111111111111111111111111111111111111111111111"),

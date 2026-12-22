@@ -252,8 +252,10 @@ interface PullProgress {
   image: string;
   service?: string | null;
   totalLayers?: number | null;
+  startedLayers?: number;
   downloadedLayers: number;
   completedLayers: number;
+  finalizing?: boolean;
   totalBytes?: number | null;
   downloadedBytes?: number | null;
   lastStatus?: string | null;
@@ -308,18 +310,28 @@ function formatPullSummary(pull: PullProgress): string {
       parts.push(`~${formatBytes(pull.totalBytes)}`);
     }
   }
+  const startedLayers = pull.startedLayers ?? 0;
   if (typeof pull.totalLayers === "number" && pull.totalLayers > 0) {
     if (pull.downloadedLayers > pull.completedLayers) {
       parts.push(
         `${pull.completedLayers}/${pull.totalLayers} layers complete (${pull.downloadedLayers} downloaded)`,
       );
-    } else {
+    } else if (pull.completedLayers > 0 || startedLayers === 0) {
       parts.push(`${pull.completedLayers}/${pull.totalLayers} layers complete`);
+    } else {
+      parts.push(`Copying ${startedLayers}/${pull.totalLayers} layers`);
     }
   } else if (pull.completedLayers > 0) {
     parts.push(
       `${pull.completedLayers} ${pull.completedLayers === 1 ? "layer" : "layers"} copied`,
     );
+  } else if (startedLayers > 0) {
+    parts.push(
+      `Copying ${startedLayers} ${startedLayers === 1 ? "layer" : "layers"}`,
+    );
+  }
+  if (pull.finalizing) {
+    parts.push("Finalizing image…");
   }
   if (parts.length > 0) {
     return parts.join(" · ");
@@ -4647,6 +4659,8 @@ function ProjectCard({
                         typeof status.elapsedSecs === "number"
                           ? formatElapsedSecs(status.elapsedSecs)
                           : null;
+                      // Never display 100% while an image pull is still active
+                      // (layers may still be extracting, or config/manifest writing).
                       const pullBytePercent =
                         pull &&
                         typeof pull.totalBytes === "number" &&
@@ -4654,8 +4668,8 @@ function ProjectCard({
                         typeof pull.downloadedBytes === "number" &&
                         pull.downloadedBytes > 0
                           ? Math.min(
-                              100,
-                              Math.round(
+                              99,
+                              Math.floor(
                                 (pull.downloadedBytes / pull.totalBytes) * 100,
                               ),
                             )
@@ -4663,10 +4677,11 @@ function ProjectCard({
                       const pullLayerPercent =
                         pull &&
                         typeof pull.totalLayers === "number" &&
-                        pull.totalLayers > 0
+                        pull.totalLayers > 0 &&
+                        pull.completedLayers > 0
                           ? Math.min(
-                              100,
-                              Math.round(
+                              99,
+                              Math.floor(
                                 (pull.completedLayers / pull.totalLayers) * 100,
                               ),
                             )

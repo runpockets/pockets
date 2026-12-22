@@ -4917,6 +4917,127 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     }
   });
 
+  it("shows indeterminate progress while Podman copies blobs and never displays 100% during an active pull", async () => {
+    const MIB = 1024 * 1024;
+    const draftProject: Project = {
+      ...DRAFT,
+      phase: "draft",
+      builtImageId: null,
+    };
+    const buildDeferred: { resolve?: (value: unknown) => void } = {};
+    let currentPull: Record<string, unknown> = {
+      image: "itzg/minecraft-server:latest",
+      totalLayers: 24,
+      startedLayers: 24,
+      downloadedLayers: 0,
+      completedLayers: 0,
+      totalBytes: 346 * MIB,
+      downloadedBytes: 0,
+      lastStatus:
+        "Copying blob sha256:b2e8d497320e463e0f91d427d249dbaa070a00ed48241031dc854ef48e747ff4",
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_projects":
+          return [draftProject];
+        case "list_catalog_pockets":
+          return [];
+        case "estimate_project_pull":
+          return {
+            images: [],
+            uncachedCount: 0,
+            totalDownloadBytes: 0,
+            complete: true,
+          };
+        case "build_project":
+          return new Promise((resolve) => {
+            buildDeferred.resolve = resolve;
+          });
+        case "project_build_status":
+          return {
+            state: "running",
+            log: "Copying blob sha256:b2e8d497320e463e0f91d427d249dbaa070a00ed48241031dc854ef48e747ff4\n",
+            truncated: false,
+            error: null,
+            step: "Pulling `mc` (itzg/minecraft-server:latest)",
+            elapsedSecs: 147,
+            pull: currentPull,
+          };
+        case "list_project_revisions":
+          return [];
+        case "pocket_thumb":
+          return null;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    try {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="drafts"
+          workspace={{ project: draftProject, host }}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(
+          within(host).getByRole("button", { name: "Build and start" }),
+        ).toBeTruthy();
+      });
+
+      fireEvent.click(
+        within(host).getByRole("button", { name: "Build and start" }),
+      );
+      fireEvent.click(
+        within(host).getByRole("button", { name: "Technical details" }),
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const bar = await within(host).findByRole("progressbar", {
+        name: "Pulling itzg/minecraft-server:latest",
+      });
+      expect(bar.getAttribute("aria-valuenow")).toBeNull();
+      expect(host.textContent).toContain("~346.0 MiB · Copying 24/24 layers");
+      expect(host.textContent).not.toContain("100%");
+
+      // Once all blobs finish and Podman enters finalizing (Copying config / Writing manifest),
+      // the active pull caps at 99% rather than claiming 100% while still running.
+      currentPull = {
+        image: "itzg/minecraft-server:latest",
+        totalLayers: 24,
+        startedLayers: 24,
+        downloadedLayers: 24,
+        completedLayers: 24,
+        finalizing: true,
+        totalBytes: 346 * MIB,
+        downloadedBytes: 346 * MIB,
+        lastStatus: "Copying config sha256:a660d251af34be70",
+      };
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+
+      expect(bar.getAttribute("aria-valuenow")).toBe("99");
+      expect(host.textContent).toContain("Finalizing image…");
+      expect(host.textContent).not.toContain("100%");
+
+      buildDeferred.resolve?.({ ...draftProject, phase: "installed" });
+    } finally {
+      vi.useRealTimers();
+      host.remove();
+    }
+  });
+
   it("keeps catalog search input padding specific enough to clear the magnifying glass icon", () => {
     expect(liveCss).toMatch(
       /\.catalog-tools\s+\.creation-search-field\s+input\.creation-search\s*\{[^}]*padding:\s*0\s+10px\s+0\s+32px;/,
