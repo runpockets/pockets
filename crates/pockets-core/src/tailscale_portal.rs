@@ -105,7 +105,7 @@ const PORTAL_MANIFEST_JSON: &[u8] = br##"{
 }
 "##;
 
-const HEAD_META_LINKS: &str = r##"<meta name="theme-color" content="#f7f6f3" media="(prefers-color-scheme: light)" />
+const HEAD_META_LINKS: &str = r##"<meta name="theme-color" content="#f9f9f9" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
 <meta name="apple-mobile-web-app-title" content="Pockets" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -1756,21 +1756,21 @@ const BASE_CSS: &str = r#"
 }
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f7f6f3;
-    --chrome: #f7f6f3;
+    --bg: #ffffff;
+    --chrome: #f9f9f9;
     --surface: #ffffff;
-    --hover-surface: #e7e5e0;
-    --border: #dedcd6;
-    --text: #1a1a18;
-    --text-2: #45433f;
-    --dim: #64615b;
-    --ok: #2a7d47;
+    --hover-surface: #efefef;
+    --border: #ebebeb;
+    --text: #0d0d0d;
+    --text-2: #424242;
+    --dim: #6b6b6b;
+    --ok: #1a7f45;
     --on-ok: #ffffff;
     --brand-mark-accent: #35a866;
-    --brand-mark-muted: #aca9a0;
-    --bar-hover: rgba(0, 0, 0, 0.06);
+    --brand-mark-muted: #b0b0b0;
+    --bar-hover: rgba(0, 0, 0, 0.05);
     --scrim: rgba(0, 0, 0, 0.35);
-    --shadow: 0 12px 28px rgba(0, 0, 0, 0.14);
+    --shadow: 0 12px 28px rgba(0, 0, 0, 0.12);
   }
 }
 * { box-sizing: border-box; }
@@ -2441,7 +2441,7 @@ mod tests {
         assert!(BASE_CSS
             .contains(".shell-bar {\n  position: fixed;\n  top: 0;\n  left: 0;\n  right: 0;"));
         assert!(html.contains(
-            r##"name="theme-color" content="#f7f6f3" media="(prefers-color-scheme: light)""##
+            r##"name="theme-color" content="#f9f9f9" media="(prefers-color-scheme: light)""##
         ));
         assert!(html.contains(
             r##"name="theme-color" content="#000000" media="(prefers-color-scheme: dark)""##

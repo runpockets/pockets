@@ -31,7 +31,7 @@ pub(crate) const EDITION_BADGE_DARK_SVG: &str =
 pub(crate) const EDITION_BADGE_LIGHT_SVG: &str =
     include_str!("../../../brand/pockets-edition-light.svg");
 
-pub(crate) const EDITION_AGENTS_NOTE: &str = "When adapting an existing repository with customizable UI, display the **Pockets Edition** badge from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`, keeping the dark icon tile in both modes) next to the app title (see `POCKETS.md`).\n";
+pub(crate) const EDITION_AGENTS_NOTE: &str = "When adapting an existing repository with customizable UI, display the **Pockets Edition** badge from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`) next to the app title (see `POCKETS.md`).\n";
 
 pub(crate) const POCKETS_EDITION_BRANDING_SECTION: &str = "\n\
 ## Pockets Edition branding (adapted repositories)\n\
@@ -42,16 +42,17 @@ Edition** badge next to the application's main title in the header (and\n\
 optionally in the footer or about section):\n\
 \n\
 - **Bundled SVG assets:** `pockets-brand/pockets-edition-dark.svg` (for dark\n\
-  headers/themes) and `pockets-brand/pockets-edition-light.svg` (for light\n\
-  headers/themes). Both variants intentionally keep the **dark** `#111111`\n\
-  rounded Pockets icon tile (`#ECECEC` mark, `#6BCB8B` green bar, `#7A7A76`\n\
-  muted bar) and adapt only the adjacent text (`Pockets` in semibold monospace\n\
-  `#ECECEC` dark / `#1A1A18` light; `Edition` in medium `#6BCB8B` dark /\n\
-  `#2A7D47` light).\n\
+  headers/themes: `#181818` rounded tile with subtle border framing the\n\
+  `#ECECEC` / `#6BCB8B` / `#7A7A76` mark) and\n\
+  `pockets-brand/pockets-edition-light.svg` (for light headers/themes: matching\n\
+  `#FFFFFF` rounded tile with `#DDDAD2` border framing a softer `#3D3C38` /\n\
+  `#35A866` / `#B8B5AC` mark). Adjacent text uses `Pockets` in semibold\n\
+  monospace (`#ECECEC` dark / `#1A1A18` light) and `Edition` in medium\n\
+  (`#6BCB8B` dark / `#2A7D47` light).\n\
 - **Usage:** Copy the SVG asset(s) into the app's public/static directory (and\n\
   make sure `Containerfile` copies them into the final image), or render the\n\
-  same dark icon tile + adaptive text inline so it responds cleanly to light/dark\n\
-  theme toggles. Link the badge to this Pocket's repository (or\n\
+  same theme-aware mark + adaptive text inline so it responds cleanly to\n\
+  light/dark theme toggles. Link the badge to this Pocket's repository (or\n\
   `https://github.com/runpockets/pockets`) with `target=\"_blank\"\n\
   rel=\"noopener noreferrer\"` and accessible label `\"Pockets Edition\"`.\n\
 - **Prebuilt container images:** If this Pocket wraps an unmodified prebuilt\n\
@@ -83,8 +84,8 @@ Read `POCKETS.md` for the Pockets runtime requirements and verification steps.\n
 Work in this folder and preserve `metadata.id` in `pocket.yaml`.\n\
 \n\
 When adapting an existing repository with customizable UI, display the **Pockets Edition**\n\
-badge from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`,\n\
-keeping the dark icon tile in both modes) next to the app title (see `POCKETS.md`).\n\
+badge from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`)\n\
+next to the app title (see `POCKETS.md`).\n\
 \n\
 When documenting this Pocket, write `POCKETS_README.md` (preferred for forks of\n\
 upstream repos so `README.md` stays merge-conflict-free) or update `README.md`,\n\
@@ -462,8 +463,8 @@ pub fn build_ai_prompt(
     if detected_stack == Some("Compose") {
         let edition_step = if include_edition_brand {
             "(6) if this Pocket builds or customizes the app's UI, add the Pockets Edition badge \
-             from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`, \
-             keeping the dark icon tile in both modes) next to the app title; (7) "
+             from `pockets-brand/` (`pockets-edition-dark.svg` / `pockets-edition-light.svg`) \
+             next to the app title; (7) "
         } else {
             "(6) "
         };
@@ -507,7 +508,7 @@ pub fn build_ai_prompt(
          declares any required environment variables under runtimeVariables and any external \
          read-only HTTPS hosts under previewApis in pocket.yaml, {container_step}, and display \
          the Pockets Edition badge from `pockets-brand/` (`pockets-edition-dark.svg` / \
-         `pockets-edition-light.svg`, keeping the dark icon tile in both modes) next to the app \
+         `pockets-edition-light.svg`) next to the app \
          title in the header. \
          Keep metadata.id in pocket.yaml unchanged, verify with `pockets validate` and tests \
          when done, and record a one-line summary in POCKETS_CHANGES.md."
@@ -1345,11 +1346,14 @@ mod tests {
             std::fs::read_to_string(repo.join("pockets-brand/pockets-edition-dark.svg")).unwrap();
         let light_svg =
             std::fs::read_to_string(repo.join("pockets-brand/pockets-edition-light.svg")).unwrap();
-        assert!(dark_svg.contains("fill=\"#111111\""));
+        assert!(dark_svg.contains("fill=\"#181818\""));
         assert!(dark_svg.contains("fill=\"#ECECEC\""));
         assert!(dark_svg.contains("fill=\"#6BCB8B\""));
-        assert!(light_svg.contains("fill=\"#111111\""));
-        assert!(light_svg.contains("fill=\"#1A1A18\""));
+        assert!(!light_svg.contains("fill=\"#111111\""));
+        assert!(light_svg.contains("fill=\"#FFFFFF\""));
+        assert!(light_svg.contains("fill=\"#3D3C38\""));
+        assert!(light_svg.contains("fill=\"#35A866\""));
+        assert!(light_svg.contains("fill=\"#B8B5AC\""));
         assert!(light_svg.contains("fill=\"#2A7D47\""));
     }
 

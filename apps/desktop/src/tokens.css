@@ -84,30 +84,30 @@
 }
 
 :root[data-theme="light"] {
-  --bg: #f7f6f3;
-  --chrome: #efeeea;
+  --bg: #ffffff;
+  --chrome: #f9f9f9;
   --surface: #ffffff;
   --card: #ffffff;
-  --selected: #e7e5e0;
-  --segment-active: #e2e0da;
-  --border: #dedcd6;
-  --border-strong: #d6d3cc;
-  --border-input: #cfccc5;
-  --preview-frame: #bdb9b1; /* stronger in light so a light pocket stays distinct */
-  --text: #1a1a18;
-  --text-2: #45433f;
-  --text-dim: #64615b;
-  --text-faint: #8a877f; /* decorative */
-  --separator: #a8a59e; /* decorative */
-  --ok: #2a7d47;
-  --info: #1d5fd6;
-  --warn: #8f5c00;
-  --danger: #b52b27;
-  --accent: #1a1a18;
-  --on-accent: #f7f6f3;
-  --button-neutral: #eceae5; /* action fill (v2 §8) */
+  --selected: #efefef;
+  --segment-active: #efefef;
+  --border: #ebebeb;
+  --border-strong: #dedede;
+  --border-input: #d6d6d6;
+  --preview-frame: #c9c9c9; /* stronger in light so a light pocket stays distinct */
+  --text: #0d0d0d;
+  --text-2: #424242;
+  --text-dim: #6b6b6b;
+  --text-faint: #8f8f8f; /* decorative */
+  --separator: #bdbdbd; /* decorative */
+  --ok: #1a7f45;
+  --info: #1a5fd6;
+  --warn: #9a5b00;
+  --danger: #c42b27;
+  --accent: #0d0d0d;
+  --on-accent: #ffffff;
+  --button-neutral: #f2f2f2; /* action fill (v2 §8) */
   --brand-mark-accent: #35a866; /* crisp brand green on light chrome */
-  --brand-mark-muted: #aca9a0; /* softer bottom bar so light mark separates cleanly */
+  --brand-mark-muted: #b0b0b0; /* softer bottom bar so light mark separates cleanly */
 }
 
 /* Accent is a user option. Tested alternates — dark #8ab4f8 / #6bcb8b /
