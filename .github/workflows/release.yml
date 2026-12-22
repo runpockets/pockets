@@ -9,7 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  require-ci:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require successful main CI for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/require-ci.sh "$(git rev-parse HEAD)"
+
   build:
+    needs: require-ci
     strategy:
       fail-fast: false
       matrix:

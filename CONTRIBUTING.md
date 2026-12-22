@@ -19,7 +19,12 @@ We're looking for practical, clean, local-first Pockets for [Pockets Hub](https:
 
 ### 2. Core Daemon, CLI & Web UI Pull Requests
 
-1. Fork the repo and create a branch from `main`.
+1. Fork the repo and create a branch from `main`. Install the Node dependencies and enable the push hook once per clone. If you already use custom Git hooks, call `.githooks/pre-push` from your existing hook instead of replacing its configuration.
+   ```sh
+   npm ci
+   git config --local core.hooksPath .githooks
+   ```
+   The hook checks each outgoing branch tip and release tag with Prettier and rustfmt. It reads the committed files in a temporary directory, so commit any formatting fixes before pushing again.
 2. Make focused changes with tests covering new behavior or bug fixes.
 3. Run the verification suite before opening a PR:
    ```sh
@@ -40,6 +45,17 @@ We're looking for practical, clean, local-first Pockets for [Pockets Hub](https:
    - Never expose the Podman socket or arbitrary host paths to Pocket containers.
    - Never interpolate shell strings for Podman, Git, or Tailscale commands (fixed argument arrays only).
    - Keep the daemon loopback-only with strict `Host`, `Origin`, and session-token validation.
+
+## Releasing the Pockets app
+
+Push the release commit to `main` first. Once CI passes, use an authenticated GitHub CLI and run these commands from that commit, replacing the example version.
+
+```sh
+npm run release:tag -- vX.Y.Z
+git push origin refs/tags/vX.Y.Z
+```
+
+The tag command checks the latest push run of `ci.yml` on `main` for the exact commit before creating an annotated tag. The hook repeats the check for any outgoing `v*` tag, including manually created tags. The Release workflow also checks before building any packages. Missing, pending, cancelled or failed CI runs block the release.
 
 ## License
 

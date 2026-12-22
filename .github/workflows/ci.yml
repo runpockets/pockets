@@ -48,5 +48,8 @@ jobs:
       - run: npm ci
       - run: npm run build:web
       - run: cargo fmt --all -- --check
+      - name: Test push and release checks
+        if: runner.os == 'Linux'
+        run: sh scripts/test-release-checks.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace -- --test-threads=4

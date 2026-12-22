@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+# Format the outgoing trees, even when HEAD or the working copy differs.
+root=$(git rev-parse --show-toplevel)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/pockets-push.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+
+while read -r local_ref local_oid remote_ref _; do
+  [ "$local_ref" != "(delete)" ] || continue
+  case "$remote_ref" in
+    refs/heads/*|refs/tags/v*) ;;
+    *) continue ;;
+  esac
+
+  commit=$(git rev-parse --verify "$local_oid^{commit}")
+  case "$remote_ref" in
+    refs/tags/v*) sh scripts/require-ci.sh "$commit" </dev/null ;;
+  esac
+
+  tree="$scratch/$commit"
+  [ ! -d "$tree" ] || continue
+  echo "Checking formatting for $remote_ref ($commit)"
+  if [ ! -x "$root/node_modules/.bin/prettier" ]; then
+    echo "Install Prettier with npm ci before pushing." >&2
+    exit 1
+  fi
+  mkdir "$tree"
+  git archive --format=tar -o "$scratch/source.tar" "$commit"
+  tar -xf "$scratch/source.tar" -C "$tree"
+  (
+    cd "$tree"
+    "$root/node_modules/.bin/prettier" --check .
+    cargo fmt --all -- --check
+  ) </dev/null
+done
