@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 use pockets_core::{
     creation, development_commands, fs_browser, github_install, hub, project_lifecycle,
-    project_preview, resource_monitor, revision_commands, runtime_settings, upstream, AppContext,
+    project_preview, releases, resource_monitor, revision_commands, runtime_settings, upstream,
+    AppContext,
 };
 
 fn parse_args<T: for<'de> Deserialize<'de>>(body: Value) -> Result<T, String> {
@@ -255,6 +256,22 @@ struct ChangeRuntimeSettingsArgs {
     id: String,
     environment: runtime_settings::Environment,
     change: runtime_settings::Change,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishArgs {
+    id: String,
+    plan: releases::ReleasePlan,
+    #[serde(default)]
+    title: String,
+    notes: String,
+}
+
+#[derive(Deserialize)]
+struct ChannelArgs {
+    id: String,
+    channel: upstream::UpdateChannel,
 }
 
 #[derive(Deserialize)]
@@ -524,6 +541,10 @@ pub async fn dispatch(
         | "check_hub_submission"
         | "inspect_github_pocket"
         | "inspect_github_repo"
+        | "prepare_release"
+        | "publish_release"
+        | "set_update_channel"
+        | "add_hub_pocket"
         | "add_github_pocket"
         | "import_github_repo"
         | "inspect_pasted_compose"
@@ -1076,6 +1097,32 @@ async fn dispatch_hub_and_upstream(
             )
         }
 
+        "prepare_release" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(releases::prepare_release(ctx, &args.id).await?)
+        }
+        "publish_release" => {
+            let args: PublishArgs = parse_args(body)?;
+            to_json(
+                releases::publish_release(ctx, &args.id, args.plan, args.title, args.notes).await?,
+            )
+        }
+        "set_update_channel" => {
+            let args: ChannelArgs = parse_args(body)?;
+            to_json(upstream::set_update_channel(ctx, &args.id, args.channel).await?)
+        }
+        "add_hub_pocket" => {
+            let args: AddGitHubArgs = parse_args(body)?;
+            to_json(
+                github_install::add_hub_pocket(
+                    ctx,
+                    &args.source,
+                    args.branch.as_deref(),
+                    args.dest_parent.as_deref().map(fs_browser::expand_tilde),
+                )
+                .await?,
+            )
+        }
         "add_github_pocket" => {
             let args: AddGitHubArgs = parse_args(body)?;
             to_json(

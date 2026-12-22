@@ -191,8 +191,10 @@ export default function HubSubmissionPanel({
           aria-busy={loading || verifying}
         >
           <p className="hint">
-            Publish this Pocket in your own public GitHub repository, verify it
-            against Pockets Hub rules, and open a pull request to{" "}
+            Publish a stable GitHub release with a tag matching{" "}
+            <code>metadata.version</code> (for example, <code>v1.0.0</code>).
+            Tags alone, drafts and prereleases do not qualify. Verify the
+            release and open a pull request to{" "}
             <code>runpockets/pockets-hub</code>. Submissions are queued and
             reviewed in batches; in the meantime, anyone can pull your repo
             directly from <strong>New pocket → GitHub</strong>.
@@ -212,9 +214,8 @@ export default function HubSubmissionPanel({
             <div className="hub-submission-listed">
               <StatusPip tone="ok" word="Listed in Pockets Hub" />
               <p className="hint">
-                This Pocket is already in the Pockets Hub catalog. Push updates
-                to your repository to update its description and version
-                automatically.
+                This Pocket is already in the Pockets Hub catalog. Publish a new
+                stable release to update its listing and notify users.
               </p>
             </div>
           ) : report ? (
@@ -373,6 +374,130 @@ export default function HubSubmissionPanel({
           ) : null}
         </div>
       )}
+    </details>
+  );
+}
+
+interface ReleasePlan {
+  repo: string;
+  branch: string;
+  tag: string;
+  commit: string;
+}
+
+export function PublishRelease({ projectId }: { projectId: string }) {
+  const [plan, setPlan] = useState<ReleasePlan | null>(null);
+  const [title, setTitle] = useState("");
+  const [notes, setNotes] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [url, setUrl] = useState<string | null>(null);
+
+  async function reviewOrPublish() {
+    setBusy(true);
+    setError(null);
+    setUrl(null);
+    try {
+      if (plan) {
+        const link = await invoke<string>("publish_release", {
+          id: projectId,
+          plan,
+          title,
+          notes,
+        });
+        setUrl(link);
+        setPlan(null);
+        setTitle("");
+        setNotes("");
+      } else {
+        setPlan(
+          await invoke<ReleasePlan>("prepare_release", { id: projectId }),
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setPlan(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="pane-details hub-submission">
+      <summary>Publish release</summary>
+      <div className="hub-submission-content" aria-busy={busy}>
+        <p className="hint">
+          Update <code>metadata.version</code> in <code>pocket.yaml</code>,
+          commit and push to GitHub. Sign in with <code>gh auth login</code> on
+          the Pockets host.
+        </p>
+        {plan && (
+          <>
+            <p className="hub-submission-nested-note">
+              Publish <strong>{plan.tag}</strong> from <code>{plan.repo}</code>{" "}
+              on <code>{plan.branch}</code> at{" "}
+              <code>{plan.commit.slice(0, 12)}</code> as the latest stable
+              release. This makes the update available to Stable users.
+            </p>
+            <label className="hub-submission-label">
+              Release title
+              <input
+                type="text"
+                disabled={busy}
+                maxLength={200}
+                placeholder={plan.tag}
+                value={title}
+                onChange={(event) => setTitle(event.currentTarget.value)}
+              />
+            </label>
+            <label className="hub-submission-label">
+              Release notes
+              <textarea
+                rows={4}
+                disabled={busy}
+                maxLength={16000}
+                placeholder="Leave blank to generate notes on GitHub"
+                value={notes}
+                onChange={(event) => setNotes(event.currentTarget.value)}
+              />
+            </label>
+          </>
+        )}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {url && (
+          <p role="status">
+            Release published.{" "}
+            <a href={url} target="_blank" rel="noopener noreferrer">
+              View on GitHub
+            </a>
+          </p>
+        )}
+        <div className="hub-submission-actions">
+          {plan && (
+            <button type="button" disabled={busy} onClick={() => setPlan(null)}>
+              Cancel
+            </button>
+          )}
+          <button
+            type="button"
+            className="button-primary"
+            disabled={busy}
+            onClick={() => void reviewOrPublish()}
+          >
+            {plan
+              ? busy
+                ? "Publishing…"
+                : `Publish ${plan.tag} on GitHub`
+              : busy
+                ? "Checking…"
+                : "Review release"}
+          </button>
+        </div>
+      </div>
     </details>
   );
 }

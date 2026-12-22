@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   isValidBranchRef,
   validateCatalogStructure,
+  validateRemoteRepo,
   validateComposeFile,
   validateContainerfile,
   validateLocalPocketDir,
@@ -642,4 +643,58 @@ test("rejects invalid sources declarations on both v1alpha1 and v1alpha2", () =>
     );
     assert.equal(v2Res.ok, false, `v1alpha2 expected rejection for ${label}`);
   }
+});
+
+test("Hub audits the stable release commit and requires a matching manifest version", async (t) => {
+  const sha = "a".repeat(40);
+  const api = "https://api.github.com/repos/test/pocket";
+  const raw = "https://raw.githubusercontent.com/test/pocket/" + sha;
+  const entry = { repo: "test/pocket", branch: "pockets" };
+  const routes = new Map([
+    [api, { default_branch: "main" }],
+    [api + "/commits/refs/tags/v0.4.0", { sha }],
+    [api + "/compare/" + sha + "...pockets?per_page=1", { status: "ahead" }],
+    [
+      api + "/git/trees/" + sha + "?recursive=1",
+      {
+        tree: ["README.md", "LICENSE", "Containerfile", "pocket.yaml"].map(
+          (path) => ({ type: "blob", path, size: 100 }),
+        ),
+      },
+    ],
+    [raw + "/pocket.yaml", VALID_MANIFEST],
+    [raw + "/Containerfile", VALID_CONTAINERFILE],
+  ]);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const data = routes.get(url);
+    return data === undefined
+      ? new Response("", { status: 404 })
+      : typeof data === "string"
+        ? new Response(data)
+        : Response.json(data);
+  });
+  const latest = api + "/releases/latest";
+  const release = { tag_name: "v0.4.0", draft: false, prerelease: false };
+  assert.match(
+    (await validateRemoteRepo(entry)).errors[0],
+    /stable GitHub release/,
+  );
+  for (const flag of ["draft", "prerelease"]) {
+    routes.set(latest, { ...release, [flag]: true });
+    assert.equal((await validateRemoteRepo(entry)).ok, false);
+  }
+  routes.set(latest, release);
+  assert.deepEqual((await validateRemoteRepo(entry)).errors, []);
+  routes.set(
+    raw + "/pocket.yaml",
+    VALID_MANIFEST.replace("version: 0.4.0", "version: 0.5.0"),
+  );
+  assert.match(
+    (await validateRemoteRepo(entry)).errors[0],
+    /must match metadata.version/,
+  );
+  assert.equal(
+    (await validateRemoteRepo({ ...entry, branch: "missing" })).ok,
+    false,
+  );
 });

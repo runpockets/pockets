@@ -2,7 +2,7 @@
 
 The curated repository index for [Pockets](https://github.com/runpockets/pockets).
 
-Each Pocket lives in its own independent GitHub repository. This repository only maintains `catalog.json`, which Pockets fetches to populate the **Pockets Hub** section on the **New pocket** screen. Each card's title, version, and description are pulled directly from the listed repo's live `pocket.yaml`.
+Each Pocket lives in its own independent GitHub repository. This repository only maintains `catalog.json`, which Pockets fetches to populate the **Pockets Hub** section on the **New pocket** screen. Each card's title, version, and description are pulled directly from the latest stable release of the listed repository. Users can opt into tracking branch commits instead.
 
 ## Submitting a Pocket
 
@@ -15,7 +15,8 @@ Each Pocket lives in its own independent GitHub repository. This repository only
    ```sh
    node scripts/validate-catalog.mjs --local /path/to/your-pocket
    ```
-3. Open a Pull Request adding your repository to `catalog.json` with `"verified": false` (Pockets pre-fills this snippet for you under **Manage → Submit to Pockets Hub**):
+3. Publish a stable GitHub release from your Pocket branch. Its tag must match the released `pocket.yaml` version, for example `v1.2.0` for `metadata.version: "1.2.0"`. A tag alone, a draft or a prerelease does not qualify. You can use **Publish release** in the Pocket workspace or create the release on GitHub.
+4. Open a Pull Request adding your repository to `catalog.json` with `"verified": false` (Pockets pre-fills this snippet for you under **Manage → Submit to Pockets Hub**):
    ```json
    {
      "repo": "your-username/your-pocket",
@@ -25,7 +26,7 @@ Each Pocket lives in its own independent GitHub repository. This repository only
      "verified": false
    }
    ```
-   (`branch` is optional — omit it to use your repository's default branch, or set it when adapting an upstream fork on a dedicated branch while keeping `main`/`master` clean for upstream updates. `name` and `description` are optional fallback fields used if the repo is unreachable — Pockets automatically pulls the live values from your `pocket.yaml`.)
+   (`branch` is optional — omit it to use your repository's default branch, or set it when adapting an upstream fork on a dedicated branch while keeping `main`/`master` clean for upstream updates. `name` and `description` are optional fallback fields used if the repo is unreachable — Pockets automatically pulls the values from the released `pocket.yaml`.)
 
 Automated CI validates every pull request against the strict validator in `scripts/validate-catalog.mjs` before maintainer review.
 

@@ -27,8 +27,8 @@ const CLONE_TIMEOUT: Duration = Duration::from_secs(60);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
 const IMAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ROOT_FILE_BYTES: usize = 128 * 1024;
-const RAW_GITHUB_BASE: &str = "https://raw.githubusercontent.com";
-const GITHUB_API_BASE: &str = "https://api.github.com";
+pub(crate) const RAW_GITHUB_BASE: &str = "https://raw.githubusercontent.com";
+pub(crate) const GITHUB_API_BASE: &str = "https://api.github.com";
 const GHCR_BASE: &str = "https://ghcr.io";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,17 +633,6 @@ pub(crate) async fn fetch_validated_remote_pocket(
     fetch_validated_remote_pocket_from_bases(client, RAW_GITHUB_BASE, GITHUB_API_BASE, repo).await
 }
 
-pub(crate) async fn fetch_validated_manifest_and_containerfile_from_bases(
-    client: &reqwest::Client,
-    raw_base: &str,
-    api_base: &str,
-    repo: &GitHubRepo,
-) -> Result<(Manifest, Option<String>), String> {
-    fetch_validated_remote_pocket_from_bases(client, raw_base, api_base, repo)
-        .await
-        .map(|assets| (assets.manifest, assets.containerfile))
-}
-
 #[allow(dead_code)]
 pub(crate) async fn fetch_validated_manifest_from_bases(
     client: &reqwest::Client,
@@ -666,17 +655,22 @@ pub(crate) async fn fetch_validated_manifest(
     fetch_validated_manifest_from_bases(client, RAW_GITHUB_BASE, GITHUB_API_BASE, repo).await
 }
 
-pub(crate) async fn fetch_validated_manifest_and_containerfile(
+pub(crate) async fn released_assets(
     client: &reqwest::Client,
+    raw: &str,
+    api: &str,
     repo: &GitHubRepo,
-) -> Result<(Manifest, Option<String>), String> {
-    fetch_validated_manifest_and_containerfile_from_bases(
-        client,
-        RAW_GITHUB_BASE,
-        GITHUB_API_BASE,
-        repo,
-    )
-    .await
+) -> Result<RemotePocketAssets, String> {
+    let release = crate::releases::latest(client, api, repo).await?;
+    let git_ref = format!("refs/tags/{}", release.tag);
+    let url = format!("{raw}/{}/{git_ref}/pocket.yaml", repo.display_slug());
+    let RawFileResult::Found(yaml) = fetch_bounded_raw_file(client, &url, "pocket.yaml").await?
+    else {
+        return Err(format!("Release {} is missing pocket.yaml.", release.tag));
+    };
+    let assets = validate_remote_pocket_assets(client, raw, repo, &git_ref, &yaml).await?;
+    release.check_version(&assets.manifest.metadata.version)?;
+    Ok(assets)
 }
 
 fn normalized_slug(raw: &str) -> String {
@@ -901,11 +895,49 @@ pub async fn add_github_pocket(
     add_github_pocket_from_url(ctx, &repo, &clone_url, dest_parent).await
 }
 
+/// Hub installs always start at a published release. Keep a normal local
+/// branch so opting into commit tracking later doesn't require a new clone.
+pub async fn add_hub_pocket(
+    ctx: &AppContext,
+    source: &str,
+    branch: Option<&str>,
+    dest_parent: Option<PathBuf>,
+) -> Result<Project, String> {
+    let repo = parse_github_repo(source)?.with_branch(branch)?;
+    let client = http_client(INSPECT_TIMEOUT)?;
+    let release = crate::releases::latest(&client, GITHUB_API_BASE, &repo).await?;
+    let tracking = match repo.branch.clone() {
+        Some(branch) => branch,
+        None => probe_github_repo_branch(&client, GITHUB_API_BASE, &repo)
+            .await?
+            .filter(|b| valid_branch_ref(b))
+            .ok_or("Could not determine the default GitHub branch.")?,
+    };
+    clone_pocket(
+        ctx,
+        &repo,
+        &repo.clone_url(),
+        dest_parent,
+        Some((release, tracking)),
+    )
+    .await
+}
+
 async fn add_github_pocket_from_url(
     ctx: &AppContext,
     repo: &GitHubRepo,
     clone_url: &str,
     dest_parent: Option<PathBuf>,
+) -> Result<Project, String> {
+    clone_pocket(ctx, repo, clone_url, dest_parent, None).await
+}
+
+async fn clone_pocket(
+    ctx: &AppContext,
+    repo: &GitHubRepo,
+    clone_url: &str,
+    dest_parent: Option<PathBuf>,
+    stable: Option<(crate::releases::Release, String)>,
 ) -> Result<Project, String> {
     let git = find_git()?;
 
@@ -932,6 +964,11 @@ async fn add_github_pocket_from_url(
                 crate::fs_browser::abbreviate_home_dir(&dest)
             ));
         }
+    }
+
+    // Never adopt an existing development checkout as a released snapshot.
+    if stable.is_some() && dest.exists() {
+        return Err(format!("{} already exists. Manage the existing Pocket or choose a clean destination for the release.", dest.display()));
     }
 
     // If this exact repository was already cloned earlier, relink it cleanly.
@@ -971,14 +1008,50 @@ async fn add_github_pocket_from_url(
     ));
     let mut staging_guard = StagingDirGuard::new(staging.clone());
 
-    run_git_clone(&git, clone_url, repo.branch.as_deref(), &staging).await?;
+    let clone_ref = stable
+        .as_ref()
+        .map(|(r, _)| r.tag.as_str())
+        .or(repo.branch.as_deref());
+    run_git_clone(&git, clone_url, clone_ref, &staging).await?;
+    let is_stable = stable.is_some();
 
     // Validate the cloned Pocket before claiming `dest` so an invalid repo
     // never lands at the final destination path.
     let staging_check = staging.clone();
     let display_slug = repo.display_slug();
     tokio::task::spawn_blocking(move || {
-        crate::source::capture_approved(&staging_check, "the cloned repository")
+        let (_, manifest, _) =
+            crate::source::capture_approved(&staging_check, "the cloned repository")?;
+        if let Some((release, branch)) = stable {
+            use crate::git::run_text;
+            release.check_version(&manifest.metadata.version)?;
+            let dir = &staging_check;
+            let tag = format!("refs/tags/{}^{{commit}}", release.tag);
+            if run_text(&git, dir, &["rev-parse", "--verify", &tag])?
+                != run_text(&git, dir, &["rev-parse", "HEAD"])?
+            {
+                return Err("The checkout does not match the published release tag.".to_owned());
+            }
+            run_text(&git, dir, &["checkout", "-b", &branch])?;
+            let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+            run_text(
+                &git,
+                dir,
+                &[
+                    "config",
+                    "--local",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    &spec,
+                ],
+            )?;
+            run_text(
+                &git,
+                dir,
+                &["config", "--local", "pockets.updateChannel", "stable"],
+            )?;
+        }
+        Ok::<_, String>(())
     })
     .await
     .map_err(|_| "Validating the GitHub Pocket was interrupted.".to_owned())?
@@ -990,6 +1063,9 @@ async fn add_github_pocket_from_url(
         .try_claim()
         .ok_or("Wait for the current Build/Update to finish before adding a Pocket.")?;
 
+    if is_stable && dest.exists() {
+        return Err("This Pocket was added while cloning. Open it from your dashboard.".into());
+    }
     let claimed_dest = if dest.exists() {
         // Another request created `dest` concurrently; discard our staging
         // checkout and reuse `dest` if it is a valid Pocket.
@@ -1009,7 +1085,7 @@ async fn add_github_pocket_from_url(
             }
             Err(rename_err) => {
                 staging_guard.cleanup_now();
-                if dest.is_dir() && dest.join("pocket.yaml").is_file() {
+                if !is_stable && dest.is_dir() && dest.join("pocket.yaml").is_file() {
                     false
                 } else if dest.exists() {
                     return Err(format!(
@@ -3086,6 +3162,61 @@ storage:
         run(&["add", "pocket.yaml", "Containerfile"], &work);
         run(&["commit", "-m", "initial"], &work);
         format!("file://{}", work.display())
+    }
+
+    #[tokio::test]
+    async fn hub_clone_uses_annotated_release_and_can_follow_branch_later() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed_url = init_local_pocket_repo(temp.path());
+        let seed = temp.path().join("seed-repo");
+        let ctx = AppContext::new(temp.path().join("data"));
+        let repo = parse_github_repo("runpockets/coinkiwi").unwrap();
+        let git = find_git().unwrap();
+        let run = |dir: &Path, args: &[&str]| crate::git::run_text(&git, dir, args).unwrap();
+        run(&seed, &["config", "user.name", "Pockets Test"]);
+        run(&seed, &["config", "user.email", "test@example.org"]);
+        run(&seed, &["tag", "-a", "v0.2.0", "-m", "stable"]);
+        let sha = run(&seed, &["rev-parse", "HEAD"]);
+        std::fs::write(seed.join("Containerfile"), "FROM scratch\n# unreleased\n").unwrap();
+        run(&seed, &["commit", "-am", "Work in progress"]);
+        let release: crate::releases::Release =
+            serde_json::from_str(r#"{"tag_name":"v0.2.0","draft":false,"prerelease":false}"#)
+                .unwrap();
+        let project = clone_pocket(&ctx, &repo, &seed_url, None, Some((release, "main".into())))
+            .await
+            .unwrap();
+        let folder = development::folder(&ctx.store(), &project.id).unwrap();
+        assert_eq!(run(&folder, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(
+            run(&folder, &["config", "--local", "pockets.updateChannel"]),
+            "stable"
+        );
+        assert_eq!(run(&folder, &["branch", "--show-current"]), "main");
+        run(&folder, &["fetch", "--no-tags", "origin"]);
+        assert_eq!(
+            run(&folder, &["rev-parse", "origin/main"]),
+            run(&seed, &["rev-parse", "HEAD"])
+        );
+        run(
+            &folder,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/runpockets/coinkiwi.git",
+            ],
+        );
+        let plan = crate::releases::prepare_release(&ctx, &project.id)
+            .await
+            .unwrap();
+        assert_eq!(plan.tag, "v0.2.0");
+        assert_eq!(plan.commit, sha);
+        assert_eq!(plan.repo, "runpockets/coinkiwi");
+        std::fs::write(folder.join("untracked"), "draft").unwrap();
+        assert!(crate::releases::prepare_release(&ctx, &project.id)
+            .await
+            .unwrap_err()
+            .contains("Commit and push"));
     }
 
     #[tokio::test]

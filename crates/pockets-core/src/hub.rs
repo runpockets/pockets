@@ -18,9 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::development;
 use crate::git;
 use crate::github_install::{
-    fetch_validated_manifest_and_containerfile, fetch_validated_remote_pocket,
-    fetch_validated_remote_pocket_from_bases, find_existing_project_for_repo, http_client,
-    parse_github_repo, read_response_bounded, valid_branch_ref, GitHubRepo,
+    find_existing_project_for_repo, http_client, parse_github_repo, read_response_bounded,
+    released_assets, valid_branch_ref, GitHubRepo, GITHUB_API_BASE, RAW_GITHUB_BASE,
 };
 use crate::manifest::{Architecture, PreviewApi, RuntimeVariable};
 use crate::AppContext;
@@ -230,12 +229,8 @@ async fn enrich_entry(
     let repo = parse_github_repo(&entry.repo)
         .and_then(|r| r.with_branch(entry.branch.as_deref()))
         .ok()?;
-    let assets_result = match custom_bases {
-        Some((raw_base, api_base)) => {
-            fetch_validated_remote_pocket_from_bases(client, raw_base, api_base, &repo).await
-        }
-        None => fetch_validated_remote_pocket(client, &repo).await,
-    };
+    let (raw, api) = custom_bases.unwrap_or((RAW_GITHUB_BASE, GITHUB_API_BASE));
+    let assets_result = released_assets(client, raw, api, &repo).await;
 
     match assets_result {
         Ok(assets) => {
@@ -1098,7 +1093,7 @@ pub async fn check_hub_submission(
             };
             checks.push(SubmissionCheck {
                 id: "github".into(),
-                label: "Public GitHub repository".into(),
+                label: "Published GitHub release".into(),
                 status: "fail".into(),
                 detail,
             });
@@ -1106,7 +1101,7 @@ pub async fn check_hub_submission(
         Some(Err(err)) => {
             checks.push(SubmissionCheck {
                 id: "github".into(),
-                label: "Public GitHub repository".into(),
+                label: "Published GitHub release".into(),
                 status: "fail".into(),
                 detail: err,
             });
@@ -1127,7 +1122,7 @@ pub async fn check_hub_submission(
                 let prefix = nested_in_parent_prefix.as_deref().unwrap_or("pocket");
                 checks.push(SubmissionCheck {
                     id: "github".into(),
-                    label: "Public GitHub repository".into(),
+                    label: "Published GitHub release".into(),
                     status: "fail".into(),
                     detail: format!(
                         "{slug} is the parent Git repository containing this '{prefix}/' subfolder. Publish only this Pocket folder to its own standalone GitHub repository so users don't pull the original project."
@@ -1138,8 +1133,10 @@ pub async fn check_hub_submission(
                 resolved_branch = repo.branch.clone();
                 if verify_remote {
                     let client = http_client(HUB_FETCH_TIMEOUT)?;
-                    match fetch_validated_manifest_and_containerfile(&client, &repo).await {
-                        Ok((remote_manifest, remote_containerfile)) => {
+                    match released_assets(&client, RAW_GITHUB_BASE, GITHUB_API_BASE, &repo).await {
+                        Ok(assets) => {
+                            let remote_manifest = assets.manifest;
+                            let remote_containerfile = assets.containerfile;
                             let remote_cf_issues = remote_containerfile
                                 .as_deref()
                                 .map(audit_containerfile)
@@ -1147,7 +1144,7 @@ pub async fn check_hub_submission(
                             if remote_manifest.metadata.id != project.manifest.metadata.id {
                                 checks.push(SubmissionCheck {
                                     id: "github".into(),
-                                    label: "Public GitHub repository".into(),
+                                    label: "Published GitHub release".into(),
                                     status: "fail".into(),
                                     detail: format!(
                                         "Remote {slug}{branch_label} has metadata.id '{}' which differs from local '{}'.",
@@ -1157,7 +1154,7 @@ pub async fn check_hub_submission(
                             } else if !remote_cf_issues.is_empty() {
                                 checks.push(SubmissionCheck {
                                     id: "github".into(),
-                                    label: "Public GitHub repository".into(),
+                                    label: "Published GitHub release".into(),
                                     status: "fail".into(),
                                     detail: format!(
                                         "Remote {slug}{branch_label} Containerfile failed security checks (push your latest fixes): {}",
@@ -1190,10 +1187,10 @@ pub async fn check_hub_submission(
                                 };
                                 checks.push(SubmissionCheck {
                                     id: "github".into(),
-                                    label: "Public GitHub repository".into(),
+                                    label: "Published GitHub release".into(),
                                     status: "pass".into(),
                                     detail: format!(
-                                        "Verified public repo {slug}{branch_label} ({asset_summary})."
+                                        "Verified stable release of {slug}{branch_label} ({asset_summary})."
                                     ),
                                 });
                             }
@@ -1201,7 +1198,7 @@ pub async fn check_hub_submission(
                         Err(err) => {
                             checks.push(SubmissionCheck {
                                 id: "github".into(),
-                                label: "Public GitHub repository".into(),
+                                label: "Published GitHub release".into(),
                                 status: "fail".into(),
                                 detail: err,
                             });
@@ -1210,10 +1207,10 @@ pub async fn check_hub_submission(
                 } else {
                     checks.push(SubmissionCheck {
                         id: "github".into(),
-                        label: "Public GitHub repository".into(),
+                        label: "Published GitHub release".into(),
                         status: "pending".into(),
                         detail: format!(
-                            "Using {slug}{branch_label}. Click Verify GitHub repo to check the pushed repository before opening a PR."
+                            "Using {slug}{branch_label}. Publish a stable GitHub release with a tag matching metadata.version, then click Verify GitHub repo."
                         ),
                     });
                 }
@@ -1247,8 +1244,11 @@ pub async fn check_hub_submission(
     };
 
     let has_failures = checks.iter().any(|c| c.status == "fail");
-    let ready_to_submit =
-        !has_failures && resolved_repo.is_some() && !already_in_hub && !submitted_parent_repo;
+    let ready_to_submit = remote_verified
+        && !has_failures
+        && resolved_repo.is_some()
+        && !already_in_hub
+        && !submitted_parent_repo;
 
     #[derive(Serialize)]
     struct CatalogEntrySnippet<'a> {
@@ -1400,12 +1400,17 @@ storage:
         let base = spawn_mock_http(vec![
             ("/catalog.json", 200, REMOTE_CATALOG),
             (
-                "/runpockets/coinkiwi/HEAD/pocket.yaml",
+                "/repos/runpockets/coinkiwi/releases/latest",
+                200,
+                r#"{"tag_name":"v0.4.0","draft":false,"prerelease":false}"#,
+            ),
+            (
+                "/runpockets/coinkiwi/refs/tags/v0.4.0/pocket.yaml",
                 200,
                 COINKIWI_MANIFEST,
             ),
             (
-                "/runpockets/coinkiwi/HEAD/Containerfile",
+                "/runpockets/coinkiwi/refs/tags/v0.4.0/Containerfile",
                 200,
                 "FROM node:22-alpine\n",
             ),
@@ -1712,7 +1717,15 @@ storage:
             .expect("security check");
         assert_eq!(sec_check.label, "Compose security");
         assert_eq!(sec_check.status, "pass", "detail: {}", sec_check.detail);
-        assert!(report.ready_to_submit, "checks: {:?}", report.checks);
+        assert!(
+            !report.ready_to_submit,
+            "Remote release verification is required"
+        );
+        assert!(
+            !report.checks.iter().any(|c| c.status == "fail"),
+            "{:?}",
+            report.checks
+        );
         let snippet_raw = report
             .catalog_entry_json
             .as_deref()
@@ -1823,12 +1836,17 @@ compose:
         let base = spawn_mock_http(vec![
             ("/catalog.json", 200, BRANCH_CATALOG),
             (
-                "/alice/upstream-fork/refs/heads/pockets/pocket.yaml",
+                "/repos/alice/upstream-fork/releases/latest",
+                200,
+                r#"{"tag_name":"v0.4.0","draft":false,"prerelease":false}"#,
+            ),
+            (
+                "/alice/upstream-fork/refs/tags/v0.4.0/pocket.yaml",
                 200,
                 COINKIWI_MANIFEST,
             ),
             (
-                "/alice/upstream-fork/refs/heads/pockets/Containerfile",
+                "/alice/upstream-fork/refs/tags/v0.4.0/Containerfile",
                 200,
                 "FROM node:22-alpine\nUSER node\n",
             ),

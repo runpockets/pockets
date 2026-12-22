@@ -225,3 +225,12 @@
 .upstream-diff-link:hover {
   background: var(--selected);
 }
+
+.upstream-channel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  align-items: center;
+  font-size: 13px;
+  color: var(--text-2);
+}

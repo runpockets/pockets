@@ -735,3 +735,30 @@ describe("UpstreamUpdates", () => {
     expect(copied).toContain("pockets validate");
   });
 });
+
+it("changes the update channel without pulling or rebuilding", async () => {
+  invokeMock
+    .mockResolvedValueOnce({
+      ...UPDATE_AVAILABLE,
+      channel: "stable",
+      latestRef: "v0.5.0",
+    })
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ ...UPDATE_AVAILABLE, channel: "commits" });
+  render(<UpstreamUpdates projectId="p1" workingDigest="abc" built />);
+  const select = (await screen.findByLabelText(
+    "Update channel",
+  )) as HTMLSelectElement;
+  expect(select.value).toBe("stable");
+  fireEvent.change(select, { target: { value: "commits" } });
+  await waitFor(() => expect(select.value).toBe("commits"));
+  expect(invokeMock).toHaveBeenCalledWith("set_update_channel", {
+    id: "p1",
+    channel: "commits",
+  });
+  expect(invokeMock).toHaveBeenLastCalledWith("check_project_upstream", {
+    id: "p1",
+    force: true,
+  });
+  expect(invokeMock).toHaveBeenCalledTimes(3);
+});

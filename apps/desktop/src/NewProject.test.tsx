@@ -164,7 +164,7 @@ describe("New project", () => {
   it("keeps pending imports and their errors visible while navigating by keyboard", async () => {
     let fail!: (e: Error) => void;
     stubInvoke({
-      add_github_pocket: () =>
+      add_hub_pocket: () =>
         new Promise((_resolve, reject) => {
           fail = reject;
         }),
@@ -719,7 +719,7 @@ describe("New project", () => {
       id: "coinkiwi-id",
       manifest: { metadata: { name: "CoinKiwi" } },
     };
-    stubInvoke({ add_github_pocket: () => coinKiwiProject });
+    stubInvoke({ add_hub_pocket: () => coinKiwiProject });
     const { onCreated } = renderForm();
 
     const hubPanel = screen.getByRole("tabpanel", { name: "Pockets Hub" });
@@ -745,12 +745,43 @@ describe("New project", () => {
         within(hubPanel).getByRole("button", { name: "Add to Pockets" }),
       );
     });
-    expect(native).toHaveBeenCalledWith("add_github_pocket", {
+    expect(native).toHaveBeenCalledWith("add_hub_pocket", {
       source: "runpockets/coinkiwi",
     });
     expect(onCreated).toHaveBeenCalledWith({
       ...coinKiwiProject,
       developmentLinked: true,
+    });
+  });
+
+  it("requires explicit commit tracking if a Hub listing has no verified stable release", async () => {
+    stubInvoke({
+      list_hub_pockets: () => ({
+        ...hubCatalog,
+        pockets: [
+          {
+            ...hubCatalog.pockets[0],
+            metadataSource: "catalog",
+            version: null,
+          },
+        ],
+      }),
+      add_github_pocket: () => project,
+    });
+    renderForm();
+    const select = (await screen.findByLabelText(
+      "Update channel for CoinKiwi",
+    )) as HTMLSelectElement;
+    expect(select.value).toBe("stable");
+    const add = screen.getByRole("button", {
+      name: "Add to Pockets",
+    }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    fireEvent.change(select, { target: { value: "commits" } });
+    expect(add.disabled).toBe(false);
+    await act(async () => fireEvent.click(add));
+    expect(native).toHaveBeenCalledWith("add_github_pocket", {
+      source: "runpockets/coinkiwi",
     });
   });
 
@@ -1437,7 +1468,7 @@ describe("New project", () => {
           },
         ],
       }),
-      add_github_pocket: () => forkProject,
+      add_hub_pocket: () => forkProject,
     });
 
     const onCreated = vi.fn();
@@ -1469,7 +1500,7 @@ describe("New project", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Add to Pockets" }));
     });
-    expect(native).toHaveBeenCalledWith("add_github_pocket", {
+    expect(native).toHaveBeenCalledWith("add_hub_pocket", {
       source: "alice/upstream-fork",
       branch: "pockets",
     });

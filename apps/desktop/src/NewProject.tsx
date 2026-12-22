@@ -331,10 +331,16 @@ function HubPocketCard({
   runtimeOverview?: MemoryRuntimeOverview | null;
   busy: boolean;
   isPulling: boolean;
-  onPullRepo: (repo: string, branch?: string | null) => void;
+  onPullRepo: (
+    repo: string,
+    branch: string | null | undefined,
+    commits: boolean,
+  ) => void;
   onSelectProject?: (id: string) => void;
 }) {
+  const [commits, setCommits] = useState(false);
   const alreadyAdded = Boolean(pocket.existingProjectId);
+  const stableUnavailable = !commits && pocket.metadataSource === "catalog";
   const repoLabel = formatRepoSpec(pocket.repo, pocket.branch);
   const ramFact = formatHubRamFact(
     pocket.memoryBudgetBytes,
@@ -359,7 +365,7 @@ function HubPocketCard({
             />
             <h3 className="new-project-hub-name">{pocket.name}</h3>
           </div>
-          {pocket.version && (
+          {!commits && pocket.version && (
             <span className="new-project-hub-version">
               {formatVersionTag(pocket.version)}
             </span>
@@ -390,7 +396,7 @@ function HubPocketCard({
           ) : (
             <span className="new-project-hub-source-text">{repoLabel}</span>
           )}
-          {ramFact && (
+          {!commits && ramFact && (
             <>
               <span className="new-project-hub-facts-sep" aria-hidden="true">
                 ·
@@ -399,6 +405,22 @@ function HubPocketCard({
             </>
           )}
         </p>
+        {!alreadyAdded && (
+          <label className="new-project-hub-channel">
+            Update channel
+            <select
+              aria-label={`Update channel for ${pocket.name}`}
+              value={commits ? "commits" : "stable"}
+              disabled={busy}
+              onChange={(event) =>
+                setCommits(event.currentTarget.value === "commits")
+              }
+            >
+              <option value="stable">Stable releases</option>
+              <option value="commits">Latest commits</option>
+            </select>
+          </label>
+        )}
       </div>
 
       <div className="new-project-hub-footer">
@@ -418,7 +440,15 @@ function HubPocketCard({
           </>
         ) : (
           <>
-            {!pocket.hostSupported && pocket.hostError ? (
+            {stableUnavailable ? (
+              <span className="new-project-hub-foot-warn">
+                Stable release unavailable
+              </span>
+            ) : commits ? (
+              <span className="new-project-hub-foot-warn">
+                Includes unreleased changes
+              </span>
+            ) : !pocket.hostSupported && pocket.hostError ? (
               <span className="new-project-hub-foot-error">
                 {pocket.hostError}
               </span>
@@ -437,8 +467,10 @@ function HubPocketCard({
             <button
               type="button"
               className="button-primary new-project-hub-action"
-              disabled={busy || !pocket.hostSupported}
-              onClick={() => onPullRepo(pocket.repo, pocket.branch)}
+              disabled={
+                busy || stableUnavailable || (!commits && !pocket.hostSupported)
+              }
+              onClick={() => onPullRepo(pocket.repo, pocket.branch, commits)}
             >
               {isPulling ? "Adding…" : "Add to Pockets"}
             </button>
@@ -804,7 +836,7 @@ export default function NewProject({
 
   async function pullGitHubRepo(
     source: string,
-    origin: "hub" | "github" = "hub",
+    origin: "hub" | "hubCommits" | "github" = "hub",
     branch?: string | null,
   ) {
     const trimmed = source.trim();
@@ -824,7 +856,10 @@ export default function NewProject({
       if (trimmedBranch) {
         payload.branch = trimmedBranch;
       }
-      const project = await invoke<Project>("add_github_pocket", payload);
+      const project = await invoke<Project>(
+        origin === "hub" ? "add_hub_pocket" : "add_github_pocket",
+        payload,
+      );
       onCreated({ ...project, developmentLinked: true });
     } catch (failure) {
       if (mounted.current) {
@@ -1427,8 +1462,9 @@ export default function NewProject({
                 className="new-project-tabpanel"
               >
                 <p className="hint">
-                  Ready-to-run Pockets. Pulling copies the source without
-                  running it.
+                  Stable follows published releases. Latest commits follows the
+                  repository branch. You can switch channels later under
+                  Updates.
                 </p>
 
                 {hubLoading && hubPockets.length === 0 ? (
@@ -1449,8 +1485,12 @@ export default function NewProject({
                           runtimeOverview={runtimeOverview}
                           busy={busy}
                           isPulling={pullingRepo === pocketKey}
-                          onPullRepo={(repo, branch) =>
-                            void pullGitHubRepo(repo, "hub", branch)
+                          onPullRepo={(repo, branch, commits) =>
+                            void pullGitHubRepo(
+                              repo,
+                              commits ? "hubCommits" : "hub",
+                              branch,
+                            )
                           }
                           onSelectProject={onSelectProject}
                         />

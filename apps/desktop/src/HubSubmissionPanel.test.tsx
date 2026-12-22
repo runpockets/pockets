@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { invoke } from "./api";
 import HubSubmissionPanel, {
+  PublishRelease,
   type HubSubmissionReport,
 } from "./HubSubmissionPanel";
 
@@ -190,4 +191,42 @@ describe("HubSubmissionPanel", () => {
       verifyRemote: true,
     });
   });
+});
+
+it("reviews a specific commit and publishes only on explicit confirmation", async () => {
+  const plan = {
+    repo: "alice/habit-tracker",
+    branch: "main",
+    tag: "v1.0.0",
+    commit: "a".repeat(40),
+  };
+  native
+    .mockReset()
+    .mockResolvedValueOnce(plan)
+    .mockResolvedValueOnce(
+      "https://github.com/alice/habit-tracker/releases/tag/v1.0.0",
+    );
+  render(<PublishRelease projectId="p1" />);
+  fireEvent.click(screen.getByText("Publish release"));
+  fireEvent.click(screen.getByRole("button", { name: "Review release" }));
+  expect(await screen.findByText("aaaaaaaaaaaa")).toBeTruthy();
+  expect(native).toHaveBeenCalledTimes(1);
+  expect(native).toHaveBeenCalledWith("prepare_release", { id: "p1" });
+  fireEvent.change(screen.getByLabelText("Release title"), {
+    target: { value: "Habit Tracker v1.0.0" },
+  });
+  fireEvent.change(screen.getByLabelText("Release notes"), {
+    target: { value: "New features" },
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Publish v1.0.0 on GitHub" }),
+  );
+  expect(await screen.findByText("View on GitHub")).toBeTruthy();
+  expect(native).toHaveBeenLastCalledWith("publish_release", {
+    id: "p1",
+    plan,
+    title: "Habit Tracker v1.0.0",
+    notes: "New features",
+  });
+  cleanup();
 });

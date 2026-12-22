@@ -54,6 +54,7 @@ pub mod project_lifecycle;
 pub mod project_preview;
 pub mod project_updates;
 pub mod projects;
+pub mod releases;
 pub mod resource_monitor;
 pub mod revision_commands;
 pub mod revisions;

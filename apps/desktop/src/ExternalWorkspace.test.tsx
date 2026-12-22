@@ -39,6 +39,7 @@ vi.mock("./PreviewNetworkSettings", () => ({
   default: () => <div data-testid="preview-network" />,
 }));
 vi.mock("./HubSubmissionPanel", () => ({
+  PublishRelease: () => null,
   default: () => <div data-testid="hub-submission" />,
 }));
 

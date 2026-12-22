@@ -30,9 +30,11 @@ body:
     attributes:
       label: Readiness checks
       options:
-        - label: Repository is public and contains root `pocket.yaml`, `Containerfile`, `README.md`, and `LICENSE`
+        - label: Published a stable GitHub release with a tag matching `metadata.version` in the released `pocket.yaml`
           required: true
-        - label: "`Containerfile` ends with a non-root `USER` and contains no hardcoded secrets"
+        - label: Repository is public and contains root `pocket.yaml`, a README, a license and the required build or Compose files
+          required: true
+        - label: "The Containerfile or Compose configuration passes the Hub safety checks"
           required: true
         - label: Tested in Pockets locally (Preview and Build & start)
           required: true

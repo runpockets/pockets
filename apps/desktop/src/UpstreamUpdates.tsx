@@ -32,6 +32,7 @@ export interface SourceUpstreamStatus {
 }
 
 export interface UpstreamStatus {
+  channel?: "stable" | "commits";
   state: UpstreamState;
   mode?: UpstreamMode | null;
   repo?: string | null;
@@ -320,7 +321,7 @@ export function buildAgentUpgradePrompt(status: UpstreamStatus): string {
     status.upstreamCommit ??
     "latest";
   const refClause = url ? `${url} (${targetRef})` : targetRef;
-  return `Review the upstream update for ${repo} at ${refClause} and upgrade this Pocket: (1) check the upstream release notes and any Docker Compose, environment variable, volume, or breaking changes; (2) update the pinned container image tag(s) in compose.yaml (or adapt source/Containerfile if built from source) and set metadata.version in pocket.yaml to match; (3) preserve metadata.id, volumeBindings, and externalFolderBindings; (4) run \`pockets validate\` and add a one-line summary to POCKETS_CHANGES.md when done.`;
+  return `Review the upstream update for ${repo} at ${refClause} and upgrade this Pocket: (1) check the upstream release notes and any Docker Compose, environment variable, volume, or breaking changes; (2) update the pinned container image tag(s) in compose.yaml (or adapt source/Containerfile if built from source) and bump the Pocket’s own metadata.version in pocket.yaml independently of the upstream version; (3) preserve metadata.id, volumeBindings, and externalFolderBindings; (4) run \`pockets validate\` and add a one-line summary to POCKETS_CHANGES.md when done.`;
 }
 
 /**
@@ -438,6 +439,22 @@ export default function UpstreamUpdates({
   useEffect(() => {
     void checkUpstream(false);
   }, [checkUpstream, workingDigest]);
+
+  async function changeChannel(channel: string) {
+    const seq = ++seqRef.current;
+    setChecking(true);
+    setOutcome(null);
+    setConfirmReplace(false);
+    try {
+      await invoke("set_update_channel", { id: projectId, channel });
+      if (seq === seqRef.current) await checkUpstream(true);
+    } catch (err) {
+      if (seq === seqRef.current) {
+        setOutcome({ tone: "error", message: errorMessage(err) });
+        setChecking(false);
+      }
+    }
+  }
 
   async function pull(mode: "fastForward" | "replaceWithUpstream") {
     if (disabled || pulling || checking) return;
@@ -595,6 +612,7 @@ export default function UpstreamUpdates({
   }
 
   const isWatch = status.mode === "watch";
+  const isStable = status.channel === "stable";
   const isUnlinked = status.state === "unlinked";
   const isNoRemote = status.state === "noRemote";
   const isNonPocketFork =
@@ -612,7 +630,10 @@ export default function UpstreamUpdates({
   const copiedPrompt = copiedPromptKey === "primary";
 
   const hasPrimarySource = !isNoRemote && !isUnlinked;
-  const isUpToDate = (hasPrimarySource || sources.length > 0) && !hasUpdate;
+  const isUpToDate =
+    (hasPrimarySource || sources.length > 0) &&
+    !hasUpdate &&
+    !status.fetchError;
   let summaryMeta: string;
   if (!hasPrimarySource && sources.length === 0) {
     summaryMeta = "Watch upstream";
@@ -630,6 +651,10 @@ export default function UpstreamUpdates({
     summaryMeta = `${updatedSources[0].name} · ${formatSourceDelta(updatedSources[0])}`;
   } else if (updatedSources.length > 1) {
     summaryMeta = `${updatedSources.length} sources have updates`;
+  } else if (status.fetchError) {
+    summaryMeta = "Check failed";
+  } else if (isStable) {
+    summaryMeta = status.ahead > 0 ? "Ahead of stable" : "Stable · Up to date";
   } else if (hasPrimarySource && status.ahead > 0) {
     summaryMeta = `Up to date · ${status.ahead} local`;
   } else {
@@ -698,7 +723,7 @@ export default function UpstreamUpdates({
               ) : (
                 <span>{sourceLabel}</span>
               )}
-              {isWatch && status.latestRef && (
+              {(isWatch || isStable) && status.latestRef && (
                 <>
                   {" · "}
                   {safeExternalUrl(status.releaseUrl) ? (
@@ -721,13 +746,13 @@ export default function UpstreamUpdates({
                   )}
                 </>
               )}
-              {!isWatch && status.localCommit && (
+              {!isWatch && !isStable && status.localCommit && (
                 <>
                   {" · "}
                   <code>{status.localCommit}</code>
                 </>
               )}
-              {status.currentVersion && (
+              {status.currentVersion && (!isStable || primaryHasUpdate) && (
                 <>
                   {" · "}
                   <span>
@@ -740,10 +765,24 @@ export default function UpstreamUpdates({
             </div>
           )}
 
+          {status.channel && (
+            <label className="upstream-channel">
+              Update channel
+              <select
+                value={status.channel}
+                disabled={busy}
+                onChange={(e) => void changeChannel(e.currentTarget.value)}
+              >
+                <option value="stable">Stable releases</option>
+                <option value="commits">Latest commits</option>
+              </select>
+            </label>
+          )}
           {status.fetchError && (
             <p className="hint">
-              Could not reach remote ({status.fetchError}). Showing last fetched
-              state.
+              {isStable
+                ? status.fetchError
+                : `Could not reach remote (${status.fetchError}). Showing last fetched state.`}
             </p>
           )}
 
@@ -884,8 +923,11 @@ export default function UpstreamUpdates({
           {!isWatch && status.state === "updateAvailable" && (
             <>
               <p className="upstream-summary">
-                New upstream changes available ({formatUpstreamDelta(status)}).
-                Pulling updates your folder without restarting the live app.
+                {isStable
+                  ? "New stable release available"
+                  : "New upstream changes available"}{" "}
+                ({formatUpstreamDelta(status)}). Pulling updates your folder
+                without restarting the live app.
               </p>
               {notes.length > 0 && (
                 <ul className="upstream-notes" aria-label="Incoming changes">
@@ -1007,11 +1049,21 @@ export default function UpstreamUpdates({
 
           {!isWatch && status.state === "upToDate" && (
             <>
-              <p className="hint">
-                {status.ahead > 0
-                  ? `Up to date with ${status.upstreamRef ?? "origin"} (${status.ahead} local ${status.ahead === 1 ? "commit" : "commits"} ahead).`
-                  : `Up to date with ${status.upstreamRef ?? "origin"}.`}
-              </p>
+              {isStable ? (
+                !status.fetchError && (
+                  <p className="hint">
+                    {status.ahead > 0
+                      ? "Your folder is ahead of the latest release. Pockets will wait for a newer release without rolling back your changes."
+                      : "You have the latest stable release."}
+                  </p>
+                )
+              ) : (
+                <p className="hint">
+                  {status.ahead > 0
+                    ? `Up to date with ${status.upstreamRef ?? "origin"} (${status.ahead} local ${status.ahead === 1 ? "commit" : "commits"} ahead).`
+                    : `Up to date with ${status.upstreamRef ?? "origin"}.`}
+                </p>
+              )}
               <div className="upstream-actions">
                 <button
                   type="button"

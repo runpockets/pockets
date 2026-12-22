@@ -1736,45 +1736,49 @@ export async function validateRemoteRepo(entry) {
       : null;
   const label = explicitBranch ? `${slug}@${explicitBranch}` : slug;
 
-  let rawBase;
-  let treeRef;
-  if (explicitBranch) {
-    const encodedBranch = explicitBranch
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-    const branchRes = await githubFetch(
-      `https://api.github.com/repos/${slug}/branches/${encodedBranch}`,
-      { Accept: "application/vnd.github+json" },
+  const fail = (message) => ({
+    ok: false,
+    errors: [...errors, `${label}: ${message}`],
+    manifestId: null,
+  });
+  const api = `https://api.github.com/repos/${slug}`;
+  const latest = await githubFetch(`${api}/releases/latest`);
+  if (!latest.ok) {
+    return fail(
+      latest.status === 404
+        ? "Publish a stable GitHub release before submitting. A tag alone is insufficient."
+        : `Could not check the latest release (HTTP ${latest.status}).`,
     );
-    if (branchRes.status === 404) {
-      return {
-        ok: false,
-        errors: [`${label}: branch '${explicitBranch}' not found.`],
-        manifestId: null,
-      };
-    }
-    if (!branchRes.ok) {
-      return {
-        ok: false,
-        errors: [
-          `${label}: GitHub API returned HTTP ${branchRes.status} while checking branch '${explicitBranch}'.`,
-        ],
-        manifestId: null,
-      };
-    }
-    const branchMeta = await branchRes.json();
-    rawBase = `https://raw.githubusercontent.com/${slug}/refs/heads/${encodedBranch}`;
-    treeRef = branchMeta?.commit?.sha || encodedBranch;
-  } else {
-    const ref = meta.default_branch || "HEAD";
-    const encodedRef = ref
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-    rawBase = `https://raw.githubusercontent.com/${slug}/${encodedRef}`;
-    treeRef = encodedRef;
   }
+  const release = await latest.json();
+  const tag = release.tag_name;
+  if (
+    release.draft !== false ||
+    release.prerelease !== false ||
+    !isValidBranchRef(tag) ||
+    tag.includes("/")
+  ) {
+    return fail(
+      "Expected a published stable release tagged with the Pocket version.",
+    );
+  }
+  // Resolve once, including annotated tags. Audit every file at the same commit.
+  const commit = await githubFetch(`${api}/commits/refs/tags/${tag}`);
+  const treeRef = commit.ok && (await commit.json()).sha;
+  if (!/^[a-f0-9]{40}$/.test(treeRef))
+    return fail(`Cannot resolve release tag ${tag}.`);
+  const branch = explicitBranch || meta.default_branch;
+  if (!branch) return fail("Missing default branch.");
+  const compare = await githubFetch(
+    `${api}/compare/${treeRef}...${encodeURIComponent(branch)}?per_page=1`,
+  );
+  if (
+    !compare.ok ||
+    !["ahead", "identical"].includes((await compare.json()).status)
+  ) {
+    return fail(`Release ${tag} must be on branch '${branch}'.`);
+  }
+  const rawBase = `https://raw.githubusercontent.com/${slug}/${treeRef}`;
 
   const [manifestRes, cfRes, treeRes] = await Promise.all([
     githubFetch(`${rawBase}/pocket.yaml`),
@@ -1808,6 +1812,12 @@ export async function validateRemoteRepo(entry) {
       } else {
         parsedManifest = res.manifest;
         manifestId = res.manifest.metadata.id;
+        const version = res.manifest.metadata.version;
+        if (tag !== version && tag !== `v${version}`) {
+          errors.push(
+            `${label}: release tag ${tag} must match metadata.version ${version} (optional v prefix).`,
+          );
+        }
       }
     }
   }

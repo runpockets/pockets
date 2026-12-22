@@ -986,3 +986,14 @@
     min-width: 100%;
   }
 }
+
+.new-project-hub-channel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: auto;
+}

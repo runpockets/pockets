@@ -149,6 +149,8 @@ pub struct SourceUpstreamStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<UpdateChannel>,
     pub state: UpstreamState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<UpstreamMode>,
@@ -194,6 +196,7 @@ impl UpstreamStatus {
         Self {
             state,
             mode: None,
+            channel: None,
             repo: None,
             repo_url: None,
             branch: None,
@@ -381,7 +384,146 @@ fn mark_fetched(folder: &Path, remote: &'static str) {
     guard.insert((folder.to_path_buf(), remote), Instant::now());
 }
 
-async fn run_git_fetch(git_bin: &Path, folder: &Path, remote: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateChannel {
+    Stable,
+    Commits,
+}
+
+fn update_channel(git_bin: &Path, folder: &Path) -> Result<UpdateChannel, String> {
+    match git::run_text(
+        git_bin,
+        folder,
+        &[
+            "config",
+            "--local",
+            "--default",
+            "commits",
+            "--get",
+            "pockets.updateChannel",
+        ],
+    )?
+    .as_str()
+    {
+        "stable" => Ok(UpdateChannel::Stable),
+        "commits" => Ok(UpdateChannel::Commits),
+        _ => Err("Invalid Pocket update channel.".into()),
+    }
+}
+
+fn git_tracking(
+    bin: &Path,
+    folder: &Path,
+    remote: &'static str,
+    url: &str,
+) -> Result<(&'static str, Option<GitHubRepo>), String> {
+    let stable = if remote == "origin" && update_channel(bin, folder)? == UpdateChannel::Stable {
+        Some(parse_git_remote_github_repo(url).ok_or("Stable updates require a GitHub origin.")?)
+    } else {
+        None
+    };
+    Ok((remote, stable))
+}
+
+pub async fn set_update_channel(
+    ctx: &AppContext,
+    id: &str,
+    channel: UpdateChannel,
+) -> Result<(), String> {
+    let _guard = ctx.controller.lifecycle_guard().await;
+    let store = ctx.store();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let folder = development::folder(&store, &id)?;
+        let bin = git::find_git().ok_or("Git is required to change update channels.")?;
+        let Some(("origin", url)) = select_git_remote(&bin, &folder) else {
+            return Err("Choose a standalone Pocket with a GitHub origin.".to_owned());
+        };
+        if parse_git_remote_github_repo(&url).is_none() || read_watch(&store, &id)?.is_some() {
+            return Err(
+                "Update channels require a GitHub origin without a separate upstream watch."
+                    .to_owned(),
+            );
+        }
+        let value = match channel {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Commits => "commits",
+        };
+        git::run(
+            &bin,
+            &folder,
+            &["config", "--local", "pockets.updateChannel", value],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Changing the update channel was interrupted.".to_owned())?
+}
+
+#[derive(Clone)]
+struct StableTarget {
+    release: crate::releases::Release,
+    commit: String,
+}
+
+type ReleaseCache = HashMap<(PathBuf, String), (Instant, StableTarget)>;
+static RELEASES: OnceLock<Mutex<ReleaseCache>> = OnceLock::new();
+
+async fn stable_target(
+    git_bin: &Path,
+    folder: &Path,
+    repo: &GitHubRepo,
+    api: &str,
+    allow_remote: bool,
+    force: bool,
+    cooldown: Duration,
+) -> Result<StableTarget, String> {
+    let cache = RELEASES.get_or_init(Default::default);
+    let key = (folder.to_owned(), repo.display_slug());
+    if let Some((at, target)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if !allow_remote || (!force && at.elapsed() < cooldown) {
+            return Ok(target.clone());
+        }
+    }
+    if !allow_remote {
+        return Err("Background release checks are disabled.".into());
+    }
+    let client = github_install::http_client(WATCH_FETCH_TIMEOUT)?;
+    let release = crate::releases::latest(&client, api, repo).await?;
+    // Fetch only the tag. Never update a user's tags or merge a moving branch.
+    let local_ref = format!("refs/pockets/releases/{}", release.tag);
+    let spec = format!("refs/tags/{}:{local_ref}", release.tag);
+    run_git_fetch(git_bin, folder, "origin", Some(&spec)).await?;
+    let bin = git_bin.to_owned();
+    let dir = folder.to_owned();
+    let target = tokio::task::spawn_blocking(move || {
+        let commit = git::run_text(
+            &bin,
+            &dir,
+            &["rev-parse", "--verify", &format!("{local_ref}^{{commit}}")],
+        )?;
+        let yaml = git_show_text(&bin, &dir, &format!("{commit}:pocket.yaml"))
+            .ok_or("The published release is missing pocket.yaml.")?;
+        let manifest = manifest::parse_manifest(&yaml)?;
+        release.check_version(&manifest.metadata.version)?;
+        Ok::<_, String>(StableTarget { release, commit })
+    })
+    .await
+    .map_err(|_| "Reading the release was interrupted.".to_owned())??;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (Instant::now(), target.clone()));
+    Ok(target)
+}
+
+async fn run_git_fetch(
+    git_bin: &Path,
+    folder: &Path,
+    remote: &str,
+    spec: Option<&str>,
+) -> Result<(), String> {
     let mut cmd = Command::new(git_bin);
     cmd.arg("-C")
         .arg(folder)
@@ -403,6 +545,7 @@ async fn run_git_fetch(git_bin: &Path, folder: &Path, remote: &str) -> Result<()
             "--quiet",
             remote,
         ])
+        .args(spec)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -844,6 +987,7 @@ fn inspect_local_upstream(
     folder: &Path,
     project: &Project,
     fetch_error: Option<String>,
+    stable: Option<StableTarget>,
 ) -> Result<UpstreamStatus, String> {
     let Some((remote_name, remote_url)) = select_git_remote(git_bin, folder) else {
         return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
@@ -856,10 +1000,23 @@ fn inspect_local_upstream(
     let branch = git::run_text(git_bin, folder, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .filter(|b| !b.is_empty());
-    let Some(upstream_ref) = resolve_upstream_ref(git_bin, folder, remote_name, branch.as_deref())
+    let channel = (remote_name == "origin" && gh.is_some()).then_some(if stable.is_some() {
+        UpdateChannel::Stable
+    } else {
+        UpdateChannel::Commits
+    });
+    let Some(upstream_ref) = stable
+        .as_ref()
+        .map(|t| t.commit.clone())
+        .or_else(|| resolve_upstream_ref(git_bin, folder, remote_name, branch.as_deref()))
     else {
         return Ok(UpstreamStatus {
-            state: UpstreamState::NoRemote,
+            state: if channel.is_some() {
+                UpstreamState::UpToDate
+            } else {
+                UpstreamState::NoRemote
+            },
+            channel,
             repo,
             repo_url,
             branch,
@@ -893,7 +1050,10 @@ fn inspect_local_upstream(
     };
 
     let notes = if behind > 0 {
-        incoming_notes(git_bin, folder, &upstream_ref)
+        match &stable {
+            Some(target) => parse_release_notes(target.release.body.as_deref().unwrap_or_default()),
+            None => incoming_notes(git_bin, folder, &upstream_ref),
+        }
     } else {
         Vec::new()
     };
@@ -901,6 +1061,14 @@ fn inspect_local_upstream(
     Ok(UpstreamStatus {
         state,
         mode: Some(UpstreamMode::Git),
+        channel,
+        release_name: stable.as_ref().and_then(|t| t.release.name.clone()),
+        release_url: stable.as_ref().and_then(|t| {
+            repo_url
+                .as_ref()
+                .map(|url| format!("{url}/releases/tag/{}", t.release.tag))
+        }),
+        latest_ref: stable.map(|t| t.release.tag),
         repo,
         repo_url,
         branch,
@@ -914,9 +1082,6 @@ fn inspect_local_upstream(
         upstream_version,
         watched_ref_kind: None,
         baseline_ref: None,
-        latest_ref: None,
-        release_name: None,
-        release_url: None,
         notes,
         fetch_error,
         sources: Vec::new(),
@@ -1397,6 +1562,32 @@ async fn fetch_github_upstream_latest(
     })
 }
 
+/// A Compose wrapper may have its own release cadence. Only use the
+/// entrypoint image when the repository matches the explicit upstream watch.
+fn watched_image_version(store: &Store, project: &Project, slug: &str) -> Option<String> {
+    if !project.manifest.is_compose() {
+        return None;
+    }
+    let plan = crate::compose::compile_app_plan(
+        &project.manifest,
+        &store.source_path(&project.id).ok()?,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )
+    .ok()?;
+    let images = crate::compose::image_sources(&plan);
+    let image = images.get(&plan.entrypoint.service)?;
+    let (path, tag) = image.split('@').next()?.rsplit_once(':')?;
+    let repo = path
+        .strip_prefix("ghcr.io/")
+        .or_else(|| path.strip_prefix("docker.io/"))
+        .unwrap_or(path);
+    (repo.eq_ignore_ascii_case(slug)
+        && tag.bytes().any(|b| b.is_ascii_digit())
+        && !tag.contains('$'))
+    .then(|| tag.to_owned())
+}
+
 fn evaluate_watched_status(
     store: &Store,
     project: &Project,
@@ -1426,9 +1617,17 @@ fn evaluate_watched_status(
         dirty = true;
     }
 
+    let image_version = if matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag) {
+        watched_image_version(store, project, &watch.slug())
+    } else {
+        None
+    };
     let version_matches = matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag)
-        && normalize_version_str(&project.manifest.metadata.version)
-            == normalize_version_str(&latest.ref_id);
+        && normalize_version_str(
+            image_version
+                .as_deref()
+                .unwrap_or(&project.manifest.metadata.version),
+        ) == normalize_version_str(&latest.ref_id);
 
     let baseline_matches = watch.baseline_ref.as_deref() == Some(latest.ref_id.as_str());
 
@@ -1463,16 +1662,21 @@ fn evaluate_watched_status(
         }
     };
 
-    let baseline_display = watch.baseline_ref.as_deref().map(|b| {
-        if latest.kind == WatchedRefKind::Commit && b.len() > 7 {
-            short_sha(b)
-        } else {
-            b.to_owned()
-        }
-    });
+    let baseline_display = watch
+        .baseline_ref
+        .as_deref()
+        .or(image_version.as_deref())
+        .map(|b| {
+            if latest.kind == WatchedRefKind::Commit && b.len() > 7 {
+                short_sha(b)
+            } else {
+                b.to_owned()
+            }
+        });
 
     Ok(UpstreamStatus {
         state,
+        channel: None,
         mode: Some(UpstreamMode::Watch),
         repo: Some(watch.slug()),
         repo_url: Some(watch.html_url()),
@@ -1588,9 +1792,14 @@ async fn watch_project_upstream_from_api_base(
     let repo = github_install::parse_github_repo(source)?;
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let project = tokio::task::spawn_blocking(move || store.load(&pid))
-        .await
-        .map_err(|_| "Loading the Pocket was interrupted.".to_owned())??;
+    let slug = repo.display_slug();
+    let (project, image_version) = tokio::task::spawn_blocking(move || {
+        let project = store.load(&pid)?;
+        let version = watched_image_version(&store, &project, &slug);
+        Ok::<_, String>((project, version))
+    })
+    .await
+    .map_err(|_| "Loading the Pocket was interrupted.".to_owned())??;
 
     let fetched = fetch_github_upstream_latest(api_base, &repo.owner, &repo.repo, None).await;
     let (latest, fetch_error) = match fetched {
@@ -1606,8 +1815,12 @@ async fn watch_project_upstream_from_api_base(
         (Some(latest), true) => (Some(latest.ref_id.clone()), false),
         (None, true) => (None, true),
         (Some(latest), false) => {
-            let manifest_ver = project.manifest.metadata.version.trim();
-            let has_real_version = !manifest_ver.is_empty() && manifest_ver != "0.1.0";
+            let manifest_ver = image_version
+                .as_deref()
+                .unwrap_or(&project.manifest.metadata.version)
+                .trim();
+            let has_real_version =
+                image_version.is_some() || (!manifest_ver.is_empty() && manifest_ver != "0.1.0");
             let is_versioned_ref =
                 matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag);
             let version_differs = is_versioned_ref
@@ -2450,7 +2663,9 @@ async fn check_project_upstream_inner(
             let Some(git_bin) = git::find_git() else {
                 return Ok((project, Some(folder), None, None, watched, live_sources));
             };
-            let git_remote = select_git_remote(&git_bin, &folder).map(|(name, _)| name);
+            let git_remote = select_git_remote(&git_bin, &folder)
+                .map(|(name, url)| git_tracking(&git_bin, &folder, name, &url))
+                .transpose()?;
             Ok((
                 project,
                 Some(folder),
@@ -2483,11 +2698,44 @@ async fn check_project_upstream_inner(
             .await;
         }
 
-        if let (Some(remote_name), Some(folder), Some(git_bin)) = (git_remote, folder, git_bin) {
+        if let (Some((remote_name, stable_repo)), Some(folder), Some(git_bin)) =
+            (git_remote, folder, git_bin)
+        {
+            if let Some(repo) = stable_repo {
+                let target = match stable_target(
+                    &git_bin,
+                    &folder,
+                    &repo,
+                    api_base,
+                    allow_remote,
+                    force,
+                    cooldown,
+                )
+                .await
+                {
+                    Ok(target) => target,
+                    Err(err) => {
+                        return Ok(UpstreamStatus {
+                            mode: Some(UpstreamMode::Git),
+                            channel: Some(UpdateChannel::Stable),
+                            repo: Some(repo.display_slug()),
+                            repo_url: Some(repo.html_url()),
+                            current_version: Some(project.manifest.metadata.version.clone()),
+                            fetch_error: Some(err),
+                            ..UpstreamStatus::empty(UpstreamState::UpToDate)
+                        })
+                    }
+                };
+                return tokio::task::spawn_blocking(move || {
+                    inspect_local_upstream(&git_bin, &folder, &project, None, Some(target))
+                })
+                .await
+                .map_err(|_| "Reading the stable release was interrupted.".to_owned())?;
+            }
             let fetch_error = if allow_remote
                 && should_fetch_with_cooldown(&folder, remote_name, force, cooldown)
             {
-                match run_git_fetch(&git_bin, &folder, remote_name).await {
+                match run_git_fetch(&git_bin, &folder, remote_name, None).await {
                     Ok(()) => {
                         mark_fetched(&folder, remote_name);
                         None
@@ -2499,7 +2747,7 @@ async fn check_project_upstream_inner(
             };
 
             return tokio::task::spawn_blocking(move || {
-                inspect_local_upstream(&git_bin, &folder, &project, fetch_error)
+                inspect_local_upstream(&git_bin, &folder, &project, fetch_error, None)
             })
             .await
             .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
@@ -2719,6 +2967,15 @@ pub async fn pull_project_upstream(
     project_id: &str,
     mode: PullMode,
 ) -> Result<UpstreamPullResult, String> {
+    pull_from_api_base(ctx, project_id, mode, GITHUB_API_BASE).await
+}
+
+async fn pull_from_api_base(
+    ctx: &AppContext,
+    project_id: &str,
+    mode: PullMode,
+    api: &str,
+) -> Result<UpstreamPullResult, String> {
     let _lifecycle = ctx.controller.lifecycle_guard().await;
     let _building = ctx
         .build_jobs
@@ -2727,7 +2984,7 @@ pub async fn pull_project_upstream(
 
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, folder, git_bin, remote_name) = tokio::task::spawn_blocking(move || {
+    let (project, folder, git_bin, (remote_name, stable_repo)) = tokio::task::spawn_blocking(move || {
         let project = store.load(&pid)?;
         if read_watch(&store, &project.id)?.is_some() {
             return Err(
@@ -2749,23 +3006,33 @@ pub async fn pull_project_upstream(
                 return Err("This Pocket's folder is not a Git repository.".into());
             }
         }
-        let Some((remote_name, _)) = select_git_remote(&git_bin, &folder) else {
+        let Some((remote_name, url)) = select_git_remote(&git_bin, &folder) else {
             return Err("This Pocket does not have an 'upstream' or 'origin' Git remote.".into());
         };
-        Ok::<_, String>((project, folder, git_bin, remote_name))
+        let tracking = git_tracking(&git_bin, &folder, remote_name, &url)?;
+        Ok::<_, String>((project, folder, git_bin, tracking))
     })
     .await
     .map_err(|_| "Preparing the upstream pull was interrupted.".to_owned())??;
 
-    run_git_fetch(&git_bin, &folder, remote_name).await?;
-    mark_fetched(&folder, remote_name);
+    let stable_commit = if let Some(repo) = stable_repo {
+        Some(
+            stable_target(&git_bin, &folder, &repo, api, true, true, FETCH_COOLDOWN)
+                .await?
+                .commit,
+        )
+    } else {
+        run_git_fetch(&git_bin, &folder, remote_name, None).await?;
+        mark_fetched(&folder, remote_name);
+        None
+    };
 
     let store = ctx.store();
     tokio::task::spawn_blocking(move || {
         let branch = git::run_text(&git_bin, &folder, &["symbolic-ref", "--short", "-q", "HEAD"])
             .ok()
             .filter(|b| !b.is_empty());
-        let upstream_ref = resolve_upstream_ref(&git_bin, &folder, remote_name, branch.as_deref())
+        let upstream_ref = stable_commit.or_else(|| resolve_upstream_ref(&git_bin, &folder, remote_name, branch.as_deref()))
             .ok_or("Could not determine the upstream tracking branch for this Pocket.")?;
 
         let prev_full = git::run_text(&git_bin, &folder, &["rev-parse", "HEAD"])?;
@@ -3282,6 +3549,123 @@ mod tests {
         let ctx = AppContext::new(data_dir);
         let project = development::link(&ctx.store(), None, &dir).expect("link");
         (tmp, ctx, dir, project)
+    }
+
+    #[tokio::test]
+    async fn stable_tracks_only_releases_and_switching_channels_preserves_head() {
+        let fx = setup_shallow_clone_fixture();
+        let id = &fx.project.id;
+        let dir = &fx.user_dir;
+        // A relative local Git URL that is also a valid owner/repo for the mocked API.
+        std::fs::create_dir(dir.join("target")).unwrap();
+        std::fs::write(dir.join(".git/info/exclude"), "target/\n").unwrap();
+        let bare = dir.join("target/remote");
+        std::fs::rename(fx._tmp.path().join("remote.git"), &bare).unwrap();
+        git_cmd(dir, &["remote", "set-url", "origin", "target/remote"]);
+        git_cmd(
+            &fx.author,
+            &["remote", "set-url", "origin", bare.to_str().unwrap()],
+        );
+        git_cmd(&fx.author, &["tag", "v0.1.0"]);
+        std::fs::write(
+            fx.author.join("pocket.yaml"),
+            manifest_yaml("0.2.0", "/data"),
+        )
+        .unwrap();
+        git_cmd(&fx.author, &["commit", "-am", "release"]);
+        git_cmd(&fx.author, &["tag", "v0.2.0"]);
+        let sha = git_cmd(&fx.author, &["rev-parse", "HEAD"]);
+        std::fs::write(fx.author.join("server.js"), "unreleased").unwrap();
+        git_cmd(&fx.author, &["commit", "-am", "unreleased work"]);
+        git_cmd(&fx.author, &["push", "origin", "HEAD:main", "--tags"]);
+        let routes = std::sync::Arc::new(Mutex::new(vec![(
+            "/repos/target/remote/releases/latest".to_owned(),
+            200,
+            r#"{"tag_name":"v0.1.0","draft":false,"prerelease":false}"#.to_owned(),
+        )]));
+        let api = spawn_mock_github_api(routes.clone()).await;
+        let check = || check_project_upstream_from_api_base(&fx.ctx, id, true, &api);
+        set_update_channel(&fx.ctx, id, UpdateChannel::Stable)
+            .await
+            .unwrap();
+        let initial = check().await.unwrap();
+        assert_eq!(initial.fetch_error, None);
+        assert_eq!(initial.state, UpstreamState::UpToDate);
+        routes.lock().unwrap()[0].2 =
+            r#"{"tag_name":"v0.2.0","body":"- Published fix","draft":false,"prerelease":false}"#
+                .to_owned();
+        let update = check().await.unwrap();
+        assert_eq!(update.state, UpstreamState::UpdateAvailable, "{update:?}");
+        assert_eq!(update.behind, 1);
+        assert_eq!(update.notes, vec!["Published fix"]);
+        let pulled = pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api)
+            .await
+            .unwrap();
+        assert!(pulled.updated);
+        assert_eq!(git_cmd(dir, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(check().await.unwrap().state, UpstreamState::UpToDate);
+        routes.lock().unwrap()[0].1 = 404;
+        let missing = check().await.unwrap();
+        assert!(missing.fetch_error.is_some());
+        assert_eq!(missing.behind, 0);
+        assert!(pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api)
+            .await
+            .is_err());
+        set_update_channel(&fx.ctx, id, UpdateChannel::Commits)
+            .await
+            .unwrap();
+        assert_eq!(check().await.unwrap().behind, 1);
+        pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api)
+            .await
+            .unwrap();
+        routes.lock().unwrap()[0].1 = 200;
+        set_update_channel(&fx.ctx, id, UpdateChannel::Stable)
+            .await
+            .unwrap();
+        let ahead = check().await.unwrap();
+        assert_eq!((ahead.ahead, ahead.behind), (1, 0));
+        assert_eq!(
+            git_cmd(dir, &["rev-parse", "HEAD"]),
+            git_cmd(&fx.author, &["rev-parse", "HEAD"])
+        );
+    }
+
+    #[test]
+    fn compose_watch_compares_pinned_image_independently_of_pocket_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("jellyfin");
+        std::fs::create_dir(&dir).unwrap();
+        let yaml = include_str!("../tests/fixtures/compose/jellyfin/pocket.yaml")
+            .replace("10.10.6", "1.0.0");
+        let compose = include_str!("../tests/fixtures/compose/jellyfin/compose.yaml").replace(
+            "docker.io/jellyfin/jellyfin:10.10.6",
+            &format!("ghcr.io/jellyfin/jellyfin:12.4@sha256:{}", "a".repeat(64)),
+        );
+        std::fs::write(dir.join("pocket.yaml"), yaml).unwrap();
+        std::fs::write(dir.join("compose.yaml"), compose).unwrap();
+        let ctx = AppContext::new(temp.path().join("data"));
+        let store = ctx.store();
+        let project = development::link(&store, None, &dir).unwrap();
+        assert_eq!(
+            watched_image_version(&store, &project, "jellyfin/jellyfin").as_deref(),
+            Some("12.4")
+        );
+        assert_eq!(
+            watched_image_version(&store, &project, "other/jellyfin"),
+            None
+        );
+        let mut watch: WatchedUpstream = serde_json::from_value(serde_json::json!({
+            "version":1,"projectId":project.id,"owner":"jellyfin","repo":"jellyfin",
+            "cachedLatest":{"kind":"release","refId":"v12.4"}
+        }))
+        .unwrap();
+        let status = evaluate_watched_status(&store, &project, &mut watch, None, false).unwrap();
+        assert_eq!(status.state, UpstreamState::UpToDate);
+        assert_eq!(status.current_version.as_deref(), Some("1.0.0"));
+        watch.cached_latest.as_mut().unwrap().ref_id = "v12.5".into();
+        let status = evaluate_watched_status(&store, &project, &mut watch, None, false).unwrap();
+        assert_eq!(status.state, UpstreamState::UpdateAvailable);
+        assert_eq!(status.baseline_ref.as_deref(), Some("v12.4"));
     }
 
     #[tokio::test]

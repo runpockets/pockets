@@ -13,17 +13,44 @@ history, issues, and releases.
 `runpockets/pockets-hub` only stores a single `catalog.json` file referencing
 those repositories:
 
-- **Live descriptions stay in sync:** When Pockets loads the Hub, it fetches
-  each listed repository's root `pocket.yaml` (`raw.githubusercontent.com/<owner>/<repo>/HEAD/pocket.yaml`,
-  or `refs/heads/<branch>/pocket.yaml` when an entry specifies `branch`)
-  and validates it with Pockets' canonical manifest parser. The card's title,
-  version, and description come directly from `pocket.yaml`, the exact same
-  metadata shown on the live Pocket card.
+- **Released metadata** comes from the latest published stable GitHub release.
+  Pockets reads `pocket.yaml` and the build files at the release tag. The tag
+  must match `metadata.version`, with an optional leading `v`.
 - **Offline & day-1 resilience:** Pockets caches the Hub catalog for 15 minutes
   and ships a bundled fallback (`crates/pockets-core/src/assets/hub-catalog.json`)
   containing CoinKiwi so new users still see featured Pockets offline.
-- **No app release required to add Pockets:** Merging a PR into `catalog.json`
-  makes the Pocket immediately discoverable by existing Pockets users.
+- Merging a catalog PR makes the Pocket discoverable without shipping a new version of the Pockets dashboard.
+
+## Publishing and tracking releases
+
+Publish the first stable GitHub release before submitting a Pocket. A tag alone,
+a draft or a prerelease does not qualify. The Hub validator checks the released
+commit, including its manifest, build files and tree, and checks that the
+selected branch contains that commit. Before enabling this validator on an
+existing catalog, publish a matching release for every listing.
+
+1. Set `metadata.version` in `pocket.yaml`, test the Pocket, then commit and push.
+2. On the machine running Pockets, sign in with `gh auth login` using an account
+   with permission to publish to the repository.
+3. In the linked Pocket's workspace, open **Publish release → Review release**.
+   Confirm the repository, branch, commit and tag. Optionally edit the title. Enter release notes or
+   leave them blank for GitHub to generate them. Confirm **Publish v… on GitHub**.
+   Pockets requires a clean working tree and checks that the branch tip on GitHub
+   matches the reviewed commit. It never pushes local changes or moves existing tags.
+   You can also publish the release directly on GitHub.
+4. For a first listing, open **Submit to Pockets Hub → Verify GitHub repo**.
+
+**Stable releases** is the default for new Hub installs. Pulling an update
+uses the released commit. Newer branch commits remain outside the Pocket
+until the maintainer releases them. If a stable release cannot be verified,
+the user can explicitly select **Latest commits** on the Hub card.
+
+**Latest commits** follows the catalog branch or the repository default branch.
+Direct GitHub imports, `pockets add` and previously linked repositories keep
+their existing behavior. To change a GitHub checkout's channel, use
+**Updates → Update channel**. Switching changes future checks without resetting
+the folder or restarting the app. A separate upstream watch or fork remote
+continues to take precedence.
 
 ## `catalog.json` format
 
@@ -90,18 +117,24 @@ Use this when you build the app from source or adapt its files directly:
    ```
 
 2. **Pocketize in place** with `pockets init` (or **New pocket → Local folder → Adapt this folder in place**). Put Pocket-specific installation docs in `POCKETS_README.md` instead of editing `README.md` so upstream merges stay conflict-free, and preserve upstream's root `LICENSE`.
-3. **Validate locally** (`pockets validate .` and `node hub/scripts/validate-catalog.mjs --local .`), then push your branch (`git push -u origin pockets`).
+3. **Validate locally** (`pockets validate .` and `node hub/scripts/validate-catalog.mjs --local .`), then push your branch (`git push -u origin pockets`) and publish a stable release from it.
 4. **Submit to Pockets Hub** from the dashboard — Pockets auto-detects your fork and non-default `pockets` branch and generates the `catalog.json` entry with `"branch": "pockets"`.
-5. **Follow upstream updates:** Because your fork has a Git remote named `upstream`, Pockets automatically checks `upstream` (instead of `origin`), flags incoming commits, and generates a merge prompt for syncing `upstream/<default>` into `pockets`. Keep `main` fast-forwarded (`git fetch upstream && git checkout main && git merge --ff-only upstream/main`), merge into `pockets`, bump `metadata.version` + `POCKETS_CHANGES.md`, and push `origin pockets` so Hub users receive a clean fast-forward update.
+5. **Follow upstream updates:** Because your fork has a Git remote named `upstream`, Pockets automatically checks `upstream` (instead of `origin`), flags incoming commits, and generates a merge prompt for syncing `upstream/<default>` into `pockets`. Keep `main` fast-forwarded (`git fetch upstream && git checkout main && git merge --ff-only upstream/main`), merge into `pockets`, bump `metadata.version` + `POCKETS_CHANGES.md`, push to `origin pockets` and publish a new stable release.
 
 ### Flow B: Standalone wrapper repository (published container images)
+
+Give the Pocket its own version. For example, a release titled **Jellyfin Pocket
+v1.0.0 · Jellyfin 12.4** uses tag `v1.0.0`, `metadata.version: "1.0.0"` and
+the Jellyfin 12.4 image. A packaging fix can ship as `v1.0.1` with that same
+image. For a Compose entrypoint image matching the watched GitHub repository,
+the upstream watch compares the image tag with the upstream release.
 
 Use this when upstream publishes official container images or Compose files (or when the upstream source tree exceeds Pockets' 10,000-file / 250 MiB snapshot limits):
 
 1. Import the app via **New pocket → GitHub → Create wrapper** (or **Import Compose**) with **Watch upstream repository for updates** checked.
 2. Adapt `pocket.yaml` and `compose.yaml` to pin the upstream image tag, and include root `README.md` + `LICENSE`.
-3. Initialize Git and push the lightweight wrapper folder to its own GitHub repository (`origin`), then submit it via **Submit to Pockets Hub**.
-4. Your explicit **Watch upstream** configuration continues to take precedence over `origin` even after publishing (and can be configured or changed any time under **Updates → Watch upstream repo…**). When upstream ships a new release, upgrade your pinned tag, bump `metadata.version`, and push so Hub users get the update.
+3. Initialize Git and push the lightweight wrapper folder to its own GitHub repository (`origin`), publish a stable release, then submit it via **Submit to Pockets Hub**.
+4. Your explicit **Watch upstream** configuration continues to take precedence over `origin` even after publishing (and can be configured or changed any time under **Updates → Watch upstream repo…**). When upstream ships a new release, upgrade your pinned tag, bump `metadata.version`, push and publish a new stable release.
 
 ## Testing a custom catalog locally
 

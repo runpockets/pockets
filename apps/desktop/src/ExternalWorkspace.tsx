@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "./api";
 import DevelopmentPanel, { type DevelopmentStatus } from "./DevelopmentPanel";
-import HubSubmissionPanel from "./HubSubmissionPanel";
+import HubSubmissionPanel, { PublishRelease } from "./HubSubmissionPanel";
 import RuntimeSettings from "./RuntimeSettings";
 import PreviewNetworkSettings from "./PreviewNetworkSettings";
 import type { PreviewApiAccess } from "./useProjectPreview";
@@ -681,6 +681,7 @@ export default function ExternalWorkspace({
             onRestartInstalled={onRestartInstalled}
             onRestartPreview={onRestartPreview}
           />
+          {linked && <PublishRelease key={projectId} projectId={projectId} />}
           <HubSubmissionPanel projectId={projectId} />
         </div>
       </div>
