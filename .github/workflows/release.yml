@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - name: macos
-            os: macos-15-intel
+            os: macos-15
             targets: aarch64-apple-darwin,x86_64-apple-darwin
           - name: linux-x64
             os: ubuntu-latest
