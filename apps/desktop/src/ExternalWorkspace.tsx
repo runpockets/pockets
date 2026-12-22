@@ -179,8 +179,8 @@ export default function ExternalWorkspace({
   installedBuilt?: boolean;
   installedRunning?: boolean;
   previewRunning?: boolean;
-  onRestartInstalled?: () => Promise<void>;
-  onRestartPreview?: () => Promise<void>;
+  onRestartInstalled?: () => Promise<boolean | void>;
+  onRestartPreview?: () => Promise<boolean | void>;
   readyToBuild?: boolean;
   placeholderContainerfile?: boolean;
   containerfile?: string;

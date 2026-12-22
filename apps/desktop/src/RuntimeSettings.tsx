@@ -65,8 +65,9 @@ export default function RuntimeSettings({
   showPreview?: boolean;
   installedRunning?: boolean;
   previewRunning?: boolean;
-  onRestartInstalled?: () => Promise<void>;
-  onRestartPreview?: () => Promise<void>;
+  /** Resolves `false` when the user cancelled, leaving the restart banner up. */
+  onRestartInstalled?: () => Promise<boolean | void>;
+  onRestartPreview?: () => Promise<boolean | void>;
 }) {
   const [open, setOpen] = useState(false);
   const [environment, setEnvironment] = useState<Environment>(
@@ -223,8 +224,9 @@ function Variables({
   showPreview: boolean;
   installedRunning: boolean;
   previewRunning: boolean;
-  onRestartInstalled?: () => Promise<void>;
-  onRestartPreview?: () => Promise<void>;
+  /** Resolves `false` when the user cancelled, leaving the restart banner up. */
+  onRestartInstalled?: () => Promise<boolean | void>;
+  onRestartPreview?: () => Promise<boolean | void>;
   dirtyEnvs: DirtyState;
   onMarkDirty: (target: Environment, action: DirtyAction) => void;
   onClearDirty: (target: Environment) => void;
@@ -436,7 +438,7 @@ function Variables({
         const handler =
           target === "installed" ? onRestartInstalled : onRestartPreview;
         if (handler) {
-          await handler();
+          if ((await handler()) === false) return;
         } else if (target === "installed") {
           await invoke("stop_project", { id: targetProjectId });
           await invoke("start_project", { id: targetProjectId });

@@ -238,6 +238,44 @@ it("shows a Restart banner only after changes when the app is running and calls 
   );
 });
 
+it("keeps the Restart banner when the installed restart is cancelled", async () => {
+  const onRestartInstalled = vi.fn().mockResolvedValue(false);
+  invokeMock.mockImplementation(async (command) => {
+    if (command === "project_runtime_settings") {
+      return { variables: [] };
+    }
+    if (command === "change_project_runtime_settings") {
+      return { variables: [{ name: "API_KEY", kind: "secret" }] };
+    }
+    throw new Error(`Unexpected command ${command}`);
+  });
+
+  render(
+    <RuntimeSettings
+      projectId="jellyfin"
+      disabled={false}
+      showPreview={false}
+      installedRunning
+      onRestartInstalled={onRestartInstalled}
+    />,
+  );
+  openSection();
+
+  expect(await screen.findByText("None set")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "+ Add a variable" }));
+  fireEvent.change(screen.getByLabelText("Variable name"), {
+    target: { value: "API_KEY" },
+  });
+  fireEvent.change(screen.getByLabelText("Secret value"), {
+    target: { value: "secret-123" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+  fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+  await waitFor(() => expect(onRestartInstalled).toHaveBeenCalledTimes(1));
+  expect(await screen.findByRole("button", { name: "Restart" })).toBeTruthy();
+});
+
 it("optionally saves to the other environment using its own replace state and prompts to restart the running app", async () => {
   const onRestartInstalled = vi.fn().mockResolvedValue(undefined);
   const store: Record<

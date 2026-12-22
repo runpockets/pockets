@@ -506,6 +506,11 @@ export default function App() {
   // `key` remount would destroy active builds, so the panel is never
   // remounted for this.
   const [refreshKey, setRefreshKey] = useState(0);
+  // Bumped after an in-place restart (e.g. the runtime-variable Restart
+  // banner). Stop + start back-to-back keeps the same URL and status, so the
+  // embedded installed iframe would otherwise keep showing the page that was
+  // loaded before the restart, with its old configuration.
+  const [installedRestartNonce, setInstalledRestartNonce] = useState(0);
   // A native creation/link result is already registered. Retain it through
   // the catalog's in-flight/stale snapshots so opening it never mounts the
   // a missing-project screen while waiting for the list to catch up.
@@ -878,10 +883,11 @@ export default function App() {
           built: true,
           running: selectedRunning,
           url: selectedInstalledUrl,
-          reloadKey:
+          reloadKey: `${
             selectedProject.installed?.sourceDigest ??
             selectedProject.builtImageId ??
-            selectedProject.sourceDigest,
+            selectedProject.sourceDigest
+          }::${installedRestartNonce}`,
           onStart: async () => {
             const ok = await confirmStartMemory(selectedProject);
             if (!ok) return;
@@ -1575,14 +1581,19 @@ export default function App() {
                           onRestartInstalled={async () => {
                             const ok =
                               await confirmStartMemory(selectedProject);
-                            if (!ok) return;
-                            await invoke("stop_project", {
-                              id: selectedProject.id,
-                            });
-                            await invoke("start_project", {
-                              id: selectedProject.id,
-                            });
-                            setRefreshKey((value) => value + 1);
+                            if (!ok) return false;
+                            try {
+                              await invoke("stop_project", {
+                                id: selectedProject.id,
+                              });
+                              await invoke("start_project", {
+                                id: selectedProject.id,
+                              });
+                            } finally {
+                              setInstalledRestartNonce((value) => value + 1);
+                              setRefreshKey((value) => value + 1);
+                            }
+                            return true;
                           }}
                           onRestartPreview={async () => {
                             await invoke("project_preview_stop", {
