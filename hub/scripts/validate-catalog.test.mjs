@@ -526,22 +526,10 @@ test("rejects invalid sources declarations on both v1alpha1 and v1alpha2", () =>
       "@branch suffix repo",
       "sources:\n  app:\n    repo: ethstaker/deposit-backend@main\n",
     ],
-    [
-      "double hyphen in owner",
-      "sources:\n  app:\n    repo: bad--owner/repo\n",
-    ],
-    [
-      "leading hyphen in owner",
-      "sources:\n  app:\n    repo: -owner/repo\n",
-    ],
-    [
-      "trailing dot in repo",
-      "sources:\n  app:\n    repo: owner/repo.\n",
-    ],
-    [
-      "double dot in repo",
-      "sources:\n  app:\n    repo: owner/repo..bad\n",
-    ],
+    ["double hyphen in owner", "sources:\n  app:\n    repo: bad--owner/repo\n"],
+    ["leading hyphen in owner", "sources:\n  app:\n    repo: -owner/repo\n"],
+    ["trailing dot in repo", "sources:\n  app:\n    repo: owner/repo.\n"],
+    ["double dot in repo", "sources:\n  app:\n    repo: owner/repo..bad\n"],
     // Invalid branch
     [
       "HEAD branch",
