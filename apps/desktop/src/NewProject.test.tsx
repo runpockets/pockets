@@ -13,6 +13,7 @@ import NewProject, {
   type GitHubPocketPreview,
   type HubCatalogResponse,
 } from "./NewProject";
+import newProjectCss from "./NewProject.css?raw";
 
 vi.mock("./api", () => ({ invoke: vi.fn() }));
 const native = vi.mocked(invoke);
@@ -1508,5 +1509,70 @@ describe("New project", () => {
       ...forkProject,
       developmentLinked: true,
     });
+  });
+
+  it("keeps long remote host hints on one footer row beside the Add button", async () => {
+    const footerRule = newProjectCss.match(
+      /\.new-project-hub-footer\s*\{([^}]*)\}/,
+    )?.[1];
+    const hintRule = newProjectCss.match(
+      /\.new-project-hub-foot-hint\s*\{([^}]*)\}/,
+    )?.[1];
+    const actionRule = newProjectCss.match(
+      /\.new-project-hub-action\s*\{([^}]*)\}/,
+    )?.[1];
+
+    expect(footerRule).toContain("flex-wrap: nowrap;");
+    expect(hintRule).toContain("min-width: 0;");
+    expect(hintRule).toContain("text-overflow: ellipsis;");
+    expect(hintRule).toContain("white-space: nowrap;");
+    expect(actionRule).toContain("flex: none;");
+    expect(actionRule).toContain("white-space: nowrap;");
+
+    stubInvoke({
+      list_hub_pockets: () => hubCatalog,
+    });
+
+    renderForm("pockets-proxmox.tail05bb5.ts.net");
+
+    const hint = await screen.findByText(
+      "Runs on pockets-proxmox.tail05bb5.ts.net",
+    );
+    expect(hint.getAttribute("title")).toBe(
+      "Runs on pockets-proxmox.tail05bb5.ts.net",
+    );
+  });
+
+  it("clips leading dot separators on wrapped Hub card fact lines", async () => {
+    const factsRule = newProjectCss.match(
+      /\.new-project-hub-body\s+\.new-project-hub-facts\s*\{([^}]*)\}/,
+    )?.[1];
+    const itemRule = newProjectCss.match(
+      /\.new-project-hub-facts\s*>\s*\*\s*\{([^}]*)\}/,
+    )?.[1];
+    const sepRule = newProjectCss.match(
+      /\.new-project-hub-facts\s*>\s*\*\s*\+\s*\*::before\s*\{([^}]*)\}/,
+    )?.[1];
+
+    expect(factsRule).toContain("display: flex;");
+    expect(factsRule).toContain("flex-wrap: wrap;");
+    expect(factsRule).toContain("overflow: hidden;");
+    expect(factsRule).toContain("padding: 4px;");
+    expect(factsRule).toContain("margin: auto -4px -4px;");
+    expect(itemRule).toContain("position: relative;");
+    expect(sepRule).toContain('content: "";');
+    expect(sepRule).toContain("width: 2px;");
+    expect(sepRule).toContain("left: -8px;");
+    expect(sepRule).toContain("position: absolute;");
+
+    stubInvoke({
+      list_hub_pockets: () => hubCatalog,
+    });
+
+    renderForm();
+
+    const heading = await screen.findByRole("heading", { name: "CoinKiwi" });
+    const card = heading.closest("li")!;
+    expect(card.querySelector(".new-project-hub-facts-sep")).toBeNull();
   });
 });

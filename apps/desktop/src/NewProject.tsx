@@ -351,6 +351,9 @@ function HubPocketCard({
     activeEngine,
     runtimeOverview,
   );
+  const footHint = remoteHost
+    ? `Runs on ${remoteHost}`
+    : hostRuntimeNote(activeEngine);
 
   return (
     <li className="new-project-hub-card">
@@ -397,12 +400,7 @@ function HubPocketCard({
             <span className="new-project-hub-source-text">{repoLabel}</span>
           )}
           {!commits && ramFact && (
-            <>
-              <span className="new-project-hub-facts-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="new-project-hub-ram">{ramFact}</span>
-            </>
+            <span className="new-project-hub-ram">{ramFact}</span>
           )}
         </p>
         {!alreadyAdded && (
@@ -458,10 +456,8 @@ function HubPocketCard({
                 <span>{memoryHeadsUp}</span>
               </span>
             ) : (
-              <span className="new-project-hub-foot-hint">
-                {remoteHost
-                  ? "Runs on " + remoteHost
-                  : hostRuntimeNote(activeEngine)}
+              <span className="new-project-hub-foot-hint" title={footHint}>
+                {footHint}
               </span>
             )}
             <button
