@@ -49,6 +49,8 @@ We're looking for practical, clean, local-first Pockets for [Pockets Hub](https:
 
 ## Releasing the Pockets app
 
+CI and release builds use `macos-26-intel` by default. To switch both workflows, set the Actions repository variable `MACOS_RUNNER` to a single GitHub-hosted macOS label, such as `macos-26`. Delete the variable to restore the default. The release builds both Apple Silicon and Intel binaries on the selected Mac.
+
 Push the release commit to `main` first. Once CI passes, use an authenticated GitHub CLI and run these commands from that commit, replacing the example version.
 
 ```sh
