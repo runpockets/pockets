@@ -9,10 +9,11 @@ Each Pocket lives in its own independent GitHub repository. This repository only
 1. Make sure your public GitHub repository has:
    - A valid `pocket.yaml` (`pockets.dev/v1alpha1` or `pockets.dev/v1alpha2`) with a real description (not the starter placeholder), declared `previewApis` (if used), and declared `runtimeVariables`.
    - For single-container `v1alpha1` Pockets (or `v1alpha2` services using `build:`): a `Containerfile` ending with a non-root `USER` (no `USER root`, no `curl | sh`, no `ADD http(s)://`, no hardcoded `ENV` secrets).
-   - For `v1alpha2` Compose Pockets: a sandbox-safe `compose.yaml` (no `privileged: true`, no host namespace sharing, no raw host bind mounts or `devices`, no container engine sockets, and only allowlisted `cap_add`). No root `Containerfile` is required.
+   - For `v1alpha2` Compose Pockets: a sandbox-safe `compose.yaml` (no `privileged: true`, no host namespace sharing, no raw host bind mounts or `devices`, no container engine sockets, and only allowlisted `cap_add`). No root `Containerfile` is required. Use variable references for passwords and tokens in the base file and all overrides. Empty defaults such as `${API_TOKEN:-}` are allowed. Declare secrets under `runtimeVariables` in `pocket.yaml`.
    - Root `README.md` and `LICENSE` files, no symlinks, and no committed `.env`/credential files.
-2. You can test your folder locally with:
+2. From the Hub checkout, use Node.js 22 or later to install the pinned YAML parser and check your Pocket.
    ```sh
+   npm ci --ignore-scripts
    node scripts/validate-catalog.mjs --local /path/to/your-pocket
    ```
 3. Publish a stable GitHub release from your Pocket branch. Its tag must match the released `pocket.yaml` version, for example `v1.2.0` for `metadata.version: "1.2.0"`. A tag alone, a draft or a prerelease does not qualify. You can use **Publish release** in the Pocket workspace or create the release on GitHub.

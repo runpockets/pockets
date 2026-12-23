@@ -471,55 +471,64 @@ pub(crate) struct RemotePocketAssets {
     pub service_count: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssetReview {
+    Metadata,
+    HubSubmission,
+}
+
+async fn fetch_remote_compose(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    review: AssetReview,
+) -> Result<serde_yaml_ng::Value, String> {
+    let url = format!("{base}/{path}");
+    let RawFileResult::Found(text) = fetch_bounded_raw_file(client, &url, path).await? else {
+        return Err(format!(
+            "Missing Compose file {path} declared in pocket.yaml."
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err(format!("Compose file {path} is empty."));
+    }
+    let doc = crate::compose::parse_bounded_yaml_str(&text, path)
+        .map_err(|_| format!("Invalid or unsupported Compose YAML in {path}."))?;
+    if review == AssetReview::HubSubmission {
+        crate::compose::check_inline_secrets(&doc).map_err(|err| format!("{path}: {err}"))?;
+    }
+    Ok(doc)
+}
+
 async fn validate_remote_pocket_assets(
     client: &reqwest::Client,
     raw_base: &str,
     repo: &GitHubRepo,
     git_ref: &str,
     yaml: &str,
+    review: AssetReview,
 ) -> Result<RemotePocketAssets, String> {
     let manifest = manifest::parse_manifest(yaml)
         .map_err(|err| format!("{} has an invalid pocket.yaml: {err}", repo.display_slug()))?;
 
     if !manifest.requires_root_containerfile() {
         if let Some(compose) = manifest.v2.as_ref().and_then(|v2| v2.compose.as_ref()) {
-            let compose_url = format!(
-                "{raw_base}/{}/{}/{git_ref}/{}",
-                repo.owner, repo.repo, compose.file
-            );
-            match fetch_bounded_raw_file(client, &compose_url, &compose.file).await? {
-                RawFileResult::Found(text) if !text.trim().is_empty() => {
-                    let (total_mem, svc_count) =
-                        crate::compose::summarize_compose_memory_from_str(&text, &compose.file)
-                            .map_err(|err| {
-                                format!(
-                                    "{} has an invalid {}: {err}",
-                                    repo.display_slug(),
-                                    compose.file
-                                )
-                            })?;
-                    return Ok(RemotePocketAssets {
-                        manifest,
-                        containerfile: None,
-                        memory_budget_bytes: Some(total_mem),
-                        service_count: Some(svc_count),
-                    });
-                }
-                RawFileResult::Found(_) => {
-                    return Err(format!(
-                        "{} is not a valid Pocket repository: {} is empty.",
-                        repo.display_slug(),
-                        compose.file
-                    ));
-                }
-                RawFileResult::NotFound => {
-                    return Err(format!(
-                        "{} is not a valid Pocket repository: missing {} declared in pocket.yaml.",
-                        repo.display_slug(),
-                        compose.file
-                    ));
+            let base = format!("{raw_base}/{}/{git_ref}", repo.display_slug());
+            let doc = fetch_remote_compose(client, &base, &compose.file, review).await?;
+            // Audit every published file independently, even if a later
+            // override replaces a literal. Catalog browsing needs only the base.
+            if review == AssetReview::HubSubmission {
+                for path in &compose.override_files {
+                    fetch_remote_compose(client, &base, path, review).await?;
                 }
             }
+            let (total_mem, svc_count) = crate::compose::summarize_compose_memory(&doc);
+            return Ok(RemotePocketAssets {
+                manifest,
+                containerfile: None,
+                memory_budget_bytes: Some(total_mem),
+                service_count: Some(svc_count),
+            });
         }
         let (mem, count) = match crate::app_plan::AppPlan::from_manifest(&manifest) {
             Ok(plan) => (
@@ -623,7 +632,15 @@ pub(crate) async fn fetch_validated_remote_pocket_from_bases(
         }
     };
 
-    validate_remote_pocket_assets(client, raw_base, repo, &git_ref, &yaml).await
+    validate_remote_pocket_assets(
+        client,
+        raw_base,
+        repo,
+        &git_ref,
+        &yaml,
+        AssetReview::Metadata,
+    )
+    .await
 }
 
 pub(crate) async fn fetch_validated_remote_pocket(
@@ -660,6 +677,7 @@ pub(crate) async fn released_assets(
     raw: &str,
     api: &str,
     repo: &GitHubRepo,
+    review: AssetReview,
 ) -> Result<RemotePocketAssets, String> {
     let release = crate::releases::latest(client, api, repo).await?;
     let git_ref = format!("refs/tags/{}", release.tag);
@@ -668,7 +686,7 @@ pub(crate) async fn released_assets(
     else {
         return Err(format!("Release {} is missing pocket.yaml.", release.tag));
     };
-    let assets = validate_remote_pocket_assets(client, raw, repo, &git_ref, &yaml).await?;
+    let assets = validate_remote_pocket_assets(client, raw, repo, &git_ref, &yaml, review).await?;
     release.check_version(&assets.manifest.metadata.version)?;
     Ok(assets)
 }
@@ -2074,8 +2092,15 @@ async fn inspect_github_repo_for_ref(
     };
 
     if let Some(yaml) = pocket_yaml {
-        let assets =
-            validate_remote_pocket_assets(&client, raw_base, repo, &git_ref, &yaml).await?;
+        let assets = validate_remote_pocket_assets(
+            &client,
+            raw_base,
+            repo,
+            &git_ref,
+            &yaml,
+            AssetReview::Metadata,
+        )
+        .await?;
         let manifest = assets.manifest;
         let host_error = manifest.validate_host().err();
         let host_supported = host_error.is_none();

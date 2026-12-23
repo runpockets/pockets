@@ -573,7 +573,10 @@ pub(crate) fn read_contained_snapshot_utf8(
         .map_err(|e| format!("{label} {rel_path:?} could not be read as UTF-8: {e}"))
 }
 
-fn load_bounded_compose_yaml(snapshot_root: &Path, rel_path: &str) -> Result<Value, String> {
+pub(crate) fn load_bounded_compose_yaml(
+    snapshot_root: &Path,
+    rel_path: &str,
+) -> Result<Value, String> {
     let raw =
         read_contained_snapshot_utf8(snapshot_root, rel_path, "Compose file", MAX_COMPOSE_BYTES)?;
     if raw.contains(PLACEHOLDER_COMPOSE_MARKER) {
@@ -605,6 +608,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
         "PASSWORD",
         "PASSWD",
         "SECRET",
+        "SECRET_KEY",
         "TOKEN",
         "API_KEY",
         "APIKEY",
@@ -620,19 +624,28 @@ fn is_safe_secret_ref(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
-    // Bare and required references are safe. Defaults may contain credentials.
+    // Bare (`$VAR`, `${VAR}`), required (`${VAR:?msg}`, `${VAR?msg}`), and
+    // empty-default (`${VAR:-}`, `${VAR-}`) references are safe. Non-empty
+    // defaults may contain hardcoded credentials.
     if let Some(reference) = value.strip_prefix('$') {
-        let name = reference
+        let name = if let Some(inner) = reference
             .strip_prefix('{')
             .and_then(|s| s.strip_suffix('}'))
-            .map(|s| {
-                s.split_once('?')
-                    .map_or(s, |(key, _)| key.trim_end_matches(':'))
-            })
-            .unwrap_or(reference);
-        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return true;
-        }
+        {
+            if inner.contains('}') {
+                return false;
+            }
+            if let Some((lhs, _)) = inner.split_once('?') {
+                lhs.strip_suffix(':').unwrap_or(lhs)
+            } else if let Some(lhs) = inner.strip_suffix(":-").or_else(|| inner.strip_suffix('-')) {
+                lhs
+            } else {
+                inner
+            }
+        } else {
+            reference
+        };
+        return is_valid_env_var_name(name);
     }
     false
 }
@@ -2235,21 +2248,15 @@ fn parse_bounded_memory(field: &str, raw: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
-/// Validates bounded YAML syntax for a Compose file and computes its aggregate
-/// `(total_memory_bytes, service_count)` budget without needing a local project
-/// folder. Services that omit `mem_limit` / `deploy.resources.limits.memory`
-/// default to [`crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES`].
-pub(crate) fn summarize_compose_memory_from_str(
-    yaml: &str,
-    file_label: &str,
-) -> Result<(u64, u32), String> {
-    let root = parse_bounded_yaml_str(yaml, file_label)?;
+/// Estimate service memory from the already parsed, bounded Compose document.
+/// Services without explicit limits use the default service budget.
+pub(crate) fn summarize_compose_memory(root: &Value) -> (u64, u32) {
     let Some(services) = root
         .as_mapping()
         .and_then(|m| map_get(m, "services"))
         .and_then(Value::as_mapping)
     else {
-        return Ok((crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES, 1));
+        return (crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES, 1);
     };
 
     let mut total_bytes: u64 = 0;
@@ -2295,9 +2302,9 @@ pub(crate) fn summarize_compose_memory_from_str(
     }
 
     if count == 0 {
-        return Ok((crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES, 1));
+        return (crate::app_plan::DEFAULT_SERVICE_MEMORY_BYTES, 1);
     }
-    Ok((total_bytes, count))
+    (total_bytes, count)
 }
 
 fn parse_bounded_cpus(field: &str, raw: &str) -> Result<f64, String> {
@@ -2971,8 +2978,8 @@ services:
     image: docker.io/valkey/valkey:9
     mem_limit: 512m
 "#;
-        let (total, count) =
-            summarize_compose_memory_from_str(yaml, "compose.yaml").expect("summarizes");
+        let doc = parse_bounded_yaml_str(yaml, "compose.yaml").unwrap();
+        let (total, count) = summarize_compose_memory(&doc);
         assert_eq!(count, 4);
         // 2 GiB + 4 GiB + 2 GiB (default) + 512 MiB = 8.5 GiB
         let expected = (2 * 1024 + 4 * 1024 + 2 * 1024 + 512) * 1024 * 1024;
@@ -3131,5 +3138,100 @@ services:
         let (sanitized, keys) = sanitize_inline_secrets_yaml(yaml, "compose.yaml").unwrap();
         assert!(keys.is_empty());
         assert_eq!(sanitized, yaml);
+    }
+
+    #[test]
+    fn inline_secret_check_resolves_yaml_environment_forms_and_numeric_literals() {
+        let doc = parse_bounded_yaml_str(
+            r#"x-defaults: &defaults
+  DB_PASSWORD: dummy
+services:
+  map:
+    "environment": { <<: *defaults, SECRET_KEY: "$12345" }
+  list:
+    environment:
+    - API_TOKEN=dummy
+    - SAFE_TOKEN=$_TOKEN2
+"#,
+            "compose.yaml",
+        )
+        .unwrap();
+        assert_eq!(
+            find_inline_secret_keys(&doc),
+            ["API_TOKEN", "DB_PASSWORD", "SECRET_KEY"]
+        );
+        assert_eq!(
+            interpolate_string(
+                "$12345",
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                CompileMode::RuntimeExecution,
+                "SECRET_KEY"
+            )
+            .unwrap(),
+            "$12345"
+        );
+    }
+
+    #[test]
+    fn inline_secret_check_allows_empty_defaults_and_rejects_non_empty_fallbacks() {
+        let safe_yaml = r#"services:
+  mc:
+    image: itzg/minecraft-server:latest
+    environment:
+      RCON_PASSWORD: "${RCON_PASSWORD:-}"
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD-}"
+      PLAYIT_SECRET_KEY: "${PLAYIT_SECRET_KEY:-}"
+      BARE_TOKEN: $BARE_TOKEN
+      BRACED_SECRET: ${BRACED_SECRET}
+      REQUIRED_API_KEY: ${REQUIRED_API_KEY:?must be set}
+      EMPTY_PASS: ""
+      NULL_PASS:
+  seq:
+    image: alpine:3.21
+    environment:
+      - RCON_PASSWORD=${RCON_PASSWORD:-}
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD-}
+      - SECRET_KEY
+"#;
+        let doc = parse_bounded_yaml_str(safe_yaml, "docker-compose.yml").unwrap();
+        check_inline_secrets(&doc).expect("empty default secret refs must be accepted");
+        let (sanitized, keys) =
+            sanitize_inline_secrets_yaml(safe_yaml, "docker-compose.yml").unwrap();
+        assert!(keys.is_empty());
+        assert_eq!(sanitized, safe_yaml);
+
+        for (case, val) in [
+            ("non-empty colon-dash default", "${RCON_PASSWORD:-changeme}"),
+            ("non-empty dash default", "${RCON_PASSWORD-changeme}"),
+            ("whitespace default", "${RCON_PASSWORD:- }"),
+            ("double-dash default", "${RCON_PASSWORD:--}"),
+            ("trailing literal after ref", "${RCON_PASSWORD:-}extra"),
+            (
+                "chained expression with secret default",
+                "${RCON_PASSWORD:?set}${OTHER:-secret}",
+            ),
+            ("empty var name with colon-dash", "${:-}"),
+            ("plain literal", "hunter2"),
+            ("literal beginning with a dollar and digits", "$12345"),
+            ("invalid required variable", "${1TOKEN:?message}"),
+            ("invalid empty default", "${9PASS:-}"),
+        ] {
+            assert!(
+                !is_safe_secret_ref(val),
+                "expected '{case}' ({val}) to be rejected as unsafe secret ref"
+            );
+        }
+
+        let secret_key_yaml = r#"services:
+  web:
+    image: nginx:1.28
+    environment:
+      PLAYIT_SECRET_KEY: "hardcoded-key"
+      SECRET_KEY: "${SECRET_KEY:-fallback}"
+"#;
+        let bad_doc = parse_bounded_yaml_str(secret_key_yaml, "compose.yaml").unwrap();
+        let keys = find_inline_secret_keys(&bad_doc);
+        assert_eq!(keys, vec!["PLAYIT_SECRET_KEY", "SECRET_KEY"]);
     }
 }

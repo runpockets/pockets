@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Strict Pockets Hub catalog & submission validator (Node 22+, zero dependencies).
+ * Strict Pockets Hub catalog & submission validator (Node 22+, npm ci).
  *
  * Usage:
  *   node scripts/validate-catalog.mjs [catalog.json] [--base <base-catalog.json>] [--offline]
@@ -12,6 +12,7 @@
  *                          a `verified: true` change in a PR.
  */
 
+import { parseDocument } from "yaml";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1343,13 +1344,128 @@ export function validateContainerfile(text) {
 // Strict Compose file security audit for v1alpha2 Hub submissions
 // ---------------------------------------------------------------------------
 
+const SENSITIVE_ENV_SUFFIXES = [
+  "PASSWORD",
+  "PASSWD",
+  "SECRET",
+  "SECRET_KEY",
+  "TOKEN",
+  "API_KEY",
+  "APIKEY",
+  "PRIVATE_KEY",
+  "ACCESS_KEY",
+];
+
+function isSensitiveEnvKey(key) {
+  const upper = key.trim().toUpperCase().replace(/-/g, "_");
+  return SENSITIVE_ENV_SUFFIXES.some(
+    (suffix) => upper === suffix || upper.endsWith(`_${suffix}`),
+  );
+}
+
+function isSafeSecretRef(value) {
+  const trimmed = value.trim();
+  if (trimmed === "") return true;
+  if (trimmed.startsWith("$")) {
+    const ref = trimmed.slice(1);
+    let name;
+    if (ref.startsWith("{") && ref.endsWith("}")) {
+      const inner = ref.slice(1, -1);
+      if (inner.includes("}")) return false;
+      const qIdx = inner.indexOf("?");
+      if (qIdx !== -1) {
+        const lhs = inner.slice(0, qIdx);
+        name = lhs.endsWith(":") ? lhs.slice(0, -1) : lhs;
+      } else if (inner.endsWith(":-")) {
+        name = inner.slice(0, -2);
+      } else if (inner.endsWith("-")) {
+        name = inner.slice(0, -1);
+      } else {
+        name = inner;
+      }
+    } else {
+      name = ref;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Inspect the parsed service environments, including YAML merges, rather
+// than treating shell scripts or commented examples as configuration.
+function findInlineSecretKeysInCompose(text) {
+  const doc = parseDocument(text, { merge: true, logLevel: "silent" });
+  if (doc.errors.length || doc.warnings.length) {
+    throw new Error("Invalid or unsupported Compose YAML");
+  }
+  const root = doc.toJS({ mapAsMap: true, maxAliasCount: 100 });
+  if (!(root instanceof Map)) throw new Error("Expected a mapping");
+  const services = root.get("services");
+  if (services == null) return []; // An override may omit services.
+  if (!(services instanceof Map))
+    throw new Error("Expected a services mapping");
+
+  const flagged = new Set();
+  function inspect(key, value) {
+    if (typeof key !== "string") throw new Error("Invalid environment key");
+    if (value == null || !isSensitiveEnvKey(key)) return;
+    if (typeof value !== "string" || !isSafeSecretRef(value)) {
+      flagged.add(key.trim());
+    }
+  }
+
+  for (const service of services.values()) {
+    if (service == null) continue;
+    if (!(service instanceof Map))
+      throw new Error("Expected a service mapping");
+    const env = service.get("environment");
+    if (env == null) continue;
+    if (env instanceof Map) {
+      for (const [key, value] of env) inspect(key, value);
+    } else if (Array.isArray(env)) {
+      for (const item of env) {
+        if (typeof item !== "string")
+          throw new Error("Invalid environment item");
+        const eq = item.indexOf("=");
+        if (eq !== -1) inspect(item.slice(0, eq), item.slice(eq + 1));
+      }
+    } else {
+      throw new Error("Expected an environment mapping or list");
+    }
+  }
+  return [...flagged].sort();
+}
+
 export function validateComposeFile(text, label = "compose.yaml") {
   const errors = [];
   if (typeof text !== "string" || text.trim().length === 0) {
     return { ok: false, errors: [`${label} must be non-empty.`] };
   }
   if (Buffer.byteLength(text, "utf8") > MAX_ROOT_CONFIG_BYTES) {
-    errors.push(`${label} exceeds the 128 KiB size limit.`);
+    return { ok: false, errors: [`${label} exceeds the 128 KiB size limit.`] };
+  }
+  // Parser diagnostics may include the source line and a credential. Never
+  // echo them, or send offending lines on to the directive checks below.
+  let keys;
+  try {
+    keys = findInlineSecretKeysInCompose(text);
+  } catch {
+    return {
+      ok: false,
+      errors: [
+        `${label}: invalid or unsupported Compose YAML. Check the service and environment declarations.`,
+      ],
+    };
+  }
+  if (keys.length) {
+    return {
+      ok: false,
+      errors: [
+        `${label}: possible inline secrets in ${keys.join(", ")}. Use a variable reference such as \${DB_PASSWORD} or \${DB_PASSWORD:-} and declare it as a secret under runtimeVariables in pocket.yaml.`,
+      ],
+    };
   }
   if (text.includes("# POCKETS-WRAPPER-PLACEHOLDER")) {
     errors.push(
@@ -1772,10 +1888,12 @@ export async function validateRemoteRepo(entry) {
   const compare = await githubFetch(
     `${api}/compare/${treeRef}...${encodeURIComponent(branch)}?per_page=1`,
   );
-  if (
-    !compare.ok ||
-    !["ahead", "identical"].includes((await compare.json()).status)
-  ) {
+  if (!compare.ok) {
+    return fail(
+      `Could not compare release ${tag} with branch '${branch}' (HTTP ${compare.status}).`,
+    );
+  }
+  if (!["ahead", "identical"].includes((await compare.json()).status)) {
     return fail(`Release ${tag} must be on branch '${branch}'.`);
   }
   const rawBase = `https://raw.githubusercontent.com/${slug}/${treeRef}`;

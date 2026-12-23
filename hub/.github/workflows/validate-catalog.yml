@@ -26,13 +26,25 @@ jobs:
           node-version: "22"
 
       - name: Run validator unit tests
-        run: node --test scripts/validate-catalog.test.mjs
+        run: |
+          npm ci --ignore-scripts
+          node --test scripts/validate-catalog.test.mjs
 
       - name: Extract trusted base validator and catalog on pull requests
         if: github.event_name == 'pull_request'
         run: |
-          git show "origin/${GITHUB_BASE_REF}:catalog.json" > /tmp/base-catalog.json
-          git show "origin/${GITHUB_BASE_REF}:scripts/validate-catalog.mjs" > /tmp/validate-catalog.mjs
+          base="origin/${GITHUB_BASE_REF}"
+          trusted=$(mktemp -d "$RUNNER_TEMP/hub-validator.XXXXXXXX")
+          echo "TRUSTED_DIR=$trusted" >> "$GITHUB_ENV"
+          git show "$base:catalog.json" > "$trusted/base-catalog.json"
+          git show "$base:scripts/validate-catalog.mjs" > "$trusted/validate-catalog.mjs"
+          # Older base branches used a dependency-free validator. When a
+          # lockfile exists, resolve its dependencies outside the PR checkout.
+          if git cat-file -e "$base:package-lock.json" 2>/dev/null; then
+            git show "$base:package.json" > "$trusted/package.json"
+            git show "$base:package-lock.json" > "$trusted/package-lock.json"
+            (cd "$trusted" && npm ci --ignore-scripts)
+          fi
 
       - name: Validate catalog.json and all listed Pocket repositories
         env:
@@ -40,7 +52,7 @@ jobs:
           ALLOW_VERIFIED_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'maintainer-verified') && '1' || '0' }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node /tmp/validate-catalog.mjs catalog.json --base /tmp/base-catalog.json
+            node "$TRUSTED_DIR/validate-catalog.mjs" catalog.json --base "$TRUSTED_DIR/base-catalog.json"
           else
             node scripts/validate-catalog.mjs catalog.json
           fi

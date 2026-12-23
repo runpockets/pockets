@@ -87,12 +87,12 @@ Field notes:
 
 The canonical Hub repository templates and workflows live under [`hub/`](../hub/):
 
-- **[`hub/scripts/validate-catalog.mjs`](../hub/scripts/validate-catalog.mjs)** (with unit tests in [`hub/scripts/validate-catalog.test.mjs`](../hub/scripts/validate-catalog.test.mjs)): validates `catalog.json` structure (preventing duplicate entries and non-maintainer `verified: true` edits), fetches each repository's `pocket.yaml` and `Containerfile` (or `compose.yaml` for `v1alpha2` Compose Pockets), enforces the full manifest schema and security audits (non-root `USER`, no placeholder `Containerfile`, no `curl|sh`, no sockets, no hardcoded `ENV` secrets, and sandbox-safe Compose rules), and audits the repo tree for symlinks, committed secrets, and required `README.md` + `LICENSE`.
+- **[`hub/scripts/validate-catalog.mjs`](../hub/scripts/validate-catalog.mjs)** (with unit tests in [`hub/scripts/validate-catalog.test.mjs`](../hub/scripts/validate-catalog.test.mjs)): validates `catalog.json` structure (preventing duplicate entries and non-maintainer `verified: true` edits), fetches each repository's `pocket.yaml` and `Containerfile` (or the base Compose file and all declared overrides for `v1alpha2` Compose Pockets), enforces the full manifest schema and security audits (non-root `USER`, no placeholder `Containerfile`, no `curl|sh`, no sockets, no hardcoded `ENV` secrets, and sandbox-safe Compose rules), and audits the repo tree for symlinks, committed secrets, and required `README.md` + `LICENSE`.
 - **[`hub/.github/workflows/validate-catalog.yml`](../hub/.github/workflows/validate-catalog.yml)**: runs validator unit tests and validates `catalog.json` on every PR and push using the base branch's trusted copy of `validate-catalog.mjs` and `catalog.json`.
 - **[`hub/.github/workflows/submission-ack.yml`](../hub/.github/workflows/submission-ack.yml)**: posts an acknowledgement comment on new submission PRs.
 - **[`hub/.github/PULL_REQUEST_TEMPLATE.md`](../hub/.github/PULL_REQUEST_TEMPLATE.md)**: pull request template used when submitting a Pocket via the **Open PR on GitHub** action in the in-app **Submit to Pockets Hub** readiness panel.
 
-You can validate a local Pocket folder against the same Hub rules before opening a PR:
+From the app checkout, run `npm ci` once to install the pinned YAML parser. Then check your local folder before opening a PR.
 
 ```sh
 pockets validate ./my-pocket

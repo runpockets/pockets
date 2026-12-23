@@ -13,6 +13,7 @@ We're looking for practical, clean, local-first Pockets for [Pockets Hub](https:
 - Validate your Pocket locally (manifest, `Containerfile` security, and folder hygiene):
   ```sh
   pockets validate ./my-pocket
+  npm ci --ignore-scripts --prefix hub
   node hub/scripts/validate-catalog.mjs --local ./my-pocket
   ```
 - Open **Submit to Pockets Hub** on your Pocket card in the Pockets UI (or open a pull request / submission issue at [`runpockets/pockets-hub`](https://github.com/runpockets/pockets-hub)).

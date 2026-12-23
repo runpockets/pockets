@@ -19,7 +19,7 @@ use crate::development;
 use crate::git;
 use crate::github_install::{
     find_existing_project_for_repo, http_client, parse_github_repo, read_response_bounded,
-    released_assets, valid_branch_ref, GitHubRepo, GITHUB_API_BASE, RAW_GITHUB_BASE,
+    released_assets, valid_branch_ref, AssetReview, GitHubRepo, GITHUB_API_BASE, RAW_GITHUB_BASE,
 };
 use crate::manifest::{Architecture, PreviewApi, RuntimeVariable};
 use crate::AppContext;
@@ -230,7 +230,7 @@ async fn enrich_entry(
         .and_then(|r| r.with_branch(entry.branch.as_deref()))
         .ok()?;
     let (raw, api) = custom_bases.unwrap_or((RAW_GITHUB_BASE, GITHUB_API_BASE));
-    let assets_result = released_assets(client, raw, api, &repo).await;
+    let assets_result = released_assets(client, raw, api, &repo, AssetReview::Metadata).await;
 
     match assets_result {
         Ok(assets) => {
@@ -964,6 +964,19 @@ pub async fn check_hub_submission(
             audit_containerfile(&cf_text)
         } else {
             let mut issues = Vec::new();
+            if let Some(compose) = manifest_for_audit
+                .v2
+                .as_ref()
+                .and_then(|v2| v2.compose.as_ref())
+            {
+                for rel in std::iter::once(&compose.file).chain(&compose.override_files) {
+                    let result = crate::compose::load_bounded_compose_yaml(&audit_root_clone, rel)
+                        .and_then(|doc| crate::compose::check_inline_secrets(&doc));
+                    if let Err(err) = result {
+                        issues.push(format!("{rel}: {err}"));
+                    }
+                }
+            }
             match crate::compose::compile_app_plan(
                 &manifest_for_audit,
                 &audit_root_clone,
@@ -1133,7 +1146,15 @@ pub async fn check_hub_submission(
                 resolved_branch = repo.branch.clone();
                 if verify_remote {
                     let client = http_client(HUB_FETCH_TIMEOUT)?;
-                    match released_assets(&client, RAW_GITHUB_BASE, GITHUB_API_BASE, &repo).await {
+                    match released_assets(
+                        &client,
+                        RAW_GITHUB_BASE,
+                        GITHUB_API_BASE,
+                        &repo,
+                        AssetReview::HubSubmission,
+                    )
+                    .await
+                    {
                         Ok(assets) => {
                             let remote_manifest = assets.manifest;
                             let remote_containerfile = assets.containerfile;
@@ -1443,6 +1464,74 @@ storage:
             "Shown from catalog when repo is unreachable."
         );
         assert_eq!(offline.metadata_source, "catalog");
+    }
+
+    #[tokio::test]
+    async fn submission_checks_every_compose_file_at_the_release_tag() {
+        const MANIFEST: &str = r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media
+  name: Media
+  version: "1.2.3"
+  description: Test a release with two Compose overrides.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  overrideFiles: [first.yaml, config/last.yaml]
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+"#;
+        const CLEAN: &str = "services: {web: {image: 'nginx:alpine'}}";
+        const SAFE: &str = "services: {web: {environment: {API_TOKEN: '${API_TOKEN:-}'}}}";
+        const UNSAFE: &str = "services: {web: {environment: {API_TOKEN: fixture-literal}}}";
+        let repo = parse_github_repo("demo/media").unwrap();
+        let client = http_client(Duration::from_secs(5)).unwrap();
+        for (main, first, last, expected) in [
+            (CLEAN, SAFE, SAFE, None),
+            (UNSAFE, SAFE, SAFE, Some("compose.yaml")),
+            (CLEAN, UNSAFE, SAFE, Some("first.yaml")),
+            (CLEAN, SAFE, UNSAFE, Some("config/last.yaml")),
+            (CLEAN, SAFE, "", Some("empty")),
+            (CLEAN, SAFE, "services: [fixture-literal", Some("Invalid")),
+            (CLEAN, SAFE, "missing", Some("Missing")),
+        ] {
+            let mut routes = vec![
+                (
+                    "/repos/demo/media/releases/latest",
+                    200,
+                    r#"{"tag_name":"v1.2.3","draft":false,"prerelease":false}"#,
+                ),
+                ("/demo/media/refs/tags/v1.2.3/pocket.yaml", 200, MANIFEST),
+                ("/demo/media/refs/tags/v1.2.3/compose.yaml", 200, main),
+                ("/demo/media/refs/tags/v1.2.3/first.yaml", 200, first),
+                ("/demo/media/HEAD/config/last.yaml", 200, SAFE),
+            ];
+            if last != "missing" {
+                routes.push(("/demo/media/refs/tags/v1.2.3/config/last.yaml", 200, last));
+            }
+            let base = spawn_mock_http(routes).await;
+            let result =
+                released_assets(&client, &base, &base, &repo, AssetReview::HubSubmission).await;
+            if let Some(reason) = expected {
+                let err = result.err().expect("bad release must fail");
+                assert!(err.contains(reason), "{err}");
+                assert!(!err.contains("fixture-literal"));
+                if reason.ends_with(".yaml") {
+                    assert!(err.contains("API_TOKEN"), "{err}");
+                }
+            } else {
+                assert_eq!(result.unwrap().service_count, Some(1));
+            }
+            if last == "missing" {
+                released_assets(&client, &base, &base, &repo, AssetReview::Metadata)
+                    .await
+                    .expect("catalog cards only require base metadata");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1767,6 +1856,68 @@ storage:
         assert_eq!(bad_sec.status, "fail");
         assert!(bad_sec.detail.contains("privileged"), "{}", bad_sec.detail);
         assert!(!bad_report.ready_to_submit);
+
+        // Empty-default secret references (`${VAR:-}`) must pass Compose security.
+        let empty_default_compose = include_str!("../tests/fixtures/compose/jellyfin/compose.yaml")
+            .replace(
+                "    restart: unless-stopped",
+                "    restart: unless-stopped\n    environment:\n      DASHBOARD_PASSWORD: \"${DASHBOARD_PASSWORD:-}\"\n      RCON_PASSWORD: \"${RCON_PASSWORD-}\"",
+            );
+        assert!(empty_default_compose.contains("DASHBOARD_PASSWORD"));
+        std::fs::write(pocket_dir.join("compose.yaml"), empty_default_compose).unwrap();
+        let empty_default_report = check_hub_submission(
+            &ctx,
+            &project.id,
+            Some("alice/jellyfin-pocket".into()),
+            None,
+            false,
+        )
+        .await
+        .expect("check empty-default secret compose");
+        let empty_default_sec = empty_default_report
+            .checks
+            .iter()
+            .find(|c| c.id == "containerfile")
+            .expect("security check");
+        assert_eq!(
+            empty_default_sec.status, "pass",
+            "detail: {}",
+            empty_default_sec.detail
+        );
+
+        // Non-empty secret default / inline secret must fail Compose security without leaking value.
+        let inline_secret_compose = include_str!("../tests/fixtures/compose/jellyfin/compose.yaml")
+            .replace(
+                "    restart: unless-stopped",
+                "    restart: unless-stopped\n    environment:\n      DASHBOARD_PASSWORD: \"${DASHBOARD_PASSWORD:-super-secret-value}\"",
+            );
+        assert!(inline_secret_compose.contains("DASHBOARD_PASSWORD"));
+        std::fs::write(pocket_dir.join("compose.yaml"), inline_secret_compose).unwrap();
+        let secret_report = check_hub_submission(
+            &ctx,
+            &project.id,
+            Some("alice/jellyfin-pocket".into()),
+            None,
+            false,
+        )
+        .await
+        .expect("check inline-secret compose");
+        let secret_sec = secret_report
+            .checks
+            .iter()
+            .find(|c| c.id == "containerfile")
+            .expect("security check");
+        assert_eq!(secret_sec.status, "fail");
+        assert!(
+            secret_sec.detail.contains("DASHBOARD_PASSWORD"),
+            "{}",
+            secret_sec.detail
+        );
+        assert!(
+            !secret_sec.detail.contains("super-secret-value"),
+            "must never leak secret value: {}",
+            secret_sec.detail
+        );
     }
 
     #[test]

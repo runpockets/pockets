@@ -282,6 +282,58 @@ test("validateLocalPocketDir validates a complete local Pocket directory end-to-
   }
 });
 
+test("Compose secret checks follow YAML structure and redact values", () => {
+  const cases = [
+    "environment: &env\n      DB_PASSWORD: dummy",
+    '"environment":\n      DB_PASSWORD: dummy',
+    "environment:\n    - DB_PASSWORD=dummy",
+    "environment: {\n      DB_PASSWORD: dummy\n    }",
+    'environment: {"DB_PASSWORD":"dummy"}',
+    'environment: [\n      "DB_PASSWORD=dummy"\n    ]',
+    "environment:\n      DB_PASSWORD: |\n        dummy",
+    "environment: *shared",
+    "environment:\n      <<: *shared",
+    'environment: {DB_PASSWORD: "$12345"}',
+    'environment: {DB_PASSWORD: "${1TOKEN:-}"}',
+    'environment: {DB_PASSWORD: "${DB_PASSWORD:?required}${OTHER:-dummy}"}',
+  ];
+  for (const env of cases) {
+    const yaml =
+      "x-env: &shared {DB_PASSWORD: dummy}\nservices:\n  app:\n    " + env;
+    const { ok, errors } = validateComposeFile(yaml);
+    assert.equal(ok, false, env);
+    assert.match(errors.join(" "), /inline secrets in DB_PASSWORD/, env);
+    assert.doesNotMatch(errors.join(" "), /dummy|12345|1TOKEN/);
+  }
+  const safe = [
+    'x-env: &shared {DB_PASSWORD: "${DB_PASSWORD:-}"}',
+    "services:",
+    "  app:",
+    "    environment:",
+    "      <<: *shared",
+    "      API_TOKEN: $_TOKEN2",
+    "      OTHER_PASSWORD: null",
+    "    command: |",
+    '      echo "environment: {DB_PASSWORD: dummy}"',
+  ].join("\n");
+  assert.deepEqual(validateComposeFile(safe).errors, []);
+});
+
+test("Compose failures never print parser excerpts or credentials", () => {
+  for (const env of [
+    "environment: [DB_PASSWORD=dummy",
+    "environment: *missing",
+    "environment: {DB_PASSWORD: dummy, DB_PASSWORD: null}",
+    "environment: {DB_PASSWORD: dummy}\n---\nservices: {}",
+    "environment: dummy",
+  ]) {
+    const result = validateComposeFile("services:\n  app:\n    " + env);
+    assert.equal(result.ok, false, env);
+    assert.doesNotMatch(result.errors.join(" "), /dummy/);
+  }
+  assert.equal(validateComposeFile("a".repeat(128 * 1024 + 1)).ok, false);
+});
+
 test("v1alpha2 Compose Pocket validates without Containerfile and rejects unsafe Compose directives", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pockets-hub-v2-"));
   try {
@@ -330,6 +382,12 @@ volumes:
       "services:\n  web:\n    image: nginx:alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
       "services:\n  web:\n    image: nginx:alpine\n    volumes:\n      - /Users/alice/Photos:/photos\n",
       "services:\n  web:\n    image: nginx:alpine\n    cap_add:\n      - SYS_ADMIN\n",
+      'services:\n  web:\n    image: nginx:alpine\n    environment:\n      DB_PASSWORD: "super-secret"\n',
+      'services:\n  web:\n    image: nginx:alpine\n    environment:\n      RCON_PASSWORD: "${RCON_PASSWORD:-changeme}"\n',
+      'services:\n  web:\n    image: nginx:alpine\n    environment:\n      PLAYIT_SECRET_KEY: "inline-playit-key"\n',
+      'services:\n  web:\n    image: nginx:alpine\n    environment:\n      - "DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-admin123}"\n',
+      'services:\n  web:\n    image: nginx:alpine\n    environment: { API_TOKEN: "tok-123" }\n',
+      'services:\n  web:\n    image: nginx:alpine\n    environment: ["ACCESS_KEY=ak-123"]\n',
     ]) {
       const audit = validateComposeFile(unsafeSnippet, "compose.yaml");
       assert.equal(
@@ -337,7 +395,55 @@ volumes:
         false,
         `expected unsafe Compose snippet to fail:\n${unsafeSnippet}`,
       );
+      for (const leaked of [
+        "super-secret",
+        "changeme",
+        "inline-playit-key",
+        "admin123",
+        "tok-123",
+        "ak-123",
+      ]) {
+        assert.ok(
+          !audit.errors.join(" ").includes(leaked),
+          `error must never leak secret value '${leaked}': ${audit.errors.join(" ")}`,
+        );
+      }
     }
+
+    // Empty-default and standard secret references (plus shell block scalars) must pass.
+    const safeSecretsCompose = `services:
+  mc:
+    image: itzg/minecraft-server:latest
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # Shell script containing PASSWORD=literal must not trigger false positives
+        RCON_PASSWORD="not-an-env-block"
+        echo "ok"
+    environment:
+      RCON_PASSWORD: "\${RCON_PASSWORD:-}"
+      DASHBOARD_PASSWORD: "\${DASHBOARD_PASSWORD-}"
+      PLAYIT_SECRET_KEY: "\${PLAYIT_SECRET_KEY:-}"
+      REQUIRED_TOKEN: "\${REQUIRED_TOKEN:?must be set}"
+      BARE_SECRET: $BARE_SECRET
+      EMPTY_KEY: ""
+      NULL_KEY:
+  seq:
+    image: nginx:alpine
+    environment:
+      - RCON_PASSWORD=\${RCON_PASSWORD:-}
+      - API_KEY
+`;
+    const safeSecretsAudit = validateComposeFile(
+      safeSecretsCompose,
+      "docker-compose.yml",
+    );
+    assert.equal(
+      safeSecretsAudit.ok,
+      true,
+      `expected safe secret references to pass: ${safeSecretsAudit.errors.join("; ")}`,
+    );
 
     // Native v1alpha2 manifest rejects unknown hostPath and disallowed capabilities.
     const unsafeNative = `apiVersion: pockets.dev/v1alpha2
@@ -667,6 +773,7 @@ test("Hub audits the stable release commit and requires a matching manifest vers
   ]);
   t.mock.method(globalThis, "fetch", async (url) => {
     const data = routes.get(url);
+    if (data instanceof Response) return data;
     return data === undefined
       ? new Response("", { status: 404 })
       : typeof data === "string"
@@ -684,7 +791,54 @@ test("Hub audits the stable release commit and requires a matching manifest vers
     assert.equal((await validateRemoteRepo(entry)).ok, false);
   }
   routes.set(latest, release);
+  const comparison = api + "/compare/" + sha + "...pockets?per_page=1";
+  routes.set(comparison, new Response("", { status: 403 }));
+  assert.match(
+    (await validateRemoteRepo(entry)).errors[0],
+    /Could not compare.*HTTP 403/,
+  );
+  routes.set(comparison, { status: "diverged" });
+  assert.match(
+    (await validateRemoteRepo(entry)).errors[0],
+    /must be on branch/,
+  );
+  routes.set(comparison, { status: "ahead" });
   assert.deepEqual((await validateRemoteRepo(entry)).errors, []);
+  const compose = `apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: media
+  name: Media
+  version: 0.4.0
+  description: Test release with two Compose overrides.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  overrideFiles: [first.yaml, config/last.yaml]
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+`;
+  routes.set(raw + "/pocket.yaml", compose);
+  routes.set(raw + "/compose.yaml", "services: {web: {image: nginx}}");
+  routes.set(raw + "/first.yaml", "services: {web: {restart: always}}");
+  const last = raw + "/config/last.yaml";
+  assert.match(
+    (await validateRemoteRepo(entry)).errors.join(" "),
+    /missing Compose file 'config\/last.yaml'/,
+  );
+  routes.set(last, "services: {web: {environment: {API_TOKEN: dummy}}}");
+  const rejected = await validateRemoteRepo(entry);
+  assert.match(rejected.errors.join(" "), /config\/last.yaml.*API_TOKEN/);
+  assert.doesNotMatch(rejected.errors.join(" "), /dummy/);
+  routes.set(
+    last,
+    'services: {web: {environment: {API_TOKEN: "${API_TOKEN:-}"}}}',
+  );
+  assert.deepEqual((await validateRemoteRepo(entry)).errors, []);
+
   routes.set(
     raw + "/pocket.yaml",
     VALID_MANIFEST.replace("version: 0.4.0", "version: 0.5.0"),
