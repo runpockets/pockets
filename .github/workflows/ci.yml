@@ -27,6 +27,7 @@ jobs:
       - run: npm test --prefix packages/pocket-tools
       - run: npm test --prefix examples/hello-pocket
       - run: node --test hub/scripts/validate-catalog.test.mjs
+      - run: python3 -B scripts/test_release_notes.py
       - run: sh -n packaging/install.sh
       - run: npm run build:web
 
