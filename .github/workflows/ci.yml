@@ -36,10 +36,15 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - ${{ vars.MACOS_RUNNER || 'macos-26-intel' }}
+          - >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                vars.LOCAL_MACOS_SHA == github.sha && format('pockets-mac-{0}', github.run_id) ||
+                vars.MACOS_RUNNER || 'macos-26-intel' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy

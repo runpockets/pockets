@@ -51,6 +51,8 @@ We're looking for practical, clean, local-first Pockets for [Pockets Hub](https:
 
 CI and release builds use `macos-26-intel` by default. To switch both workflows, set the Actions repository variable `MACOS_RUNNER` to a single GitHub-hosted macOS label, such as `macos-26`. Delete the variable to restore the default. The release builds both Apple Silicon and Intel binaries on the selected Mac.
 
+For a trusted local build, set `LOCAL_MACOS_SHA` to the full reviewed commit SHA before pushing to `main`. Only main and version tag pushes for that commit request the label `pockets-mac-<workflow run ID>`. Supply a separate, disposable macOS VM with a single-job runner for each run. Verify the repository, workflow, event, ref, run ID and commit in the VM before accepting work. Keep `MACOS_RUNNER` reserved for hosted runners so pull requests stay on GitHub. Delete `LOCAL_MACOS_SHA` after publication. The usual CI requirement still applies.
+
 Push the release commit to `main` first. Once CI passes, use an authenticated GitHub CLI and run these commands from that commit, replacing the example version.
 
 ```sh
