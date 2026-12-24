@@ -519,7 +519,7 @@ impl Store {
         };
         // lstat never follows the final symlink: a substituted project
         // directory is refused before its record is even located.
-        let dir_meta = std::fs::symlink_metadata(&dir).map_err(&unreadable)?;
+        let dir_meta = std::fs::symlink_metadata(&dir).map_err(unreadable)?;
         if !dir_meta.is_dir() {
             return Err(format!(
                 "the project entry {} is not a real directory; symlinks and \
@@ -529,7 +529,7 @@ impl Store {
             ));
         }
         // Likewise the record itself must be a plain regular file.
-        let record_meta = std::fs::symlink_metadata(&path).map_err(&unreadable)?;
+        let record_meta = std::fs::symlink_metadata(&path).map_err(unreadable)?;
         if !record_meta.is_file() {
             return Err(corrupt_record(
                 &path,
