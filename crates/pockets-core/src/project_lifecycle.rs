@@ -807,6 +807,7 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
     crate::backup_v2::require_recovered(&store, &id)?;
     crate::project_preview::stop_owned(ctx, &id).await?;
     let loaded = store.load(&id)?;
+    let checkout = crate::github_install::ManagedCheckout::for_deletion(ctx, &id);
     let has_nas_grants = {
         let grant_store =
             crate::storage_grants::StorageGrantStore::new(ctx.data_dir().to_path_buf());
@@ -872,7 +873,13 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
         .map_err(|_| "Removing stored data snapshots was interrupted.".to_owned())??;
         crate::runtime_settings::forget_project(&cleanup_store, id.clone()).await
     })
-    .await
+    .await?;
+
+    if let Some(checkout) = checkout {
+        let _ = tokio::task::spawn_blocking(move || checkout.cleanup(&store)).await;
+    }
+
+    Ok(())
 }
 
 /// Failure mode for a cancellable backup export.

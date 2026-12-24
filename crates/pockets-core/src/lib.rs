@@ -21,6 +21,7 @@ mod backup_live;
 pub mod backup_v2;
 pub mod builder;
 pub mod compose;
+mod containerfile;
 pub mod creation;
 pub mod data_snapshots;
 pub mod development;

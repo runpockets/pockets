@@ -118,20 +118,28 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                     Ok(plan) => {
                         warnings.extend(plan.warnings);
                         for (name, service) in &plan.services {
-                            if let crate::app_plan::ServiceImageSource::LocalBuild {
-                                context,
-                                containerfile,
-                                ..
-                            } = &service.source
-                            {
-                                validate_service_build(
-                                    name,
+                            match &service.source {
+                                crate::app_plan::ServiceImageSource::Prebuilt { image } => {
+                                    warn_unqualified_image(
+                                        &service_image_field(&parsed_manifest, name),
+                                        image,
+                                        &mut warnings,
+                                    );
+                                }
+                                crate::app_plan::ServiceImageSource::LocalBuild {
                                     context,
-                                    containerfile.as_deref(),
-                                    &files,
-                                    &mut errors,
-                                    &mut warnings,
-                                );
+                                    containerfile,
+                                    ..
+                                } => {
+                                    validate_service_build(
+                                        name,
+                                        context,
+                                        containerfile.as_deref(),
+                                        &files,
+                                        &mut errors,
+                                        &mut warnings,
+                                    );
+                                }
                             }
                         }
                     }
@@ -186,6 +194,19 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                         if let Err(host_err) = parsed.validate_host() {
                             if !errors.iter().any(|e| e == &host_err) {
                                 errors.push(host_err);
+                            }
+                        }
+                        if let Some(v2) = &parsed.v2 {
+                            for (svc_name, svc) in &v2.services {
+                                if svc.build.is_none() {
+                                    if let Some(image) = &svc.image {
+                                        let field =
+                                            format!("pocket.yaml services.{svc_name}.image");
+                                        if manifest::validate_image(&field, image).is_ok() {
+                                            warn_unqualified_image(&field, image, &mut warnings);
+                                        }
+                                    }
+                                }
                             }
                         }
                         manifest_summary = Some(ManifestSummary::from(&parsed));
@@ -302,25 +323,14 @@ fn validate_containerfile(
     }
 
     let mut stages = std::collections::BTreeSet::new();
-    let mut lines = text.lines().enumerate();
-    while let Some((index, raw)) = lines.next() {
-        let mut line = raw.trim().to_owned();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        while line.ends_with('\\') {
-            line.pop();
-            let Some((_, next)) = lines.find(|(_, s)| !s.trim_start().starts_with('#')) else {
-                break;
-            };
-            line.push_str(next.trim_end());
-        }
-        let (instr, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
+    for instruction in crate::containerfile::instructions(text) {
+        let line = instruction.text.trim();
+        let (instr, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let instr = instr.to_ascii_uppercase();
         if !matches!(instr.as_str(), "FROM" | "COPY" | "ADD" | "RUN") {
             continue;
         }
-        let field = format!("{label}:{} {instr}", index + 1);
+        let field = format!("{label}:{} {instr}", instruction.line);
         let mut remaining = rest.trim_start();
         let mut from = None;
         while remaining.starts_with("--") {
@@ -335,19 +345,7 @@ fn validate_containerfile(
             remaining = tail.trim_start();
         }
 
-        // Inline heredoc data can itself look like build instructions.
-        if let Some(marker) = remaining.strip_prefix("<<") {
-            if let Some(end) = marker.split_whitespace().next() {
-                let end = end.trim_start_matches('-').trim_matches(['\'', '"']);
-                for (_, body) in lines.by_ref() {
-                    if body.trim_start_matches('\t') == end {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if instr == "RUN" {
+        if instruction.heredoc || instr == "RUN" {
             continue;
         }
         if instr == "FROM" {
@@ -364,8 +362,10 @@ fn validate_containerfile(
                     continue;
                 }
             };
-            if !stages.contains(&image.to_ascii_lowercase()) {
-                check_build_image(&field, image, errors);
+            if !stages.contains(&image.to_ascii_lowercase())
+                && check_build_image(&field, image, errors)
+            {
+                warn_unqualified_image(&field, image, warnings);
             }
             if let Some(alias) = alias {
                 stages.insert(alias.to_ascii_lowercase());
@@ -374,7 +374,7 @@ fn validate_containerfile(
         }
         if let Some(image) = from {
             if !stages.contains(&image.to_ascii_lowercase()) {
-                check_build_image(&format!("{field} --from"), image, errors);
+                let _ = check_build_image(&format!("{field} --from"), image, errors);
             }
             continue;
         }
@@ -422,20 +422,51 @@ fn validate_containerfile(
     }
 }
 
-fn check_build_image(field: &str, image: &str, errors: &mut Vec<String>) {
+fn service_image_field(manifest: &manifest::Manifest, service_name: &str) -> String {
+    if let Some(compose) = manifest.v2.as_ref().and_then(|v2| v2.compose.as_ref()) {
+        format!("{} services.{service_name}.image", compose.file)
+    } else {
+        format!("pocket.yaml services.{service_name}.image")
+    }
+}
+
+fn warn_unqualified_image(field: &str, image: &str, warnings: &mut Vec<String>) {
+    if let manifest::ImageRefQualification::Unqualified { qualified } =
+        manifest::classify_image_ref(image)
+    {
+        let suggested = if image.ends_with(':') {
+            format!("{qualified}<tag>")
+        } else {
+            qualified
+        };
+        let msg = format!(
+            "{field} uses unqualified image reference '{image}' without an explicit registry hostname. \
+             Podman hosts without unqualified-search-registries can fail to resolve short names; \
+             use '{suggested}' instead."
+        );
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    }
+}
+
+fn check_build_image(field: &str, image: &str, errors: &mut Vec<String>) -> bool {
     // Defer build-argument expansion, but still check a literal digest on a dynamic base.
     let result = if image.contains('$') {
         match image.split_once('@') {
             Some((_, digest)) if !digest.contains('$') => {
                 manifest::validate_image(field, &format!("base@{digest}"))
             }
-            _ => return,
+            _ => return true,
         }
     } else {
         manifest::validate_image(field, image)
     };
     if let Err(issue) = result {
         errors.push(issue);
+        false
+    } else {
+        true
     }
 }
 
@@ -2348,5 +2379,203 @@ console.log(headers, safeCsp);
             "should skip test files and markdown docs: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn warns_on_unqualified_containerfile_from_refs_and_skips_qualified_scratch_and_stages() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let hex64 = "a".repeat(64);
+        std::fs::write(root.join("pocket.yaml"), valid_manifest()).unwrap();
+        std::fs::write(root.join("server.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(
+            root.join("Containerfile"),
+            format!(
+                "FROM node:24-alpine AS builder\n\
+                 FROM builder AS tester\n\
+                 FROM itzg/minecraft-server:latest\n\
+                 FROM node@sha256:{hex64}\n\
+                 FROM ghcr.io/org/app:1.0\n\
+                 FROM localhost:5000/local-app:dev\n\
+                 FROM docker.io/library/node:24-alpine@sha256:{hex64}\n\
+                 FROM scratch\n\
+                 USER 1000\n"
+            ),
+        )
+        .unwrap();
+
+        let report = validate_path(root);
+        assert!(
+            report.ok && report.ready_to_build,
+            "short-name findings must be warnings only: {:?}",
+            report.errors
+        );
+
+        let short_name_warnings: Vec<&String> = report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("unqualified image reference"))
+            .collect();
+        assert_eq!(
+            short_name_warnings.len(),
+            3,
+            "expected warnings for single-segment, two-segment, and unqualified digest only: {short_name_warnings:?}"
+        );
+        assert!(short_name_warnings.iter().any(|w| {
+            w.contains("Containerfile:1 FROM")
+                && w.contains("'node:24-alpine'")
+                && w.contains("'docker.io/library/node:24-alpine'")
+        }));
+        assert!(short_name_warnings.iter().any(|w| {
+            w.contains("Containerfile:3 FROM")
+                && w.contains("'itzg/minecraft-server:latest'")
+                && w.contains("'docker.io/itzg/minecraft-server:latest'")
+        }));
+        assert!(short_name_warnings.iter().any(|w| {
+            w.contains("Containerfile:4 FROM")
+                && w.contains(&format!("'node@sha256:{hex64}'"))
+                && w.contains(&format!("'docker.io/library/node@sha256:{hex64}'"))
+        }));
+
+        // Multi-stage alias, qualified refs, qualified digests, and scratch must not warn.
+        for forbidden in [
+            "builder",
+            "ghcr.io/org/app:1.0",
+            "localhost:5000/local-app:dev",
+            "docker.io/library/node:24-alpine@",
+            "scratch",
+        ] {
+            assert!(
+                !short_name_warnings.iter().any(|w| w.contains(forbidden)),
+                "unexpected warning mentioning {forbidden}: {short_name_warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn warns_on_unqualified_images_in_docker_compose_and_v2_pocket_services() {
+        let hex64 = "d".repeat(64);
+
+        // 1. Compose Pocket with docker-compose.yml
+        let compose_dir = tempfile::tempdir().expect("temp dir");
+        let root = compose_dir.path();
+        std::fs::write(
+            root.join("pocket.yaml"),
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: mc-stack
+  name: MC Stack
+  version: "0.1.0"
+  description: Test Compose short-name warnings.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: docker-compose.yml
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docker-compose.yml"),
+            format!(
+                "services:\n\
+                 \x20 web:\n\
+                 \x20   image: ghcr.io/org/web:1.0\n\
+                 \x20 mc:\n\
+                 \x20   image: itzg/minecraft-server:latest\n\
+                 \x20 cache:\n\
+                 \x20   image: node:24-alpine\n\
+                 \x20 local_reg:\n\
+                 \x20   image: localhost:5000/custom:1\n\
+                 \x20 pinned:\n\
+                 \x20   image: ghcr.io/org/pinned@sha256:{hex64}\n"
+            ),
+        )
+        .unwrap();
+
+        let compose_report = validate_path(root);
+        assert!(
+            compose_report.ok && compose_report.ready_to_build,
+            "unexpected errors: {:?}",
+            compose_report.errors
+        );
+        let compose_short: Vec<&String> = compose_report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("unqualified image reference"))
+            .collect();
+        assert_eq!(compose_short.len(), 2, "{compose_short:?}");
+        assert!(compose_short.iter().any(|w| {
+            w.contains("docker-compose.yml services.mc.image")
+                && w.contains("'itzg/minecraft-server:latest'")
+                && w.contains("'docker.io/itzg/minecraft-server:latest'")
+        }));
+        assert!(compose_short.iter().any(|w| {
+            w.contains("docker-compose.yml services.cache.image")
+                && w.contains("'node:24-alpine'")
+                && w.contains("'docker.io/library/node:24-alpine'")
+        }));
+
+        // 2. Native v2 pocket.yaml services
+        let native_dir = tempfile::tempdir().expect("temp dir");
+        let nroot = native_dir.path();
+        std::fs::write(
+            nroot.join("pocket.yaml"),
+            format!(
+                r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: native-stack
+  name: Native Stack
+  version: "0.1.0"
+  description: Test native v2 service short-name warnings.
+compatibility:
+  architectures: [arm64, amd64]
+entrypoint:
+  service: web
+  port: 8080
+  healthcheck: /health
+services:
+  web:
+    image: ghcr.io/org/web:1.0
+  mc:
+    image: itzg/minecraft-server:latest
+  cache:
+    image: redis:7-alpine
+  local_reg:
+    image: localhost:5000/custom:1
+  pinned:
+    image: docker.io/library/alpine@sha256:{hex64}
+"#
+            ),
+        )
+        .unwrap();
+
+        let native_report = validate_path(nroot);
+        assert!(
+            native_report.ok && native_report.ready_to_build,
+            "unexpected errors: {:?}",
+            native_report.errors
+        );
+        let native_short: Vec<&String> = native_report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("unqualified image reference"))
+            .collect();
+        assert_eq!(native_short.len(), 2, "{native_short:?}");
+        assert!(native_short.iter().any(|w| {
+            w.contains("pocket.yaml services.mc.image")
+                && w.contains("'itzg/minecraft-server:latest'")
+                && w.contains("'docker.io/itzg/minecraft-server:latest'")
+        }));
+        assert!(native_short.iter().any(|w| {
+            w.contains("pocket.yaml services.cache.image")
+                && w.contains("'redis:7-alpine'")
+                && w.contains("'docker.io/library/redis:7-alpine'")
+        }));
     }
 }

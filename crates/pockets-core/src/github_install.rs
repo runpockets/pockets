@@ -864,6 +864,196 @@ async fn run_git_clone(
     Ok(())
 }
 
+/// Keep the directory open across lifecycle/clone awaits. Even if the path is
+/// reused, we must never clean up a different checkout.
+pub(crate) struct ManagedCheckout {
+    path: PathBuf,
+    directory: std::fs::File,
+}
+
+impl ManagedCheckout {
+    fn open(data_dir: &Path, folder: &Path) -> Option<Self> {
+        let root = data_dir.join("repos");
+        if !std::fs::symlink_metadata(&root).ok()?.is_dir()
+            || !std::fs::symlink_metadata(folder).ok()?.is_dir()
+        {
+            return None;
+        }
+        let path = std::fs::canonicalize(folder).ok()?;
+        if path.parent()? != std::fs::canonicalize(root).ok()? {
+            return None;
+        }
+        let directory = std::fs::File::open(&path).ok()?;
+        Some(Self { path, directory })
+    }
+
+    pub(crate) fn for_deletion(ctx: &AppContext, id: &str) -> Option<Self> {
+        let store = ctx.store();
+        let folder = development::linked_folder(&store, id).ok()??;
+        let checkout = Self::open(ctx.data_dir(), &folder)?;
+        // Validate the persisted link while its metadata still exists.
+        (development::folder(&store, id).ok()? == checkout.path && checkout.matches(&checkout.path))
+            .then_some(checkout)
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(original), Ok(current)) =
+            (self.directory.metadata(), std::fs::symlink_metadata(path))
+        else {
+            return false;
+        };
+        current.is_dir() && original.dev() == current.dev() && original.ino() == current.ino()
+    }
+
+    fn check_unlinked(&self, store: &crate::projects::Store) -> Result<(), String> {
+        development::check_new_destination(store, &self.path)?;
+        // check_new_destination covers this folder and its ancestors. An
+        // orphaned repo can also contain a separately linked subdirectory.
+        for project in store.list()? {
+            if development::linked_folder(store, &project.id)?
+                .is_some_and(|p| p.starts_with(&self.path))
+            {
+                return Err(
+                    "This checkout contains a linked Pocket. Its files were left untouched.".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        git: &Path,
+        dest: &Path,
+        staging: &Path,
+        origin: &str,
+        release: Option<&str>,
+    ) -> Result<(), String> {
+        // Older branch clones lack the managedFolder marker. Require the exact
+        // origin before replacing an orphan, and never trust a different inode.
+        let safe_to_replace = |folder: &Path| {
+            self.matches(folder)
+                && crate::git::run_text(
+                    git,
+                    folder,
+                    &["config", "--local", "--get", "remote.origin.url"],
+                )
+                .as_deref()
+                    == Ok(origin)
+                && is_clean_unmodified_managed_checkout(git, folder, release)
+        };
+        if !safe_to_replace(dest) {
+            return Err(format!("{} has local changes or could not be verified. Back up or move it before installing the release.",
+                crate::fs_browser::abbreviate_home_dir(dest)));
+        }
+        let backup = dest.with_file_name(format!(".pockets-replaced-{}", uuid::Uuid::new_v4()));
+        std::fs::rename(dest, &backup)
+            .map_err(|e| format!("Could not move the old checkout aside: {e}"))?;
+        let result = if safe_to_replace(&backup) {
+            std::fs::rename(staging, dest)
+                .map_err(|e| format!("Could not place the new checkout: {e}"))
+        } else {
+            Err("The checkout changed during installation.".to_owned())
+        };
+        if let Err(message) = result {
+            if dest.exists() || std::fs::rename(&backup, dest).is_err() {
+                return Err(format!(
+                    "{message} The old folder is at '{}'.",
+                    crate::fs_browser::abbreviate_home_dir(&backup)
+                ));
+            }
+            return Err(message);
+        }
+        if self.matches(&backup) {
+            let _ = std::fs::remove_dir_all(backup);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup(self, store: &crate::projects::Store) {
+        let Some(git) = crate::git::find_git() else {
+            return;
+        };
+        // A manually linked source under repos/ isn't necessarily ours.
+        if self.check_unlinked(store).is_err()
+            || !self.matches(&self.path)
+            || !crate::git::run_text(
+                &git,
+                &self.path,
+                &["config", "--local", "--get", "pockets.managedFolder"],
+            )
+            .is_ok_and(|name| Some(name.as_str()) == self.path.file_name().and_then(|n| n.to_str()))
+            || !is_clean_unmodified_managed_checkout(&git, &self.path, None)
+        {
+            return;
+        }
+        // Move aside before removal so a newly created checkout at the old
+        // path can't be swept up by recursive deletion.
+        let retired = self
+            .path
+            .with_file_name(format!(".pockets-retired-{}", uuid::Uuid::new_v4()));
+        if std::fs::rename(&self.path, &retired).is_err() {
+            return;
+        }
+        if self.matches(&retired) && is_clean_unmodified_managed_checkout(&git, &retired, None) {
+            let _ = std::fs::remove_dir_all(retired);
+        } else if !self.path.exists() {
+            let _ = std::fs::rename(retired, &self.path);
+        }
+    }
+}
+
+/// Fail closed on every Git error. Only origin-tracking commits and verified
+/// release refs are evidence that a commit is recoverable. Local tags, stashes,
+/// ignored files and additional worktrees can all contain private work.
+fn is_clean_unmodified_managed_checkout(
+    git: &Path,
+    folder: &Path,
+    verified_release: Option<&str>,
+) -> bool {
+    if !folder.join("pocket.yaml").is_file()
+        || !std::fs::symlink_metadata(folder.join(".git")).is_ok_and(|m| m.is_dir())
+        || crate::git::work_tree_location(git, folder) != crate::git::WorkTreeLocation::Root
+    {
+        return false;
+    }
+    let empty =
+        |args: &[&str]| crate::git::run_text(git, folder, args).is_ok_and(|out| out.is_empty());
+    let mut commits = vec![
+        "rev-list",
+        "--max-count=1",
+        "HEAD",
+        "--all",
+        "--not",
+        "--remotes=origin",
+        "--glob=refs/pockets/releases/*",
+    ];
+    // A legacy shallow Hub clone may only have a local tag. On reinstall,
+    // trust the exact commit verified in the fresh clone, never the old tag.
+    if let Some(commit) = verified_release {
+        if crate::git::run_text(git, folder, &["rev-parse", "HEAD"]).as_deref() == Ok(commit) {
+            commits.push(commit);
+        }
+    }
+    empty(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+    ]) && empty(&["for-each-ref", "--count=1", "refs/stash"])
+        && empty(&commits)
+        && crate::git::run_text(git, folder, &["worktree", "list", "--porcelain"]).is_ok_and(
+            |out| {
+                out.lines()
+                    .filter(|line| line.starts_with("worktree "))
+                    .count()
+                    == 1
+            },
+        )
+}
+
 fn cleanup_failed_import(dest: &Path) -> String {
     match std::fs::remove_dir_all(dest) {
         Ok(()) => "The incomplete import folder was removed.".into(),
@@ -959,6 +1149,7 @@ async fn clone_pocket(
 ) -> Result<Project, String> {
     let git = find_git()?;
 
+    let is_managed_repos_dest = dest_parent.is_none();
     let parent = match dest_parent {
         Some(dir) => {
             if let Ok(meta) = std::fs::symlink_metadata(&dir) {
@@ -985,12 +1176,27 @@ async fn clone_pocket(
     }
 
     // Never adopt an existing development checkout as a released snapshot.
-    if stable.is_some() && dest.exists() {
-        return Err(format!("{} already exists. Manage the existing Pocket or choose a clean destination for the release.", dest.display()));
-    }
+    // However, if a previous install left an unlinked, unmodified managed clone
+    // under `<data_dir>/repos`, allow replacing it cleanly once the new release
+    // clone is validated.
+    let orphan = if stable.is_some() && dest.exists() {
+        if !is_managed_repos_dest {
+            return Err(format!(
+                "{} already exists. Manage the existing Pocket or choose a clean destination for the release.",
+                dest.display()
+            ));
+        }
+        development::check_new_destination(&ctx.store(), &dest)?;
+        Some(
+            ManagedCheckout::open(ctx.data_dir(), &dest)
+                .ok_or("Cannot safely identify the existing checkout.")?,
+        )
+    } else {
+        None
+    };
 
-    // If this exact repository was already cloned earlier, relink it cleanly.
-    if dest.is_dir() && dest.join("pocket.yaml").is_file() {
+    // If this exact repository was already cloned earlier (branch-tracking), relink it cleanly.
+    if stable.is_none() && dest.is_dir() && dest.join("pocket.yaml").is_file() {
         let _lifecycle = ctx.controller.lifecycle_guard().await;
         if dest.is_dir() && dest.join("pocket.yaml").is_file() {
             let store = ctx.store();
@@ -1003,7 +1209,7 @@ async fn clone_pocket(
         }
     }
 
-    if std::fs::symlink_metadata(&dest).is_ok() {
+    if orphan.is_none() && std::fs::symlink_metadata(&dest).is_ok() {
         return Err(format!(
             "Destination '{}' already exists and does not contain a pocket.yaml.",
             crate::fs_browser::abbreviate_home_dir(&dest)
@@ -1037,23 +1243,36 @@ async fn clone_pocket(
     // never lands at the final destination path.
     let staging_check = staging.clone();
     let display_slug = repo.display_slug();
-    tokio::task::spawn_blocking(move || {
+    let git_validate = git.clone();
+    let managed_name = is_managed_repos_dest.then(|| folder_name.clone());
+    let verified_release = tokio::task::spawn_blocking(move || {
         let (_, manifest, _) =
             crate::source::capture_approved(&staging_check, "the cloned repository")?;
+        if let Some(name) = managed_name {
+            crate::git::run_text(
+                &git_validate,
+                &staging_check,
+                &["config", "--local", "pockets.managedFolder", &name],
+            )?;
+        }
         if let Some((release, branch)) = stable {
             use crate::git::run_text;
             release.check_version(&manifest.metadata.version)?;
             let dir = &staging_check;
             let tag = format!("refs/tags/{}^{{commit}}", release.tag);
-            if run_text(&git, dir, &["rev-parse", "--verify", &tag])?
-                != run_text(&git, dir, &["rev-parse", "HEAD"])?
-            {
+            let head = run_text(&git_validate, dir, &["rev-parse", "HEAD"])?;
+            if run_text(&git_validate, dir, &["rev-parse", "--verify", &tag])? != head {
                 return Err("The checkout does not match the published release tag.".to_owned());
             }
-            run_text(&git, dir, &["checkout", "-b", &branch])?;
+            // Store the verified tag object in the same namespace as later
+            // stable updates. A user-created refs/tags/* is never proof of publication.
+            let verified = format!("refs/pockets/releases/{}", release.tag);
+            let source = format!("refs/tags/{}", release.tag);
+            run_text(&git_validate, dir, &["update-ref", &verified, &source])?;
+            run_text(&git_validate, dir, &["checkout", "-b", &branch])?;
             let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
             run_text(
-                &git,
+                &git_validate,
                 dir,
                 &[
                     "config",
@@ -1064,12 +1283,13 @@ async fn clone_pocket(
                 ],
             )?;
             run_text(
-                &git,
+                &git_validate,
                 dir,
                 &["config", "--local", "pockets.updateChannel", "stable"],
             )?;
+            return Ok(Some(head));
         }
-        Ok::<_, String>(())
+        Ok::<_, String>(None)
     })
     .await
     .map_err(|_| "Validating the GitHub Pocket was interrupted.".to_owned())?
@@ -1081,10 +1301,21 @@ async fn clone_pocket(
         .try_claim()
         .ok_or("Wait for the current Build/Update to finish before adding a Pocket.")?;
 
-    if is_stable && dest.exists() {
-        return Err("This Pocket was added while cloning. Open it from your dashboard.".into());
-    }
-    let claimed_dest = if dest.exists() {
+    let claimed_dest = if is_stable && dest.exists() {
+        let orphan = orphan
+            .ok_or("A new destination appeared while cloning. The folder was left untouched.")?;
+        orphan.check_unlinked(&ctx.store())?;
+        let origin = clone_url.to_owned();
+        let target = dest.clone();
+        let staged = staging.clone();
+        tokio::task::spawn_blocking(move || {
+            orphan.replace(&git, &target, &staged, &origin, verified_release.as_deref())
+        })
+        .await
+        .map_err(|_| "Replacing the previous checkout was interrupted.".to_owned())??;
+        staging_guard.disarm();
+        true
+    } else if dest.exists() {
         // Another request created `dest` concurrently; discard our staging
         // checkout and reuse `dest` if it is a valid Pocket.
         staging_guard.cleanup_now();
@@ -3242,6 +3473,350 @@ storage:
             .await
             .unwrap_err()
             .contains("Commit and push"));
+    }
+
+    async fn managed_stable_fixture() -> (tempfile::TempDir, AppContext, Project, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let seed_url = init_local_pocket_repo(temp.path());
+        let seed = temp.path().join("seed-repo");
+        let ctx = AppContext::new(temp.path().join("data"));
+        let repo = parse_github_repo("runpockets/coinkiwi").unwrap();
+        let git = find_git().unwrap();
+        let run = |dir: &Path, args: &[&str]| crate::git::run_text(&git, dir, args).unwrap();
+        run(&seed, &["config", "user.name", "Pockets Test"]);
+        run(&seed, &["config", "user.email", "test@example.org"]);
+        run(&seed, &["tag", "-a", "v0.2.0", "-m", "stable"]);
+
+        let release: crate::releases::Release =
+            serde_json::from_str(r#"{"tag_name":"v0.2.0","draft":false,"prerelease":false}"#)
+                .unwrap();
+        let project = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            None,
+            Some((release.clone(), "main".into())),
+        )
+        .await
+        .expect("initial stable install");
+        let managed_dir = ctx.data_dir().join("repos").join(repo.repo_folder_name());
+        assert!(managed_dir.is_dir());
+
+        (temp, ctx, project, managed_dir)
+    }
+
+    #[tokio::test]
+    async fn deleting_pocket_preserves_ignored_file() {
+        let (temp, ctx, project, managed_dir) = managed_stable_fixture().await;
+        std::fs::write(managed_dir.join(".git/info/exclude"), ".env\n").unwrap();
+        std::fs::write(managed_dir.join(".env"), "test-only").unwrap();
+        crate::project_lifecycle::delete_project(&ctx, project.id.clone())
+            .await
+            .expect("delete project");
+        assert!(reinstall_stable(&temp, &ctx).await.is_err());
+        assert!(managed_dir.join(".env").exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_pocket_preserves_unpushed_tagged_commit() {
+        let (temp, ctx, project, managed_dir) = managed_stable_fixture().await;
+        let git = find_git().unwrap();
+        let run = |args: &[&str]| crate::git::run_text(&git, &managed_dir, args).unwrap();
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.org"]);
+        std::fs::write(
+            managed_dir.join("Containerfile"),
+            "FROM scratch\n# local edit\n",
+        )
+        .unwrap();
+        run(&["commit", "-am", "Local changes"]);
+        run(&["tag", "local-only"]);
+        crate::project_lifecycle::delete_project(&ctx, project.id.clone())
+            .await
+            .expect("delete project");
+        assert!(reinstall_stable(&temp, &ctx).await.is_err());
+        assert!(managed_dir.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_pocket_preserves_replacement_checkout() {
+        let (tmp, ctx, project, managed_dir) = managed_stable_fixture().await;
+        let git = find_git().unwrap();
+        let seed_url = format!("file://{}", tmp.path().join("seed-repo").display());
+        std::fs::rename(&managed_dir, tmp.path().join("moved")).unwrap();
+        run_git_clone(&git, &seed_url, None, &managed_dir)
+            .await
+            .unwrap();
+        // Even a replacement with matching Git metadata is a different directory.
+        crate::git::run_text(
+            &git,
+            &managed_dir,
+            &[
+                "config",
+                "--local",
+                "pockets.managedFolder",
+                "runpockets__coinkiwi",
+            ],
+        )
+        .unwrap();
+        assert!(
+            !development::status(&ctx.store(), &project.id)
+                .unwrap()
+                .available
+        );
+        crate::project_lifecycle::delete_project(&ctx, project.id.clone())
+            .await
+            .expect("delete project");
+        assert!(managed_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_pocket_cleans_up_after_stable_update() {
+        let (tmp, ctx, project, managed_dir) = managed_stable_fixture().await;
+        let git = find_git().unwrap();
+        let seed = tmp.path().join("seed-repo");
+        let run = |dir: &Path, args: &[&str]| crate::git::run_text(&git, dir, args).unwrap();
+        std::fs::write(
+            seed.join("pocket.yaml"),
+            VALID_MANIFEST.replace("0.2.0", "0.3.0"),
+        )
+        .unwrap();
+        run(&seed, &["commit", "-am", "New stable release"]);
+        run(&seed, &["tag", "-a", "v0.3.0", "-m", "stable"]);
+        // Match upstream::stable_target's refspec.
+        run(
+            &managed_dir,
+            &[
+                "fetch",
+                "--no-tags",
+                "origin",
+                "refs/tags/v0.3.0:refs/pockets/releases/v0.3.0",
+            ],
+        );
+        run(
+            &managed_dir,
+            &["merge", "--ff-only", "refs/pockets/releases/v0.3.0"],
+        );
+        assert!(run(&managed_dir, &["status", "--porcelain"]).is_empty());
+        crate::project_lifecycle::delete_project(&ctx, project.id.clone())
+            .await
+            .expect("delete project");
+        assert!(!managed_dir.exists());
+    }
+
+    async fn reinstall_stable(
+        temp: &tempfile::TempDir,
+        ctx: &AppContext,
+    ) -> Result<Project, String> {
+        let seed_url = format!("file://{}", temp.path().join("seed-repo").display());
+        let repo = parse_github_repo("runpockets/coinkiwi").unwrap();
+        let release =
+            serde_json::from_str(r#"{"tag_name":"v0.2.0","draft":false,"prerelease":false}"#)
+                .unwrap();
+        clone_pocket(ctx, &repo, &seed_url, None, Some((release, "main".into()))).await
+    }
+
+    #[tokio::test]
+    async fn deleting_hub_pocket_removes_clean_managed_clone_and_allows_reinstall() {
+        let (temp, ctx, project, managed_dir) = managed_stable_fixture().await;
+        crate::project_lifecycle::delete_project(&ctx, project.id.clone())
+            .await
+            .unwrap();
+        assert!(!managed_dir.exists());
+        let reinstalled = reinstall_stable(&temp, &ctx).await.unwrap();
+        assert!(managed_dir.is_dir());
+        assert_eq!(
+            reinstalled.manifest.metadata.id,
+            project.manifest.metadata.id
+        );
+    }
+
+    #[tokio::test]
+    async fn reinstall_verifies_legacy_stable_checkout_against_fresh_release() {
+        let (temp, ctx, project, dir) = managed_stable_fixture().await;
+        let git = find_git().unwrap();
+        crate::git::run_text(&git, &dir, &["config", "--unset", "pockets.managedFolder"]).unwrap();
+        crate::git::run_text(
+            &git,
+            &dir,
+            &["update-ref", "-d", "refs/pockets/releases/v0.2.0"],
+        )
+        .unwrap();
+        crate::project_lifecycle::delete_project(&ctx, project.id)
+            .await
+            .unwrap();
+        assert!(dir.is_dir());
+        assert!(!is_clean_unmodified_managed_checkout(&git, &dir, None));
+        reinstall_stable(&temp, &ctx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletion_and_reinstall_preserve_stashes() {
+        let (temp, ctx, project, dir) = managed_stable_fixture().await;
+        let git = find_git().unwrap();
+        std::fs::write(dir.join("Containerfile"), "FROM scratch\n# local edit\n").unwrap();
+        crate::git::run_text(
+            &git,
+            &dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "stash",
+            ],
+        )
+        .unwrap();
+        crate::project_lifecycle::delete_project(&ctx, project.id)
+            .await
+            .unwrap();
+        assert!(reinstall_stable(&temp, &ctx).await.is_err());
+        assert!(crate::git::run_text(&git, &dir, &["rev-parse", "--verify", "refs/stash"]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stable_install_replaces_clean_orphaned_managed_clone_but_protects_dirty_or_linked() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed_url = init_local_pocket_repo(temp.path());
+        let seed = temp.path().join("seed-repo");
+        let ctx = AppContext::new(temp.path().join("data"));
+        let repo = parse_github_repo("runpockets/coinkiwi").unwrap();
+        let git = find_git().unwrap();
+        let run = |dir: &Path, args: &[&str]| crate::git::run_text(&git, dir, args).unwrap();
+        run(&seed, &["config", "user.name", "Pockets Test"]);
+        run(&seed, &["config", "user.email", "test@example.org"]);
+        run(&seed, &["tag", "-a", "v0.2.0", "-m", "stable"]);
+        let release_sha = run(&seed, &["rev-parse", "HEAD"]);
+        // Advance branch past the stable release tag.
+        std::fs::write(seed.join("Containerfile"), "FROM scratch\n# branch-tip\n").unwrap();
+        run(&seed, &["commit", "-am", "Branch tip commit"]);
+
+        let release: crate::releases::Release =
+            serde_json::from_str(r#"{"tag_name":"v0.2.0","draft":false,"prerelease":false}"#)
+                .unwrap();
+
+        // Simulate an orphaned clean clone left in `<data_dir>/repos` from an older Pockets
+        // version (e.g. a branch checkout whose project record was deleted).
+        let repos_dir = ctx.data_dir().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let orphan = repos_dir.join(repo.repo_folder_name());
+        run_git_clone(&git, &seed_url, None, &orphan)
+            .await
+            .expect("seed orphan clone");
+        assert_ne!(run(&orphan, &["rev-parse", "HEAD"]), release_sha);
+
+        // Installing the Stable release replaces the clean orphan atomically and pins to the tag.
+        let project = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            None,
+            Some((release.clone(), "main".into())),
+        )
+        .await
+        .expect("stable install should replace clean orphan");
+        assert_eq!(run(&orphan, &["rev-parse", "HEAD"]), release_sha);
+        assert_eq!(
+            run(&orphan, &["config", "--local", "pockets.updateChannel"]),
+            "stable"
+        );
+        // Zero leftover temporary staging/backup directories under repos/.
+        let leftovers: Vec<_> = std::fs::read_dir(&repos_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+
+        // While the Pocket is actively linked, a second Stable install must refuse and keep it.
+        let linked_err = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            None,
+            Some((release.clone(), "main".into())),
+        )
+        .await
+        .expect_err("linked pocket must not be overwritten");
+        assert!(linked_err.contains("already linked"), "got: {linked_err}");
+
+        // Adding a local untracked file prevents both delete cleanup and orphan replacement.
+        std::fs::write(orphan.join("local-notes.txt"), "keep me").unwrap();
+        crate::project_lifecycle::delete_project(&ctx, project.id.clone())
+            .await
+            .expect("delete project with dirty managed checkout");
+        assert!(
+            orphan.join("local-notes.txt").is_file(),
+            "dirty managed checkout must be preserved on delete"
+        );
+        let dirty_err = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            None,
+            Some((release.clone(), "main".into())),
+        )
+        .await
+        .expect_err("dirty orphan must not be overwritten");
+        assert!(
+            dirty_err.contains("local changes"),
+            "expected local changes guidance, got: {dirty_err}"
+        );
+        assert!(orphan.join("local-notes.txt").is_file());
+
+        // An unpushed local commit must also be preserved rather than deleted or replaced.
+        std::fs::remove_file(orphan.join("local-notes.txt")).unwrap();
+        run(&orphan, &["config", "user.name", "Pockets Test"]);
+        run(&orphan, &["config", "user.email", "test@example.org"]);
+        std::fs::write(orphan.join("Containerfile"), "FROM scratch\n# local edit\n").unwrap();
+        run(&orphan, &["commit", "-am", "Local unpushed commit"]);
+        let local_commit_err = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            None,
+            Some((release.clone(), "main".into())),
+        )
+        .await
+        .expect_err("unpushed local commit must not be overwritten");
+        assert!(
+            local_commit_err.contains("local changes"),
+            "expected local changes guidance for unpushed commit, got: {local_commit_err}"
+        );
+
+        // A custom destination outside `<data_dir>/repos` is never deleted on delete or install.
+        let custom_parent = temp.path().join("custom");
+        let custom_project = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            Some(custom_parent.clone()),
+            Some((release.clone(), "main".into())),
+        )
+        .await
+        .expect("install into custom destination");
+        let custom_dir = custom_parent.join(repo.repo_folder_name());
+        assert!(custom_dir.is_dir());
+        crate::project_lifecycle::delete_project(&ctx, custom_project.id)
+            .await
+            .expect("delete custom-dest project");
+        assert!(
+            custom_dir.is_dir(),
+            "external user folder must never be deleted on project deletion"
+        );
+        let custom_exists_err = clone_pocket(
+            &ctx,
+            &repo,
+            &seed_url,
+            Some(custom_parent),
+            Some((release, "main".into())),
+        )
+        .await
+        .expect_err("existing custom destination must not be replaced");
+        assert!(
+            custom_exists_err.contains("already exists"),
+            "got: {custom_exists_err}"
+        );
     }
 
     #[tokio::test]

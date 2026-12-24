@@ -838,17 +838,38 @@ impl ContainerRuntime {
         &self,
         image_ref: &str,
     ) -> Result<(String, Option<u64>), String> {
-        let out = runtime::run(
+        let primary_ref = match self {
+            Self::Podman(_) => crate::manifest::normalize_podman_image_ref(image_ref),
+            Self::Docker(_) => std::borrow::Cow::Borrowed(image_ref),
+        };
+        let out = match runtime::run(
             self.binary(),
             &[
                 "image",
                 "inspect",
                 "--format",
                 "{{.Id}} {{.Size}}",
-                image_ref,
+                primary_ref.as_ref(),
             ],
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(_) if primary_ref.as_ref() != image_ref => {
+                runtime::run(
+                    self.binary(),
+                    &[
+                        "image",
+                        "inspect",
+                        "--format",
+                        "{{.Id}} {{.Size}}",
+                        image_ref,
+                    ],
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
         let raw = String::from_utf8_lossy(&out.stdout);
         let mut parts = raw.split_whitespace();
         let id_raw = parts.next().unwrap_or("");

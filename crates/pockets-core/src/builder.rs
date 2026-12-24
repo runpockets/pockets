@@ -637,7 +637,14 @@ async fn run_build(
     let tag = managed_tag(project_id);
     let containerfile = validate_context(context)?;
     let iidfile = validate_output_dir(output_dir)?;
-    let args: Vec<String> = build_args(context, &containerfile, &tag, &iidfile)
+    let adapter = crate::engine::PodmanAdapter::new(bin.to_owned());
+    let temporary = adapter
+        .prepare_containerfile(&containerfile, output_dir)
+        .await?;
+    let containerfile = temporary
+        .as_ref()
+        .map_or(containerfile.as_path(), |file| file.path());
+    let args: Vec<String> = build_args(context, containerfile, &tag, &iidfile)
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
@@ -827,49 +834,11 @@ pub(crate) fn format_download_bytes(bytes: u64) -> String {
 /// Containerfile, skipping `scratch`, local multi-stage aliases, and unresolved
 /// build-arg variables, while preserving first-seen order.
 pub(crate) fn extract_containerfile_base_images(containerfile: &str) -> Vec<String> {
-    let mut stages: HashSet<String> = HashSet::new();
-    let mut images: Vec<String> = Vec::new();
-    for raw_line in containerfile.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut tokens = trimmed.split_whitespace();
-        let Some(keyword) = tokens.next() else {
-            continue;
-        };
-        if !keyword.eq_ignore_ascii_case("FROM") {
-            continue;
-        }
-        let mut image_ref: Option<&str> = None;
-        let mut alias: Option<&str> = None;
-        while let Some(tok) = tokens.next() {
-            if tok.starts_with("--") {
-                continue;
-            }
-            if image_ref.is_none() {
-                image_ref = Some(tok);
-            } else if tok.eq_ignore_ascii_case("AS") {
-                alias = tokens.next();
-                break;
-            }
-        }
-        if let Some(img) = image_ref {
-            let lower = img.to_ascii_lowercase();
-            let is_local_stage = stages.contains(&lower);
-            if !is_local_stage
-                && lower != "scratch"
-                && !img.contains('$')
-                && !images.iter().any(|existing| existing == img)
-            {
-                images.push(img.to_owned());
-            }
-        }
-        if let Some(stage_name) = alias {
-            stages.insert(stage_name.to_ascii_lowercase());
-        }
-    }
-    images
+    let mut seen = HashSet::new();
+    crate::containerfile::base_images(containerfile)
+        .map(|(_, image)| image)
+        .filter(|image| !image.contains('$') && seen.insert(image.clone()))
+        .collect()
 }
 
 /// Tracks layer and blob progress lines emitted by `docker pull`, `podman pull`,

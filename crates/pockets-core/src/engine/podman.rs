@@ -39,13 +39,24 @@ impl PodmanAdapter {
     }
 
     pub async fn image_exists(&self, image_ref: &str) -> Result<bool, String> {
-        Ok(runtime::run(&self.bin, &["image", "exists", image_ref])
+        let qualified = crate::manifest::normalize_podman_image_ref(image_ref);
+        if runtime::run(&self.bin, &["image", "exists", qualified.as_ref()])
             .await
-            .is_ok())
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        if qualified.as_ref() != image_ref {
+            return Ok(runtime::run(&self.bin, &["image", "exists", image_ref])
+                .await
+                .is_ok());
+        }
+        Ok(false)
     }
 
     pub async fn pull_image(&self, image_ref: &str, timeout: Duration) -> Result<(), String> {
-        runtime::run_with_timeout(&self.bin, &["pull", image_ref], timeout)
+        let qualified = crate::manifest::normalize_podman_image_ref(image_ref);
+        runtime::run_with_timeout(&self.bin, &["pull", qualified.as_ref()], timeout)
             .await
             .map(|_| ())
     }
@@ -58,18 +69,58 @@ impl PodmanAdapter {
         manifest_hint: Option<&crate::engine::RemoteManifestSummary>,
         progress: &BuildProgressHandle,
     ) -> Result<(), String> {
-        let args = vec!["pull".to_owned(), image_ref.to_owned()];
+        let qualified = crate::manifest::normalize_podman_image_ref(image_ref);
+        let args = vec!["pull".to_owned(), qualified.as_ref().to_owned()];
         builder::run_pull_command(
             &self.bin,
             &args,
             stall_timeout,
             "Podman",
-            image_ref,
+            qualified.as_ref(),
             service,
             manifest_hint,
             progress,
         )
         .await
+    }
+
+    async fn engine_has_unqualified_search_registries(&self) -> Option<bool> {
+        let out = runtime::run(&self.bin, &["info", "--format", "json"])
+            .await
+            .ok()?;
+        parse_podman_info(&out.stdout).has_unqualified_search_registries
+    }
+
+    /// Keep Podman's registry configuration intact, including mirrors and
+    /// blocked registries. Only qualify literal FROM names if the engine
+    /// explicitly reports no search registries. Works for local and VM builds.
+    pub(crate) async fn prepare_containerfile(
+        &self,
+        source: &Path,
+        output_dir: &Path,
+    ) -> Result<Option<TempFileGuard>, String> {
+        let Ok(text) = std::fs::read_to_string(source) else {
+            return Ok(None);
+        };
+        let Some(normalized) = normalize_containerfile_from_refs(&text) else {
+            return Ok(None);
+        };
+        if self.engine_has_unqualified_search_registries().await != Some(false) {
+            return Ok(None);
+        }
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = output_dir.join(format!("pockets-{}.Containerfile", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Could not stage the Podman Containerfile: {e}"))?;
+        let guard = TempFileGuard { path };
+        file.write_all(normalized.as_bytes())
+            .map_err(|e| format!("Could not write the Podman Containerfile: {e}"))?;
+        Ok(Some(guard))
     }
 
     pub async fn build_image(
@@ -82,14 +133,25 @@ impl PodmanAdapter {
             .context
             .to_str()
             .ok_or("Build context path is not valid UTF-8.")?;
-        let containerfile = spec
-            .containerfile
-            .to_str()
-            .ok_or("Containerfile path is not valid UTF-8.")?;
         let iidfile = spec
             .iidfile
             .to_str()
             .ok_or("Image ID output path is not valid UTF-8.")?;
+
+        let output_dir = spec
+            .iidfile
+            .parent()
+            .ok_or("Missing build output directory.")?;
+        let temporary = self
+            .prepare_containerfile(&spec.containerfile, output_dir)
+            .await?;
+        let effective_containerfile = temporary
+            .as_ref()
+            .map_or(spec.containerfile.as_path(), |file| file.path());
+        let containerfile = effective_containerfile
+            .to_str()
+            .ok_or("Containerfile path is not valid UTF-8.")?;
+
         let mut args = vec![
             "build".to_owned(),
             "--pull=missing".to_owned(),
@@ -114,6 +176,7 @@ impl PodmanAdapter {
             args.push(format!("{k}={v}"));
         }
         args.push(context.to_owned());
+
         builder::run_build_command(
             &self.bin,
             &args,
@@ -684,6 +747,7 @@ struct PodmanInfoSummary {
     rootless: Option<bool>,
     graph_root: Option<String>,
     remote_socket: Option<String>,
+    has_unqualified_search_registries: Option<bool>,
 }
 
 fn parse_podman_info(stdout: &[u8]) -> PodmanInfoSummary {
@@ -694,6 +758,7 @@ fn parse_podman_info(stdout: &[u8]) -> PodmanInfoSummary {
             rootless: None,
             graph_root: None,
             remote_socket: None,
+            has_unqualified_search_registries: None,
         };
     };
     let host = v.get("host");
@@ -722,13 +787,64 @@ fn parse_podman_info(stdout: &[u8]) -> PodmanInfoSummary {
         .and_then(|p| p.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let has_unqualified_search_registries = v
+        .get("registries")
+        .and_then(serde_json::Value::as_object)
+        .map(|regs| {
+            regs.get("search")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|s| !s.trim().is_empty())
+                })
+        });
     PodmanInfoSummary {
         cpus,
         mem_total,
         rootless,
         graph_root,
         remote_socket,
+        has_unqualified_search_registries,
     }
+}
+
+/// Removes a temporary build helper file when dropped.
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Insert registry prefixes into the original bytes. Preserve continuation
+/// escapes, comments, whitespace, line endings and heredoc data verbatim.
+fn normalize_containerfile_from_refs(text: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut cursor = 0;
+    for (offset, image) in crate::containerfile::base_images(text) {
+        if let crate::manifest::ImageRefQualification::Unqualified { qualified } =
+            crate::manifest::classify_image_ref(&image)
+        {
+            output.push_str(&text[cursor..offset]);
+            output.push_str(qualified.strip_suffix(&image)?);
+            cursor = offset;
+        }
+    }
+    if output.is_empty() {
+        return None;
+    }
+    output.push_str(&text[cursor..]);
+    Some(output)
 }
 
 #[cfg(target_os = "macos")]
@@ -1141,5 +1257,258 @@ esac
         let det = probe_podman_binary(&bin).await;
         assert_eq!(det.state, RuntimeState::Unavailable);
         assert!(det.message.contains("remote endpoint"));
+    }
+
+    #[test]
+    fn normalizes_unqualified_containerfile_from_refs_preserving_stages_and_qualified() {
+        let hex64 = "b".repeat(64);
+        let input = format!(
+            "# Comment\n\
+             FROM --platform=$BUILDPLATFORM node:24-alpine AS builder\n\
+             WORKDIR /app\n\
+             FROM builder AS tester\n\
+             RUN npm test\n\
+             FROM itzg/minecraft-server:latest\n\
+             FROM ghcr.io/org/tool:1.0\n\
+             FROM localhost:5000/custom:dev\n\
+             FROM docker.io/library/alpine:3.20@sha256:{hex64}\n\
+             FROM scratch\n\
+             FROM $BASE\n"
+        );
+        let rewritten = normalize_containerfile_from_refs(&input).expect("should rewrite");
+        let expected = format!(
+            "# Comment\n\
+             FROM --platform=$BUILDPLATFORM docker.io/library/node:24-alpine AS builder\n\
+             WORKDIR /app\n\
+             FROM builder AS tester\n\
+             RUN npm test\n\
+             FROM docker.io/itzg/minecraft-server:latest\n\
+             FROM ghcr.io/org/tool:1.0\n\
+             FROM localhost:5000/custom:dev\n\
+             FROM docker.io/library/alpine:3.20@sha256:{hex64}\n\
+             FROM scratch\n\
+             FROM $BASE\n"
+        );
+        assert_eq!(rewritten, expected);
+
+        // Already-qualified Containerfile needs no temporary rewrite.
+        assert_eq!(normalize_containerfile_from_refs(&expected), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_pull_exists_and_inspect_normalize_short_names_and_keep_qualified_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("invocations.log");
+        let fake_id = format!("sha256:{}", "a".repeat(64));
+        let bin = write_fake_podman(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$1\" in\n\
+                   pull) exit 0 ;;\n\
+                   image)\n\
+                     if [ \"$2\" = \"exists\" ]; then exit 0; fi\n\
+                     if [ \"$2\" = \"inspect\" ]; then echo '{} 12345'; exit 0; fi\n\
+                     ;;\n\
+                 esac\n\
+                 exit 0\n",
+                log_path.display(),
+                fake_id
+            ),
+        );
+
+        let adapter = PodmanAdapter::new(bin.clone());
+        let rt = crate::engine::ContainerRuntime::podman(bin);
+        let progress = BuildProgressHandle::new();
+
+        adapter
+            .pull_image("redis:7-alpine", Duration::from_secs(10))
+            .await
+            .expect("pull redis");
+        adapter
+            .pull_image_with_progress(
+                "itzg/minecraft-server:latest",
+                Duration::from_secs(10),
+                Some("mc"),
+                None,
+                &progress,
+            )
+            .await
+            .expect("pull mc");
+        adapter
+            .pull_image("ghcr.io/org/app:1.0", Duration::from_secs(10))
+            .await
+            .expect("pull ghcr");
+        adapter
+            .pull_image("localhost:5000/app:dev", Duration::from_secs(10))
+            .await
+            .expect("pull localhost");
+        assert!(adapter
+            .image_exists("itzg/minecraft-server:latest")
+            .await
+            .unwrap());
+        assert!(adapter.image_exists(&fake_id).await.unwrap());
+        let (inspected_id, size) = rt
+            .image_inspect_id_and_size("itzg/minecraft-server:latest")
+            .await
+            .expect("inspect");
+        assert_eq!(inspected_id, fake_id);
+        assert_eq!(size, Some(12345));
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "pull docker.io/library/redis:7-alpine",
+                "pull docker.io/itzg/minecraft-server:latest",
+                "pull ghcr.io/org/app:1.0",
+                "pull localhost:5000/app:dev",
+                "image exists docker.io/itzg/minecraft-server:latest",
+                &format!("image exists {fake_id}"),
+                "image inspect --format {{.Id}} {{.Size}} docker.io/itzg/minecraft-server:latest",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_build_normalizes_unqualified_from_when_engine_has_no_search_registries() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_dir = dir.path().join("ctx");
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&ctx_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let cf_path = ctx_dir.join("Containerfile");
+        std::fs::write(
+            &cf_path,
+            "FROM node:24-alpine AS builder\nFROM builder\nUSER node\n",
+        )
+        .unwrap();
+        let captured_cf = dir.path().join("captured-cf.txt");
+        let captured_config = dir.path().join("registries-env");
+        let fake_id = format!("sha256:{}", "c".repeat(64));
+
+        let bin = write_fake_podman(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"info\" ]; then\n\
+                   echo '{{\"host\":{{\"cpus\":2}},\"registries\":{{}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"build\" ]; then\n\
+                   file=\"\"\n\
+                   iid=\"\"\n\
+                   shift\n\
+                   while [ $# -gt 0 ]; do\n\
+                     case \"$1\" in\n\
+                       --file) file=\"$2\"; shift 2 ;;\n\
+                       --iidfile) iid=\"$2\"; shift 2 ;;\n\
+                       *) shift ;;\n\
+                     esac\n\
+                   done\n\
+                   printf '%s' \"$CONTAINERS_REGISTRIES_CONF\" > '{}'\n\
+                   cp \"$file\" '{}'\n\
+                   printf '%s\\n' '{}' > \"$iid\"\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+                captured_config.display(),
+                captured_cf.display(),
+                fake_id
+            ),
+        );
+
+        let adapter = PodmanAdapter::new(bin);
+        let spec = BuildSpec {
+            context: ctx_dir,
+            containerfile: cf_path,
+            tag: "localhost/pockets-managed-test:build".to_owned(),
+            iidfile: out_dir.join("image.iid"),
+            target: None,
+            build_args: BTreeMap::new(),
+        };
+        let progress = BuildProgressHandle::new();
+        let id = adapter
+            .build_image(&spec, &HashMap::new(), &progress)
+            .await
+            .expect("build succeeds");
+        assert_eq!(id, fake_id);
+
+        // Preserve the host's default config or explicit override. A temporary
+        // registries.conf could drop mirror and block rules even for qualified FROMs.
+        assert_eq!(
+            std::fs::read(&captured_config).unwrap(),
+            std::env::var_os("CONTAINERS_REGISTRIES_CONF")
+                .unwrap_or_default()
+                .as_encoded_bytes()
+        );
+        let seen = std::fs::read_to_string(&captured_cf).unwrap();
+        assert_eq!(
+            seen,
+            "FROM docker.io/library/node:24-alpine AS builder\nFROM builder\nUSER node\n"
+        );
+        assert!(!std::fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("pockets-")));
+    }
+
+    #[test]
+    fn qualifies_continued_from_in_place() {
+        let source = "FROM \\\n  alpine:3.20\n";
+        assert_eq!(
+            normalize_containerfile_from_refs(source).unwrap(),
+            source.replace("alpine", "docker.io/library/alpine")
+        );
+    }
+
+    #[test]
+    fn preserves_heredoc_sql() {
+        let source = "FROM scratch\nCOPY <<EOF /app/query.sql\nSELECT *\nFROM customers\nEOF\n";
+        assert_eq!(normalize_containerfile_from_refs(source), None);
+    }
+
+    #[test]
+    fn only_real_bases_are_rewritten_or_probed() {
+        let source = concat!(
+            "FROM --platform=$BUILDPLATFORM \\\r\n# base\r\n  alpi\\\r\nne:3.20 AS \\\r\n  build\r\n",
+            "RUN echo ok \\\r\n FROM customers\r\n",
+            "COPY <<'SQL' <<-DATA /app/\r\nFROM customers\r\nSQL\r\nFROM sales\r\n\tDATA\r\n",
+            "FROM build AS final\r\nFROM redis:7"
+        );
+        assert_eq!(
+            builder::extract_containerfile_base_images(source),
+            ["alpine:3.20", "redis:7"]
+        );
+        assert_eq!(
+            normalize_containerfile_from_refs(source).unwrap(),
+            source
+                .replace("alpi", "docker.io/library/alpi")
+                .replace("redis", "docker.io/library/redis")
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_containerfile_if_search_is_configured_or_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Containerfile");
+        std::fs::write(&file, "FROM redis:7\n").unwrap();
+        for info in [
+            r#"{"registries":{"search":["private.example"]}}"#,
+            "{}",
+            "invalid",
+        ] {
+            let bin = write_fake_podman(dir.path(), &format!("#!/bin/sh\necho '{info}'\n"));
+            let adapter = PodmanAdapter::new(bin);
+            assert!(adapter
+                .prepare_containerfile(&file, dir.path())
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 }

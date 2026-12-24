@@ -1598,6 +1598,112 @@ pub(crate) fn validate_image(field: &str, value: &str) -> Result<(), String> {
     ))
 }
 
+/// Classification of a container image reference with respect to explicit registry qualification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageRefQualification {
+    /// Already carries an explicit registry hostname (e.g. `docker.io/...`,
+    /// `ghcr.io/...`, `localhost:5000/...`, `localhost/...`, `[::1]:5000/...`).
+    Qualified,
+    /// Non-pullable, local image ID/digest, `scratch`, or dynamic `$VAR` name
+    /// that must neither be rewritten nor warned about.
+    Exempt,
+    /// Unqualified Docker Hub short-name omitting an explicit registry hostname,
+    /// paired with its canonical Docker Hub qualified reference.
+    Unqualified { qualified: String },
+}
+
+/// Returns `true` when `raw` is a bare OCI digest (`sha256:<64 hex>`,
+/// `sha384:<96 hex>`, `sha512:<128 hex>`) or a bare 64-hex image ID.
+pub(crate) fn is_bare_image_digest(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some((alg, hex)) = trimmed.split_once(':') {
+        let expected_len = match alg.to_ascii_lowercase().as_str() {
+            "sha256" => Some(64),
+            "sha384" => Some(96),
+            "sha512" => Some(128),
+            _ => None,
+        };
+        if let Some(len) = expected_len {
+            return hex.len() == len && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+    }
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Classifies a container image reference according to Docker / Podman
+/// short-name rules (`containers/image` / `distribution/reference`):
+///
+/// - A leading path segment is an explicit registry hostname iff it contains
+///   `.`, contains `:`, or equals `localhost` (case-insensitively).
+/// - Single-segment unqualified names (`redis:7-alpine`, `node@sha256:...`)
+///   qualify to `docker.io/library/<ref>`.
+/// - Multi-segment unqualified names (`itzg/minecraft-server:latest`,
+///   `library/redis:7-alpine`) qualify to `docker.io/<ref>`.
+/// - Already-qualified refs (`docker.io/...`, `ghcr.io/...`,
+///   `localhost:5000/...`, `localhost/...`), bare digests (`sha256:...`),
+///   `scratch`, and refs whose repository name contains `$` are left untouched.
+pub(crate) fn classify_image_ref(raw: &str) -> ImageRefQualification {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains("://")
+        || trimmed.eq_ignore_ascii_case("scratch")
+        || is_bare_image_digest(trimmed)
+    {
+        return ImageRefQualification::Exempt;
+    }
+
+    let name_and_tag = trimmed
+        .split_once('@')
+        .map_or(trimmed, |(before, _)| before);
+    if name_and_tag.is_empty() {
+        return ImageRefQualification::Exempt;
+    }
+
+    let last_slash = name_and_tag.rfind('/');
+    let last_colon = name_and_tag.rfind(':');
+    let name_part = match (last_slash, last_colon) {
+        (_, Some(colon)) if last_slash.is_none_or(|slash| colon > slash) => &name_and_tag[..colon],
+        _ => name_and_tag,
+    };
+    if name_part.is_empty() || name_part.contains('$') {
+        return ImageRefQualification::Exempt;
+    }
+
+    match name_part.split_once('/') {
+        None => ImageRefQualification::Unqualified {
+            qualified: format!("docker.io/library/{trimmed}"),
+        },
+        Some((first, rest)) => {
+            if first.is_empty() || rest.is_empty() {
+                return ImageRefQualification::Exempt;
+            }
+            if first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost")
+            {
+                ImageRefQualification::Qualified
+            } else {
+                ImageRefQualification::Unqualified {
+                    qualified: format!("docker.io/{trimmed}"),
+                }
+            }
+        }
+    }
+}
+
+/// Normalizes an unqualified Docker Hub image reference for Podman commands
+/// (`redis:7-alpine` -> `docker.io/library/redis:7-alpine`,
+/// `itzg/minecraft-server:latest` -> `docker.io/itzg/minecraft-server:latest`),
+/// leaving already-qualified references, bare digests, `scratch`, and dynamic
+/// refs untouched.
+pub fn normalize_podman_image_ref(image_ref: &str) -> std::borrow::Cow<'_, str> {
+    match classify_image_ref(image_ref) {
+        ImageRefQualification::Unqualified { qualified } => std::borrow::Cow::Owned(qualified),
+        ImageRefQualification::Qualified | ImageRefQualification::Exempt => {
+            std::borrow::Cow::Borrowed(image_ref)
+        }
+    }
+}
+
 /// Nonempty, unique list; membership in the supported set is guaranteed by
 /// the [`Architecture`] enum during deserialization.
 fn validate_architectures(values: &[Architecture]) -> Result<(), String> {
@@ -1814,6 +1920,95 @@ mod tests {
                 parse_manifest(&doc).is_err(),
                 "expected invalid sources to be rejected:\n{invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn normalizes_unqualified_image_refs_and_leaves_qualified_or_exempt_untouched() {
+        let hex64 = "a".repeat(64);
+        let bare_sha256 = format!("sha256:{hex64}");
+        let node_digest = format!("node@sha256:{hex64}");
+        let node_tag_digest = format!("node:24-alpine@sha256:{hex64}");
+        let itzg_digest = format!("itzg/minecraft-server@sha256:{hex64}");
+        let ghcr_digest = format!("ghcr.io/owner/app@sha256:{hex64}");
+        let docker_digest = format!("docker.io/library/node:24-alpine@sha256:{hex64}");
+
+        // Single-segment Docker Hub official images -> docker.io/library/...
+        assert_eq!(
+            normalize_podman_image_ref("redis:7-alpine"),
+            "docker.io/library/redis:7-alpine"
+        );
+        assert_eq!(
+            normalize_podman_image_ref("node:24-alpine"),
+            "docker.io/library/node:24-alpine"
+        );
+        assert_eq!(
+            normalize_podman_image_ref("redis"),
+            "docker.io/library/redis"
+        );
+        assert_eq!(
+            normalize_podman_image_ref(&node_digest),
+            format!("docker.io/library/{node_digest}")
+        );
+        assert_eq!(
+            normalize_podman_image_ref(&node_tag_digest),
+            format!("docker.io/library/{node_tag_digest}")
+        );
+
+        // Two-segment Docker Hub images -> docker.io/...
+        assert_eq!(
+            normalize_podman_image_ref("itzg/minecraft-server:latest"),
+            "docker.io/itzg/minecraft-server:latest"
+        );
+        assert_eq!(
+            normalize_podman_image_ref("itzg/minecraft-server"),
+            "docker.io/itzg/minecraft-server"
+        );
+        assert_eq!(
+            normalize_podman_image_ref("library/redis:7-alpine"),
+            "docker.io/library/redis:7-alpine"
+        );
+        assert_eq!(
+            normalize_podman_image_ref(&itzg_digest),
+            format!("docker.io/{itzg_digest}")
+        );
+
+        // Already-qualified references must be left untouched.
+        for qualified in [
+            "docker.io/library/redis:7-alpine",
+            "docker.io/itzg/minecraft-server:latest",
+            "docker.io/redis:7-alpine",
+            "ghcr.io/immich-app/immich-server:v1.132.0",
+            "localhost:5000/my-app:latest",
+            "localhost:5000/my-app",
+            "localhost/pockets-managed-demo:build",
+            "[::1]:5000/app:1.0",
+            ghcr_digest.as_str(),
+            docker_digest.as_str(),
+        ] {
+            assert_eq!(
+                classify_image_ref(qualified),
+                ImageRefQualification::Qualified,
+                "expected qualified: {qualified}"
+            );
+            assert_eq!(normalize_podman_image_ref(qualified), qualified);
+        }
+
+        // Bare digests, image IDs, scratch, and dynamic build-arg refs must be left untouched.
+        for exempt in [
+            bare_sha256.as_str(),
+            hex64.as_str(),
+            "scratch",
+            "SCRATCH",
+            "$BASE",
+            "${REGISTRY}/org/app:1",
+        ] {
+            assert_eq!(
+                classify_image_ref(exempt),
+                ImageRefQualification::Exempt,
+                "expected exempt: {exempt}"
+            );
+            assert_eq!(normalize_podman_image_ref(exempt), exempt);
         }
     }
 }
