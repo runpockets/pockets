@@ -16,12 +16,17 @@ pub(crate) struct Release {
     prerelease: bool,
 }
 
+pub(crate) fn matches_version_tag(tag: &str, version: &str) -> bool {
+    let bare = version.strip_prefix('v').unwrap_or(version);
+    tag == version || tag == format!("v{bare}") || tag == format!("pocket-v{bare}")
+}
+
 impl Release {
     pub fn check_version(&self, version: &str) -> Result<(), String> {
-        if self.tag == version || self.tag == format!("v{version}") {
+        if matches_version_tag(&self.tag, version) {
             Ok(())
         } else {
-            Err(format!("Release tag '{}' must match metadata.version '{}' in the released pocket.yaml (optional v prefix).", self.tag, version))
+            Err(format!("Release tag '{}' must match metadata.version '{}' in the released pocket.yaml (optional v or pocket-v prefix).", self.tag, version))
         }
     }
 }
@@ -83,7 +88,8 @@ fn local_plan(folder: &Path) -> Result<ReleasePlan, String> {
         return Err("Publish this Pocket from its own Git repository.".into());
     }
     let run = |args: &[&str]| git::run_text(&bin, folder, args);
-    let repo = parse_git_remote_github_repo(&run(&["remote", "get-url", "origin"])?)
+    let origin_url = run(&["remote", "get-url", "origin"])?;
+    let repo = parse_git_remote_github_repo(&origin_url)
         .ok_or("Set origin to the Pocket's GitHub repository.")?
         .display_slug();
     let branch = run(&["symbolic-ref", "--short", "HEAD"])?;
@@ -96,10 +102,26 @@ fn local_plan(folder: &Path) -> Result<ReleasePlan, String> {
     }
     let yaml = run(&["show", &format!("{commit}:pocket.yaml")])?;
     let version = crate::manifest::parse_manifest(&yaml)?.metadata.version;
-    let tag = if version.starts_with('v') {
-        version
+    let bare = version.strip_prefix('v').unwrap_or(&version);
+    let default_tag = format!("v{bare}");
+    let default_tag_commit = run(&[
+        "rev-parse",
+        "--verify",
+        &format!("refs/tags/{default_tag}^{{commit}}"),
+    ])
+    .ok();
+    let has_distinct_upstream = run(&["remote", "get-url", "upstream"])
+        .ok()
+        .is_some_and(|up| match parse_git_remote_github_repo(&up) {
+            Some(up_repo) => !up_repo.display_slug().eq_ignore_ascii_case(&repo),
+            None => up.trim() != origin_url.trim(),
+        });
+    let tag = if default_tag_commit.as_deref() == Some(commit.as_str()) {
+        default_tag
+    } else if has_distinct_upstream || default_tag_commit.is_some() {
+        format!("pocket-v{bare}")
     } else {
-        format!("v{version}")
+        default_tag
     };
     if !valid_branch_ref(&tag) || tag.contains('/') {
         return Err("Use a metadata.version that is valid as a GitHub release tag.".into());
@@ -191,7 +213,16 @@ async fn publish_with_gh(
     if refs.lines().any(|r| r == format!("refs/tags/{tag}")) {
         let path = format!("repos/{slug}/commits/refs/tags/{tag}");
         if gh(bin, &["api", &path, "--jq", ".sha"]).await? != plan.commit {
-            return Err(format!("Tag {tag} already points to a different commit. Bump metadata.version and push again."));
+            let hint = if tag.starts_with("pocket-") {
+                "Bump metadata.version and push again.".to_owned()
+            } else {
+                format!(
+                    "Bump metadata.version and push again, or on an upstream fork add the 'upstream' remote (or publish a pocket-{tag} release) to avoid colliding with upstream tags."
+                )
+            };
+            return Err(format!(
+                "Tag {tag} already points to a different commit. {hint}"
+            ));
         }
     }
     let mut args = vec![
@@ -292,5 +323,86 @@ esac
         assert!(std::fs::read_to_string(args)
             .unwrap()
             .ends_with("--title\nDemo v2\n--latest\n--notes\nFixed sync\n"));
+    }
+
+    #[test]
+    fn release_version_matching_accepts_plain_v_and_fork_safe_pocket_v_tags() {
+        assert!(matches_version_tag("1.0.0", "1.0.0"));
+        assert!(matches_version_tag("v1.0.0", "1.0.0"));
+        assert!(matches_version_tag("pocket-v1.0.0", "1.0.0"));
+        assert!(matches_version_tag("v1.0.0", "v1.0.0"));
+        assert!(matches_version_tag("pocket-v1.0.0", "v1.0.0"));
+        assert!(!matches_version_tag("v1.0.1", "1.0.0"));
+        assert!(!matches_version_tag("pocket-v1.0.1", "1.0.0"));
+    }
+
+    #[test]
+    fn local_plan_uses_pocket_v_tag_for_forks_and_colliding_tags() {
+        let Some(git_bin) = git::find_git() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let run = |args: &[&str]| git::run_text(&git_bin, dir, args).unwrap();
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/alice/demo.git",
+        ]);
+
+        let manifest = r#"apiVersion: pockets.dev/v1alpha1
+kind: Pocket
+metadata:
+  id: demo
+  name: Demo
+  version: "1.0.0"
+  description: Demo pocket
+runtime:
+  image: localhost/pockets-demo:0.1.0
+  architectures: [arm64, amd64]
+web:
+  port: 8080
+  healthcheck: /health
+storage:
+  name: data
+  path: /data
+"#;
+        std::fs::write(dir.join("README.md"), "# Demo\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "upstream initial"]);
+        run(&["tag", "v1.0.0"]);
+
+        std::fs::write(dir.join("pocket.yaml"), manifest).unwrap();
+        run(&["add", "pocket.yaml"]);
+        run(&["commit", "-m", "pocketize"]);
+
+        // Inherited v1.0.0 tag points to an earlier commit -> fork-safe pocket-v1.0.0.
+        let collided = local_plan(dir).unwrap();
+        assert_eq!(collided.tag, "pocket-v1.0.0");
+
+        // Remove the colliding tag -> standalone repo uses standard v1.0.0.
+        run(&["tag", "-d", "v1.0.0"]);
+        let standalone = local_plan(dir).unwrap();
+        assert_eq!(standalone.tag, "v1.0.0");
+
+        // Adding a distinct upstream remote (fork layout) switches to pocket-v1.0.0.
+        run(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/upstream-org/demo.git",
+        ]);
+        let fork_plan = local_plan(dir).unwrap();
+        assert_eq!(fork_plan.tag, "pocket-v1.0.0");
+
+        // If the user explicitly tagged HEAD as v1.0.0 already, honor it.
+        run(&["tag", "v1.0.0"]);
+        let explicit_head = local_plan(dir).unwrap();
+        assert_eq!(explicit_head.tag, "v1.0.0");
     }
 }

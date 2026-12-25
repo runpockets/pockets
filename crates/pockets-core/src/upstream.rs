@@ -1623,11 +1623,9 @@ fn evaluate_watched_status(
         None
     };
     let version_matches = matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag)
-        && normalize_version_str(
-            image_version
-                .as_deref()
-                .unwrap_or(&project.manifest.metadata.version),
-        ) == normalize_version_str(&latest.ref_id);
+        && image_version
+            .as_deref()
+            .is_some_and(|v| normalize_version_str(v) == normalize_version_str(&latest.ref_id));
 
     let baseline_matches = watch.baseline_ref.as_deref() == Some(latest.ref_id.as_str());
 
@@ -1815,18 +1813,13 @@ async fn watch_project_upstream_from_api_base(
         (Some(latest), true) => (Some(latest.ref_id.clone()), false),
         (None, true) => (None, true),
         (Some(latest), false) => {
-            let manifest_ver = image_version
-                .as_deref()
-                .unwrap_or(&project.manifest.metadata.version)
-                .trim();
-            let has_real_version =
-                image_version.is_some() || (!manifest_ver.is_empty() && manifest_ver != "0.1.0");
             let is_versioned_ref =
                 matches!(latest.kind, WatchedRefKind::Release | WatchedRefKind::Tag);
-            let version_differs = is_versioned_ref
-                && has_real_version
-                && normalize_version_str(manifest_ver) != normalize_version_str(&latest.ref_id);
-            if version_differs {
+            let image_differs = is_versioned_ref
+                && image_version.as_deref().is_some_and(|v| {
+                    normalize_version_str(v) != normalize_version_str(&latest.ref_id)
+                });
+            if image_differs {
                 (None, false)
             } else {
                 (Some(latest.ref_id.clone()), false)
@@ -3669,8 +3662,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watched_upstream_tracks_releases_version_sync_and_acknowledge() {
-        let (_tmp, ctx, dir, project) = setup_local_wrapper_project("10.10.6");
+    async fn watched_upstream_tracks_releases_independently_of_pocket_version_and_acknowledges() {
+        let (_tmp, ctx, _dir, project) = setup_local_wrapper_project("1.0.0");
         let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![(
             "/repos/jellyfin/jellyfin/releases/latest".to_owned(),
             200,
@@ -3678,8 +3671,9 @@ mod tests {
         )]));
         let api_base = spawn_mock_github_api(routes.clone()).await;
 
-        // Attaching watch to an existing Pocket with version 10.10.6 when v10.10.7 is live
-        // immediately surfaces the newer release.
+        // Attaching watch to a non-Compose Pocket with an independent Pocket version (1.0.0)
+        // must NOT falsely compare metadata.version against upstream's v10.10.7.
+        // Instead it seeds the baseline at the current upstream release.
         let status = watch_project_upstream_from_api_base(
             &ctx,
             &project.id,
@@ -3689,19 +3683,13 @@ mod tests {
         )
         .await
         .expect("watch");
-        assert_eq!(status.state, UpstreamState::UpdateAvailable);
+        assert_eq!(status.state, UpstreamState::UpToDate);
         assert_eq!(status.mode, Some(UpstreamMode::Watch));
         assert_eq!(status.repo.as_deref(), Some("jellyfin/jellyfin"));
         assert_eq!(status.upstream_version.as_deref(), Some("v10.10.7"));
+        assert_eq!(status.baseline_ref.as_deref(), Some("v10.10.7"));
         assert_eq!(status.watched_ref_kind, Some(WatchedRefKind::Release));
         assert_eq!(status.release_name.as_deref(), Some("Jellyfin 10.10.7"));
-        assert_eq!(
-            status.notes,
-            vec![
-                "Fix HLS transcoding".to_owned(),
-                "Security patch".to_owned()
-            ]
-        );
 
         // Pulling automatically must refuse with a clear coding-tool message.
         let pull_err = pull_project_upstream(&ctx, &project.id, PullMode::FastForward)
@@ -3709,30 +3697,22 @@ mod tests {
             .unwrap_err();
         assert!(pull_err.contains("coding tool"), "{pull_err}");
 
-        // When the coding tool bumps pocket.yaml version to 10.10.7 and Pockets syncs,
-        // re-checking flips automatically to UpToDate.
-        std::fs::write(dir.join("pocket.yaml"), manifest_yaml("10.10.7", "/data")).unwrap();
-        development::sync(&ctx.store(), &project.id).expect("sync");
-
-        let synced_status =
-            check_project_upstream_from_api_base(&ctx, &project.id, false, &api_base)
-                .await
-                .expect("recheck after sync");
-        assert_eq!(synced_status.state, UpstreamState::UpToDate);
-        assert_eq!(synced_status.baseline_ref.as_deref(), Some("v10.10.7"));
-
-        // When upstream ships v10.10.8, a forced check surfaces UpdateAvailable.
+        // When upstream ships v10.10.8, a forced check surfaces UpdateAvailable with notes.
         routes.lock().unwrap()[0].2 =
-            r#"{"tag_name":"v10.10.8","name":"Jellyfin 10.10.8","html_url":"https://github.com/jellyfin/jellyfin/releases/tag/v10.10.8","body":"- Better subtitles"}"#
+            r###"{"tag_name":"v10.10.8","name":"Jellyfin 10.10.8","html_url":"https://github.com/jellyfin/jellyfin/releases/tag/v10.10.8","body":"## Highlights\n- Better subtitles\n- Security patch"}"###
                 .to_owned();
         let next_status = check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
             .await
             .expect("check v10.10.8");
         assert_eq!(next_status.state, UpstreamState::UpdateAvailable);
+        assert_eq!(next_status.baseline_ref.as_deref(), Some("v10.10.7"));
         assert_eq!(next_status.upstream_version.as_deref(), Some("v10.10.8"));
-        assert_eq!(next_status.notes, vec!["Better subtitles".to_owned()]);
+        assert_eq!(
+            next_status.notes,
+            vec!["Better subtitles".to_owned(), "Security patch".to_owned()]
+        );
 
-        // User can also acknowledge without changing pocket.yaml version.
+        // User marks the upstream release as applied without tying metadata.version to upstream.
         let acked = acknowledge_project_upstream(&ctx, &project.id).expect("ack");
         assert_eq!(acked.state, UpstreamState::UpToDate);
         assert_eq!(acked.baseline_ref.as_deref(), Some("v10.10.8"));
@@ -3795,6 +3775,8 @@ mod tests {
 
         let (_tmp, ctx, _dir, project) = setup_local_wrapper_project("1.0.0");
 
+        let serve_v110 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serve_v110_clone = serve_v110.clone();
         let seen_if_none_match = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen_clone = seen_if_none_match.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3805,6 +3787,7 @@ mod tests {
                     break;
                 };
                 let seen = seen_clone.clone();
+                let serve_next = serve_v110_clone.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -3822,9 +3805,19 @@ mod tests {
                             return;
                         }
                     }
-                    let body = r#"{"tag_name":"v1.1.0","name":"Release 1.1.0","html_url":"https://github.com/acme/demo/releases/tag/v1.1.0","body":"- Fast background checks"}"#;
+                    let (etag, body) = if serve_next.load(std::sync::atomic::Ordering::SeqCst) {
+                        (
+                            "\"etag-v1-1-0\"",
+                            r#"{"tag_name":"v1.1.0","name":"Release 1.1.0","html_url":"https://github.com/acme/demo/releases/tag/v1.1.0","body":"- Fast background checks"}"#,
+                        )
+                    } else {
+                        (
+                            "\"etag-v1-0-0\"",
+                            r#"{"tag_name":"v1.0.0","name":"Release 1.0.0","html_url":"https://github.com/acme/demo/releases/tag/v1.0.0","body":"- Initial"}"#,
+                        )
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"etag-v1-1-0\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
@@ -3833,10 +3826,18 @@ mod tests {
         });
         let api_base = format!("http://{addr}");
 
-        let first =
+        let initial =
             watch_project_upstream_from_api_base(&ctx, &project.id, "acme/demo", false, &api_base)
                 .await
                 .expect("initial watch");
+        assert_eq!(initial.state, UpstreamState::UpToDate);
+        assert_eq!(initial.baseline_ref.as_deref(), Some("v1.0.0"));
+
+        // Upstream ships v1.1.0; forced check detects it and stores the new ETag.
+        serve_v110.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = check_project_upstream_from_api_base(&ctx, &project.id, true, &api_base)
+            .await
+            .expect("check v1.1.0");
         assert_eq!(first.state, UpstreamState::UpdateAvailable);
         assert_eq!(first.upstream_version.as_deref(), Some("v1.1.0"));
 
@@ -3849,7 +3850,7 @@ mod tests {
         assert_eq!(second.fetch_error, None);
         assert_eq!(
             seen_if_none_match.lock().unwrap().as_slice(),
-            &["\"etag-v1-1-0\"".to_owned()]
+            &["\"etag-v1-0-0\"".to_owned(), "\"etag-v1-1-0\"".to_owned()]
         );
 
         // Batch check summarizes the watched project (even with allow_remote=false using cache).

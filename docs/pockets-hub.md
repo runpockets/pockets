@@ -15,7 +15,8 @@ those repositories:
 
 - **Released metadata** comes from the latest published stable GitHub release.
   Pockets reads `pocket.yaml` and the build files at the release tag. The tag
-  must match `metadata.version`, with an optional leading `v`.
+  must match `metadata.version`, with an optional `v` or `pocket-v` prefix
+  (for example `v1.0.0` or `pocket-v1.0.0` for `metadata.version: "1.0.0"`).
 - **Offline & day-1 resilience:** Pockets caches the Hub catalog for 15 minutes
   and ships a bundled fallback (`crates/pockets-core/src/assets/hub-catalog.json`)
   containing CoinKiwi so new users still see featured Pockets offline.
@@ -113,11 +114,12 @@ Use this when you build the app from source or adapt its files directly:
    git clone https://github.com/<you>/<repo>.git
    cd <repo>
    git remote add upstream https://github.com/<upstream-owner>/<repo>.git
+   git config remote.upstream.tagOpt --no-tags
    git checkout -b pockets
    ```
 
-2. **Pocketize in place** with `pockets init` (or **New pocket → Local folder → Adapt this folder in place**). Put Pocket-specific installation docs in `POCKETS_README.md` instead of editing `README.md` so upstream merges stay conflict-free, and preserve upstream's root `LICENSE`.
-3. **Validate locally** (`pockets validate .` and `node hub/scripts/validate-catalog.mjs --local .`), then push your branch (`git push -u origin pockets`) and publish a stable release from it.
+2. **Pocketize in place** with `pockets init` (or **New pocket → Local folder → Adapt this folder in place**). Put Pocket-specific installation docs in `POCKETS_README.md` instead of editing `README.md` so upstream merges stay conflict-free, preserve upstream's root `LICENSE`, and never edit upstream's own version files (`package.json`, `Cargo.toml`, `pyproject.toml`).
+3. **Validate locally** (`pockets validate .` and `node hub/scripts/validate-catalog.mjs --local .`), then push your branch (`git push -u origin pockets` — never `git push --tags`) and publish a stable release from it. When an `upstream` remote is configured (or `v<version>` already points to an upstream commit), **Publish release** automatically uses a fork-safe `pocket-v<version>` tag so Pocket releases never collide with inherited upstream tags. Mention the synced upstream version in the release title/notes (for example `v1.0.0 · Upstream <ver>`).
 4. **Submit to Pockets Hub** from the dashboard — Pockets auto-detects your fork and non-default `pockets` branch and generates the `catalog.json` entry with `"branch": "pockets"`.
 5. **Follow upstream updates:** Because your fork has a Git remote named `upstream`, Pockets automatically checks `upstream` (instead of `origin`), flags incoming commits, and generates a merge prompt for syncing `upstream/<default>` into `pockets`. Keep `main` fast-forwarded (`git fetch upstream && git checkout main && git merge --ff-only upstream/main`), merge into `pockets`, bump `metadata.version` + `POCKETS_CHANGES.md`, push to `origin pockets` and publish a new stable release.
 

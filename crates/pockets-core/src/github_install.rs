@@ -2599,8 +2599,9 @@ fn build_ai_wrapper_prompt(name: &str, repo_url: &str, published_image: Option<&
          as type: managed + backupPolicy: auto; caches as backupPolicy: exclude), \
          compose.externalFolderBindings for any user media or library folders (defaulting to \
          access: read-only, never hardcoding host paths), and runtimeVariables for required \
-         settings/secrets; (4) set metadata.version in pocket.yaml to the pinned upstream release \
-         version, keep metadata.id in pocket.yaml unchanged, verify with `pockets validate`, and \
+         settings/secrets; (4) keep metadata.version in pocket.yaml independent of upstream \
+         (leave at 0.1.0 until ready for a Pocket release; never edit upstream version files) \
+         and keep metadata.id unchanged, verify with `pockets validate`, and \
          record a one-line summary in POCKETS_CHANGES.md when done."
     )
 }

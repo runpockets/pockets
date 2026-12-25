@@ -148,12 +148,7 @@ export function formatUpstreamDelta(status: UpstreamStatus): string {
         ? `Commit ${status.latestRef}`
         : "New upstream commits";
     }
-    const baseRaw =
-      status.baselineRef ??
-      (status.currentVersion && status.currentVersion.trim() !== "0.1.0"
-        ? status.currentVersion
-        : null);
-    const cur = normalizeBareVersion(baseRaw);
+    const cur = normalizeBareVersion(status.baselineRef);
     const next = normalizeBareVersion(
       status.upstreamVersion ?? status.latestRef,
     );
@@ -241,7 +236,7 @@ export function buildAgentMergePrompt(status: UpstreamStatus): string {
     const sourcesClause = hasSources
       ? ", and declared `sources` pins in pocket.yaml"
       : "";
-    return `Sync upstream updates from ${target}${branchClause} while preserving my Pocket files (pocket.yaml, Containerfile(s), compose.yaml if present, POCKETS_README.md, POCKETS_CHANGES.md${sourcesClause}) and local customizations: fetch upstream, merge ${target}${branchClause}, resolve any conflicts carefully, bump metadata.version in pocket.yaml if appropriate, run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md.`;
+    return `Sync upstream updates from ${target}${branchClause} while preserving my Pocket files (pocket.yaml, Containerfile(s), compose.yaml if present, POCKETS_README.md, POCKETS_CHANGES.md${sourcesClause}) and local customizations: fetch upstream, merge ${target}${branchClause}, resolve any conflicts carefully, never edit upstream's own version files (package.json, Cargo.toml, pyproject.toml), keep metadata.version in pocket.yaml independent (only bump when cutting a Pocket release), run \`pockets validate\` and tests, and add a one-line summary to POCKETS_CHANGES.md.`;
   }
   return `Merge ${target} into the current branch while preserving my local customizations${hasSources ? " and `sources` pins in pocket.yaml" : ""}, resolve any conflicts carefully, and run the tests.`;
 }

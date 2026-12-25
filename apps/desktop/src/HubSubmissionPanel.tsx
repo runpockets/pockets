@@ -192,12 +192,12 @@ export default function HubSubmissionPanel({
         >
           <p className="hint">
             Publish a stable GitHub release with a tag matching{" "}
-            <code>metadata.version</code> (for example, <code>v1.0.0</code>).
-            Tags alone, drafts and prereleases do not qualify. Verify the
-            release and open a pull request to{" "}
-            <code>runpockets/pockets-hub</code>. Submissions are queued and
-            reviewed in batches; in the meantime, anyone can pull your repo
-            directly from <strong>New pocket → GitHub</strong>.
+            <code>metadata.version</code> (for example, <code>v1.0.0</code>, or{" "}
+            <code>pocket-v1.0.0</code> on upstream forks). Tags alone, drafts
+            and prereleases do not qualify. Verify the release and open a pull
+            request to <code>runpockets/pockets-hub</code>. Submissions are
+            queued and reviewed in batches; in the meantime, anyone can pull
+            your repo directly from <strong>New pocket → GitHub</strong>.
           </p>
 
           {loading && report === null && (

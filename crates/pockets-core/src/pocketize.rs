@@ -73,6 +73,11 @@ linking back to [Pockets](https://github.com/runpockets/pockets) and including\n
 instructions for installing this Pocket (via **New pocket → GitHub**,\n\
 `pockets add <owner/repo>`, or `pockets link .`) so visitors know how to run it.\n\
 \n\
+Version this Pocket independently in `pocket.yaml`'s `metadata.version` (SemVer\n\
+without a leading `v`, keeping `0.1.0` until ready for a GitHub release); never\n\
+edit upstream's own version files (`package.json`, `Cargo.toml`, `pyproject.toml`),\n\
+and on Git forks never push upstream tags (`git push --tags`) to `origin`.\n\
+\n\
 When you finish a change, add one line to the end of `POCKETS_CHANGES.md`\n\
 saying what changed, written like a commit message (for example\n\
 `- Add price alerts to the watchlist`). Pockets uses these lines to name the\n\
@@ -92,6 +97,11 @@ upstream repos so `README.md` stays merge-conflict-free) or update `README.md`,\
 linking back to [Pockets](https://github.com/runpockets/pockets) and including\n\
 instructions for installing this Pocket (via **New pocket → GitHub**,\n\
 `pockets add <owner/repo>`, or `pockets link .`) so visitors know how to run it.\n\
+\n\
+Version this Pocket independently in `pocket.yaml`'s `metadata.version` (SemVer\n\
+without a leading `v`, keeping `0.1.0` until ready for a GitHub release); never\n\
+edit upstream's own version files (`package.json`, `Cargo.toml`, `pyproject.toml`),\n\
+and on Git forks never push upstream tags (`git push --tags`) to `origin`.\n\
 \n\
 When you finish a change, add one line to the end of `POCKETS_CHANGES.md`\n\
 saying what changed, written like a commit message (for example\n\

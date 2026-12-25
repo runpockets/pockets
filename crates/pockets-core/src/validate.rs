@@ -170,6 +170,7 @@ pub fn validate_path(path: &Path) -> ValidationReport {
                         .to_owned(),
                 );
             }
+            warn_manifest_version(&parsed_manifest.metadata.version, &mut warnings);
             for warning in warn_unguarded_secure_context_apis(&files) {
                 if !warnings.contains(&warning) {
                     warnings.push(warning);
@@ -257,6 +258,29 @@ pub fn validate_path(path: &Path) -> ValidationReport {
         total_bytes,
         errors,
         warnings,
+    }
+}
+
+/// Soft hygiene warnings for `metadata.version` so issues surface during
+/// `pockets validate` instead of failing later in **Publish release**.
+fn warn_manifest_version(version: &str, warnings: &mut Vec<String>) {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        let bare = trimmed.trim_start_matches(['v', 'V']);
+        let example = if bare.is_empty() { "1.0.0" } else { bare };
+        warnings.push(format!(
+            "pocket.yaml metadata.version '{trimmed}' has a leading 'v'. Omit the prefix (e.g. '{example}') since Pockets adds 'v' automatically in the UI and release tags."
+        ));
+    }
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let candidate_tag = format!("v{bare}");
+    if !crate::github_install::valid_branch_ref(&candidate_tag) || candidate_tag.contains('/') {
+        warnings.push(format!(
+            "pocket.yaml metadata.version '{trimmed}' is not valid as a GitHub release tag. Use a clean version string (e.g. '1.0.0') with no spaces or slashes if you plan to publish releases."
+        ));
     }
 }
 
@@ -2577,5 +2601,26 @@ services:
                 && w.contains("'redis:7-alpine'")
                 && w.contains("'docker.io/library/redis:7-alpine'")
         }));
+    }
+
+    #[test]
+    fn warns_on_leading_v_or_invalid_release_tag_in_manifest_version() {
+        let mut warnings = Vec::new();
+        warn_manifest_version("1.0.0", &mut warnings);
+        warn_manifest_version("2026.12.1", &mut warnings);
+        warn_manifest_version("1.0.0-rc.1", &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        warn_manifest_version("v1.0.0", &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("leading 'v'"), "{warnings:?}");
+
+        warnings.clear();
+        warn_manifest_version("1.0.0 beta/1", &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("not valid as a GitHub release tag"),
+            "{warnings:?}"
+        );
     }
 }

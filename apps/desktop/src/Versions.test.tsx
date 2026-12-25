@@ -534,6 +534,7 @@ describe("Version notes", () => {
     expect(formatVersionTag("v1.0.0")).toBe("v1.0.0");
     expect(formatVersionTag("V2.1.0")).toBe("v2.1.0");
     expect(formatVersionTag("  0.3.0  ")).toBe("v0.3.0");
+    expect(formatVersionTag("pocket-v1.0.0")).toBe("pocket-v1.0.0");
 
     invokeMock.mockResolvedValue({
       ...REPORT,

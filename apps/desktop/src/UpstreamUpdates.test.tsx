@@ -84,7 +84,8 @@ describe("UpstreamUpdates helpers", () => {
       ahead: 0,
       behind: 1,
       localDirty: false,
-      currentVersion: "10.10.6",
+      currentVersion: "1.0.0",
+      baselineRef: "10.10.6",
       upstreamVersion: "v10.10.7",
       watchedRefKind: "release",
       latestRef: "v10.10.7",
@@ -92,6 +93,10 @@ describe("UpstreamUpdates helpers", () => {
       notes: ["Fix transcoding"],
     };
     expect(formatUpstreamDelta(watchedRelease)).toBe("v10.10.6 → v10.10.7");
+    // Without a baselineRef, never compare independent Pocket currentVersion against upstream.
+    expect(formatUpstreamDelta({ ...watchedRelease, baselineRef: null })).toBe(
+      "v10.10.7",
+    );
     const prompt = buildAgentUpgradePrompt(watchedRelease);
     expect(prompt).toContain("jellyfin/jellyfin");
     expect(prompt).toContain("v10.10.7");

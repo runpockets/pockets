@@ -16,7 +16,7 @@ Each Pocket lives in its own independent GitHub repository. This repository only
    npm ci --ignore-scripts
    node scripts/validate-catalog.mjs --local /path/to/your-pocket
    ```
-3. Publish a stable GitHub release from your Pocket branch. Its tag must match the released `pocket.yaml` version, for example `v1.2.0` for `metadata.version: "1.2.0"`. A tag alone, a draft or a prerelease does not qualify. You can use **Publish release** in the Pocket workspace or create the release on GitHub.
+3. Publish a stable GitHub release from your Pocket branch. Its tag must match the released `pocket.yaml` version, for example `v1.2.0` (or `pocket-v1.2.0` on upstream forks to avoid upstream tag collisions) for `metadata.version: "1.2.0"`. A tag alone, a draft or a prerelease does not qualify. You can use **Publish release** in the Pocket workspace or create the release on GitHub.
 4. Open a Pull Request adding your repository to `catalog.json` with `"verified": false` (Pockets pre-fills this snippet for you under **Manage → Submit to Pockets Hub**):
    ```json
    {

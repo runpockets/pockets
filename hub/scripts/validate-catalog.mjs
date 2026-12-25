@@ -1931,9 +1931,16 @@ export async function validateRemoteRepo(entry) {
         parsedManifest = res.manifest;
         manifestId = res.manifest.metadata.id;
         const version = res.manifest.metadata.version;
-        if (tag !== version && tag !== `v${version}`) {
+        const bareVersion = version.startsWith("v")
+          ? version.slice(1)
+          : version;
+        if (
+          tag !== version &&
+          tag !== `v${bareVersion}` &&
+          tag !== `pocket-v${bareVersion}`
+        ) {
           errors.push(
-            `${label}: release tag ${tag} must match metadata.version ${version} (optional v prefix).`,
+            `${label}: release tag ${tag} must match metadata.version ${version} (optional v or pocket-v prefix).`,
           );
         }
       }

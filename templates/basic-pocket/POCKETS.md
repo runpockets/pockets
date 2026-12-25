@@ -302,13 +302,21 @@ If the user plans to publish this Pocket to GitHub and submit it to Pockets Hub:
 
 - Update `metadata.description` in `pocket.yaml` with a clear one-line summary
   of the app (this text is shown on both Hub cards and Live Pocket cards).
-- Bumping `metadata.version` in `pocket.yaml` is optional during everyday
-  development; Pockets tracks every Build/Update automatically in **Versions**
-  using `POCKETS_CHANGES.md`. Pockets only parses `- ` / `* ` bullet lines and
-  computes the delta against the previous installed build (capped at 30 notes
-  per version), so grouping older entries under version headings or archiving
-  old bullets is completely safe. Update `metadata.version` (for example `0.2.0`
-  or `1.0.0`) when you want to label a milestone or release for Hub users.
+- **Versioning:** Version the Pocket independently using SemVer without a
+  leading `v` (for example `0.1.0`, `1.0.0`) in `pocket.yaml`'s
+  `metadata.version`; never edit an upstream project's own version files
+  (`package.json`, `Cargo.toml`, `pyproject.toml`). Keep `0.1.0` during
+  everyday development and only bump `metadata.version` when cutting a GitHub
+  release — Pockets tracks every Build/Update automatically in **Versions**
+  using `POCKETS_CHANGES.md` (Pockets only parses `- ` / `* ` bullet lines and
+  computes the delta against the previous installed build, capped at 30 notes
+  per version, so grouping or archiving older bullets is safe). Mention the
+  synced upstream version or pinned image tag in the GitHub release title/notes
+  (e.g. `v1.0.0 · Upstream <ver>`). On Git forks, never push upstream tags
+  (`git push --tags`) to `origin` and set
+  `git config remote.upstream.tagOpt --no-tags`; **Publish release**
+  automatically uses a fork-safe `pocket-v<version>` tag when an `upstream`
+  remote is present or `v<version>` already exists on another commit.
 - For pure dependency-free Node apps with no native binaries, declare
   `architectures: [arm64, amd64]` in `pocket.yaml` so both Apple Silicon and
   Linux/Intel users can pull and build it.

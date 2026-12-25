@@ -847,6 +847,16 @@ compose:
     (await validateRemoteRepo(entry)).errors[0],
     /must match metadata.version/,
   );
+
+  // Fork-safe pocket-v<version> release tag matches metadata.version cleanly.
+  routes.set(latest, {
+    tag_name: "pocket-v0.5.0",
+    draft: false,
+    prerelease: false,
+  });
+  routes.set(api + "/commits/refs/tags/pocket-v0.5.0", { sha });
+  assert.deepEqual((await validateRemoteRepo(entry)).errors, []);
+
   assert.equal(
     (await validateRemoteRepo({ ...entry, branch: "missing" })).ok,
     false,
