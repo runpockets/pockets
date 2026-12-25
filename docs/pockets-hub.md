@@ -100,6 +100,14 @@ pockets validate ./my-pocket
 node hub/scripts/validate-catalog.mjs --local ./my-pocket
 ```
 
+When maintainers update the canonical templates, docs, workflows, or validator under `hub/`, keep `runpockets/pockets-hub` in sync without touching its live `catalog.json`:
+
+```sh
+npm run hub:check            # compare hub/ against ../pockets-hub or live main
+npm run hub:sync             # copy canonical files into ../pockets-hub & run tests
+npm run hub:sync -- --push   # same, then commit and push to pockets-hub main
+```
+
 ## Maintaining an upstream repository for Pockets Hub
 
 When adapting an existing open-source project for Pockets Hub, keep `pocket.yaml` at the **repository root** (nested `pocket/` subfolders are not accepted by the Hub) and pick one of two standard layouts depending on how upstream ships:

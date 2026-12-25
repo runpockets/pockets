@@ -58,9 +58,12 @@ For a trusted local build, set `LOCAL_MACOS_SHA` to the full reviewed commit SHA
 Push the release commit to `main` first. Once CI passes, use an authenticated GitHub CLI and run these commands from that commit, replacing the example version.
 
 ```sh
+npm run hub:check
 npm run release:tag -- vX.Y.Z
 git push origin refs/tags/vX.Y.Z
 ```
+
+If any canonical files under `hub/` changed, sync them to `runpockets/pockets-hub` first with `npm run hub:sync` (or `npm run hub:sync -- --push`; `catalog.json` is never touched). The push hook reminds you on `main` pushes touching `hub/`, and both `release:tag` and outgoing `v*` tag pushes block if `runpockets/pockets-hub` is out of sync.
 
 The tag command checks the latest push run of `ci.yml` on `main` for the exact commit before creating an annotated tag. The hook repeats the check for any outgoing `v*` tag, including manually created tags. The Release workflow also checks before building any packages. Missing, pending, cancelled or failed CI runs block the release.
 

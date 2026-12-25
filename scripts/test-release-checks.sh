@@ -74,3 +74,55 @@ reject git push -q origin refs/tags/v1.0.0
 grep -q 'Release blocked' "$scratch/output"
 response=$success
 git push -q origin refs/tags/v1.0.0
+
+# Verify hub/ sync checks, catalog.json preservation, push reminder, and release gate.
+cp "$root/scripts/sync-hub.sh" scripts/
+mkdir -p hub/scripts hub/.github/ISSUE_TEMPLATE hub/.github/workflows
+for rel in \
+  .gitignore \
+  README.md \
+  package.json \
+  package-lock.json \
+  scripts/validate-catalog.mjs \
+  scripts/validate-catalog.test.mjs \
+  .github/PULL_REQUEST_TEMPLATE.md \
+  .github/ISSUE_TEMPLATE/submit-pocket.yml \
+  .github/workflows/validate-catalog.yml \
+  .github/workflows/submission-ack.yml
+do
+  cp "$root/hub/$rel" "hub/$rel"
+done
+git add scripts/sync-hub.sh hub
+git commit -qm 'add canonical hub files'
+git push -q origin main > "$scratch/hub-push" 2>&1
+grep -q 'modifies canonical hub/ files' "$scratch/hub-push"
+
+git init -q --bare "$scratch/hub-remote"
+git init -q -b main "$scratch/pockets-hub"
+git -C "$scratch/pockets-hub" config user.name Test
+git -C "$scratch/pockets-hub" config user.email test@example.org
+git -C "$scratch/pockets-hub" config commit.gpgsign false
+git -C "$scratch/pockets-hub" remote add origin "$scratch/hub-remote"
+printf '{"version":1,"pockets":[{"repo":"example/live-entry"}]}\n' > "$scratch/pockets-hub/catalog.json"
+printf 'node_modules\n' > "$scratch/pockets-hub/.gitignore"
+ln -s "$root/node_modules" "$scratch/pockets-hub/node_modules"
+git -C "$scratch/pockets-hub" add catalog.json .gitignore
+git -C "$scratch/pockets-hub" commit -qm 'initial live catalog'
+git -C "$scratch/pockets-hub" push -q origin main
+
+export POCKETS_HUB_DIR="$scratch/pockets-hub"
+expected=$(git rev-parse HEAD)
+response=$(printf '{"workflow_runs":[{"head_sha":"%s","status":"completed","conclusion":"success"}]}' "$expected")
+
+# Out-of-sync pockets-hub blocks --check and release tagging.
+reject sh scripts/sync-hub.sh --check --dir "$scratch/pockets-hub"
+grep -q 'out of sync' "$scratch/output"
+reject sh scripts/release-tag.sh v1.0.1
+grep -q 'out of sync' "$scratch/output"
+
+# Syncing copies canonical files, runs validator tests, preserves live catalog.json, and pushes cleanly.
+sh scripts/sync-hub.sh --dir "$scratch/pockets-hub" --push
+grep -q '"repo":"example/live-entry"' "$scratch/pockets-hub/catalog.json"
+sh scripts/sync-hub.sh --check --dir "$scratch/pockets-hub"
+sh scripts/release-tag.sh v1.0.1
+git push -q origin refs/tags/v1.0.1

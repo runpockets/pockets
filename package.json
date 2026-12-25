@@ -8,6 +8,8 @@
   ],
   "scripts": {
     "release:tag": "sh scripts/release-tag.sh",
+    "hub:check": "sh scripts/sync-hub.sh --check",
+    "hub:sync": "sh scripts/sync-hub.sh",
     "pocket": "node packages/pocket-tools/src/cli.js",
     "dev": "node scripts/dev.mjs",
     "dev:remote": "node scripts/dev-remote.mjs",

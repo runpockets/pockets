@@ -8,5 +8,12 @@ fi
 
 commit=$(git rev-parse --verify HEAD)
 sh scripts/require-ci.sh "$commit"
+if [ -f scripts/sync-hub.sh ] && git cat-file -e "$commit:hub/scripts/validate-catalog.mjs" 2>/dev/null; then
+  if [ -n "${POCKETS_HUB_DIR:-}" ]; then
+    sh scripts/sync-hub.sh --check --commit "$commit"
+  else
+    sh scripts/sync-hub.sh --check --remote --commit "$commit"
+  fi
+fi
 git tag -a "$1" "$commit" -m "Release $1"
 echo "To publish, run git push origin refs/tags/$1"
