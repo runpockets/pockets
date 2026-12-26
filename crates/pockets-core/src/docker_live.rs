@@ -287,7 +287,8 @@ async fn drive_docker_steps(
     let backup_path = tmp_root.join("docker-backup.tar");
     let suggested =
         project_lifecycle::export_project_data_to_path(ctx, project_id.to_owned(), &backup_path)
-            .await?;
+            .await?
+            .file_name;
     let backup_len = std::fs::metadata(&backup_path)
         .map_err(|e| format!("backup file missing: {e}"))?
         .len();

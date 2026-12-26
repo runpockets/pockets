@@ -185,7 +185,8 @@ async fn drive_cross_engine_steps(
         docker_id.to_owned(),
         &docker_bundle,
     )
-    .await?;
+    .await?
+    .file_name;
     if !suggested.ends_with(".pockets-backup.tar") {
         return Err(format!(
             "expected .pockets-backup.tar filename, got {suggested}"

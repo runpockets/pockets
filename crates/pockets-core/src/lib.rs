@@ -18,6 +18,8 @@ pub mod app_plan;
 pub mod app_update;
 #[cfg(test)]
 mod backup_live;
+#[cfg(test)]
+mod backup_safety_tests;
 pub mod backup_v2;
 pub mod builder;
 pub mod compose;

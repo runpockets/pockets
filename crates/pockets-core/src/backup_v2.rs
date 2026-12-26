@@ -150,6 +150,8 @@ pub fn backup_coverage(plan: &AppPlan) -> BackupCoverageReport {
 pub enum TxKind {
     MultiVolumeRestore,
     MultiServiceUpdate,
+    /// A `v1alpha1` restore. No rollback path means no volume existed before.
+    SingleVolumeRestore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +175,23 @@ pub struct LifecycleTransaction {
     pub rollback_bundle_path: Option<PathBuf>,
     #[serde(default)]
     pub target_volumes: Vec<String>,
+}
+
+/// A journal for a `v1alpha1` restore that has not replaced anything yet.
+pub(crate) fn single_volume_restore(
+    project_id: &str,
+    volume: String,
+    rollback_path: Option<PathBuf>,
+) -> LifecycleTransaction {
+    LifecycleTransaction {
+        tx_id: uuid::Uuid::new_v4().simple().to_string(),
+        project_id: project_id.to_owned(),
+        kind: TxKind::SingleVolumeRestore,
+        phase: TxPhase::BackingUpRollback,
+        started_at_seconds: now_secs(),
+        rollback_bundle_path: rollback_path,
+        target_volumes: vec![volume],
+    }
 }
 
 pub fn tx_journal_path(store: &Store, project_id: &str) -> Result<PathBuf, String> {
@@ -941,6 +960,17 @@ pub(crate) async fn recover_if_needed(
     let Some(tx) = read_tx_journal(store, &project.id)? else {
         return Ok(());
     };
+    recover_transaction(store, project, tx, staging_dir, None).await
+}
+
+/// `runtime` overrides the engine resolved from the project's binding.
+pub(crate) async fn recover_transaction(
+    store: &Store,
+    project: &Project,
+    tx: LifecycleTransaction,
+    staging_dir: &Path,
+    runtime: Option<ContainerRuntime>,
+) -> Result<(), String> {
     if tx.project_id != project.id {
         return Err("Restore journal belongs to a different project.".into());
     }
@@ -949,18 +979,54 @@ pub(crate) async fn recover_if_needed(
             // The import could not have begun yet.
         }
         TxPhase::Applying | TxPhase::RollingBack => {
-            let path = tx.rollback_bundle_path.as_deref().filter(|p| p.is_file()).ok_or_else(|| {
-                format!("Pocket {} is missing its rollback archive. Resolve the interrupted restore before starting.", project.id)
-            })?;
-            let (rt, _) =
-                crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
+            let single = tx.kind == TxKind::SingleVolumeRestore;
+            let path = tx.rollback_bundle_path.as_deref();
+            // Only a v1 restore may have had nothing to save.
+            if !path.map_or(single, Path::is_file) {
+                return Err(format!("Pocket {} is missing its rollback archive. Resolve the interrupted restore before starting.", project.id));
+            }
+            let rt = match runtime {
+                Some(rt) => rt,
+                None => {
+                    crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "Cannot recover Pocket {} until its runtime is ready: {e}",
+                                project.id
+                            )
+                        })?
+                        .0
+                }
+            };
+            let retained = |e: String| {
+                let safety = path.map_or(String::new(), |p| {
+                    format!(" Safety backup retained at {}.", p.display())
+                });
+                format!(
+                    "Cannot start Pocket {} until recovery succeeds: {e}.{safety}",
+                    project.id
+                )
+            };
+            if single {
+                let image_id = project
+                    .built_image_id
+                    .as_deref()
+                    .ok_or("The interrupted restore belongs to a Pocket that is not installed.")?;
+                let target = crate::project_lifecycle::managed_target(project, image_id)?;
+                if project.installed_manifest().is_v2() || tx.target_volumes != [target.volume()] {
+                    return Err("The rollback target does not match this installed Pocket.".into());
+                }
+                crate::pocket::roll_back_interrupted_restore(&rt, &target, path)
                     .await
-                    .map_err(|e| {
-                        format!(
-                            "Cannot recover Pocket {} until its runtime is ready: {e}",
-                            project.id
-                        )
-                    })?;
+                    .map_err(retained)?;
+                clear_tx_journal(store, &project.id)?;
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Ok(());
+            }
+            let path = path.ok_or("The interrupted restore has no rollback archive.")?;
             let snapshot_dir = crate::project_lifecycle::installed_snapshot_dir(store, project)?;
             let plan = crate::compose::compile_app_plan(
                 project.installed_manifest(),
@@ -969,12 +1035,9 @@ pub(crate) async fn recover_if_needed(
                 crate::compose::CompileMode::StaticValidation,
             )?;
             orchestrator::stop_plan(&rt, &project.id, &plan).await?;
-            rollback_from_bundle(&rt, &plan, &tx, path, staging_dir).await.map_err(|e| {
-                format!(
-                    "Cannot start Pocket {} until recovery succeeds: {e}. Safety backup retained at {}.",
-                    project.id, path.display()
-                )
-            })?;
+            rollback_from_bundle(&rt, &plan, &tx, path, staging_dir)
+                .await
+                .map_err(retained)?;
         }
     }
     clear_tx_journal(store, &project.id)?;

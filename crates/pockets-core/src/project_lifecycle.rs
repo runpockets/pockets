@@ -889,9 +889,19 @@ pub enum BackupExportError {
     Failed(String),
 }
 
+/// A finished backup export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupExport {
+    /// Suggested human-readable archive filename.
+    pub file_name: String,
+    /// Set when the archive is good but the Pocket that was stopped to take it
+    /// could not be started again.
+    pub restart_warning: Option<String>,
+}
+
 /// Cancels any active backup export for `id` and waits for its cleanup
-/// (stopping helper processes, removing staging files, and restarting any
-/// quiesced v2 services) to finish. Returns `true` if an export was active.
+/// (stopping helper processes, removing staging files, and restarting a
+/// quiesced Pocket) to finish. Returns `true` if an export was active.
 pub async fn cancel_project_data_export(ctx: &AppContext, id: String) -> bool {
     ctx.backup_exports.cancel(&id).await
 }
@@ -899,14 +909,15 @@ pub async fn cancel_project_data_export(ctx: &AppContext, id: String) -> bool {
 /// Exports one built project's Pockets-owned data volume(s) to `destination`
 /// and returns the suggested human-readable archive filename.
 ///
-/// For `v1alpha2` multi-volume Pockets, services are cleanly quiesced before
-/// exporting a portable v2 `.pockets-backup.tar` bundle honoring `backupPolicy`,
-/// and restarted afterwards if they were running.
+/// A running Pocket is stopped for the copy and restarted afterwards. If its
+/// state or saved settings cannot be read, the export fails before stopping it.
+/// `v1alpha2` multi-volume Pockets export a portable v2 `.pockets-backup.tar`
+/// bundle honoring `backupPolicy`.
 pub async fn export_project_data_to_path(
     ctx: &AppContext,
     id: String,
     destination: &Path,
-) -> Result<String, String> {
+) -> Result<BackupExport, String> {
     export_project_data_to_path_cancellable(ctx, id, destination, crate::CancelToken::new())
         .await
         .map_err(|err| match err {
@@ -916,14 +927,14 @@ pub async fn export_project_data_to_path(
 }
 
 /// Like [`export_project_data_to_path`], stopping promptly when `cancel` is
-/// triggered while still cleaning up temp files and restarting any running v2
-/// Pocket services that were stopped for quiescing.
+/// triggered while still cleaning up temp files and restarting a Pocket that
+/// was stopped for the copy.
 pub async fn export_project_data_to_path_cancellable(
     ctx: &AppContext,
     id: String,
     destination: &Path,
     cancel: crate::CancelToken,
-) -> Result<String, BackupExportError> {
+) -> Result<BackupExport, BackupExportError> {
     let _serializing = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
@@ -945,57 +956,78 @@ pub async fn export_project_data_to_path_cancellable(
     if cancel.is_cancelled() {
         return Err(BackupExportError::Cancelled);
     }
+    let staging_dir = ctx.staging_dir().map_err(BackupExportError::Failed)?;
+    export_data_with_runtime(
+        &store,
+        &rt,
+        &project,
+        destination,
+        &staging_dir,
+        &ctx.controller.lan,
+        &cancel,
+    )
+    .await
+}
+
+/// Engine-facing half of [`export_project_data_to_path_cancellable`]. The
+/// caller holds the lifecycle lock.
+pub(crate) async fn export_data_with_runtime(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+    destination: &Path,
+    staging_dir: &Path,
+    lan: &crate::lan::LanShares,
+    cancel: &crate::CancelToken,
+) -> Result<BackupExport, BackupExportError> {
+    let id = project.id.as_str();
     let default_name = backup_file_name(&project.manifest.metadata.name);
 
     if project.installed_manifest().is_v2() {
         let plan = compile_installed_plan(
-            &store,
-            &project,
+            store,
+            project,
             &Default::default(),
             crate::compose::CompileMode::StaticValidation,
         )
         .map_err(BackupExportError::Failed)?;
+        // Everything needed to resume is resolved before anything is stopped.
         let was_running = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
-            inspected = crate::orchestrator::inspect_plan(&rt, &id, &plan) => inspected
+            inspected = crate::orchestrator::inspect_plan(rt, id, &plan) => inspected
                 .map(|s| s.status.state != PocketState::Stopped)
-                .unwrap_or(false),
+                .map_err(BackupExportError::Failed)?,
+        };
+        let resume_values = if was_running {
+            Some(resume_values(store, id).await?)
+        } else {
+            None
         };
         if cancel.is_cancelled() {
             return Err(BackupExportError::Cancelled);
         }
-        let staging_dir = ctx.staging_dir().map_err(BackupExportError::Failed)?;
         let mut stopped_for_export = false;
-        ctx.controller.lan.pause(&id).await;
+        lan.pause(id).await;
         let export_res = crate::backup_v2::export_plan_backup_cancellable(
-            &rt,
-            &id,
+            rt,
+            id,
             &plan,
             destination,
-            &staging_dir,
+            staging_dir,
             crate::backup_v2::BackupScope::ManualFull,
             None,
-            Some(&cancel),
+            Some(cancel),
             Some(&mut stopped_for_export),
         )
         .await;
-        if was_running && stopped_for_export {
-            let values = crate::runtime_settings::launch_values(
-                &store,
-                &id,
-                crate::runtime_settings::Environment::Installed,
-            )
-            .await
-            .unwrap_or_default();
-            if let Err(restart_err) =
-                start_v2_with_runtime(&store, &rt, &id, &values, &staging_dir).await
-            {
-                eprintln!(
-                    "pockets: could not restart v2 Pocket {id} after backup export: {restart_err}"
-                );
-            }
-        }
+        let restart_warning = match resume_values {
+            Some(values) if stopped_for_export => restart_warning(
+                id,
+                start_v2_with_runtime(store, rt, id, &values, staging_dir).await,
+            ),
+            _ => None,
+        };
         if cancel.is_cancelled()
             || matches!(
                 export_res.as_ref(),
@@ -1005,23 +1037,26 @@ pub async fn export_project_data_to_path_cancellable(
             let _ = std::fs::remove_file(destination);
             return Err(BackupExportError::Cancelled);
         }
-        export_res.map_err(BackupExportError::Failed)?;
+        export_res.map_err(|err| export_failure(err, restart_warning.as_deref()))?;
         let v2_name = default_name
             .strip_suffix("-data-backup.tar")
             .map(|base| format!("{base}.pockets-backup.tar"))
             .unwrap_or(default_name);
-        return Ok(v2_name);
+        return Ok(BackupExport {
+            file_name: v2_name,
+            restart_warning,
+        });
     }
 
     let target = managed_target(
-        &project,
-        require_built(&project).map_err(BackupExportError::Failed)?,
+        project,
+        require_built(project).map_err(BackupExportError::Failed)?,
     )
     .map_err(BackupExportError::Failed)?;
     let has_volume = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
-        res = pocket::has_owned_volume_with_runtime(&rt, &target) => {
+        res = pocket::has_owned_volume_with_runtime(rt, &target) => {
             res.map_err(BackupExportError::Failed)?
         }
     };
@@ -1031,9 +1066,42 @@ pub async fn export_project_data_to_path_cancellable(
                 .to_owned(),
         ));
     }
-    let res =
-        pocket::export_volume_with_runtime_cancellable(&rt, &target, destination, Some(&cancel))
-            .await;
+    // Copying a volume under a live writer can tear its database files, so the
+    // Pocket stops for the copy. Resolve what resuming needs before stopping.
+    let was_active = pocket::is_active_with_runtime(rt, &target)
+        .await
+        .map_err(BackupExportError::Failed)?;
+    let resume_values = if was_active {
+        Some(resume_values(store, id).await?)
+    } else {
+        None
+    };
+    if cancel.is_cancelled() {
+        return Err(BackupExportError::Cancelled);
+    }
+    if was_active {
+        lan.pause(id).await;
+    }
+    let res = async {
+        if was_active {
+            pocket::stop_target_with_runtime(rt, &target).await?;
+            if pocket::is_active_with_runtime(rt, &target).await? {
+                return Err(
+                    "The Pocket did not stop, so its data could not be backed up safely."
+                        .to_owned(),
+                );
+            }
+        }
+        pocket::export_volume_with_runtime_cancellable(rt, &target, destination, Some(cancel)).await
+    }
+    .await;
+    let restart_warning = match resume_values {
+        Some(values) => restart_warning(
+            id,
+            start_with_runtime(store, rt, id, &values, staging_dir).await,
+        ),
+        None => None,
+    };
     if cancel.is_cancelled()
         || matches!(
             res.as_ref(),
@@ -1043,8 +1111,47 @@ pub async fn export_project_data_to_path_cancellable(
         let _ = std::fs::remove_file(destination);
         return Err(BackupExportError::Cancelled);
     }
-    res.map_err(BackupExportError::Failed)?;
-    Ok(default_name)
+    res.map_err(|err| export_failure(err, restart_warning.as_deref()))?;
+    Ok(BackupExport {
+        file_name: default_name,
+        restart_warning,
+    })
+}
+
+/// Loads the launch values an export needs to resume a running Pocket. An
+/// unreadable record refuses the export while the Pocket is still running;
+/// starting without its saved settings would be worse than no backup.
+async fn resume_values(
+    store: &Store,
+    id: &str,
+) -> Result<crate::runtime_env::Values, BackupExportError> {
+    crate::runtime_settings::launch_values(
+        store,
+        id,
+        crate::runtime_settings::Environment::Installed,
+    )
+    .await
+    .map_err(|err| {
+        BackupExportError::Failed(format!(
+            "The backup was not started and the Pocket was left running, because its saved settings could not be loaded to restart it afterwards. {err}"
+        ))
+    })
+}
+
+/// Describes a Pocket that could not be started again after an export.
+fn restart_warning(id: &str, restarted: Result<PocketView, String>) -> Option<String> {
+    let err = restarted.err()?;
+    eprintln!("pockets: could not restart Pocket {id} after backup export: {err}");
+    Some(format!(
+        "The Pocket could not be restarted after the backup. {err}"
+    ))
+}
+
+fn export_failure(err: String, restart_warning: Option<&str>) -> BackupExportError {
+    BackupExportError::Failed(match restart_warning {
+        Some(warning) => format!("{err} {warning}"),
+        None => err,
+    })
 }
 
 /// Returns honest backup coverage metadata (auto, manual, excluded, external
@@ -1131,8 +1238,15 @@ async fn restore_project_data_locked(
             .collect();
     } else {
         let target = managed_target(&project, require_built(&project)?)?;
-        let restore_outcome =
-            pocket::restore_volume_with_runtime(&rt, &target, source, &staging_dir).await;
+        let restore_outcome = pocket::restore_project_volume_with_runtime(
+            &store,
+            &id,
+            &rt,
+            &target,
+            source,
+            &staging_dir,
+        )
+        .await;
         if let Err(err) = restore_outcome {
             let is_running = pocket::inspect_target_with_runtime(&rt, &target)
                 .await
@@ -2108,7 +2222,7 @@ fn set_desired_running(store: &Store, id: &str, desired_running: bool) -> Result
     Ok(())
 }
 
-fn managed_target(project: &Project, image_id: &str) -> Result<Target, String> {
+pub(crate) fn managed_target(project: &Project, image_id: &str) -> Result<Target, String> {
     Ok(
         Target::managed(project.installed_manifest(), &project.id, image_id)?
             .with_network_mode(project.network_mode)

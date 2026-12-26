@@ -1,0 +1,552 @@
+//! Backup and restore must never strand, blank or silently replace an
+//! installed Pocket. These drive the real export, restore and recovery code
+//! against a stateful stand-in for `podman`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::backup_v2::{self, TxPhase};
+use crate::engine::ContainerRuntime;
+use crate::lan::LanShares;
+use crate::local_sites::Site;
+use crate::pocket::{self, Target};
+use crate::project_lifecycle::{export_data_with_runtime, BackupExport, BackupExportError};
+use crate::projects::{Project, Store};
+use crate::CancelToken;
+
+const CID: &str = "6e1f2c3d4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4";
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    store: Store,
+    project: Project,
+    rt: ContainerRuntime,
+    port: u16,
+}
+
+impl Fixture {
+    async fn v1() -> Self {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-pocket");
+        Self::install(tempfile::tempdir().unwrap(), &example, "").await
+    }
+
+    async fn v2() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("pocket.yaml"),
+            r#"apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: demo-compose
+  name: Demo Compose
+  version: "0.1.0"
+  description: Multi-service test pocket.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: web
+    port: 8080
+    healthcheck: /health
+  volumeBindings:
+    data:
+      type: managed
+      backupPolicy: auto
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("compose.yaml"),
+            "services:\n  web:\n    build: .\n    ports:\n      - \"8080\"\n    volumes:\n      - data:/data\nvolumes:\n  data:\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("Containerfile"), "FROM scratch\n").unwrap();
+        Self::install(temp, &source, "-web").await
+    }
+
+    /// Installs `source` with a running container and a volume holding `old`.
+    async fn install(temp: tempfile::TempDir, source: &Path, service: &str) -> Self {
+        let store = Store::new(temp.path().join("projects"));
+        let project = crate::source::import_project(&store, source).unwrap();
+        let image_id = format!("sha256:{}", "a".repeat(64));
+        let service_images = if service.is_empty() {
+            Default::default()
+        } else {
+            [("web".to_owned(), image_id.clone())].into()
+        };
+        let project = crate::project_updates::apply_candidate(
+            &store,
+            Path::new("/missing-podman"),
+            crate::creation::BuiltCandidate {
+                project,
+                image_id,
+                service_images,
+                image_sources: Default::default(),
+                runtime_binding: None,
+            },
+        )
+        .await
+        .unwrap();
+        // Stores assign ports independently, so parallel fixtures would share
+        // the first default. Pin an ephemeral one instead.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        Site::Managed(&project).address(&store, Some(port)).unwrap();
+        let bin = write_engine(temp.path(), &project, service, port);
+        for flag in ["container", "running"] {
+            std::fs::write(temp.path().join(flag), "").unwrap();
+        }
+        std::fs::write(temp.path().join("volume"), tar_with(b"old")).unwrap();
+        Self {
+            temp,
+            store,
+            project,
+            rt: ContainerRuntime::podman(bin),
+            port,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.temp.path().join(name)
+    }
+
+    fn flag(&self, name: &str) {
+        std::fs::write(self.path(name), "").unwrap();
+    }
+
+    fn running(&self) -> bool {
+        self.path("running").exists()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.path("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect()
+    }
+
+    fn call_index(&self, prefix: &str) -> usize {
+        let calls = self.calls();
+        calls
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` call in {calls:#?}"))
+    }
+
+    fn assert_untouched(&self) {
+        assert!(self.running(), "the Pocket must keep running");
+        assert!(
+            !self
+                .calls()
+                .iter()
+                .any(|line| line.starts_with("stop ") || line.starts_with("rm ")),
+            "nothing may be stopped: {:#?}",
+            self.calls()
+        );
+    }
+
+    fn corrupt_settings(&self) {
+        let dir = self.path("runtime-secrets");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{}__installed.json", self.project.id)),
+            "{",
+        )
+        .unwrap();
+    }
+
+    async fn export(&self, cancel: &CancelToken) -> Result<BackupExport, BackupExportError> {
+        let server = self.serve_health_once_started();
+        let staging = self.path("tmp");
+        std::fs::create_dir_all(&staging).unwrap();
+        let result = export_data_with_runtime(
+            &self.store,
+            &self.rt,
+            &self.project,
+            &self.path("backup.tar"),
+            &staging,
+            &LanShares::default(),
+            cancel,
+        )
+        .await;
+        server.abort();
+        result
+    }
+
+    fn serve_health_once_started(&self) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (marker, port) = (self.path("started"), self.port);
+        tokio::spawn(async move {
+            wait_for(&marker).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        })
+    }
+
+    fn target(&self) -> Target {
+        Target::managed(
+            self.project.installed_manifest(),
+            &self.project.id,
+            self.project.built_image_id.as_deref().unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn restore(&self) -> Result<(), String> {
+        let source = self.path("incoming.tar");
+        std::fs::write(&source, tar_with(b"new")).unwrap();
+        pocket::restore_project_volume_with_runtime(
+            &self.store,
+            &self.project.id,
+            &self.rt,
+            &self.target(),
+            &source,
+            &self.path("tmp"),
+        )
+        .await
+    }
+
+    /// Runs a restore and drops it mid-import, as a killed daemon would.
+    async fn interrupt_restore(&self) {
+        self.flag("hang-import");
+        let importing = self.path("importing");
+        tokio::select! {
+            result = self.restore() => panic!("restore should hang, got {result:?}"),
+            () = wait_for(&importing) => {}
+        }
+        std::fs::remove_file(self.path("hang-import")).unwrap();
+        assert_ne!(
+            std::fs::read(self.path("volume")).unwrap(),
+            tar_with(b"old"),
+            "the interruption must leave a partial volume"
+        );
+    }
+
+    async fn recover(&self) -> Result<(), String> {
+        let Some(tx) = backup_v2::read_tx_journal(&self.store, &self.project.id)? else {
+            return Ok(());
+        };
+        backup_v2::recover_transaction(
+            &self.store,
+            &self.project,
+            tx,
+            &self.path("tmp"),
+            Some(self.rt.clone()),
+        )
+        .await
+    }
+
+    fn rollback_archives(&self) -> usize {
+        std::fs::read_dir(self.path("tmp"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("pockets-restore-rollback-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+async fn wait_for(path: &Path) {
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A one-file ustar archive whose payload is `body`.
+fn tar_with(body: &[u8]) -> Vec<u8> {
+    let mut tar = vec![0u8; 2048];
+    tar[..8].copy_from_slice(b"note.txt");
+    tar[100..108].copy_from_slice(b"0000644\0");
+    tar[108..116].copy_from_slice(b"0000000\0");
+    tar[116..124].copy_from_slice(b"0000000\0");
+    tar[124..136].copy_from_slice(format!("{:011o}\0", body.len()).as_bytes());
+    tar[136..148].copy_from_slice(b"00000000000\0");
+    tar[148..156].copy_from_slice(b"        ");
+    tar[156] = b'0';
+    tar[257..263].copy_from_slice(b"ustar\0");
+    tar[263..265].copy_from_slice(b"00");
+    let sum: u32 = tar[..512].iter().map(|b| u32::from(*b)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    tar[512..512 + body.len()].copy_from_slice(body);
+    tar
+}
+
+/// A `podman` whose container and volume live as files in `dir`. Flag files
+/// inject failures: `fail-ps-once`, `fail-run`, `fail-import`, `hang-import`
+/// and `hang-export`.
+fn write_engine(dir: &Path, project: &Project, service: &str, port: u16) -> PathBuf {
+    let id = &project.id;
+    let name = format!("pockets-project-{id}{service}");
+    let container_port = if service.is_empty() {
+        project.installed_manifest().web.port
+    } else {
+        8080
+    };
+    let labels = format!(
+        r#""Labels":{{"{}":"project-{id}","dev.pockets.volume":"data"}}"#,
+        pocket::OWNERSHIP_LABEL
+    );
+    let script = format!(
+        r#"#!/bin/sh
+cd '{dir}' || exit 9
+{{ printf '%s ' "$@"; printf '\n'; }} >> calls
+case "$1 $2" in
+  "volume ls")
+    if [ -f volume ]; then printf '[{{"Name":"pockets-project-{id}-data"}}]'; else printf '[]'; fi
+    exit 0 ;;
+  "volume inspect") printf '[{{{labels}}}]'; exit 0 ;;
+  "volume rm") rm -f volume; exit 0 ;;
+  "volume create") : > volume; exit 0 ;;
+  "volume export")
+    if [ -f hang-export ]; then touch exporting; exec sleep 30; fi
+    if [ -f running ]; then printf 'copied while running'; else cat volume; fi
+    exit 0 ;;
+  "volume import")
+    if [ -f hang-import ]; then printf 'partial' > volume; touch importing; exec sleep 30; fi
+    if [ -f fail-import ]; then echo 'disk full' >&2; exit 1; fi
+    cat > volume
+    exit 0 ;;
+  "network inspect")
+    printf '[{{"Id":"net1","Name":"n","Driver":"bridge","Internal":false,{labels}}}]'; exit 0 ;;
+  "network ls"|"secret ls") printf '[]'; exit 0 ;;
+esac
+case "$1" in
+  ps)
+    if [ -f fail-ps-once ]; then rm fail-ps-once; echo 'engine busy' >&2; exit 1; fi
+    if [ -f container ]; then printf '[{{"Id":"{CID}","Names":["{name}"]}}]'; else printf '[]'; fi ;;
+  inspect)
+    if [ -f running ]; then
+      printf '[{{"Id":"{CID}","Name":"{name}","State":{{"Status":"running","Running":true,"Restarting":false,"ExitCode":0}},"Config":{{{labels}}},"NetworkSettings":{{"Ports":{{"{container_port}/tcp":[{{"HostIp":"127.0.0.1","HostPort":"{port}"}}]}}}}}}]'
+    else
+      printf '[{{"Id":"{CID}","Name":"{name}","State":{{"Status":"exited","Running":false,"Restarting":false,"ExitCode":0}},"Config":{{{labels}}},"NetworkSettings":{{"Ports":null}}}}]'
+    fi ;;
+  stop) rm -f running ;;
+  rm) rm -f running container ;;
+  run)
+    if [ -f fail-run ]; then echo 'port already in use' >&2; exit 1; fi
+    touch container running started
+    printf '{CID}' ;;
+esac
+exit 0
+"#,
+        dir = dir.display(),
+    );
+    let bin = dir.join("fake-podman");
+    std::fs::write(&bin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+fn failure(result: Result<BackupExport, BackupExportError>) -> String {
+    match result {
+        Err(BackupExportError::Failed(message)) => message,
+        Err(BackupExportError::Cancelled) => panic!("export was cancelled"),
+        Ok(export) => panic!("export should fail, got {export:?}"),
+    }
+}
+
+fn success(result: Result<BackupExport, BackupExportError>) -> BackupExport {
+    match result {
+        Ok(export) => export,
+        Err(BackupExportError::Failed(message)) => panic!("export failed: {message}"),
+        Err(BackupExportError::Cancelled) => panic!("export was cancelled"),
+    }
+}
+
+// --- v1 manual export ------------------------------------------------------
+
+#[tokio::test]
+async fn v1_export_stops_writes_before_copying_and_resumes() {
+    let f = Fixture::v1().await;
+    let export = success(f.export(&CancelToken::new()).await);
+    assert_eq!(
+        std::fs::read(f.path("backup.tar")).unwrap(),
+        tar_with(b"old"),
+        "the volume must be copied while the Pocket is stopped"
+    );
+    assert!(f.call_index("stop ") < f.call_index("volume export"));
+    assert!(f.call_index("volume export") < f.call_index("run "));
+    assert!(f.running());
+    assert_eq!(export.restart_warning, None);
+}
+
+#[tokio::test]
+async fn v1_export_leaves_a_stopped_pocket_stopped() {
+    let f = Fixture::v1().await;
+    std::fs::remove_file(f.path("running")).unwrap();
+    // Settings are only needed to resume, so they must not block this backup.
+    f.corrupt_settings();
+    let export = success(f.export(&CancelToken::new()).await);
+    assert_eq!(export.restart_warning, None);
+    assert!(!f.running());
+    assert!(!f.calls().iter().any(|line| line.starts_with("run ")));
+}
+
+#[tokio::test]
+async fn v1_export_refuses_before_stopping_when_settings_are_unreadable() {
+    let f = Fixture::v1().await;
+    f.corrupt_settings();
+    let message = failure(f.export(&CancelToken::new()).await);
+    assert!(message.contains("runtime settings"), "got {message}");
+    f.assert_untouched();
+}
+
+#[tokio::test]
+async fn v1_cancelled_export_resumes_the_pocket() {
+    let f = Fixture::v1().await;
+    f.flag("hang-export");
+    let cancel = CancelToken::new();
+    let (result, ()) = tokio::join!(f.export(&cancel), async {
+        wait_for(&f.path("exporting")).await;
+        cancel.cancel();
+    });
+    assert!(matches!(result, Err(BackupExportError::Cancelled)));
+    assert!(f.call_index("stop ") < f.call_index("run "));
+    assert!(f.running());
+    assert!(!f.path("backup.tar").exists());
+}
+
+#[tokio::test]
+async fn v1_export_keeps_the_archive_and_reports_a_failed_restart() {
+    let f = Fixture::v1().await;
+    f.flag("fail-run");
+    let export = success(f.export(&CancelToken::new()).await);
+    assert!(f.path("backup.tar").exists());
+    let warning = export.restart_warning.expect("restart failure is reported");
+    assert!(warning.contains("port already in use"), "got {warning}");
+}
+
+// --- v2 manual export ------------------------------------------------------
+
+#[tokio::test]
+async fn v2_export_resumes_a_running_pocket() {
+    let f = Fixture::v2().await;
+    let export = success(f.export(&CancelToken::new()).await);
+    assert_eq!(export.restart_warning, None);
+    assert!(f.call_index("stop ") < f.call_index("volume export"));
+    assert!(f.running());
+}
+
+#[tokio::test]
+async fn v2_export_aborts_before_stopping_when_inspection_fails() {
+    let f = Fixture::v2().await;
+    f.flag("fail-ps-once");
+    let message = failure(f.export(&CancelToken::new()).await);
+    assert!(message.contains("engine busy"), "got {message}");
+    f.assert_untouched();
+}
+
+#[tokio::test]
+async fn v2_export_refuses_before_stopping_when_settings_are_unreadable() {
+    let f = Fixture::v2().await;
+    f.corrupt_settings();
+    let message = failure(f.export(&CancelToken::new()).await);
+    assert!(message.contains("runtime settings"), "got {message}");
+    f.assert_untouched();
+}
+
+#[tokio::test]
+async fn v2_export_keeps_the_archive_and_reports_a_failed_restart() {
+    let f = Fixture::v2().await;
+    f.flag("fail-run");
+    let export = success(f.export(&CancelToken::new()).await);
+    assert!(f.path("backup.tar").exists());
+    let warning = export.restart_warning.expect("restart failure is reported");
+    assert!(warning.contains("port already in use"), "got {warning}");
+}
+
+// --- v1 restore ------------------------------------------------------------
+
+#[tokio::test]
+async fn v1_restore_commits_and_leaves_nothing_behind() {
+    let f = Fixture::v1().await;
+    f.restore().await.unwrap();
+    assert_eq!(std::fs::read(f.path("volume")).unwrap(), tar_with(b"new"));
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_ok());
+    assert_eq!(f.rollback_archives(), 0);
+}
+
+#[tokio::test]
+async fn interrupted_v1_restore_blocks_start_then_recovers_the_original_data() {
+    let f = Fixture::v1().await;
+    f.interrupt_restore().await;
+    assert!(
+        backup_v2::require_recovered(&f.store, &f.project.id).is_err(),
+        "a half-restored Pocket must not start"
+    );
+    // Recovery that itself fails must stay retryable.
+    f.flag("fail-import");
+    let err = f.recover().await.unwrap_err();
+    assert!(err.contains("disk full"), "got {err}");
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_err());
+    std::fs::remove_file(f.path("fail-import")).unwrap();
+
+    f.recover().await.unwrap();
+    assert_eq!(std::fs::read(f.path("volume")).unwrap(), tar_with(b"old"));
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_ok());
+    assert_eq!(f.rollback_archives(), 0);
+}
+
+#[tokio::test]
+async fn interrupted_v1_restore_recovers_an_originally_absent_volume() {
+    let f = Fixture::v1().await;
+    std::fs::remove_file(f.path("volume")).unwrap();
+    f.interrupt_restore().await;
+    f.recover().await.unwrap();
+    assert!(!f.path("volume").exists(), "no volume existed beforehand");
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_ok());
+}
+
+#[tokio::test]
+async fn v1_recovery_refuses_when_its_rollback_archive_is_missing() {
+    let f = Fixture::v1().await;
+    f.interrupt_restore().await;
+    let tx = backup_v2::read_tx_journal(&f.store, &f.project.id)
+        .unwrap()
+        .expect("interrupted restore is journaled");
+    assert_eq!(tx.phase, TxPhase::Applying);
+    std::fs::remove_file(tx.rollback_bundle_path.unwrap()).unwrap();
+    let before = std::fs::read(f.path("volume")).unwrap();
+    assert!(f.recover().await.unwrap_err().contains("missing"));
+    assert_eq!(std::fs::read(f.path("volume")).unwrap(), before);
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_err());
+}
+
+#[tokio::test]
+async fn v1_restore_whose_rollback_fails_blocks_start_until_recovered() {
+    let f = Fixture::v1().await;
+    f.flag("fail-import");
+    let err = f.restore().await.unwrap_err();
+    assert!(err.contains("rollback also failed"), "got {err}");
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_err());
+    std::fs::remove_file(f.path("fail-import")).unwrap();
+    f.recover().await.unwrap();
+    assert_eq!(std::fs::read(f.path("volume")).unwrap(), tar_with(b"old"));
+}

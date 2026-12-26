@@ -229,6 +229,35 @@ describe("api RPC bridge", () => {
     expect(await exportPromise).toBeNull();
   });
 
+  it("saves the backup but reports a Pocket that did not restart", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response("tar-bytes", {
+          status: 200,
+          headers: {
+            "Content-Disposition": 'attachment; filename="notes.tar"',
+            "X-Pockets-Backup-Warning": "Not%20restarted%3A%20port%20in%20use",
+          },
+        }),
+      ),
+    );
+    const createObjectURL = vi.fn(() => "blob:backup");
+    vi.stubGlobal(
+      "URL",
+      Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() }),
+    );
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    await expect(invoke("export_project_data", { id: "p-3" })).rejects.toThrow(
+      "Backup saved to notes.tar. Not restarted: port in use",
+    );
+    expect(click).toHaveBeenCalledOnce();
+    click.mockRestore();
+  });
+
   it("treats an HTTP 499 cancelled backup response as null rather than an error", async () => {
     vi.stubGlobal(
       "fetch",

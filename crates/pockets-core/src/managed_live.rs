@@ -36,6 +36,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+#[path = "backup_recovery_live.rs"]
+mod backup_recovery_live;
 #[path = "managed_update_live.rs"]
 mod managed_update_live;
 

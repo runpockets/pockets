@@ -302,7 +302,7 @@ impl Target {
     }
 
     /// The dedicated named data volume for this target.
-    fn volume(&self) -> String {
+    pub(crate) fn volume(&self) -> String {
         match self {
             Target::Bundled => BUNDLED_VOLUME.to_owned(),
             Target::Managed(managed) => {
@@ -803,6 +803,17 @@ pub(crate) async fn inspect_target_with_runtime(
     Ok(status_for(lookup_owned(rt, target, true).await?, &name))
 }
 
+/// Whether the target's owned container is running or being restarted, and so
+/// may be writing to its volume.
+pub(crate) async fn is_active_with_runtime(
+    rt: &ContainerRuntime,
+    target: &Target,
+) -> Result<bool, String> {
+    Ok(lookup_owned(rt, target, false)
+        .await?
+        .is_some_and(|container| container.running || container.restarting))
+}
+
 /// Creates the target's container and starts it detached.
 pub(crate) async fn start_target(
     bin: &Path,
@@ -1212,78 +1223,153 @@ pub async fn restore_volume(
     restore_volume_with_runtime(&ContainerRuntime::podman(bin), target, source, staging_dir).await
 }
 
+/// Restores an installed project's data volume under a persisted `tx.json`
+/// journal, so a restore interrupted by a crash is rolled back before the
+/// Pocket can start again.
+pub(crate) async fn restore_project_volume_with_runtime(
+    store: &crate::projects::Store,
+    project_id: &str,
+    rt: &ContainerRuntime,
+    target: &Target,
+    source: &Path,
+    staging_dir: &Path,
+) -> Result<(), String> {
+    crate::backup_v2::require_recovered(store, project_id)?;
+    restore_volume_inner(rt, target, source, staging_dir, Some((store, project_id))).await
+}
+
+/// Restores a volume without a journal, for callers such as the Podman VM
+/// migration that keep their own recovery copy.
 pub(crate) async fn restore_volume_with_runtime(
     rt: &ContainerRuntime,
     target: &Target,
     source: &Path,
     staging_dir: &Path,
 ) -> Result<(), String> {
+    restore_volume_inner(rt, target, source, staging_dir, None).await
+}
+
+async fn restore_volume_inner(
+    rt: &ContainerRuntime,
+    target: &Target,
+    source: &Path,
+    staging_dir: &Path,
+    journal: Option<(&crate::projects::Store, &str)>,
+) -> Result<(), String> {
+    use crate::backup_v2::{self, TxPhase};
+
     reject_bundled_removal(target)?;
     validate_tar_backup(source)?;
     let had_volume = volume_exists(rt, target, "restore").await?;
-
-    // Quiesce container writes before exporting the pre-restore snapshot.
-    remove_target_with_runtime(rt, target).await?;
-
     let rollback_path = if had_volume {
         std::fs::create_dir_all(staging_dir)
             .map_err(|err| format!("Could not prepare rollback staging directory: {err}"))?;
-        let temp = staging_dir.join(format!(
+        Some(staging_dir.join(format!(
             "pockets-restore-rollback-{}-{}.tar",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
-        ));
-        rt.volume_export(&target.volume(), &temp, BACKUP_TRANSFER_TIMEOUT, None)
-            .await
-            .map_err(|err| format!("Could not snapshot existing data before restoring: {err}"))?;
-        Some(temp)
+        )))
     } else {
         None
     };
 
-    let restore_result = async {
-        remove_volume_with_runtime(rt, target).await?;
-        ensure_data_volume(rt, target).await?;
-        rt.volume_import(&target.volume(), source, BACKUP_TRANSFER_TIMEOUT)
+    // Quiesce container writes before exporting the pre-restore snapshot.
+    remove_target_with_runtime(rt, target).await?;
+
+    let mut tx = journal.map(|(_, project_id)| {
+        backup_v2::single_volume_restore(project_id, target.volume(), rollback_path.clone())
+    });
+    let record = |tx: &Option<backup_v2::LifecycleTransaction>| match (journal, tx) {
+        (Some((store, _)), Some(tx)) => backup_v2::write_tx_journal(store, tx),
+        _ => Ok(()),
+    };
+    let clear = || match journal {
+        Some((store, project_id)) => backup_v2::clear_tx_journal(store, project_id),
+        None => Ok(()),
+    };
+
+    record(&tx)?;
+    if let Some(path) = rollback_path.as_deref() {
+        if let Err(err) = rt
+            .volume_export(&target.volume(), path, BACKUP_TRANSFER_TIMEOUT, None)
             .await
+        {
+            clear()?;
+            let _ = tokio::fs::remove_file(path).await;
+            return Err(format!(
+                "Could not snapshot existing data before restoring: {err}"
+            ));
+        }
     }
-    .await;
-
-    if let Err(err) = restore_result {
-        if let Some(backup) = rollback_path.as_deref() {
-            let rollback_result: Result<(), String> = async {
-                remove_volume_with_runtime(rt, target).await?;
-                ensure_data_volume(rt, target).await?;
-                rt.volume_import(&target.volume(), backup, BACKUP_TRANSFER_TIMEOUT)
-                    .await
-            }
-            .await;
-
-            match rollback_result {
-                Ok(()) => {
-                    let _ = tokio::fs::remove_file(backup).await;
-                    return Err(err);
-                }
-                Err(rollback_err) => {
-                    return Err(format!(
-                        "Backup restore failed ({err}), and automatic rollback also failed ({rollback_err}). \
-                         Your previous data snapshot has been preserved for manual recovery at: {}",
-                        backup.display()
-                    ));
-                }
-            }
-        } else {
-            // No volume existed before the failed import; clean up any partially
-            // populated volume we just created.
-            let _ = remove_volume_with_runtime(rt, target).await;
+    // From here the volume may be missing or partial until this is cleared.
+    if let Some(tx) = tx.as_mut() {
+        tx.phase = TxPhase::Applying;
+    }
+    if let Err(err) = record(&tx) {
+        // The volume is still intact, so the safety copy is not needed.
+        clear()?;
+        if let Some(path) = rollback_path.as_deref() {
+            let _ = tokio::fs::remove_file(path).await;
         }
         return Err(err);
     }
 
+    if let Err(err) = replace_volume(rt, target, Some(source)).await {
+        if let Some(tx) = tx.as_mut() {
+            tx.phase = TxPhase::RollingBack;
+        }
+        let _ = record(&tx);
+        if let Err(rollback_err) = replace_volume(rt, target, rollback_path.as_deref()).await {
+            return Err(match rollback_path.as_deref() {
+                Some(backup) => format!(
+                    "Backup restore failed ({err}), and automatic rollback also failed ({rollback_err}). \
+                     Your previous data snapshot has been preserved for manual recovery at: {}",
+                    backup.display()
+                ),
+                None => format!(
+                    "Backup restore failed ({err}), and removing the partial data also failed ({rollback_err})."
+                ),
+            });
+        }
+        clear()?;
+        if let Some(backup) = rollback_path.as_deref() {
+            let _ = tokio::fs::remove_file(backup).await;
+        }
+        return Err(err);
+    }
+
+    clear()?;
     if let Some(backup) = rollback_path.as_deref() {
         let _ = tokio::fs::remove_file(backup).await;
     }
     Ok(())
+}
+
+/// Replaces the target's volume with `archive`, or leaves no volume at all
+/// when there is none. Safe to repeat after an interruption.
+async fn replace_volume(
+    rt: &ContainerRuntime,
+    target: &Target,
+    archive: Option<&Path>,
+) -> Result<(), String> {
+    remove_volume_with_runtime(rt, target).await?;
+    let Some(archive) = archive else {
+        return Ok(());
+    };
+    ensure_data_volume(rt, target).await?;
+    rt.volume_import(&target.volume(), archive, BACKUP_TRANSFER_TIMEOUT)
+        .await
+}
+
+/// Puts back the volume an interrupted restore was replacing. `rollback` is
+/// `None` when the Pocket had no volume before that restore.
+pub(crate) async fn roll_back_interrupted_restore(
+    rt: &ContainerRuntime,
+    target: &Target,
+    rollback: Option<&Path>,
+) -> Result<(), String> {
+    remove_target_with_runtime(rt, target).await?;
+    replace_volume(rt, target, rollback).await
 }
 
 /// What one same-pocket replacement left behind, for the higher layer

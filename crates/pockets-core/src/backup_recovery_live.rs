@@ -1,0 +1,402 @@
+//! Opt-in live coverage of backup export, restore and crash recovery on real
+//! Podman and Docker, for a v1 Pocket with a busy SQLite database and a v2 Pocket with
+//! PostgreSQL. Each uses a fresh project UUID and a temporary data directory.
+//!
+//! Cleanup is scoped to those UUIDs and deliberately avoids `delete_project`:
+//! deleting from an isolated store also withdraws the host's Tailscale
+//! launcher route, which belongs to the user's real installation.
+//!
+//! Run with:
+//! `cargo test -p pockets-core --lib backup_recovery_live -- --ignored --nocapture --test-threads=1`
+
+use super::*;
+
+use crate::backup_v2;
+use crate::engine::{ContainerRuntime, EngineKind};
+use crate::orchestrator;
+use crate::AppContext;
+
+/// Commits batches to a WAL database until its container stops.
+const WRITER: &str = r#"
+const { DatabaseSync } = require('node:sqlite');
+const { randomBytes } = require('node:crypto');
+const db = new DatabaseSync('/data/app.db');
+db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS rows(batch INT, body BLOB); CREATE TABLE IF NOT EXISTS ledger(batch INTEGER PRIMARY KEY)');
+let n = db.prepare('SELECT coalesce(max(batch),0) n FROM ledger').get().n;
+const row = db.prepare('INSERT INTO rows VALUES (?,?)'), batch = db.prepare('INSERT INTO ledger VALUES (?)');
+setInterval(() => {
+  n++;
+  db.exec('BEGIN');
+  for (let i = 0; i < 20; i++) row.run(n, randomBytes(4096));
+  batch.run(n);
+  db.exec('COMMIT');
+}, 5);
+"#;
+
+/// Prints the committed batch count, or fails if the database is damaged.
+const CHECK: &str = r#"
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync('/data/app.db');
+db.exec('PRAGMA busy_timeout=5000; BEGIN');
+const ok = db.prepare('PRAGMA integrity_check').get().integrity_check;
+const n = db.prepare('SELECT count(*) n FROM ledger').get().n;
+const rows = db.prepare('SELECT count(*) n FROM rows').get().n;
+if (ok !== 'ok' || rows !== n * 20) { console.error(ok, n, rows); process.exit(1); }
+console.log(n);
+"#;
+
+struct Live {
+    ctx: AppContext,
+    rt: ContainerRuntime,
+    bin: PathBuf,
+    id: String,
+    temp: tempfile::TempDir,
+}
+
+impl Live {
+    async fn import(engine: EngineKind, fixture: &Path) -> Result<Self, String> {
+        let (rt, _) = crate::engine::resolve_runtime(engine).await?;
+        let temp = tempfile::Builder::new()
+            .prefix("pockets-backup-live-")
+            .tempdir_in("/private/tmp")
+            .map_err(|err| format!("temporary data directory: {err}"))?;
+        let ctx = AppContext::new(temp.path().to_path_buf());
+        crate::engine::set_default_engine(ctx.data_dir(), engine).await?;
+        let id = source::import_project(&ctx.store(), fixture)?.id;
+        eprintln!("[backup_recovery_live] {engine:?} fixture {id}");
+        Ok(Self {
+            ctx,
+            bin: rt.binary().to_path_buf(),
+            rt,
+            id,
+            temp,
+        })
+    }
+
+    async fn exec(&self, container: &str, args: &[&str]) -> Result<String, String> {
+        let mut command = vec!["exec", container];
+        command.extend(args);
+        let output = runtime::run(&self.bin, &command).await?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Changes whenever the container is stopped, restarted or recreated.
+    async fn incarnation(&self, container: &str) -> Result<String, String> {
+        let format = "{{.Id}} {{.State.StartedAt}} {{.State.Running}}";
+        let output = runtime::run(&self.bin, &["inspect", "--format", format, container]).await?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    async fn start(&self) -> Result<String, String> {
+        let view = project_lifecycle::start_project(&self.ctx, self.id.clone()).await?;
+        // A full start reports the friendly `<slug>.localhost` address.
+        let port = view
+            .status
+            .url
+            .as_deref()
+            .and_then(|url| url.rsplit(':').next());
+        match port {
+            Some(port) if view.ready => Ok(format!("http://127.0.0.1:{port}")),
+            _ => Err(format!("the Pocket is not ready: {}", view.status.message)),
+        }
+    }
+
+    async fn export(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self.temp.path().join(name);
+        let started = std::time::Instant::now();
+        let export =
+            project_lifecycle::export_project_data_to_path(&self.ctx, self.id.clone(), &path)
+                .await?;
+        if let Some(warning) = export.restart_warning {
+            return Err(format!("export did not resume the Pocket: {warning}"));
+        }
+        eprintln!(
+            "[backup_recovery_live] exported {} ({} bytes) in {:?}, Pocket resumed",
+            export.file_name,
+            std::fs::metadata(&path)
+                .map_err(|err| err.to_string())?
+                .len(),
+            started.elapsed()
+        );
+        Ok(path)
+    }
+
+    async fn restore(&self, archive: &Path) -> Result<(), String> {
+        let restored = project_lifecycle::restore_project_data_from_path(
+            &self.ctx,
+            self.id.clone(),
+            archive,
+            None,
+        )
+        .await?;
+        if restored.status.status.state != PocketState::Stopped {
+            return Err("a restored Pocket must stay stopped".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Unreadable settings must refuse the export without interrupting anything.
+    async fn refuses_without_settings(&self, container: &str) -> Result<(), String> {
+        let dir = self.temp.path().join("runtime-secrets");
+        let path = dir.join(format!("{}__installed.json", self.id));
+        let saved = std::fs::read(&path).ok();
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        std::fs::write(&path, "{").map_err(|err| err.to_string())?;
+        let before = self.incarnation(container).await?;
+        let result = self.export("refused.tar").await;
+        let after = self.incarnation(container).await?;
+        match saved {
+            Some(bytes) => std::fs::write(&path, bytes),
+            None => std::fs::remove_file(&path),
+        }
+        .map_err(|err| err.to_string())?;
+        if !matches!(&result, Err(err) if err.contains("left running")) {
+            return Err(format!("export should be refused, got {result:?}"));
+        }
+        if before != after || !after.ends_with("true") {
+            return Err(format!("the container was disturbed: {before} -> {after}"));
+        }
+        eprintln!("[backup_recovery_live] unreadable settings refused, container undisturbed");
+        Ok(())
+    }
+
+    /// Kills a restore `delay` after it starts replacing data, then recovers
+    /// the way a freshly started daemon does.
+    async fn interrupt_and_recover(&self, archive: &Path, delay: Duration) -> Result<(), String> {
+        let store = self.ctx.store();
+        let applying = async {
+            loop {
+                if let Ok(Some(tx)) = backup_v2::read_tx_journal(&store, &self.id) {
+                    if tx.phase == backup_v2::TxPhase::Applying {
+                        tokio::time::sleep(delay).await;
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = self.restore(archive) => {
+                return Err(format!("the restore ended before it was killed: {result:?}"));
+            }
+            () = applying => {}
+        }
+        if self.export("blocked.tar").await.is_ok() {
+            return Err("an unrecovered Pocket must refuse a backup".to_owned());
+        }
+        let restarted = AppContext::new(self.temp.path().to_path_buf());
+        let notes = backup_v2::recover_interrupted_transactions(&restarted).await;
+        if !notes.is_empty() {
+            return Err(format!("startup recovery failed: {notes:?}"));
+        }
+        backup_v2::require_recovered(&store, &self.id)?;
+        eprintln!("[backup_recovery_live] restore killed {delay:?} into replacement, recovered");
+        Ok(())
+    }
+}
+
+fn finish(outcome: Result<(), String>, problems: Vec<String>) {
+    assert!(
+        outcome.is_ok() && problems.is_empty(),
+        "outcome: {outcome:?}; cleanup: {problems:?}"
+    );
+}
+
+async fn drive_v1(live: &Live) -> Result<(), String> {
+    creation::build_project(&live.ctx, live.id.clone()).await?;
+    let url = live.start().await?;
+    let container = format!("pockets-project-{}", live.id);
+    let check = ["node", "-e", CHECK];
+    // Enough bulk that replacing the volume takes measurable time.
+    live.exec(
+        &container,
+        &[
+            "dd",
+            "if=/dev/urandom",
+            "of=/data/bulk",
+            "bs=1M",
+            "count=150",
+        ],
+    )
+    .await?;
+    runtime::run(
+        &live.bin,
+        &["exec", "--detach", &container, "node", "-e", WRITER],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    live.refuses_without_settings(&container).await?;
+
+    let before = live.exec(&container, &check).await?;
+    let archive = live.export("v1.tar").await?;
+    get(&live_client()?, &format!("{url}/health")).await?;
+    // The writer died with the old container, so this is what was exported.
+    let exported = live.exec(&container, &check).await?;
+    let number = |text: &str| text.parse::<u64>().map_err(|err| err.to_string());
+    if number(&exported)? < number(&before)? || number(&before)? == 0 {
+        return Err(format!("lost batches: {before} -> {exported}"));
+    }
+    eprintln!("[backup_recovery_live] v1 database intact at batch {exported} (was {before})");
+
+    // Diverge from the archive, so the two states are distinguishable.
+    live.exec(&container, &["sh", "-c", "echo later > /data/later"])
+        .await?;
+    for delay in [0, 100, 300] {
+        live.interrupt_and_recover(&archive, Duration::from_millis(delay))
+            .await?;
+        live.start().await?;
+        let later = live.exec(&container, &["cat", "/data/later"]).await?;
+        let batches = live.exec(&container, &check).await?;
+        if later != "later" || batches != exported {
+            return Err(format!("recovery lost data: {later:?}, batch {batches}"));
+        }
+    }
+
+    live.restore(&archive).await?;
+    live.start().await?;
+    let restored = live.exec(&container, &check).await?;
+    let files = live.exec(&container, &["ls", "/data"]).await?;
+    if restored != exported || files.contains("later") {
+        return Err(format!("restored batch {restored}, files {files}"));
+    }
+    eprintln!("[backup_recovery_live] v1 archive restored exactly at batch {restored}");
+
+    // A stopped Pocket is backed up without being started.
+    project_lifecycle::stop_project(&live.ctx, live.id.clone()).await?;
+    let stopped = live.incarnation(&container).await?;
+    live.export("v1-stopped.tar").await?;
+    if live.incarnation(&container).await? != stopped {
+        return Err("a stopped Pocket must stay stopped through an export".to_owned());
+    }
+    Ok(())
+}
+
+async fn drive_v2(live: &Live) -> Result<(), String> {
+    crate::runtime_settings::change_project_runtime_settings(
+        &live.ctx,
+        live.id.clone(),
+        crate::runtime_settings::Environment::Installed,
+        crate::runtime_settings::Change::Set {
+            name: "POSTGRES_PASSWORD".to_owned(),
+            kind: crate::runtime_settings::VariableKind::Secret,
+            value: uuid::Uuid::new_v4().simple().to_string(),
+            replace: false,
+        },
+    )
+    .await?;
+    creation::build_project(&live.ctx, live.id.clone()).await?;
+    live.start().await?;
+    let database = orchestrator::service_container_name(&live.id, "database");
+    let sql = |query: &'static str| {
+        let database = &database;
+        async move {
+            let args = ["psql", "-U", "pockets", "-d", "finance", "-tAc", query];
+            live.exec(database, &args).await
+        }
+    };
+    let count = "SELECT count(*) FROM ledger";
+    sql("CREATE TABLE ledger AS SELECT g AS id, repeat('x', 500) AS memo FROM generate_series(1, 20000) g")
+        .await?;
+    live.refuses_without_settings(&database).await?;
+    let archive = live.export("v2.tar").await?;
+    if sql(count).await? != "20000" {
+        return Err("PostgreSQL did not come back with its rows".to_owned());
+    }
+    sql("INSERT INTO ledger VALUES (20001, 'later')").await?;
+    for delay in [0, 200] {
+        live.interrupt_and_recover(&archive, Duration::from_millis(delay))
+            .await?;
+        live.start().await?;
+        if sql(count).await? != "20001" {
+            return Err("recovery lost the newest PostgreSQL row".to_owned());
+        }
+    }
+    live.restore(&archive).await?;
+    live.start().await?;
+    if sql(count).await? != "20000" {
+        return Err("the PostgreSQL archive was not restored exactly".to_owned());
+    }
+    eprintln!("[backup_recovery_live] v2 PostgreSQL recovered and restored exactly");
+    Ok(())
+}
+
+async fn cleanup_v1(live: &Live) -> Vec<String> {
+    if live.rt.kind() == EngineKind::Podman {
+        return cleanup_engine(&live.bin, &live.id).await;
+    }
+    let result = async {
+        let project = live.ctx.store().load(&live.id)?;
+        let Some(image) = project.built_image_id.as_deref() else {
+            return Ok(());
+        };
+        let target = crate::pocket::Target::managed(project.installed_manifest(), &live.id, image)?;
+        crate::pocket::reset_volume_with_runtime(&live.rt, &target).await?;
+        let tag = format!("localhost/pockets-managed-{}:build", live.id);
+        runtime::run(&live.bin, &["rmi", &tag]).await.map(|_| ())
+    }
+    .await;
+    result.err().into_iter().collect()
+}
+
+async fn cleanup_v2(live: &Live) -> Vec<String> {
+    let result = async {
+        let store = live.ctx.store();
+        let project = store.load(&live.id)?;
+        let plan = crate::compose::compile_app_plan(
+            &project.manifest,
+            &store.source_path(&live.id)?,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        orchestrator::delete_plan_resources(&live.rt, &live.id, &plan).await?;
+        if live.rt.kind() == EngineKind::Docker {
+            return Ok(());
+        }
+        let scope = crate::runtime_env::Scope::new(
+            &live.id,
+            crate::runtime_settings::Environment::Installed,
+        )?;
+        crate::runtime_env::clear(&live.bin, &scope).await
+    }
+    .await;
+    result.err().into_iter().collect()
+}
+
+async fn verify_v1(engine: EngineKind) {
+    let _ports = local_sites::lock_live_test_ports().unwrap();
+    let live = Live::import(engine, &example_dir()).await.unwrap();
+    let outcome = drive_v1(&live).await;
+    finish(outcome, cleanup_v1(&live).await);
+}
+
+async fn verify_v2(engine: EngineKind) {
+    let _ports = local_sites::lock_live_test_ports().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgres-backup-demo");
+    let live = Live::import(engine, &fixture).await.unwrap();
+    let outcome = drive_v2(&live).await;
+    finish(outcome, cleanup_v2(&live).await);
+}
+
+#[tokio::test]
+#[ignore = "requires Podman; builds an isolated fixture"]
+async fn podman_v1_sqlite_export_restore_and_crash_recovery() {
+    verify_v1(EngineKind::Podman).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Podman; runs an isolated PostgreSQL fixture"]
+async fn podman_v2_postgres_export_restore_and_crash_recovery() {
+    verify_v2(EngineKind::Podman).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; builds an isolated fixture"]
+async fn docker_v1_sqlite_export_restore_and_crash_recovery() {
+    verify_v1(EngineKind::Docker).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; runs an isolated PostgreSQL fixture"]
+async fn docker_v2_postgres_export_restore_and_crash_recovery() {
+    verify_v2(EngineKind::Docker).await;
+}

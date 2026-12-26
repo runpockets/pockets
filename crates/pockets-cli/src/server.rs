@@ -1335,6 +1335,26 @@ fn is_authenticated(headers: &HeaderMap, master_token: &str) -> bool {
     is_authenticated_bearer(headers, master_token) || is_authenticated_cookie(headers, master_token)
 }
 
+/// Carries a [`project_lifecycle::BackupExport::restart_warning`] alongside a
+/// finished archive, percent-encoded by [`encode_warning_header`].
+const BACKUP_WARNING_HEADER: &str = "x-pockets-backup-warning";
+
+/// Bounds and percent-encodes a warning, which may quote container logs, into
+/// a safe header value for `decodeURIComponent`.
+fn encode_warning_header(warning: &str) -> String {
+    let mut encoded = String::new();
+    for ch in warning.chars().take(1000) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            encoded.push(ch);
+        } else {
+            for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
 fn percent_decode_query_value(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2035,8 +2055,8 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
 
     disconnect_guard.cancel = None;
 
-    let (file_name, mut guard) = match export_result {
-        Ok((Ok(name), guard)) => (name, guard),
+    let (export, mut guard) = match export_result {
+        Ok((Ok(export), guard)) => (export, guard),
         Ok((Err(project_lifecycle::BackupExportError::Cancelled), _guard)) => {
             return json_response(
                 StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
@@ -2073,7 +2093,8 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
             );
         }
     };
-    let safe_name: String = file_name
+    let safe_name: String = export
+        .file_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
@@ -2087,7 +2108,11 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
     );
     // Transfer ownership of temp file cleanup to ResponseBody::temp_file.
     guard.disarm();
-    Response::builder()
+    let mut response = Response::builder();
+    if let Some(warning) = export.restart_warning.as_deref() {
+        response = response.header(BACKUP_WARNING_HEADER, encode_warning_header(warning));
+    }
+    response
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-tar")
         .header(header::CONTENT_DISPOSITION, disposition)
@@ -2284,6 +2309,17 @@ fn json_response(status: StatusCode, value: Value) -> Response<ResponseBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_warning_header_is_bounded_and_safe() {
+        let encoded = encode_warning_header("Not restarted: 50%\r\nX-Evil: é");
+        assert_eq!(
+            encoded,
+            "Not%20restarted%3A%2050%25%0D%0AX-Evil%3A%20%C3%A9"
+        );
+        assert!(hyper::header::HeaderValue::from_str(&encoded).is_ok());
+        assert_eq!(encode_warning_header(&"a".repeat(5000)).len(), 1000);
+    }
 
     #[test]
     fn host_guard_allows_loopback_and_explicit_trusted_origins_only() {

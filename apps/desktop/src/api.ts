@@ -256,6 +256,13 @@ async function downloadBackup(id: string): Promise<string | null> {
     } finally {
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     }
+    const warning = response.headers.get("X-Pockets-Backup-Warning");
+    if (warning) {
+      // The archive is good, but the Pocket is down and needs attention.
+      throw new Error(
+        `Backup saved to ${fileName}. ${decodeURIComponent(warning)}`,
+      );
+    }
     return fileName;
   } catch (err) {
     if (
