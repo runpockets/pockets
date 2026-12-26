@@ -74,10 +74,10 @@ struct Entry {
 }
 
 /// A private staging folder. It holds secrets, so it never outlives its use.
-struct Staging(PathBuf);
+pub(crate) struct Staging(pub(crate) PathBuf);
 
 impl Staging {
-    fn create(staging_dir: &Path) -> Result<Self, String> {
+    pub(crate) fn create(staging_dir: &Path) -> Result<Self, String> {
         let name = format!("pockets-whole-{}", uuid::Uuid::new_v4().simple());
         let staging = Self(staging_dir.join(name));
         create_private_dir(&staging.0)?;

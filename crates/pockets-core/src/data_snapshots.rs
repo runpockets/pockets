@@ -811,7 +811,7 @@ fn explain_size_error(error: String, limit: u64) -> String {
 
 /// Free bytes for this user on the disk holding `path` or its nearest
 /// existing parent, or `None` if that cannot be measured.
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

@@ -99,6 +99,7 @@ import NewProject from "./NewProject";
 import PreviewPanel, { type PreviewBounds } from "./PreviewPanel";
 import { useProjectPreview } from "./useProjectPreview";
 import ResourceMonitor from "./ResourceMonitor";
+import { EncryptedBackups } from "./EncryptedBackups";
 import { TailscaleStatusPanel, type TailscaleReport } from "./TailscaleShare";
 import { usePocketRoute } from "./usePocketRoute";
 import { IconButton, Segmented, StatusPip } from "./Status";
@@ -550,6 +551,7 @@ export default function App() {
     catalog.projects.length,
   ]);
   const [resourceMonitorOpen, setResourceMonitorOpen] = useState(false);
+  const [encryptedBackupsOpen, setEncryptedBackupsOpen] = useState(false);
   const [tailscaleReport, setTailscaleReport] = useState<
     | { status: "idle" }
     | { status: "loading" }
@@ -1893,6 +1895,24 @@ export default function App() {
                                 report={tailscaleReport}
                                 refreshing={refreshingTailscale}
                                 onRefresh={() => void refreshTailscale()}
+                              />
+                            </details>
+                            <details
+                              className="pane-details"
+                              onToggle={(event) =>
+                                setEncryptedBackupsOpen(
+                                  event.currentTarget.open,
+                                )
+                              }
+                            >
+                              <summary>Encrypted backups</summary>
+                              <EncryptedBackups
+                                open={encryptedBackupsOpen}
+                                runtimeReady={runtimeReady}
+                                reloadKey={refreshKey}
+                                onRestored={() =>
+                                  setRefreshKey((key) => key + 1)
+                                }
                               />
                             </details>
                             <details

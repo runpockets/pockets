@@ -722,7 +722,7 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
         let staging_str = staging.to_string_lossy().into_owned();
         run_bounded(
             tar_bin,
-            &["-xzf", &archive_str, "-C", &staging_str, "pockets"],
+            &["-xzf", &archive_str, "-C", &staging_str],
             Duration::from_secs(30),
         )
         .await?;
@@ -740,6 +740,7 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
                 .map_err(|err| format!("Could not mark updated binary executable: {err}"))?;
         }
         verify_installed_version(&extracted, &canonical_version).await?;
+        install_bundled_restic(&staging, parent)?;
         std::fs::rename(&extracted, exe_path).map_err(|err| {
             format!(
                 "Could not replace {} (check write permissions): {err}",
@@ -753,6 +754,18 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
     let cleanup_staging = staging.clone();
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cleanup_staging)).await;
     result
+}
+
+/// Puts the archive's restic beside the Pockets program that uses it.
+fn install_bundled_restic(unpacked: &Path, install_dir: &Path) -> Result<(), String> {
+    let name = crate::encrypted_backups::BUNDLED_RESTIC;
+    let restic = unpacked.join(name);
+    let is_file = std::fs::symlink_metadata(&restic).is_ok_and(|meta| meta.is_file());
+    if !is_file {
+        return Err(format!("The release archive is missing {name}."));
+    }
+    std::fs::rename(&restic, install_dir.join(name))
+        .map_err(|err| format!("Could not update {name} (check write permissions): {err}"))
 }
 
 enum RestartStrategy {
@@ -797,6 +810,20 @@ fn schedule_restart(strategy: RestartStrategy) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updating_replaces_the_bundled_restic() {
+        let temp = tempfile::tempdir().unwrap();
+        let (unpacked, installed) = (temp.path().join("new"), temp.path().join("bin"));
+        std::fs::create_dir(&unpacked).unwrap();
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(installed.join("pockets-restic"), "old").unwrap();
+        assert!(install_bundled_restic(&unpacked, &installed).is_err());
+        std::fs::write(unpacked.join("pockets-restic"), "new").unwrap();
+        install_bundled_restic(&unpacked, &installed).unwrap();
+        let now = std::fs::read_to_string(installed.join("pockets-restic")).unwrap();
+        assert_eq!(now, "new");
+    }
 
     #[test]
     fn semver_parsing_and_comparison_work() {

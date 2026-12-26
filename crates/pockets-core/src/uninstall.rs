@@ -698,6 +698,13 @@ pub async fn uninstall_pockets_package(
                     exe_path.display()
                 )
             })?;
+            let restic = exe_path.with_file_name(crate::encrypted_backups::BUNDLED_RESTIC);
+            match std::fs::remove_file(&restic) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("Could not remove {}: {err}", restic.display()));
+                }
+                _ => {}
+            }
             Ok(PocketsUninstallOutcome::RemovedBinary {
                 exe_path: exe_path.clone(),
             })
@@ -1310,6 +1317,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("pockets");
         std::fs::write(&fake_bin, b"binary").unwrap();
+        let restic = dir.path().join("pockets-restic");
+        std::fs::write(&restic, b"binary").unwrap();
 
         let outcome = uninstall_pockets_package(&InstallMethod::Binary {
             exe_path: fake_bin.clone(),
@@ -1323,6 +1332,7 @@ mod tests {
             }
         );
         assert!(!fake_bin.exists());
+        assert!(!restic.exists());
 
         let dev_outcome = uninstall_pockets_package(&InstallMethod::Development)
             .await

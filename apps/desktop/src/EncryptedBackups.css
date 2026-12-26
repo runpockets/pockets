@@ -1,0 +1,64 @@
+.encrypted-backups,
+.encrypted-backups form,
+.encrypted-backups-confirm,
+.encrypted-backups-key {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.encrypted-backups p {
+  margin: 0;
+}
+
+.encrypted-backups form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.encrypted-backups code {
+  overflow-wrap: anywhere;
+}
+
+.encrypted-backups-key > code {
+  font-size: 1.1em;
+  user-select: all;
+}
+
+.encrypted-backups-stored,
+.encrypted-backups-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.encrypted-backups-list,
+.encrypted-backups-versions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.encrypted-backups-versions {
+  margin-top: 8px;
+  padding-left: 12px;
+}
+
+.encrypted-backups-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.encrypted-backups-row > div:first-child:not(.encrypted-backups-actions) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}

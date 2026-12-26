@@ -459,6 +459,15 @@ export async function invoke<T = unknown>(
     }) as Promise<T>;
   }
 
+  if (command === "pick_backup_folder") {
+    return pickFolder({
+      title: "Choose where backups go",
+      description:
+        "Pick a folder on an external drive, or one that already holds Pockets backups. Pockets keeps its backups in a folder inside it.",
+      confirmLabel: "Use folder",
+    }) as Promise<T>;
+  }
+
   if (command === "pick_storage_folder") {
     return pickFolder({
       title: "Choose a folder to add",

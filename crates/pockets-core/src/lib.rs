@@ -30,6 +30,7 @@ pub mod development;
 pub mod development_commands;
 #[cfg(test)]
 mod docker_live;
+pub mod encrypted_backups;
 pub mod engine;
 pub mod favicon;
 pub mod fs_browser;
@@ -256,6 +257,8 @@ pub struct AppContext {
     pub previews: preview::Previews,
     pub project_previews: project_preview::ProjectPreviews,
     pub backup_exports: BackupExports,
+    /// Held while encrypted backups run or their location changes.
+    pub encrypted_backups: Arc<tokio::sync::Mutex<()>>,
     pub tailscale_portal: Arc<tailscale_portal::TailscalePortal>,
     pub tailscale_preview_shares: tailscale::PreviewShares,
 }
@@ -268,6 +271,7 @@ impl AppContext {
         let previews = preview::Previews::default();
         let project_previews = project_preview::ProjectPreviews::default();
         let backup_exports = BackupExports::default();
+        let encrypted_backups = Arc::new(tokio::sync::Mutex::new(()));
         let tailscale_portal = Arc::new(tailscale_portal::TailscalePortal::default());
         let tailscale_preview_shares = tailscale::PreviewShares::default();
 
@@ -279,6 +283,7 @@ impl AppContext {
         let cb_previews = previews.clone();
         let cb_project_previews = project_previews.clone();
         let cb_backup_exports = backup_exports.clone();
+        let cb_encrypted_backups = Arc::clone(&encrypted_backups);
         let cb_preview_shares = tailscale_preview_shares.clone();
         tailscale_portal.set_lifecycle_handler(Arc::new(move |project_id, action| {
             let weak_portal = weak_portal.clone();
@@ -289,6 +294,7 @@ impl AppContext {
             let previews = cb_previews.clone();
             let project_previews = cb_project_previews.clone();
             let backup_exports = cb_backup_exports.clone();
+            let encrypted_backups = Arc::clone(&cb_encrypted_backups);
             let tailscale_preview_shares = cb_preview_shares.clone();
             Box::pin(async move {
                 let portal = weak_portal
@@ -302,6 +308,7 @@ impl AppContext {
                     previews,
                     project_previews,
                     backup_exports,
+                    encrypted_backups,
                     tailscale_portal: portal,
                     tailscale_preview_shares,
                 };
@@ -328,6 +335,7 @@ impl AppContext {
             previews,
             project_previews,
             backup_exports,
+            encrypted_backups,
             tailscale_portal,
             tailscale_preview_shares,
         }

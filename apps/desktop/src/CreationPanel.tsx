@@ -218,7 +218,7 @@ export interface Project {
 
 /** True when a record has an installed runtime: the new `installed` pin or
  *  the legacy `builtImageId` mirror. Drafts have neither. */
-function isBuilt(project: Project): boolean {
+export function isBuilt(project: Project): boolean {
   return project.installed != null || project.builtImageId !== null;
 }
 

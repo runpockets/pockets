@@ -78,6 +78,17 @@ installation and updates without needing a model connection for this workflow.
    and older versions are not in the file. The limit is 4 GiB. **Export backup…**
    still saves the data alone.
 
+   To keep encrypted backups on an external drive or in another folder, open
+   **Encrypted backups** on the Live pockets page and choose a folder. Pockets
+   shows a **recovery key**: store it away from this computer, because nothing
+   else opens the backups if the computer is lost. **Back up now** saves the same
+   contents as a whole-Pocket file, with the same limit, and adds only what
+   changed. The Pocket stops while its data is copied and runs again before the
+   copy is encrypted. Nothing is scheduled or deleted automatically yet.
+   **Restore…** puts a backup's data back into its Pocket and keeps an undo copy.
+   On another computer, choose the same folder and enter the recovery key, then
+   **Bring back** each Pocket.
+
 Live Preview supports both dependency-free root `server.js` apps (instant live
 reload with cached Node) and adapted custom `Containerfile` stacks (cached preview
 builds into the isolated preview sandbox) on Docker or Podman. Use **Preview API

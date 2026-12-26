@@ -403,12 +403,73 @@ async fn relocate_whole(live: &Live, v2: bool) -> Result<Live, String> {
     Ok(moved)
 }
 
+/// Backs a Pocket up to an encrypted folder, puts its data back, then brings
+/// the Pocket back on a "new computer" that has only the recovery key.
+async fn relocate_encrypted(live: &Live, v2: bool) -> Result<Live, String> {
+    use crate::encrypted_backups::{self as encrypted, Restored, SetUp};
+    let drive = tempfile::Builder::new()
+        .prefix("pockets-drive-live-")
+        .tempdir_in("/private/tmp")
+        .map_err(|err| err.to_string())?;
+    let SetUp::Ready(ready) = encrypted::set_up(&live.ctx, drive.path(), None).await? else {
+        return Err("a new location asked for a key".to_owned());
+    };
+    let key = ready.location.and_then(|location| location.recovery_key);
+    let key = key.ok_or("no recovery key was shown")?;
+
+    for round in ["first", "second"] {
+        let started = std::time::Instant::now();
+        let token = crate::CancelToken::new();
+        let made = encrypted::back_up(&live.ctx, live.id.clone(), token).await?;
+        eprintln!(
+            "[backup_recovery_live] {round} encrypted backup in {:?}, added {} bytes",
+            started.elapsed(),
+            made.added_bytes
+        );
+        let status = project_lifecycle::project_status(&live.ctx, live.id.clone()).await?;
+        if made.warning.is_some() || !status.ready {
+            return Err(format!("the Pocket is not running again: {made:?}"));
+        }
+    }
+    let newest = encrypted::list(&live.ctx).await?.remove(0);
+    match encrypted::restore(&live.ctx, &newest.id).await? {
+        Restored::Data(result) if result.undo_saved => {}
+        other => return Err(format!("the data was not put back: {other:?}")),
+    }
+
+    let problems = if v2 {
+        cleanup_v2(live).await
+    } else {
+        cleanup_v1(live).await
+    };
+    if !problems.is_empty() {
+        return Err(format!("could not clear the old setup: {problems:?}"));
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("pockets-backup-live-")
+        .tempdir_in("/private/tmp")
+        .map_err(|err| err.to_string())?;
+    let moved = Live {
+        ctx: AppContext::new(temp.path().to_path_buf()),
+        rt: live.rt.clone(),
+        bin: live.bin.clone(),
+        id: live.id.clone(),
+        temp,
+    };
+    crate::engine::set_default_engine(moved.ctx.data_dir(), live.rt.kind()).await?;
+    encrypted::set_up(&moved.ctx, drive.path(), Some(&key)).await?;
+    match encrypted::restore(&moved.ctx, &newest.id).await? {
+        Restored::Added(added) if added.problem.is_none() => Ok(moved),
+        other => Err(format!("the Pocket did not come back: {other:?}")),
+    }
+}
+
 async fn secrets(live: &Live) -> Result<crate::runtime_env::Values, String> {
     let installed = crate::runtime_settings::Environment::Installed;
     crate::runtime_settings::launch_values(&live.ctx.store(), &live.id, installed).await
 }
 
-async fn verify_whole(engine: EngineKind) {
+async fn verify_whole(engine: EngineKind, encrypted: bool) {
     let _ports = local_sites::lock_live_test_ports().unwrap();
     let live = Live::import(engine, &example_dir()).await.unwrap();
     let container = format!("pockets-project-{}", live.id);
@@ -418,7 +479,11 @@ async fn verify_whole(engine: EngineKind) {
         live.start().await?;
         let note = ["sh", "-c", "echo kept > /data/note"];
         live.exec(&container, &note).await?;
-        let moved = moved.insert(relocate_whole(&live, false).await?);
+        let moved = moved.insert(if encrypted {
+            relocate_encrypted(&live, false).await?
+        } else {
+            relocate_whole(&live, false).await?
+        });
         moved.start().await?;
         match moved.exec(&container, &["cat", "/data/note"]).await? {
             note if note == "kept" => Ok(()),
@@ -441,7 +506,11 @@ async fn verify_whole(engine: EngineKind) {
         live.exec(&database, &[&sql[..], &[create]].concat())
             .await?;
         let before = secrets(&live).await?;
-        let moved = moved.insert(relocate_whole(&live, true).await?);
+        let moved = moved.insert(if encrypted {
+            relocate_encrypted(&live, true).await?
+        } else {
+            relocate_whole(&live, true).await?
+        });
         if before.is_empty() || secrets(moved).await? != before {
             return Err("the secrets did not come back".to_owned());
         }
@@ -462,13 +531,25 @@ async fn verify_whole(engine: EngineKind) {
 #[tokio::test]
 #[ignore = "requires Podman; builds isolated fixtures"]
 async fn podman_whole_pocket_recovery() {
-    verify_whole(EngineKind::Podman).await;
+    verify_whole(EngineKind::Podman, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Podman and restic; builds isolated fixtures"]
+async fn podman_encrypted_backup_recovery() {
+    verify_whole(EngineKind::Podman, true).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Docker; builds isolated fixtures"]
 async fn docker_whole_pocket_recovery() {
-    verify_whole(EngineKind::Docker).await;
+    verify_whole(EngineKind::Docker, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and restic; builds isolated fixtures"]
+async fn docker_encrypted_backup_recovery() {
+    verify_whole(EngineKind::Docker, true).await;
 }
 
 fn finish(outcome: Result<(), String>, problems: Vec<String>) {

@@ -67,8 +67,10 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           for target in $(echo "$TARGETS" | tr ',' ' '); do
             cargo build --release --target "$target" -p pockets-cli
+            sh packaging/fetch-restic.sh "$target" "target/${target}/release/pockets-restic"
+            cp packaging/restic.LICENSE "target/${target}/release/pockets-restic.LICENSE"
             tar -czf "release/pockets-${GITHUB_REF_NAME}-${target}.tar.gz" \
-              -C "target/${target}/release" pockets
+              -C "target/${target}/release" pockets pockets-restic pockets-restic.LICENSE
             case "$target" in
               aarch64-apple-darwin) BOTTLE_TAG="arm64_ventura" ;;
               x86_64-apple-darwin) BOTTLE_TAG="ventura" ;;

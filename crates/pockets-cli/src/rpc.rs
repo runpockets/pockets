@@ -26,6 +26,19 @@ struct IdArg {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetUpEncryptedBackupsArgs {
+    folder: String,
+    key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreEncryptedBackupArgs {
+    backup_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BuildArgs {
     id: String,
     /// The owner chose to update without a data snapshot, this time only.
@@ -562,6 +575,16 @@ pub async fn dispatch(
             Box::pin(dispatch_lifecycle(ctx, command, body, remote_client)).await
         }
 
+        "encrypted_backup_status"
+        | "set_up_encrypted_backups"
+        | "confirm_encrypted_backup_key"
+        | "disconnect_encrypted_backups"
+        | "list_encrypted_backups"
+        | "create_encrypted_backup"
+        | "restore_encrypted_backup" => {
+            Box::pin(dispatch_encrypted_backups(ctx, command, body)).await
+        }
+
         "list_storage_slots"
         | "list_storage_grants"
         | "set_storage_grant"
@@ -597,6 +620,55 @@ pub async fn dispatch(
             Ok(json!(null))
         }
 
+        other => Err(format!("Unknown Pockets command '{other}'.")),
+    }
+}
+
+async fn dispatch_encrypted_backups(
+    ctx: &AppContext,
+    command: &str,
+    body: Value,
+) -> Result<Value, String> {
+    use pockets_core::encrypted_backups;
+    match command {
+        "encrypted_backup_status" => to_json(encrypted_backups::status(ctx).await?),
+        "set_up_encrypted_backups" => {
+            let args: SetUpEncryptedBackupsArgs = parse_args(body)?;
+            let ctx = ctx.clone();
+            // Abandoning this could leave a new location whose key is lost.
+            to_json(
+                run_to_completion(async move {
+                    let folder = std::path::Path::new(&args.folder);
+                    encrypted_backups::set_up(&ctx, folder, args.key.as_deref()).await
+                })
+                .await?,
+            )
+        }
+        "confirm_encrypted_backup_key" => to_json(encrypted_backups::confirm_key(ctx).await?),
+        "disconnect_encrypted_backups" => to_json(encrypted_backups::disconnect(ctx).await?),
+        "list_encrypted_backups" => to_json(encrypted_backups::list(ctx).await?),
+        "create_encrypted_backup" => {
+            let args: IdArg = parse_args(body)?;
+            let ctx = ctx.clone();
+            // Closing the page must not abandon a Pocket stopped for its backup.
+            to_json(
+                run_to_completion(async move {
+                    let (cancel, _active) = ctx.backup_exports.register(&args.id);
+                    encrypted_backups::back_up(&ctx, args.id, cancel).await
+                })
+                .await?,
+            )
+        }
+        "restore_encrypted_backup" => {
+            let args: RestoreEncryptedBackupArgs = parse_args(body)?;
+            let ctx = ctx.clone();
+            to_json(
+                run_to_completion(async move {
+                    encrypted_backups::restore(&ctx, &args.backup_id).await
+                })
+                .await?,
+            )
+        }
         other => Err(format!("Unknown Pockets command '{other}'.")),
     }
 }

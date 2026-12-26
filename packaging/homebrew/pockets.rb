@@ -37,6 +37,9 @@ class Pockets < Formula
     end
   end
 
+  # Makes the encrypted backups.
+  depends_on "restic"
+
   def install
     bin.install "pockets"
   end

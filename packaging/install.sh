@@ -130,9 +130,13 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 
 echo "Verified SHA-256 checksum for $ARCHIVE_NAME."
-tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$TMP_DIR" pockets
+tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"
+# Makes the encrypted backups. Older releases come without it.
+if [ -f "$TMP_DIR/pockets-restic" ]; then
+  install -m 0755 "$TMP_DIR/pockets-restic" "$INSTALL_DIR/pockets-restic"
+fi
 install -m 0755 "$TMP_DIR/pockets" "$INSTALL_DIR/pockets"
 
 echo "Installed pockets to $INSTALL_DIR/pockets"
