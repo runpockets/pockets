@@ -528,12 +528,32 @@ mod tests {
         assert!(shares.list().await.is_empty());
     }
 
+    /// Runs in a process of its own. On macOS a program started by a parallel
+    /// test can briefly inherit the listener and keep its port open.
     #[tokio::test]
     async fn forwards_http_and_binary_tcp_until_paused_or_revoked() {
+        const ALONE: &str = "POCKETS_LAN_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lan::tests::forwards_http_and_binary_tcp_until_paused_or_revoked",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{log}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         timeout(Duration::from_secs(5), async {
             let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let port = upstream.local_addr().unwrap().port();
-            // Below every system's automatic range, so no parallel test can be
+            // Below every system's automatic range, so no other process is
             // given this port while the share is paused.
             let first = 20_000 + (std::process::id() % 10_000) as u16;
             let addr = (first..first + 100)
