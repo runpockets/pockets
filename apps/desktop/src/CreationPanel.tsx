@@ -837,7 +837,10 @@ export default function CreationPanel({
   const [restoreTarget, setRestoreTarget] = useState<Project | null>(null);
   const [restoringData, setRestoringData] = useState(false);
   const [restoreDataError, setRestoreDataError] = useState<string | null>(null);
-  const [exportTarget, setExportTarget] = useState<Project | null>(null);
+  const [exportTarget, setExportTarget] = useState<{
+    project: Project;
+    whole: boolean;
+  } | null>(null);
   const [skipSnapshotTarget, setSkipSnapshotTarget] = useState<Project | null>(
     null,
   );
@@ -1711,7 +1714,7 @@ export default function CreationPanel({
   }, [deleteTarget, handleCloseDelete]);
 
   const handleExportData = useCallback(
-    async (project: Project) => {
+    async (project: Project, whole = false) => {
       setExportingDataId(project.id);
       setCancellingExportId(null);
       setDataFeedback(null);
@@ -1719,12 +1722,15 @@ export default function CreationPanel({
       try {
         const savedName = await invoke<string | null>("export_project_data", {
           id: project.id,
+          ...(whole ? { contents: "whole" } : {}),
         });
         if (savedName !== null) {
           setDataFeedback({
             id: project.id,
             tone: "ok",
-            message: `Backup saved to ${savedName}.`,
+            message: whole
+              ? `Whole Pocket saved to ${savedName}. It contains your secrets, so keep it somewhere private.`
+              : `Backup saved to ${savedName}.`,
           });
         } else {
           shouldRefreshStatus = true;
@@ -1752,12 +1758,21 @@ export default function CreationPanel({
     [loadStatus],
   );
 
+  const isStopped = (id: string) => {
+    const status = statuses[id];
+    return status?.status === "ready" && status.value.state === "stopped";
+  };
+
   // Exporting stops the Pocket for the copy, so ask first unless it is known
-  // to be stopped already.
+  // to be stopped already. A whole-Pocket backup holds secrets: always ask.
   const handleAskExportData = useCallback(
-    (project: Project) => {
+    (project: Project, whole = false) => {
       const status = statuses[project.id];
-      if (status?.status === "ready" && status.value.state === "stopped") {
+      if (
+        !whole &&
+        status?.status === "ready" &&
+        status.value.state === "stopped"
+      ) {
         void handleExportData(project);
         return;
       }
@@ -1765,7 +1780,7 @@ export default function CreationPanel({
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
-      setExportTarget(project);
+      setExportTarget({ project, whole });
     },
     [handleExportData, statuses],
   );
@@ -2907,13 +2922,38 @@ export default function CreationPanel({
               onKeyDown={trapModalFocus}
             >
               <h3 id="creation-export-title" className="creation-modal-title">
-                Export backup for “{exportTarget.manifest.metadata.name}”?
+                {exportTarget.whole ? "Back up all of" : "Export backup for"} “
+                {exportTarget.project.manifest.metadata.name}”?
               </h3>
-              <p className="creation-modal-warning">
-                This Pocket goes offline while its data is copied, then starts
-                again. Anyone using it will be interrupted. Larger Pockets take
-                longer.
-              </p>
+              {exportTarget.whole && (
+                <>
+                  <p>
+                    Saves its data, settings, secrets and source in one file.
+                    You can bring the Pocket back from it on another computer
+                    with Pockets and{" "}
+                    {exportTarget.project.runtimeBinding?.engine === "docker"
+                      ? "Docker"
+                      : "Podman"}
+                    .
+                  </p>
+                  <p className="creation-modal-warning">
+                    <strong>The file is not encrypted.</strong> Anyone who opens
+                    it can read this Pocket&apos;s passwords, keys and data.
+                    Keep it somewhere private.
+                  </p>
+                  <p className="hint">
+                    Not included: folders and network drives you connected, data
+                    snapshots and older versions.
+                  </p>
+                </>
+              )}
+              {!(exportTarget.whole && isStopped(exportTarget.project.id)) && (
+                <p className="creation-modal-warning">
+                  This Pocket goes offline while its data is copied, then starts
+                  again. Anyone using it will be interrupted. Larger Pockets
+                  take longer.
+                </p>
+              )}
               <div className="creation-modal-actions">
                 <button type="button" onClick={handleCloseExportData} autoFocus>
                   Cancel
@@ -2923,10 +2963,17 @@ export default function CreationPanel({
                   className="button-primary"
                   onClick={() => {
                     handleCloseExportData();
-                    void handleExportData(exportTarget);
+                    void handleExportData(
+                      exportTarget.project,
+                      exportTarget.whole,
+                    );
                   }}
                 >
-                  Stop and export
+                  {exportTarget.whole
+                    ? isStopped(exportTarget.project.id)
+                      ? "Back up"
+                      : "Stop and back up"
+                    : "Stop and export"}
                 </button>
               </div>
             </div>
@@ -3248,7 +3295,7 @@ function ProjectCard({
   onStop: (project: Project) => void;
   onRestart: (project: Project) => Promise<boolean>;
   onAskDelete?: (project: Project) => void;
-  onExportData: (project: Project) => void;
+  onExportData: (project: Project, whole?: boolean) => void;
   onCancelExportData: (project: Project) => void;
   onAskRestoreData: (project: Project) => void;
   onAskResetData: (project: Project) => void;
@@ -4832,6 +4879,14 @@ function ProjectCard({
                             onClick={() => onAskRestoreData(project)}
                           >
                             Restore backup…
+                          </button>
+                          <button
+                            type="button"
+                            className="creation-data-whole"
+                            disabled={busy || !runtimeReady}
+                            onClick={() => onExportData(project, true)}
+                          >
+                            Back up whole Pocket…
                           </button>
                         </>
                       )}

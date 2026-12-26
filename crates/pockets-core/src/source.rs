@@ -1443,7 +1443,7 @@ fn is_included_file_path(rel: &str, includes: &[String]) -> bool {
 
 /// The exact normalized relative-path shape [`crate::projects::Project`]
 /// records require, checked here before anything is ever captured.
-fn validate_relative(field: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_relative(field: &str, value: &str) -> Result<(), String> {
     let error = || {
         format!(
             "{field} must be a normalized source-relative path without \

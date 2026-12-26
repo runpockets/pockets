@@ -2100,3 +2100,7 @@ button.creation-lightbox-close {
   border-color: transparent;
   color: var(--text-2);
 }
+
+.creation-data-actions > .creation-data-whole {
+  grid-column: 1 / -1;
+}

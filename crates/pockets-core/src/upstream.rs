@@ -1185,6 +1185,22 @@ fn write_watch(store: &Store, watch: &WatchedUpstream) -> Result<(), String> {
     Ok(())
 }
 
+/// The followed repository, for a whole-Pocket backup. An unreadable record is
+/// left out: it can be set again, so it must not block saving the rest.
+pub(crate) fn export_watch(store: &Store, id: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&read_watch(store, id).ok()??).ok()
+}
+
+pub(crate) fn import_watch(store: &Store, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let watch: WatchedUpstream = serde_json::from_slice(bytes)
+        .map_err(|error| format!("The upstream watch record is invalid: {error}"))?;
+    if watch.project_id != id {
+        return Err("The upstream watch record belongs to another Pocket.".into());
+    }
+    write_watch(store, &watch)?;
+    read_watch(store, id).map(|_| ())
+}
+
 fn delete_watch(store: &Store, id: &str) -> Result<(), String> {
     let path = watch_metadata_path(store, id)?;
     let metadata = match std::fs::symlink_metadata(&path) {

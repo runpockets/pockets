@@ -1564,6 +1564,7 @@ export default function App() {
                           onTogglePreview={togglePreview}
                           onCreated={handleDevelopmentCreated}
                           onSelectProject={selectProject}
+                          onRecovered={() => setRefreshKey((key) => key + 1)}
                         />
                       ) : inTauri && selectedProject !== null ? (
                         <ExternalWorkspace

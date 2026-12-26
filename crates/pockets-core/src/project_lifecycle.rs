@@ -843,7 +843,11 @@ pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> 
             })
         })
     };
-    let rt = if loaded.built_image_id.is_some() {
+    let binding = loaded.effective_runtime_binding();
+    let rt = if binding.is_awaiting_recovery() {
+        // Only a failed recovery can have left anything of it on the engine.
+        Some(engine::resolve_runtime(binding.engine).await?.0)
+    } else if loaded.built_image_id.is_some() {
         Some(resolve_project_runtime(&loaded).await?.0)
     } else if has_nas_grants {
         resolve_project_runtime(&loaded)
@@ -945,6 +949,15 @@ pub async fn export_project_data_to_path(
         })
 }
 
+/// What a backup file holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupContents {
+    /// Saved data only, to restore into the same installed Pocket.
+    Data,
+    /// The whole Pocket, secrets included, to recover it anywhere.
+    WholePocket,
+}
+
 /// Like [`export_project_data_to_path`], stopping promptly when `cancel` is
 /// triggered while still cleaning up temp files and restarting a Pocket that
 /// was stopped for the copy.
@@ -954,6 +967,27 @@ pub async fn export_project_data_to_path_cancellable(
     destination: &Path,
     cancel: crate::CancelToken,
 ) -> Result<BackupExport, BackupExportError> {
+    export_backup_to_path_cancellable(ctx, id, BackupContents::Data, destination, cancel).await
+}
+
+/// Writes a backup of `contents` to `destination`, stopping promptly when
+/// `cancel` is triggered.
+pub async fn export_backup_to_path_cancellable(
+    ctx: &AppContext,
+    id: String,
+    contents: BackupContents,
+    destination: &Path,
+    cancel: crate::CancelToken,
+) -> Result<BackupExport, BackupExportError> {
+    // Settings must not change between being saved and the data being copied.
+    let _settings = match contents {
+        BackupContents::Data => None,
+        BackupContents::WholePocket => Some(tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
+            guard = ctx.runtime_settings.0.lock() => guard,
+        }),
+    };
     let _serializing = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
@@ -976,16 +1010,33 @@ pub async fn export_project_data_to_path_cancellable(
         return Err(BackupExportError::Cancelled);
     }
     let staging_dir = ctx.staging_dir().map_err(BackupExportError::Failed)?;
-    export_data_with_runtime(
-        &store,
-        &rt,
-        &project,
-        destination,
-        &staging_dir,
-        &ctx.controller.lan,
-        &cancel,
-    )
-    .await
+    let lan = &ctx.controller.lan;
+    match contents {
+        BackupContents::Data => {
+            export_data_with_runtime(
+                &store,
+                &rt,
+                &project,
+                destination,
+                &staging_dir,
+                lan,
+                &cancel,
+            )
+            .await
+        }
+        BackupContents::WholePocket => {
+            crate::whole_pocket::create_with_runtime(
+                &store,
+                &rt,
+                &project,
+                destination,
+                &staging_dir,
+                lan,
+                &cancel,
+            )
+            .await
+        }
+    }
 }
 
 /// Engine-facing half of [`export_project_data_to_path_cancellable`]. The
@@ -1000,7 +1051,7 @@ pub(crate) async fn export_data_with_runtime(
     cancel: &crate::CancelToken,
 ) -> Result<BackupExport, BackupExportError> {
     let id = project.id.as_str();
-    let default_name = backup_file_name(&project.manifest.metadata.name);
+    let default_name = backup_file_name(&project.manifest.metadata.name, "data-backup");
 
     if project.installed_manifest().is_v2() {
         let plan = compile_installed_plan(
@@ -1166,7 +1217,7 @@ fn restart_warning(id: &str, restarted: Result<PocketView, String>) -> Option<St
     ))
 }
 
-fn export_failure(err: String, restart_warning: Option<&str>) -> BackupExportError {
+pub(crate) fn export_failure(err: String, restart_warning: Option<&str>) -> BackupExportError {
     BackupExportError::Failed(match restart_warning {
         Some(warning) => format!("{err} {warning}"),
         None => err,
@@ -1227,8 +1278,24 @@ pub async fn restore_project_data_from_path(
     source: &Path,
     display_name: Option<String>,
 ) -> Result<RestoreDataResult, String> {
+    let whole = whole_pocket_data(ctx, &id, source).await?;
+    let data = whole.as_ref().and_then(|whole| whole.data());
+    let source = data.as_deref().unwrap_or(source);
     let _serializing = ctx.controller.lifecycle_guard().await;
     restore_project_data_locked(ctx, id, source, display_name, &[]).await
+}
+
+/// Unpacks `source` if it is a whole-Pocket backup, so that its data can be
+/// used on its own. `None` means it is an ordinary data backup.
+async fn whole_pocket_data(
+    ctx: &AppContext,
+    id: &str,
+    source: &Path,
+) -> Result<Option<crate::whole_pocket::Unpacked>, String> {
+    let (id, source, staging) = (id.to_owned(), source.to_owned(), ctx.staging_dir()?);
+    tokio::task::spawn_blocking(move || crate::whole_pocket::data_for(&source, &id, &staging))
+        .await
+        .map_err(|_| "Checking the backup was interrupted.".to_owned())?
 }
 
 /// Replaces an installed project's data with `source`, keeping what was there
@@ -1404,10 +1471,14 @@ pub async fn recover_project(
     let Some((rt, identity)) = recovery_runtime(&project).await? else {
         return Err("This Pocket is already set up here, so it does not need recovering.".into());
     };
+    // Holds the unpacked data until recovery has used it.
+    let mut whole = None;
     let (source, file_name) = match from {
         RecoverFrom::Backup { path, display_name } => {
             let name = display_name.unwrap_or_else(|| "the backup".to_owned());
             let absent = Vec::new();
+            whole = whole_pocket_data(ctx, &id, &path).await?;
+            let path = whole.as_ref().and_then(|w| w.data()).unwrap_or(path);
             (RecoverySource::Archive { path, absent }, name)
         }
         RecoverFrom::Snapshot(snapshot) => {
@@ -1422,19 +1493,37 @@ pub async fn recover_project(
             (RecoverySource::Current { allow_empty }, String::new())
         }
     };
-    let Some(_building) = ctx.build_jobs.try_claim() else {
-        return Err(
-            "Another Pocket is building right now. Wait for it to finish, then recover this one."
-                .into(),
-        );
-    };
-    let progress = ctx.build_jobs.begin(&id);
+    let _building = claim_recovery_build(ctx)?;
+    let result = run_recovery(ctx, (rt, identity), &project, &source, file_name).await;
+    drop(whole);
+    result
+}
+
+fn claim_recovery_build(ctx: &AppContext) -> Result<impl Drop + use<'_>, String> {
+    ctx.build_jobs.try_claim().ok_or_else(|| {
+        "Another Pocket is building right now. Wait for it to finish, then recover this one."
+            .to_owned()
+    })
+}
+
+/// Runs a recovery whose build slot is already claimed, and reports the
+/// recovered Pocket's status.
+async fn run_recovery(
+    ctx: &AppContext,
+    (rt, identity): (ContainerRuntime, RuntimeIdentity),
+    project: &Project,
+    source: &crate::recovery::RecoverySource,
+    file_name: String,
+) -> Result<RestoreDataResult, String> {
+    let store = ctx.store();
+    let id = project.id.as_str();
+    let progress = ctx.build_jobs.begin(id);
     let recovered = crate::recovery::recover_with_runtime(
         &store,
         &rt,
         &identity,
-        &project,
-        &source,
+        project,
+        source,
         &ctx.staging_dir()?,
         &progress,
         ctx.controller.lifecycle_guard(),
@@ -1450,13 +1539,80 @@ pub async fn recover_project(
     progress.mark_succeeded();
     let _serializing = ctx.controller.lifecycle_guard().await;
     let mut status = status_for_project_with_runtime(&store, &rt, &recovered.project).await?;
-    status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
+    status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, id).await);
     Ok(RestoreDataResult {
         file_name,
         status,
         skipped_volumes: recovered.skipped_volumes,
         missing_volumes: recovered.missing_volumes,
         undo_saved: recovered.undo_saved,
+    })
+}
+
+/// A Pocket added from a whole-Pocket backup.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedPocket {
+    pub project: Project,
+    /// Set once its data is back and it can be started.
+    pub recovered: Option<RestoreDataResult>,
+    /// Why it is not: the Pocket stays locked, and its card offers another try.
+    pub problem: Option<String>,
+}
+
+/// Adds a Pocket from the whole-Pocket backup at `source`, rebuilds it and
+/// puts its data back. It stays stopped. Nothing is added unless the file is
+/// intact, the Pocket is not already here, and its engine is running.
+pub async fn add_pocket_from_backup(
+    ctx: &AppContext,
+    source: &Path,
+    display_name: Option<String>,
+) -> Result<AddedPocket, String> {
+    use crate::recovery::RecoverySource;
+    use crate::whole_pocket;
+
+    let interrupted = |_| "Reading the backup was interrupted.".to_owned();
+    let (store, staging) = (ctx.store(), ctx.staging_dir()?);
+    let (file, file_store, file_staging) = (source.to_owned(), store.clone(), staging.clone());
+    let (unpacked, incoming) = tokio::task::spawn_blocking(move || {
+        let unpacked = whole_pocket::unpack(&file, &file_staging)?;
+        let incoming = unpacked.project()?;
+        whole_pocket::refuse_existing(&file_store, &incoming.id)?;
+        Ok::<_, String>((unpacked, incoming))
+    })
+    .await
+    .map_err(interrupted)??;
+    let runtime = recovery_runtime(&incoming)
+        .await?
+        .ok_or("This Pocket is already set up here, so it does not need recovering.")?;
+    let _building = claim_recovery_build(ctx)?;
+    let (unpacked, project) = {
+        let _settings = ctx.runtime_settings.0.lock().await;
+        let _serializing = ctx.controller.lifecycle_guard().await;
+        tokio::task::spawn_blocking(move || {
+            let project = whole_pocket::place(&store, &unpacked, &staging)?;
+            Ok::<_, String>((unpacked, project))
+        })
+        .await
+        .map_err(interrupted)??
+    };
+    let data = match unpacked.data() {
+        Some(path) => RecoverySource::Archive {
+            path,
+            absent: Vec::new(),
+        },
+        None => RecoverySource::Current { allow_empty: true },
+    };
+    let name = display_name.unwrap_or_else(|| "the backup".to_owned());
+    let outcome = run_recovery(ctx, runtime, &project, &data, name).await;
+    let (recovered, problem) = match outcome {
+        Ok(result) => (Some(result), None),
+        Err(err) => (None, Some(err)),
+    };
+    Ok(AddedPocket {
+        project: ctx.store().load(&project.id)?,
+        recovered,
+        problem,
     })
 }
 
@@ -2035,7 +2191,7 @@ async fn reset_data_with_runtime(
     status_for_project_with_runtime(store, rt, &project).await
 }
 
-fn backup_file_name(name: &str) -> String {
+pub(crate) fn backup_file_name(name: &str, kind: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
     for ch in name.chars() {
@@ -2049,7 +2205,7 @@ fn backup_file_name(name: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let base = if slug.is_empty() { "pocket" } else { slug };
-    format!("{base}-data-backup.tar")
+    format!("{base}-{kind}.tar")
 }
 
 /// Reports the project's lifecycle state reconciled from Podman, plus a
@@ -2418,7 +2574,7 @@ async fn delete(
     delete_with_runtime(store, rt.as_ref(), id, clear_runtime_settings).await
 }
 
-async fn delete_with_runtime(
+pub(crate) async fn delete_with_runtime(
     store: &Store,
     rt: Option<&ContainerRuntime>,
     id: &str,

@@ -348,6 +348,129 @@ async fn drive_new_machine_v2(live: &Live) -> Result<(), String> {
     Ok(())
 }
 
+/// Backs the whole Pocket up, clears it off the engine and brings it back in an
+/// empty Pockets data folder. The returned setup owns whatever is left.
+async fn relocate_whole(live: &Live, v2: bool) -> Result<Live, String> {
+    let path = live.temp.path().join("whole.tar");
+    let export = project_lifecycle::export_backup_to_path_cancellable(
+        &live.ctx,
+        live.id.clone(),
+        project_lifecycle::BackupContents::WholePocket,
+        &path,
+        crate::CancelToken::new(),
+    )
+    .await
+    .map_err(|err| format!("{err:?}"))?;
+    if let Some(warning) = export.restart_warning {
+        return Err(format!("unexpected backup warning: {warning}"));
+    }
+    let again = project_lifecycle::add_pocket_from_backup(&live.ctx, &path, None).await;
+    if !matches!(&again, Err(err) if err.contains("already here")) {
+        return Err(format!("an existing Pocket was not protected: {again:?}"));
+    }
+    let problems = if v2 {
+        cleanup_v2(live).await
+    } else {
+        cleanup_v1(live).await
+    };
+    if !problems.is_empty() {
+        return Err(format!("could not clear the old setup: {problems:?}"));
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("pockets-backup-live-")
+        .tempdir_in("/private/tmp")
+        .map_err(|err| err.to_string())?;
+    let moved = Live {
+        ctx: AppContext::new(temp.path().to_path_buf()),
+        rt: live.rt.clone(),
+        bin: live.bin.clone(),
+        id: live.id.clone(),
+        temp,
+    };
+    crate::engine::set_default_engine(moved.ctx.data_dir(), live.rt.kind()).await?;
+    let started = std::time::Instant::now();
+    let added = project_lifecycle::add_pocket_from_backup(&moved.ctx, &path, None).await?;
+    eprintln!(
+        "[backup_recovery_live] whole Pocket back in {:?} from {} bytes: {:?}",
+        started.elapsed(),
+        std::fs::metadata(&path).map_or(0, |meta| meta.len()),
+        added.problem
+    );
+    // The ordinary restore also accepts the whole-Pocket file.
+    if added.problem.is_none() {
+        moved.restore(&path).await?;
+    }
+    Ok(moved)
+}
+
+async fn secrets(live: &Live) -> Result<crate::runtime_env::Values, String> {
+    let installed = crate::runtime_settings::Environment::Installed;
+    crate::runtime_settings::launch_values(&live.ctx.store(), &live.id, installed).await
+}
+
+async fn verify_whole(engine: EngineKind) {
+    let _ports = local_sites::lock_live_test_ports().unwrap();
+    let live = Live::import(engine, &example_dir()).await.unwrap();
+    let container = format!("pockets-project-{}", live.id);
+    let mut moved = None;
+    let outcome = async {
+        creation::build_project(&live.ctx, live.id.clone()).await?;
+        live.start().await?;
+        let note = ["sh", "-c", "echo kept > /data/note"];
+        live.exec(&container, &note).await?;
+        let moved = moved.insert(relocate_whole(&live, false).await?);
+        moved.start().await?;
+        match moved.exec(&container, &["cat", "/data/note"]).await? {
+            note if note == "kept" => Ok(()),
+            other => Err(format!("the recovered data is wrong: {other:?}")),
+        }
+    }
+    .await;
+    finish(outcome, cleanup_v1(moved.as_ref().unwrap_or(&live)).await);
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgres-backup-demo");
+    let live = Live::import(engine, &fixture).await.unwrap();
+    let database = orchestrator::service_container_name(&live.id, "database");
+    let mut moved = None;
+    let outcome = async {
+        set_password(&live).await?;
+        creation::build_project(&live.ctx, live.id.clone()).await?;
+        live.start().await?;
+        let sql = ["psql", "-U", "pockets", "-d", "finance", "-tAc"];
+        let create = "CREATE TABLE ledger AS SELECT g AS id FROM generate_series(1, 5000) g";
+        live.exec(&database, &[&sql[..], &[create]].concat())
+            .await?;
+        let before = secrets(&live).await?;
+        let moved = moved.insert(relocate_whole(&live, true).await?);
+        if before.is_empty() || secrets(moved).await? != before {
+            return Err("the secrets did not come back".to_owned());
+        }
+        moved.start().await?;
+        let count = "SELECT count(*) FROM ledger";
+        match moved
+            .exec(&database, &[&sql[..], &[count]].concat())
+            .await?
+        {
+            rows if rows == "5000" => Ok(()),
+            rows => Err(format!("the recovered PostgreSQL data is wrong: {rows}")),
+        }
+    }
+    .await;
+    finish(outcome, cleanup_v2(moved.as_ref().unwrap_or(&live)).await);
+}
+
+#[tokio::test]
+#[ignore = "requires Podman; builds isolated fixtures"]
+async fn podman_whole_pocket_recovery() {
+    verify_whole(EngineKind::Podman).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; builds isolated fixtures"]
+async fn docker_whole_pocket_recovery() {
+    verify_whole(EngineKind::Docker).await;
+}
+
 fn finish(outcome: Result<(), String>, problems: Vec<String>) {
     assert!(
         outcome.is_ok() && problems.is_empty(),

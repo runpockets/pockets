@@ -192,6 +192,8 @@ pub struct PocketRuntimeBinding {
     pub context: Option<String>,
 }
 
+const AWAITING_RECOVERY: &str = "awaiting-recovery";
+
 impl PocketRuntimeBinding {
     /// Default binding for pre-existing `project.json` records created before
     /// multi-runtime support existed.
@@ -202,6 +204,21 @@ impl PocketRuntimeBinding {
             provider: None,
             context: None,
         }
+    }
+
+    /// A Pocket brought back from a backup whose data has not been restored
+    /// yet. It matches no engine, so nothing can start it before then.
+    pub(crate) fn awaiting_recovery(engine: EngineKind) -> Self {
+        Self {
+            engine,
+            instance_id: Some(AWAITING_RECOVERY.to_owned()),
+            provider: None,
+            context: None,
+        }
+    }
+
+    pub(crate) fn is_awaiting_recovery(&self) -> bool {
+        self.instance_id.as_deref() == Some(AWAITING_RECOVERY)
     }
 
     /// Captures the exact live engine instance identity for a newly installed Pocket.
@@ -219,6 +236,12 @@ impl PocketRuntimeBinding {
     /// swaps (e.g. Docker Desktop -> OrbStack or a recreated Podman VM) rather
     /// than silently creating empty replacement volumes.
     pub fn verify_against(&self, live: &RuntimeIdentity) -> Result<(), String> {
+        if self.is_awaiting_recovery() {
+            return Err(
+                "This Pocket came from a backup and has not been recovered yet. Recover it before using it."
+                    .to_owned(),
+            );
+        }
         if self.engine != live.engine {
             return Err(format!(
                 "This Pocket is installed on {}, not {}. Pockets will not switch engines \

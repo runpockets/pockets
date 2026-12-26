@@ -61,7 +61,7 @@ impl Drop for Staging {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -128,6 +128,26 @@ async fn missing_volumes(
         }
     }
     Ok(missing)
+}
+
+/// How many of a Pocket's data volumes there should be, and how many exist.
+pub(crate) struct VolumeCounts {
+    pub expected: usize,
+    pub present: usize,
+}
+
+pub(crate) async fn volume_counts(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+) -> Result<VolumeCounts, String> {
+    let plan = installed_plan(store, project)?;
+    let volumes = data_volumes(project, plan.as_ref())?;
+    let missing = missing_volumes(rt, &volumes).await?.len();
+    Ok(VolumeCounts {
+        expected: volumes.len(),
+        present: volumes.len() - missing,
+    })
 }
 
 pub(crate) async fn data_state(

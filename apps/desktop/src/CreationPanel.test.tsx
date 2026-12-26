@@ -2846,6 +2846,37 @@ describe("CreationPanel page modes", () => {
     return data;
   }
 
+  it.each(["running", "stopped"] as const)(
+    "warns about secrets before backing up a whole %s Pocket",
+    async (state) => {
+      const data = await renderDataSection(state);
+      fireEvent.click(
+        within(data).getByRole("button", { name: "Back up whole Pocket…" }),
+      );
+      const dialog = screen.getByRole("dialog", {
+        name: /Back up all of “\s*Timer Pocket”/,
+      });
+      expect(dialog.textContent).toMatch(/not encrypted/);
+      expect(/offline/.test(dialog.textContent!)).toBe(state === "running");
+      expect(invokeMock).not.toHaveBeenCalledWith(
+        "export_project_data",
+        expect.anything(),
+      );
+      fireEvent.click(
+        within(dialog).getByRole("button", {
+          name: state === "running" ? "Stop and back up" : "Back up",
+        }),
+      );
+      expect(
+        await within(data).findByText(/It contains your secrets/),
+      ).toBeTruthy();
+      expect(invokeMock).toHaveBeenCalledWith("export_project_data", {
+        id: INSTALLED.id,
+        contents: "whole",
+      });
+    },
+  );
+
   it.each(["running", "degraded"] as const)(
     "warns that a %s Pocket goes offline before exporting its backup",
     async (state) => {

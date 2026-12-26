@@ -1824,14 +1824,20 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     .and_then(|rest| rest.strip_suffix("/backup"))
                     .unwrap_or("")
                     .to_owned();
-                handle_backup_download(&state.ctx, id).await
+                let contents = if query.split('&').any(|part| part == "contents=whole") {
+                    project_lifecycle::BackupContents::WholePocket
+                } else {
+                    project_lifecycle::BackupContents::Data
+                };
+                handle_backup_download(&state.ctx, id, contents).await
             }
         }
 
         (&Method::POST, p)
-            if p.strip_prefix("/api/projects/")
-                .and_then(|rest| rest.strip_suffix("/backup"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+            if p == ADD_FROM_BACKUP_PATH
+                || p.strip_prefix("/api/projects/")
+                    .and_then(|rest| rest.strip_suffix("/backup"))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
         {
             let current_token = state.current_token();
             let bearer_ok = is_authenticated_bearer(req.headers(), &current_token);
@@ -1849,11 +1855,6 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     json!({ "error": "Refused cookie-authenticated state change without an Origin header." }),
                 )
             } else {
-                let id = p
-                    .strip_prefix("/api/projects/")
-                    .and_then(|rest| rest.strip_suffix("/backup"))
-                    .unwrap_or("")
-                    .to_owned();
                 let display_name = req
                     .headers()
                     .get("x-backup-filename")
@@ -1862,7 +1863,16 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     .filter(|s| !s.is_empty());
                 // Recovery onto another engine is always asked for by name.
                 let recover = req.headers().contains_key("x-pockets-recover");
-                handle_backup_upload(&state.ctx, id, display_name, recover, req.into_body()).await
+                let id = p
+                    .strip_prefix("/api/projects/")
+                    .and_then(|rest| rest.strip_suffix("/backup"))
+                    .map(str::to_owned);
+                let target = match id {
+                    None => BackupUpload::Add,
+                    Some(id) if recover => BackupUpload::Recover(id),
+                    Some(id) => BackupUpload::Restore(id),
+                };
+                handle_backup_upload(&state.ctx, target, display_name, req.into_body()).await
             }
         }
 
@@ -2013,7 +2023,11 @@ where
     write_result
 }
 
-async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<ResponseBody> {
+async fn handle_backup_download(
+    ctx: &AppContext,
+    id: String,
+    contents: project_lifecycle::BackupContents,
+) -> Response<ResponseBody> {
     let staging = match ctx.staging_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -2044,9 +2058,10 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
     let export_result = tokio::spawn(async move {
         let _registration = registration;
         let guard = StagingFileGuard::new(task_temp.clone());
-        let res = project_lifecycle::export_project_data_to_path_cancellable(
+        let res = project_lifecycle::export_backup_to_path_cancellable(
             &task_ctx,
             task_id,
+            contents,
             &task_temp,
             task_cancel,
         )
@@ -2124,32 +2139,40 @@ async fn handle_backup_download(ctx: &AppContext, id: String) -> Response<Respon
         .unwrap()
 }
 
+/// Adds a Pocket from a whole-Pocket backup.
+const ADD_FROM_BACKUP_PATH: &str = "/api/pocket-backups";
+
+/// What an uploaded backup is for.
+enum BackupUpload {
+    /// Bring back a Pocket that is not here.
+    Add,
+    /// Move an installed Pocket onto the engine running now.
+    Recover(String),
+    /// Replace an installed Pocket's data.
+    Restore(String),
+}
+
 async fn handle_backup_upload(
     ctx: &AppContext,
-    id: String,
+    target: BackupUpload,
     display_name: Option<String>,
-    recover: bool,
     body: Incoming,
 ) -> Response<ResponseBody> {
     // Validate project id and built status BEFORE streaming up to 4 GiB to disk.
-    let store = ctx.store();
-    let project = match store.load(&id) {
-        Ok(project) => project,
-        Err(error) => {
+    if let BackupUpload::Recover(id) | BackupUpload::Restore(id) = &target {
+        let error = match ctx.store().load(id) {
+            Ok(project) if project.built_image_id.is_some() => None,
+            Ok(_) => Some(format!(
+                "Project {id} has not been built yet. Build it before restoring data."
+            )),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
             return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({ "ok": false, "error": error }),
             );
         }
-    };
-    if project.built_image_id.is_none() {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            json!({
-                "ok": false,
-                "error": format!("Project {id} has not been built yet. Build it before restoring data.")
-            }),
-        );
     }
     let staging = match ctx.staging_dir() {
         Ok(dir) => dir,
@@ -2176,14 +2199,24 @@ async fn handle_backup_upload(
             }
         };
     }
-    let outcome = if recover {
-        let from = project_lifecycle::RecoverFrom::Backup {
-            path: temp.clone(),
-            display_name,
-        };
-        project_lifecycle::recover_project(ctx, id, from).await
-    } else {
-        project_lifecycle::restore_project_data_from_path(ctx, id, &temp, display_name).await
+    let outcome = match target {
+        BackupUpload::Add => project_lifecycle::add_pocket_from_backup(ctx, &temp, display_name)
+            .await
+            .map(|added| json!(added)),
+        BackupUpload::Recover(id) => {
+            let from = project_lifecycle::RecoverFrom::Backup {
+                path: temp.clone(),
+                display_name,
+            };
+            project_lifecycle::recover_project(ctx, id, from)
+                .await
+                .map(|result| json!(result))
+        }
+        BackupUpload::Restore(id) => {
+            project_lifecycle::restore_project_data_from_path(ctx, id, &temp, display_name)
+                .await
+                .map(|result| json!(result))
+        }
     };
     match outcome {
         Ok(result) => json_response(StatusCode::OK, json!({ "ok": true, "result": result })),
@@ -2532,6 +2565,61 @@ mod tests {
         let pending = codes.issue_at(start);
         codes.clear();
         assert!(!codes.consume_at(&pending, start + Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn whole_pocket_upload_needs_authentication_and_a_real_backup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().to_path_buf());
+        let token = load_or_create_session_token(&ctx).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let options = DaemonOptions {
+            port: 0,
+            dev_origin: None,
+            public_url: None,
+            enable_tailscale: false,
+            token: token.clone(),
+            token_from_env: false,
+        };
+        let daemon_ctx = ctx.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run_daemon(daemon_ctx, options, Some(tx)).await;
+        });
+        let port = rx.await.expect("daemon should become ready").port;
+        let request = |head: String, body: &'static str| async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let request = format!(
+                "{head}Host: pockets.localhost:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            String::from_utf8_lossy(&reply).into_owned()
+        };
+        let post = format!("POST {ADD_FROM_BACKUP_PATH} HTTP/1.1\r\n");
+        let bearer = format!("Authorization: Bearer {token}\r\n");
+
+        let refused = request(post.clone(), "").await;
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+        let garbage = request(format!("{post}{bearer}"), "not a backup").await;
+        assert!(garbage.starts_with("HTTP/1.1 400"), "{garbage}");
+        assert!(garbage.contains("not a whole-Pocket backup"), "{garbage}");
+        assert!(ctx.store().list().unwrap().is_empty());
+
+        let id = "0".repeat(32);
+        let get = format!("GET /api/projects/{id}/backup?contents=whole HTTP/1.1\r\n");
+        let refused = request(get.clone(), "").await;
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+        let missing = request(format!("{get}{bearer}"), "").await;
+        assert!(missing.starts_with("HTTP/1.1 400"), "{missing}");
+        let staged = std::fs::read_dir(temp.path().join("tmp")).unwrap().count();
+        assert_eq!(staged, 0, "nothing may stay in staging");
+        handle.abort();
     }
 
     #[tokio::test]

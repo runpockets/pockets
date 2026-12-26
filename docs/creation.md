@@ -65,9 +65,18 @@ installation and updates without needing a model connection for this workflow.
    **Recover this Pocket**. Pockets rebuilds the installed version, puts back
    the data from a backup file or stored snapshot, and leaves the Pocket
    stopped for you to start. If recovery fails, nothing is unlocked and you can
-   try again. Starting without the old data takes a separate confirmation. An
-   exported backup holds only a Pocket's data, so the data folder (records,
-   source, settings and secrets) has to be copied as well.
+   try again. Starting without the old data takes a separate confirmation.
+
+   To move a Pocket without copying the data folder, choose **Data → Back up
+   whole Pocket…**. One file holds its data, settings, secrets, working source
+   and installed version. **The file is not encrypted**, so anyone who opens it
+   can read those secrets. On the other computer, choose **New → Backup
+   file**. Pockets checks the whole file, rebuilds the Pocket, restores its data
+   and leaves it stopped. It needs the same container engine (Docker or Podman)
+   and never replaces a Pocket that is already there. Connected folders, network
+   drives, Tailscale and LAN sharing, the linked source folder, data snapshots
+   and older versions are not in the file. The limit is 4 GiB. **Export backup…**
+   still saves the data alone.
 
 Live Preview supports both dependency-free root `server.js` apps (instant live
 reload with cached Node) and adapted custom `Containerfile` stacks (cached preview

@@ -31,6 +31,18 @@ import { useScrollFade } from "./useScrollFade";
 
 const FOLDER_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
+function describeAdded({ project, recovered }: AddedPocket): string {
+  const missing = recovered?.missingVolumes ?? [];
+  return [
+    `“${project.manifest.metadata.name}” is back.`,
+    missing.length > 0 &&
+      `The backup had no saved data for ${missing.join(", ")}, so that starts empty.`,
+    "Start it when you're ready. If it used connected folders or network drives, connect them again first.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 export interface HubPocket {
   repo: string;
   repoUrl: string;
@@ -171,7 +183,15 @@ function formatError(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure);
 }
 
-type ExistingTab = "hub" | "github" | "compose" | "folder";
+type ExistingTab = "hub" | "github" | "compose" | "folder" | "backup";
+
+/** A Pocket added from a whole-Pocket backup. */
+interface AddedPocket {
+  project: Project;
+  recovered: { missingVolumes?: string[]; skippedVolumes?: string[] } | null;
+  /** Why it can't be started yet. */
+  problem: string | null;
+}
 type CreationAction =
   | "starter"
   | "example"
@@ -182,7 +202,8 @@ type CreationAction =
   | "separate"
   | "pull"
   | "import"
-  | "compose";
+  | "compose"
+  | "backup";
 
 function capabilitySummary(
   runtimeVariables?: RuntimeVariable[],
@@ -456,6 +477,7 @@ export default function NewProject({
   onTogglePreview,
   onCreated,
   onSelectProject,
+  onRecovered,
   remoteHost,
 }: {
   remoteHost?: string;
@@ -467,6 +489,8 @@ export default function NewProject({
   onTogglePreview: () => void;
   onCreated: (project: Project, pocketizeSource?: PocketizeSourceInfo) => void;
   onSelectProject?: (id: string) => void;
+  /** A Pocket was brought back from a whole-Pocket backup. */
+  onRecovered?: (project: Project) => void;
 }) {
   const [name, setName] = useState("");
   const [folder, setFolder] = useState("");
@@ -474,6 +498,8 @@ export default function NewProject({
   const [editingFolder, setEditingFolder] = useState(false);
   const [exampleMode, setExampleMode] = useState(false);
   const [existingTab, setExistingTab] = useState<ExistingTab>("hub");
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [added, setAdded] = useState<AddedPocket | null>(null);
 
   const [hubPockets, setHubPockets] = useState<HubPocket[]>([]);
   const [hubLoading, setHubLoading] = useState(true);
@@ -976,11 +1002,36 @@ export default function NewProject({
     }
   }
 
+  async function addFromBackup() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setOperation({
+      action: "backup",
+      message:
+        "Bringing the Pocket back. This can take a few minutes, and may download container images.",
+    });
+    setBackupError(null);
+    setAdded(null);
+    try {
+      const result = await invoke<AddedPocket | null>("add_pocket_from_backup");
+      if (result !== null) {
+        if (mounted.current) setAdded(result);
+        onRecovered?.(result.project);
+      }
+    } catch (failure) {
+      if (mounted.current) setBackupError(formatError(failure));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setOperation(null);
+    }
+  }
+
   const importErrors = [
     { tab: "hub", source: "Pockets Hub", message: hubError },
     { tab: "github", source: "GitHub", message: inspectError },
     { tab: "compose", source: "Compose", message: composeError },
     { tab: "folder", source: "Local folder", message: pocketizeError },
+    { tab: "backup", source: "Backup file", message: backupError },
   ] as const;
   const folderValid = FOLDER_RE.test(folder) && folder.length <= 63;
   const showFolderError =
@@ -1418,7 +1469,60 @@ export default function NewProject({
               >
                 Local folder
               </button>
+              <button
+                type="button"
+                role="tab"
+                id="new-project-tab-backup"
+                tabIndex={existingTab === "backup" ? 0 : -1}
+                aria-selected={existingTab === "backup"}
+                aria-controls="new-project-panel-backup"
+                className="new-project-tab"
+                onClick={() => setExistingTab("backup")}
+              >
+                Backup file
+              </button>
             </div>
+
+            {existingTab === "backup" && (
+              <div
+                role="tabpanel"
+                id="new-project-panel-backup"
+                aria-labelledby="new-project-tab-backup"
+                className="new-project-tabpanel"
+              >
+                <p className="hint">
+                  Bring back a Pocket from a file made with “Back up whole
+                  Pocket”, with its data, settings and secrets. Only use a file
+                  you trust: it runs as an app on this computer.
+                </p>
+                <div className="new-project-folder-actions">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void addFromBackup()}
+                  >
+                    Choose backup file…
+                  </button>
+                </div>
+                {added && (
+                  <div role={added.problem ? "alert" : "status"}>
+                    <p className={added.problem ? "error" : undefined}>
+                      {added.problem
+                        ? `“${added.project.manifest.metadata.name}” was added, but its data isn't back yet. ${added.problem} Open it to try again.`
+                        : describeAdded(added)}
+                    </p>
+                    {onSelectProject && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectProject(added.project.id)}
+                      >
+                        Open {added.project.manifest.metadata.name}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {existingTab === "hub" && (
               <div

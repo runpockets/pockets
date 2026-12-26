@@ -1266,7 +1266,7 @@ async fn import_volumes_for_plan(
 // Minimal, Zero-Dependency POSIX USTAR Tar Packer & Unpacker
 // ---------------------------------------------------------------------------
 
-fn bundle_size(manifest_bytes: u64, sizes: impl Iterator<Item = u64>) -> u64 {
+pub(crate) fn bundle_size(manifest_bytes: u64, sizes: impl Iterator<Item = u64>) -> u64 {
     1024 + std::iter::once(manifest_bytes)
         .chain(sizes)
         .map(|size| 512 + size.next_multiple_of(512))
@@ -1282,7 +1282,7 @@ fn pack_v2_bundle(
     pack_v2_bundle_cancellable(dest_path, manifest_bytes, volume_files, None)
 }
 
-fn pack_v2_bundle_cancellable(
+pub(crate) fn pack_v2_bundle_cancellable(
     dest_path: &Path,
     manifest_bytes: &[u8],
     volume_files: &[(String, PathBuf)],
@@ -1397,7 +1397,7 @@ fn write_tar_padding<W: Write>(out: &mut W, size: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn read_tar_entries<R, F>(reader: &mut R, mut on_entry: F) -> Result<(), String>
+pub(crate) fn read_tar_entries<R, F>(reader: &mut R, mut on_entry: F) -> Result<(), String>
 where
     R: Read,
     F: FnMut(&str, u64, &mut std::io::Take<&mut R>) -> Result<(), String>,
@@ -1648,7 +1648,7 @@ fn file_size_and_sha256(path: &Path) -> Result<(u64, String), String> {
     file_size_and_sha256_cancellable(path, None)
 }
 
-fn file_size_and_sha256_cancellable(
+pub(crate) fn file_size_and_sha256_cancellable(
     path: &Path,
     cancel: Option<&crate::CancelToken>,
 ) -> Result<(u64, String), String> {
@@ -1673,7 +1673,7 @@ fn file_size_and_sha256_cancellable(
     Ok((total, hex_lower(&hasher.finalize())))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write;
@@ -1682,7 +1682,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

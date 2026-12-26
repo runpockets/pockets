@@ -83,7 +83,7 @@ Open the Pocket folder in your preferred coding tool and click **Start** in **Li
 
 - Each installed Pocket gets a persistent loopback address (`http://<name>.localhost:18788+`) backed by managed Docker or Podman named volumes (plus optional user-selected external drives and direct SMB/CIFS NAS shares for `v1alpha2` Compose Pockets), an optional **Offline mode** toggle (zero outbound internet, LAN, or DNS), and an installed container **Logs** viewer.
 - Store plain config and API secrets separately per environment (**Preview** vs **Installed app**) in an owner-only (`0600`) local vault inside Pockets' data directory.
-- Export and restore `.tar` data volume backups right from the browser (plus automatic pre-update data volume snapshots before every Update, up to 4 GiB, last 2 kept), preview what a snapshot restore will change and undo the last restore, recover a Pocket on a new computer from a copy of Pockets' data folder and a backup, inspect version diffs, roll back installed versions, and monitor per-Pocket CPU & memory.
+- Export and restore `.tar` data volume backups right from the browser (plus automatic pre-update data volume snapshots before every Update, up to 4 GiB, last 2 kept), preview what a snapshot restore will change and undo the last restore, back up a whole Pocket to one file and bring it back on another computer, inspect version diffs, roll back installed versions, and monitor per-Pocket CPU & memory.
 - Toggle **Share on your tailnet** to publish a Pocket privately over HTTPS via `tailscale serve` (plus a port `443` Pocket Launcher and scannable QR code). Containers stay strictly on `127.0.0.1` and `tailscale funnel` is never used.
 
 ### Share an installed Pocket on your local network
@@ -133,7 +133,7 @@ Stops the background service, cleans up any Pockets Tailscale Serve routes, unin
 
 - **Authenticated loopback control plane:** The dashboard listener binds strictly to `127.0.0.1:18786`, redirects ambiguous `127.0.0.1` / `localhost` browser visits to `pockets.localhost` so session cookies stay isolated from preview and app ports, enforces `Host` and `Origin` checks against DNS rebinding and cross-port attacks, and protects `/api/*` with a per-machine 256-bit `HttpOnly; SameSite=Strict` session token (`0600`).
 - **Least-privilege, bounded containers:** No privileged mode, no host networking, no arbitrary host directory mounts, dropped Linux capabilities, `no-new-privileges`, default memory/PID/CPU limits, optional offline internal-bridge networking, and no engine socket exposure to Pockets.
-- **Explicit approval boundaries:** Creating or linking source runs no code; previewing and building/installing are explicit user actions; secrets never enter snapshots, build contexts, or container CLI args; backup and rollback staging stays inside an owner-only (`0700`) directory under Pockets' data directory.
+- **Explicit approval boundaries:** Creating or linking source runs no code; previewing and building/installing are explicit user actions; secrets never enter snapshots, build contexts, or container CLI args; they leave Pockets only in a whole-Pocket backup, which is not encrypted and says so before you save it; backup and rollback staging stays inside an owner-only (`0700`) directory under Pockets' data directory.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and [docs/architecture.md](docs/architecture.md) for architectural details.
 

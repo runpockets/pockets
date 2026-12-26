@@ -177,7 +177,7 @@ describe("New project", () => {
     const hub = screen.getByRole("tab", { name: "Pockets Hub" });
     fireEvent.keyDown(hub, { key: "ArrowLeft" });
     expect(document.activeElement).toBe(
-      screen.getByRole("tab", { name: "Local folder" }),
+      screen.getByRole("tab", { name: "Backup file" }),
     );
     expect(screen.getByRole("status").textContent).toContain(
       "runpockets/coinkiwi",
@@ -197,7 +197,58 @@ describe("New project", () => {
       screen.getByRole("tab", { name: "GitHub" }).getAttribute("aria-selected"),
     ).toBe("true");
     fireEvent.keyDown(document.activeElement!, { key: "End" });
-    expect(screen.getByRole("tab", { name: "Local folder" }).tabIndex).toBe(0);
+    expect(screen.getByRole("tab", { name: "Backup file" }).tabIndex).toBe(0);
+  });
+
+  it("brings a Pocket back from a whole-Pocket backup", async () => {
+    const onRecovered = vi.fn();
+    const onSelectProject = vi.fn();
+    let result: unknown = {
+      project,
+      recovered: { missingVolumes: ["cache"] },
+      problem: null,
+    };
+    native.mockImplementation(async (command) => {
+      if (command === "add_pocket_from_backup") {
+        if (result instanceof Error) throw result;
+        return result;
+      }
+      return command === "list_hub_pockets" ? hubCatalog : undefined;
+    });
+    render(
+      <NewProject
+        sidebarCollapsed={false}
+        previewCollapsed={false}
+        onToggleSidebar={vi.fn()}
+        onTogglePreview={vi.fn()}
+        onCreated={vi.fn()}
+        onSelectProject={onSelectProject}
+        onRecovered={onRecovered}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Backup file" }));
+    const choose = screen.getByRole("button", { name: "Choose backup file…" });
+    expect(screen.getByRole("tabpanel").textContent).toMatch(/you trust/);
+
+    fireEvent.click(choose);
+    const done = await screen.findByText(/“My portfolio” is back/);
+    expect(done.textContent).toMatch(/no saved data for cache/);
+    expect(onRecovered).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Open My portfolio" }));
+    expect(onSelectProject).toHaveBeenCalledWith("created-project");
+
+    // Added, but still locked: say so instead of claiming success.
+    result = { project, recovered: null, problem: "The build failed." };
+    fireEvent.click(choose);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/isn't back yet. The build failed/);
+    expect(screen.queryByText(/is back\./)).toBeNull();
+
+    // Refused outright.
+    result = new Error("This backup file is damaged.");
+    fireEvent.click(choose);
+    expect(await screen.findByText(/This backup file is damaged/)).toBeTruthy();
+    expect(onRecovered).toHaveBeenCalledTimes(2);
   });
 
   it("creates a linked starter project without a project brief field and auto-derives the folder slug", async () => {

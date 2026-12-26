@@ -351,6 +351,38 @@ pub(crate) fn revision_files(
     Ok(revision_snapshot(store, project_id, revision_id)?.files)
 }
 
+/// One revision's stored record and verified files, for a whole-Pocket backup.
+#[allow(clippy::type_complexity)]
+pub(crate) fn export_revision(
+    store: &Store,
+    project_id: &str,
+    revision_id: &str,
+) -> Result<(Vec<u8>, Vec<(String, Vec<u8>)>), String> {
+    let files = revision_files(store, project_id, revision_id)?;
+    let path = revisions_dir(store, project_id)?
+        .join(revision_id)
+        .join(REVISION_META);
+    Ok((source::read_capped(&path, MAX_REVISION_META_BYTES)?, files))
+}
+
+/// Adds a revision written by [`export_revision`] and verifies it in place.
+pub(crate) fn import_revision(
+    store: &Store,
+    project_id: &str,
+    revision_id: &str,
+    record: &[u8],
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    validate_revision_id(revision_id)?;
+    let dir = ensure_namespace(store, project_id)?.join(revision_id);
+    let source_dir = dir.join(REVISION_SOURCE);
+    create_private_dir(&dir)?;
+    create_private_dir(&source_dir)?;
+    source::write_snapshot(&source_dir, files)?;
+    write_private_metadata(&dir.join(REVISION_META), record)?;
+    revision_files(store, project_id, revision_id).map(|_| ())
+}
+
 /// Returns the archived source directory for `revision_id` when it exists as a
 /// real directory inside the project's revision namespace.
 pub(crate) fn revision_source_dir(

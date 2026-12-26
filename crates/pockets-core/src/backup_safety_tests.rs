@@ -1095,3 +1095,6 @@ async fn missing_images_are_noticed_for_every_kind_of_pocket() {
         assert!(recovery::images_missing(&f.rt, &f.record()).await);
     }
 }
+
+#[path = "whole_pocket_tests.rs"]
+mod whole_pocket_tests;

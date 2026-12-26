@@ -322,12 +322,16 @@ fn load(credentials: &impl Credentials, account: &str) -> Result<Settings, Strin
             variables: BTreeMap::new(),
         });
     };
+    parse(&bytes)
+}
+
+fn parse(bytes: &[u8]) -> Result<Settings, String> {
     let corrupted =
         || "Pockets could not read this environment’s saved runtime settings.".to_owned();
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(corrupted());
     }
-    let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| corrupted())?;
+    let settings: Settings = serde_json::from_slice(bytes).map_err(|_| corrupted())?;
     if settings.version != 1
         || settings.variables.len() > MAX_VARIABLES
         || settings.variables.iter().any(|(name, variable)| {
@@ -337,6 +341,45 @@ fn load(credentials: &impl Credentials, account: &str) -> Result<Settings, Strin
         return Err(corrupted());
     }
     Ok(settings)
+}
+
+/// Saved values and secrets of one environment, for a whole-Pocket backup.
+pub(crate) fn export_record(
+    store: &crate::projects::Store,
+    id: &str,
+    environment: Environment,
+) -> Result<Option<Vec<u8>>, String> {
+    let creds = PlatformCredentials::for_store(store);
+    let settings = load(&creds, &environment.account(id))?;
+    if settings.variables.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_vec(&settings)
+        .map(Some)
+        .map_err(|_| "Could not encode runtime settings.".to_owned())
+}
+
+pub(crate) fn check_record(bytes: &[u8]) -> Result<(), String> {
+    parse(bytes).map(|_| ())
+}
+
+/// Replaces one environment's saved values; `None` removes them.
+pub(crate) fn import_record(
+    store: &crate::projects::Store,
+    id: &str,
+    environment: Environment,
+    record: Option<&[u8]>,
+) -> Result<(), String> {
+    crate::projects::validate_project_id(id)?;
+    let creds = PlatformCredentials::for_store(store);
+    let account = environment.account(id);
+    match record {
+        Some(bytes) => {
+            check_record(bytes)?;
+            creds.set(&account, bytes)
+        }
+        None => creds.remove(&account),
+    }
 }
 
 fn status(settings: Settings) -> Vec<VariableInfo> {

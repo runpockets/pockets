@@ -78,6 +78,7 @@ pub mod uninstall;
 pub mod upstream;
 pub mod validate;
 pub mod versions;
+mod whole_pocket;
 
 /// Semantic version baked into this Pockets binary (set from the release tag
 /// via `POCKETS_VERSION`, falling back to `CARGO_PKG_VERSION` in local builds).
@@ -398,6 +399,7 @@ pub(crate) fn sweep_stale_staging_files(staging_dir: &Path) {
             let _ = std::fs::remove_file(&path);
         } else if name.starts_with("pockets-v2-export-")
             || name.starts_with("pockets-recover-")
+            || name.starts_with("pockets-whole-")
             || name.starts_with("pockets-v2-restore-")
             || name.starts_with("pockets-v2-rollback-")
         {

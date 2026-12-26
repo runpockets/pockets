@@ -201,14 +201,17 @@ interface ActiveBackupExport {
 
 const activeBackupExports = new Map<string, ActiveBackupExport>();
 
-async function downloadBackup(id: string): Promise<string | null> {
+async function downloadBackup(
+  id: string,
+  whole = false,
+): Promise<string | null> {
   const controller = new AbortController();
   const active: ActiveBackupExport = { controller, cancelPromise: null };
   activeBackupExports.set(id, active);
 
   try {
     const response = await fetch(
-      `/api/projects/${encodeURIComponent(id)}/backup`,
+      `/api/projects/${encodeURIComponent(id)}/backup${whole ? "?contents=whole" : ""}`,
       {
         method: "GET",
         credentials: "include",
@@ -334,11 +337,17 @@ function selectBackupFile(): Promise<File | null> {
   });
 }
 
-async function uploadBackup<T>(id: string, recover = false): Promise<T | null> {
+/** Uploads a chosen backup for one Pocket, or to add one when `id` is null. */
+async function uploadBackup<T>(
+  id: string | null,
+  recover = false,
+): Promise<T | null> {
   const file = await selectBackupFile();
   if (file === null) return null;
   const response = await fetch(
-    `/api/projects/${encodeURIComponent(id)}/backup`,
+    id === null
+      ? "/api/pocket-backups"
+      : `/api/projects/${encodeURIComponent(id)}/backup`,
     {
       method: "POST",
       credentials: "include",
@@ -520,7 +529,14 @@ export async function invoke<T = unknown>(
   }
 
   if (command === "export_project_data") {
-    return downloadBackup(String(args?.id ?? "")) as Promise<T>;
+    return downloadBackup(
+      String(args?.id ?? ""),
+      args?.contents === "whole",
+    ) as Promise<T>;
+  }
+
+  if (command === "add_pocket_from_backup") {
+    return uploadBackup<T>(null) as Promise<T>;
   }
 
   if (command === "cancel_export_project_data") {
