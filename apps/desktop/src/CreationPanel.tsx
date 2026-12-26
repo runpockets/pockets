@@ -4107,7 +4107,7 @@ function ProjectCard({
                     ? "creation-build button-primary"
                     : "creation-build",
                 )}
-              {(!live || liveUpdate) && onSelectProject && (
+              {onSelectProject && (
                 <button
                   type="button"
                   className="creation-chat"

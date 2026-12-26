@@ -359,15 +359,22 @@ button.live-manage:hover {
   border-top: 1px solid var(--border);
 }
 [data-live-group="stopped"] .creation-card {
+  --stopped-text-indent: 45px;
+  --stopped-col-gap: 15px;
+  --stopped-cmd-gap: 14px;
+  --stopped-meta-gap: 30px;
   display: grid;
   align-items: center;
   grid-template-columns: minmax(0, 1fr) auto auto;
-  gap: 0 15px;
+  gap: 0 var(--stopped-col-gap);
   padding: 13px 0;
   border: 0;
   border-radius: 0;
   background: transparent;
   margin: 0;
+}
+[data-live-group="stopped"] .creation-card:not(:has(.live-built)) {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 [data-live-group="stopped"] .creation-card-top {
   grid-area: 1/1;
@@ -390,43 +397,50 @@ button.live-manage:hover {
 [data-live-group="stopped"]
   .creation-card-status:has(.creation-card-status-figure) {
   margin-top: 5px;
-  padding-left: 45px;
+  padding-left: var(--stopped-text-indent);
   width: auto;
 }
 [data-live-group="stopped"] .creation-usage {
-  left: 45px;
+  left: var(--stopped-text-indent);
   right: auto;
 }
 .live-built {
   grid-area: 1/2;
-  margin-right: 15px;
+  margin-right: calc(var(--stopped-meta-gap) - var(--stopped-col-gap));
 }
 [data-live-group="stopped"] .creation-card-footer {
   display: contents;
 }
 [data-live-group="stopped"] .creation-command-row {
-  grid-area: 1/3;
+  grid-row: 1;
+  grid-column: -2 / -1;
   padding: 0;
   border: 0;
-  gap: 14px;
+  gap: var(--stopped-cmd-gap);
 }
 [data-live-group="stopped"] .live-update-progress {
   max-width: 32cqi;
+  margin-right: calc(var(--stopped-meta-gap) - var(--stopped-cmd-gap));
 }
-[data-live-group="stopped"] .creation-visit {
+[data-live-group="stopped"] .creation-visit,
+[data-live-group="stopped"] .creation-chat {
   background: transparent;
 }
 [data-live-group="stopped"] .creation-card-banner {
   max-width: 32cqi;
+  margin-right: calc(var(--stopped-meta-gap) - var(--stopped-cmd-gap));
 }
-[data-live-group="stopped"] :is(.creation-lifecycle, .creation-build-section) {
+[data-live-group="stopped"]
+  :is(.creation-lifecycle, .creation-build-section, .creation-build-blockers) {
   grid-column: 1/-1;
+  padding-left: var(--stopped-text-indent);
 }
-[data-live-group="stopped"] .creation-lifecycle:not(:empty) {
+[data-live-group="stopped"]
+  :is(.creation-lifecycle, .creation-build-blockers):not(:empty) {
   margin-top: 10px;
 }
-/* Let long upstream notices ellipsize before pushing Stop and Visit down. */
-@container live-card (width > 410px) {
+/* Let long upstream notices ellipsize before pushing Manage, Stop and Visit down. */
+@container live-card (width > 490px) {
   [data-live-group="running"] .creation-command-row:has(.creation-card-banner) {
     flex-wrap: nowrap;
     & .creation-card-actions {
@@ -435,8 +449,8 @@ button.live-manage:hover {
   }
 }
 /* Measure each card at any column count. Leave room for the Tailscale
-   shortcut before Stop and Visit wrap. Keep the reason accessible. */
-@container live-card (max-width: 470px) {
+   shortcut before Manage, Stop and Visit wrap. Keep the reason accessible. */
+@container live-card (max-width: 550px) {
   .creation-address-tailscale
     + .creation-card-banner
     .creation-card-banner-text {
@@ -446,7 +460,7 @@ button.live-manage:hover {
     height: 1px;
   }
 }
-@container live-card (max-width: 410px) {
+@container live-card (max-width: 490px) {
   [data-live-group] .creation-card-banner-text {
     position: absolute;
     clip-path: inset(50%);
@@ -454,14 +468,14 @@ button.live-manage:hover {
     height: 1px;
   }
 }
-/* The smallest cards still need room for all four controls. */
-@container live-card (max-width: 360px) {
+/* The smallest cards still need room for all controls. */
+@container live-card (max-width: 430px) {
   .creation-command-row:has(
     .creation-address-tailscale + .creation-card-banner
   ) {
     gap: 6px;
     & button:not(.creation-address-tailscale) {
-      padding-inline: 6px;
+      padding-inline: 7px;
     }
   }
 }
@@ -478,10 +492,10 @@ button.live-manage:hover {
     display: none;
   }
   [data-live-group="stopped"] .creation-card {
-    column-gap: 6px;
-  }
-  [data-live-group="stopped"] .creation-command-row {
-    gap: 6px;
+    --stopped-col-gap: 6px;
+    --stopped-cmd-gap: 6px;
+    --stopped-meta-gap: 6px;
+    grid-template-columns: minmax(0, 1fr) auto;
   }
   [data-live-group="stopped"] .creation-command-row:has(.live-update-progress) {
     grid-area: 2/1/3/-1;
@@ -504,12 +518,8 @@ button.live-manage:hover {
   [data-live-group] .creation-card-title-group {
     gap: 8px;
   }
-  [data-live-group="stopped"]
-    .creation-card-status:has(.creation-card-status-figure) {
-    padding-left: 41px;
-  }
-  [data-live-group="stopped"] .creation-usage {
-    left: 41px;
+  [data-live-group="stopped"] .creation-card {
+    --stopped-text-indent: 41px;
   }
   [data-live-group="running"] .creation-card,
   [data-live-group="other"] .creation-card {

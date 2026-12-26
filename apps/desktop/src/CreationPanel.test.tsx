@@ -1486,11 +1486,46 @@ describe("CreationPanel chat action", () => {
       />,
     );
     const built = await screen.findByRole("article", { name: "Timer Pocket" });
+    fireEvent.click(within(built).getByRole("button", { name: "Manage" }));
+    expect(onSelectProject).toHaveBeenCalledTimes(2);
+    expect(onSelectProject).toHaveBeenLastCalledWith("p-2");
+
     fireEvent.click(
       within(built).getByRole("button", { name: "Manage Timer Pocket" }),
     );
-    expect(onSelectProject).toHaveBeenCalledTimes(2);
+    expect(onSelectProject).toHaveBeenCalledTimes(3);
     expect(onSelectProject).toHaveBeenLastCalledWith("p-2");
+  });
+
+  it("renders a Manage button on running live cards alongside Stop and Visit", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [INSTALLED];
+      if (cmd === "project_status")
+        return {
+          state: "running",
+          url: "http://timer.localhost:18789",
+          message: "Answering HTTP health checks.",
+          ready: true,
+        };
+      if (cmd === "pocket_thumb" || cmd === "pocket_thumb_capture") return null;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const onSelectProject = vi.fn();
+    render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        onSelectProject={onSelectProject}
+      />,
+    );
+
+    const card = await screen.findByRole("article", { name: "Timer Pocket" });
+    await within(card).findByRole("button", { name: "Visit" });
+    expect(within(card).getByRole("button", { name: "Stop" })).toBeTruthy();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Manage" }));
+    expect(onSelectProject).toHaveBeenCalledTimes(1);
+    expect(onSelectProject).toHaveBeenCalledWith("p-2");
   });
 
   it("omits chat entirely when the App passes no selection handler", async () => {
@@ -3350,6 +3385,38 @@ describe("pocket card layout", () => {
     expect(
       soleRuleBody(liveCss, '.creation-grid > [data-live-group="stopped"]'),
     ).toContain("grid-column: 1/-1;");
+  });
+
+  it("aligns stopped-row status lines with the title column and aligns update banners with build dates", () => {
+    const statusRule = topLevelRules(liveCss).find(
+      ({ selectors }) =>
+        selectors.some((s) => s.includes(".creation-build-section")) &&
+        selectors.some((s) => s.includes(".creation-lifecycle")),
+    );
+    expect(statusRule?.body).toContain("grid-column: 1/-1;");
+    expect(statusRule?.body).toContain(
+      "padding-left: var(--stopped-text-indent);",
+    );
+
+    // Both `.live-built` (in col 2) and `.creation-card-banner` (in the last
+    // col's command row) share `--stopped-meta-gap` to the right-side buttons,
+    // which collapses cleanly at narrow library widths when dates are hidden.
+    const bannerRule = topLevelRules(liveCss).find(
+      ({ selectors, body }) =>
+        selectors.includes(
+          '[data-live-group="stopped"] .creation-card-banner',
+        ) && body.includes("margin-right:"),
+    );
+    expect(bannerRule?.body).toContain(
+      "margin-right: calc(var(--stopped-meta-gap) - var(--stopped-cmd-gap));",
+    );
+    const builtRule = topLevelRules(liveCss).find(
+      ({ selectors, body }) =>
+        selectors.includes(".live-built") && body.includes("grid-area: 1/2;"),
+    );
+    expect(builtRule?.body).toContain(
+      "margin-right: calc(var(--stopped-meta-gap) - var(--stopped-col-gap));",
+    );
   });
 
   it("allows up to five lines of description on library cards", () => {
