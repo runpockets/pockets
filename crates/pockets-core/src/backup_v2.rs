@@ -149,7 +149,9 @@ pub fn backup_coverage(plan: &AppPlan) -> BackupCoverageReport {
 #[serde(rename_all = "kebab-case")]
 pub enum TxKind {
     MultiVolumeRestore,
-    MultiServiceUpdate,
+    /// Replacing an installed version. The project record still names the old
+    /// one until the new one is healthy, so recovery only removes containers.
+    Update,
     /// A `v1alpha1` restore. No rollback path means no volume existed before.
     SingleVolumeRestore,
 }
@@ -175,6 +177,19 @@ pub struct LifecycleTransaction {
     pub rollback_bundle_path: Option<PathBuf>,
     #[serde(default)]
     pub target_volumes: Vec<String>,
+}
+
+/// A journal for an update about to stop the installed version.
+pub(crate) fn update_in_progress(project_id: &str) -> LifecycleTransaction {
+    LifecycleTransaction {
+        tx_id: uuid::Uuid::new_v4().simple().to_string(),
+        project_id: project_id.to_owned(),
+        kind: TxKind::Update,
+        phase: TxPhase::Applying,
+        started_at_seconds: now_secs(),
+        rollback_bundle_path: None,
+        target_volumes: Vec::new(),
+    }
 }
 
 /// A journal for a `v1alpha1` restore that has not replaced anything yet.
@@ -243,10 +258,13 @@ pub fn read_tx_journal(
 }
 
 pub(crate) fn require_recovered(store: &Store, project_id: &str) -> Result<(), String> {
-    if read_tx_journal(store, project_id)?.is_some() {
-        return Err(format!("Pocket {project_id} has an unfinished data restore. Bring its container runtime online and retry recovery before using the Pocket."));
+    let Some(tx) = read_tx_journal(store, project_id)? else {
+        return Ok(());
+    };
+    if tx.kind == TxKind::Update {
+        return Err("This Pocket has an unfinished update. Stop it if it is running, then start it to bring back the installed version, and try again.".into());
     }
-    Ok(())
+    Err(format!("Pocket {project_id} has an unfinished data restore. Bring its container runtime online and retry recovery before using the Pocket."))
 }
 
 pub fn clear_tx_journal(store: &Store, project_id: &str) -> Result<(), String> {
@@ -974,6 +992,33 @@ pub(crate) async fn recover_transaction(
     if tx.project_id != project.id {
         return Err("Restore journal belongs to a different project.".into());
     }
+    let resolve = async || match &runtime {
+        Some(rt) => Ok(rt.clone()),
+        None => crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
+            .await
+            .map(|(rt, _)| rt)
+            .map_err(|e| {
+                format!(
+                    "Cannot recover Pocket {} until its runtime is ready: {e}",
+                    project.id
+                )
+            }),
+    };
+    if tx.kind == TxKind::Update {
+        orchestrator::remove_project_containers(&resolve().await?, &project.id)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Cannot start Pocket {} until its interrupted update is undone: {e}",
+                    project.id
+                )
+            })?;
+        eprintln!(
+            "pockets recovery: undid an interrupted update of {}; the installed version and its data are kept",
+            project.id
+        );
+        return clear_tx_journal(store, &project.id);
+    }
     match tx.phase {
         TxPhase::Preparing | TxPhase::BackingUpRollback => {
             // The import could not have begun yet.
@@ -985,20 +1030,7 @@ pub(crate) async fn recover_transaction(
             if !path.map_or(single, Path::is_file) {
                 return Err(format!("Pocket {} is missing its rollback archive. Resolve the interrupted restore before starting.", project.id));
             }
-            let rt = match runtime {
-                Some(rt) => rt,
-                None => {
-                    crate::engine::resolve_runtime_for_binding(&project.effective_runtime_binding())
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "Cannot recover Pocket {} until its runtime is ready: {e}",
-                                project.id
-                            )
-                        })?
-                        .0
-                }
-            };
+            let rt = resolve().await?;
             let retained = |e: String| {
                 let safety = path.map_or(String::new(), |p| {
                     format!(" Safety backup retained at {}.", p.display())

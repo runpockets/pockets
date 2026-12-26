@@ -19,13 +19,15 @@ export interface DataSnapshot {
 export interface SnapshotAttempt {
   id: string;
   atSeconds: number;
-  outcome: "saved" | "nothingToSave" | "failed";
+  outcome: "saved" | "nothingToSave" | "skipped" | "failed";
   error?: string | null;
+  /** The failure stopped the update, leaving the installed version as it was. */
+  updateStopped?: boolean;
 }
 
 /** Describes a snapshot result; `update` is "this update" or "the last update". */
 export function describeSnapshot(
-  { outcome, error }: SnapshotAttempt,
+  { outcome, error, updateStopped }: SnapshotAttempt,
   update: string,
 ): string {
   switch (outcome) {
@@ -33,7 +35,12 @@ export function describeSnapshot(
       return `A data snapshot was saved before ${update}.`;
     case "nothingToSave":
       return `There was nothing to save automatically before ${update}.`;
+    case "skipped":
+      return `No data snapshot was saved before ${update}, because you chose to go ahead without one.`;
     case "failed":
+      if (updateStopped) {
+        return `Pockets couldn't save a data snapshot, so it stopped ${update}. Your installed version and saved data were kept. ${error ?? ""}`.trim();
+      }
       return `The data snapshot before ${update} failed, so changes that update made to saved data can't be undone. ${error ?? ""}`.trim();
   }
 }
@@ -185,7 +192,7 @@ export function PreUpdateSnapshots({
         !lastSnapshot && (
           <p className="hint">
             Automatic pre-update data snapshots appear here after your first
-            Update (up to 500 MiB, last 3 kept).
+            Update (up to 4 GiB, last 2 kept).
           </p>
         )}
 

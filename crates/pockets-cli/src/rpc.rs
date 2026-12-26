@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use pockets_core::data_snapshots::SnapshotPolicy;
 use pockets_core::{
     creation, development_commands, fs_browser, github_install, hub, project_lifecycle,
     project_preview, releases, resource_monitor, revision_commands, runtime_settings, upstream,
@@ -21,6 +22,15 @@ fn to_json<T: serde::Serialize>(value: T) -> Result<Value, String> {
 #[serde(rename_all = "camelCase")]
 struct IdArg {
     id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildArgs {
+    id: String,
+    /// The owner chose to update without a data snapshot, this time only.
+    #[serde(default)]
+    without_snapshot: bool,
 }
 
 #[derive(Deserialize)]
@@ -421,6 +431,16 @@ struct SetLanArgs {
     settings: Option<pockets_core::lan::Settings>,
 }
 
+/// Runs work in its own task, so that closing or reloading the page that asked
+/// for it cannot abandon an update halfway.
+async fn run_to_completion<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(work)
+        .await
+        .map_err(|err| format!("The operation stopped unexpectedly: {err}"))?
+}
+
 pub async fn dispatch(
     ctx: &AppContext,
     command: &str,
@@ -643,8 +663,17 @@ async fn dispatch_development(
             )
         }
         "build_project" => {
-            let args: IdArg = parse_args(body)?;
-            to_json(Box::pin(creation::build_project(ctx, args.id)).await?)
+            let args: BuildArgs = parse_args(body)?;
+            let policy = if args.without_snapshot {
+                SnapshotPolicy::Skip
+            } else {
+                SnapshotPolicy::Required
+            };
+            let ctx = ctx.clone();
+            let build = async move {
+                Box::pin(creation::build_project_with_policy(&ctx, args.id, policy)).await
+            };
+            to_json(run_to_completion(build).await?)
         }
         "project_build_status" => {
             let args: IdArg = parse_args(body)?;
@@ -1408,6 +1437,26 @@ mod tests {
         .unwrap();
         assert_eq!(stale["enclosingPocket"]["exact"], true);
         assert_eq!(stale["enclosingPocket"]["id"], project.id);
+    }
+
+    #[tokio::test]
+    async fn an_update_finishes_after_its_page_is_closed() {
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (finish, finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done) = tokio::sync::oneshot::channel();
+        let request = run_to_completion(async move {
+            let _ = started_tx.send(());
+            let _ = finish_rx.await;
+            let _ = done_tx.send(());
+            Ok(())
+        });
+        tokio::select! {
+            _ = request => panic!("the work cannot finish yet"),
+            _ = started => {}
+        }
+        // The request is gone; the work must still be there to finish.
+        finish.send(()).expect("work was abandoned");
+        done.await.expect("work did not finish");
     }
 
     #[test]

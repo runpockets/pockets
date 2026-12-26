@@ -834,6 +834,10 @@ export default function CreationPanel({
   const [restoringData, setRestoringData] = useState(false);
   const [restoreDataError, setRestoreDataError] = useState<string | null>(null);
   const [exportTarget, setExportTarget] = useState<Project | null>(null);
+  const [skipSnapshotTarget, setSkipSnapshotTarget] = useState<Project | null>(
+    null,
+  );
+  const skipSnapshotReturnFocusRef = useRef<HTMLElement | null>(null);
   const exportReturnFocusRef = useRef<HTMLElement | null>(null);
   const [exportingDataId, setExportingDataId] = useState<string | null>(null);
   const [cancellingExportId, setCancellingExportId] = useState<string | null>(
@@ -1337,7 +1341,7 @@ export default function CreationPanel({
    * version to a Pocket the user is looking at must not hijack their browser.
    */
   const runBuild = useCallback(
-    async (project: Project, openAfter: boolean) => {
+    async (project: Project, openAfter: boolean, withoutSnapshot = false) => {
       const seq = ++buildSeqRef.current;
       stopPolling();
       setLifecycleError((current) =>
@@ -1423,6 +1427,7 @@ export default function CreationPanel({
       try {
         const builtProject = await invoke<Project>("build_project", {
           id: project.id,
+          ...(withoutSnapshot && { withoutSnapshot }),
         });
         await finish(null);
         // The record is persisted as installed; refetch so the summary and
@@ -1622,6 +1627,7 @@ export default function CreationPanel({
     resetTarget !== null ||
     restoreTarget !== null ||
     exportTarget !== null ||
+    skipSnapshotTarget !== null ||
     enlarged !== null ||
     qrTarget !== null;
   useEffect(() => {
@@ -1774,6 +1780,30 @@ export default function CreationPanel({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [exportTarget, handleCloseExportData]);
+
+  const handleAskSkipSnapshot = useCallback((project: Project) => {
+    skipSnapshotReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    setSkipSnapshotTarget(project);
+  }, []);
+
+  const handleCloseSkipSnapshot = useCallback(() => {
+    setSkipSnapshotTarget(null);
+    const opener = skipSnapshotReturnFocusRef.current;
+    skipSnapshotReturnFocusRef.current = null;
+    if (opener && opener.isConnected) opener.focus();
+  }, []);
+
+  useEffect(() => {
+    if (skipSnapshotTarget === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") handleCloseSkipSnapshot();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [skipSnapshotTarget, handleCloseSkipSnapshot]);
 
   const handleCancelExportData = useCallback(
     async (project: Project) => {
@@ -2443,6 +2473,7 @@ export default function CreationPanel({
       busy={busy}
       runtimeReady={runtimeReady}
       onBuild={handleBuild}
+      onSkipSnapshot={handleAskSkipSnapshot}
       onOpen={handleOpen}
       onStart={handleStart}
       onStop={handleStop}
@@ -2889,6 +2920,57 @@ export default function CreationPanel({
           </div>,
           document.body,
         )}
+      {skipSnapshotTarget &&
+        createPortal(
+          <div
+            className="creation-modal-backdrop"
+            onClick={(event) => {
+              if (event.target === event.currentTarget)
+                handleCloseSkipSnapshot();
+            }}
+          >
+            <div
+              className="creation-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="creation-skip-snapshot-title"
+              onKeyDown={trapModalFocus}
+            >
+              <h3
+                id="creation-skip-snapshot-title"
+                className="creation-modal-title"
+              >
+                Update “{skipSnapshotTarget.manifest.metadata.name}” without a
+                snapshot?
+              </h3>
+              <p className="creation-modal-warning">
+                If the new version changes or damages your saved data, Pockets
+                won&apos;t be able to undo it. This applies to this update only.
+              </p>
+              <div className="creation-modal-actions">
+                <button
+                  type="button"
+                  onClick={handleCloseSkipSnapshot}
+                  autoFocus
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="creation-delete"
+                  disabled={busy || !runtimeReady}
+                  onClick={() => {
+                    handleCloseSkipSnapshot();
+                    void runBuild(skipSnapshotTarget, false, true);
+                  }}
+                >
+                  Update without a snapshot
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
       {restoreTarget &&
         createPortal(
           <div
@@ -3064,6 +3146,7 @@ function ProjectCard({
   busy,
   runtimeReady,
   onBuild,
+  onSkipSnapshot,
   onOpen,
   onStart,
   onStop,
@@ -3142,6 +3225,8 @@ function ProjectCard({
    * browser.
    */
   onBuild: (project: Project, openAfter: boolean) => void;
+  /** Asks before updating without a snapshot, once the last update stopped. */
+  onSkipSnapshot: (project: Project) => void;
   onOpen: (project: Project) => void;
   onStart: (project: Project) => void;
   onStop: (project: Project) => void;
@@ -3321,6 +3406,14 @@ function ProjectCard({
     !build.running &&
     project.lastSnapshot &&
     project.lastSnapshot.id !== build.previousSnapshotId
+      ? project.lastSnapshot
+      : null;
+  // Survives a reload, so the owner can still decide what to do next.
+  const stoppedUpdate =
+    built &&
+    canBuild &&
+    build?.running !== true &&
+    project.lastSnapshot?.updateStopped
       ? project.lastSnapshot
       : null;
   const statusValue = status?.status === "ready" ? status.value : null;
@@ -3516,6 +3609,7 @@ function ProjectCard({
     !liveUpdate &&
     ((inWorkspace && hasChanges && built) ||
       build !== null ||
+      stoppedUpdate !== null ||
       (canBuild && !runtimeReady) ||
       showPullEstimate);
   const bannerHostsBuild = showUpdateBanner && hasLocalUpdate && canBuild;
@@ -3996,13 +4090,33 @@ function ProjectCard({
             </p>
           )}
 
-          {updateSnapshot && (
+          {updateSnapshot && !stoppedUpdate && (
             <p
               className={updateSnapshot.outcome === "failed" ? "error" : "hint"}
               role={updateSnapshot.outcome === "failed" ? "alert" : "status"}
             >
               {describeSnapshot(updateSnapshot, "this update")}
             </p>
+          )}
+
+          {stoppedUpdate && (
+            <>
+              {/* A failure just reported above already gives the reason. */}
+              {!failed && (
+                <p className="error">
+                  {describeSnapshot(stoppedUpdate, "the last update")}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={
+                  busy || !runtimeReady || project.readyToBuild === false
+                }
+                onClick={() => onSkipSnapshot(project)}
+              >
+                Update without a snapshot…
+              </button>
+            </>
           )}
 
           {canBuild && !runtimeReady && (

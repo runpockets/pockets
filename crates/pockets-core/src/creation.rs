@@ -385,6 +385,16 @@ pub(crate) fn image_update_pending(
 }
 
 pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Project, String> {
+    build_project_with_policy(ctx, id, crate::data_snapshots::SnapshotPolicy::Required).await
+}
+
+/// Same as [`build_project`]; `policy` decides whether an update may go ahead
+/// without a data snapshot.
+pub async fn build_project_with_policy(
+    ctx: &AppContext,
+    id: String,
+    policy: crate::data_snapshots::SnapshotPolicy,
+) -> Result<projects::Project, String> {
     let store = ctx.store();
     let _ = load_record(&store, &id).await?;
     let Some(_serializing) = ctx.build_jobs.try_claim() else {
@@ -428,6 +438,7 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
         )
     };
     if updating {
+        crate::backup_v2::require_recovered(&store, &project.id)?;
         if !project.has_pending_changes() && !image_update_pending(&store, &project)? {
             let image_present = match project.installed.as_ref() {
                 Some(installed) => rt.image_exists(&installed.image_id).await.unwrap_or(false),
@@ -469,6 +480,7 @@ pub async fn build_project(ctx: &AppContext, id: String) -> Result<projects::Pro
                 &values,
                 &staging_dir,
                 Some(&progress),
+                policy,
             ))
             .await?;
             Ok(committed)

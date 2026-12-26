@@ -364,6 +364,7 @@ impl AppContext {
     /// launcher if any installed Pocket is opted in.
     pub async fn startup_housekeeping(&self) {
         sweep_stale_staging_files(&self.data_dir.join("tmp"));
+        data_snapshots::sweep_partial_archives(&self.data_dir);
         for problem in preview::sweep_at_launch(self).await {
             eprintln!("preview orphan sweep: {problem}");
         }

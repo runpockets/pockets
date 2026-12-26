@@ -1435,13 +1435,13 @@ pub(crate) async fn replace_target(
     previous: &Target,
     next: &Target,
 ) -> Result<ReplacementReceipt, String> {
-    replace_target_with_hook(bin, previous, next, || async {}).await
+    replace_target_with_hook(bin, previous, next, || async { Ok(()) }).await
 }
 
 /// Same as [`replace_target`], invoking `on_quiesced` once all non-destructive
 /// preflights have succeeded and the previous container has been stopped (or
 /// confirmed stopped) so data volume writes are quiesced before starting the
-/// replacement image.
+/// replacement image. If the hook fails, the previous container comes back.
 #[cfg(test)]
 pub(crate) async fn replace_target_with_hook<F, Fut>(
     bin: &Path,
@@ -1451,7 +1451,7 @@ pub(crate) async fn replace_target_with_hook<F, Fut>(
 ) -> Result<ReplacementReceipt, String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Result<(), String>>,
 {
     replace_target_with_runtime(
         &ContainerRuntime::podman(bin),
@@ -1477,7 +1477,7 @@ pub(crate) async fn replace_target_with_runtime<F, Fut>(
 ) -> Result<ReplacementReceipt, String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Result<(), String>>,
 {
     validate_replacement_pair(previous, next)?;
     let name = next.name();
@@ -1494,7 +1494,7 @@ where
                 }
             }
         }
-        on_quiesced().await;
+        on_quiesced().await?;
         return Ok(ReplacementReceipt {
             status: status_for(None, &name),
             was_running: false,
@@ -1533,19 +1533,22 @@ where
     stop_target_with_runtime(rt, previous).await?;
     remove_target_with_runtime(rt, previous).await?;
 
-    on_quiesced().await;
-
-    match start_candidate(
-        rt,
-        next,
-        host_port,
-        &bindings,
-        values,
-        staging_dir,
-        progress,
-    )
-    .await
-    {
+    let started = match on_quiesced().await {
+        Ok(()) => {
+            start_candidate(
+                rt,
+                next,
+                host_port,
+                &bindings,
+                values,
+                staging_dir,
+                progress,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
+    match started {
         Ok(status) => Ok(ReplacementReceipt {
             status,
             was_running: true,

@@ -294,6 +294,7 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
                         &values_for_rebuild,
                         &staging_dir,
                         Some(&progress),
+                        crate::data_snapshots::SnapshotPolicy::BestEffort,
                     )
                     .await
                 }
@@ -1871,11 +1872,14 @@ pub(crate) async fn start_v2_with_runtime(
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
 ) -> Result<PocketView, String> {
+    crate::backup_v2::require_recovered(store, id)?;
     let project = store.load(id)?;
     let snapshot_dir = installed_snapshot_dir(store, &project)?;
     start_v2_project_with_runtime(store, rt, &project, &snapshot_dir, values, staging_dir).await
 }
 
+/// Also starts both versions during an update, which holds the journal itself,
+/// so checking for unfinished work is up to the caller.
 pub(crate) async fn start_v2_project_with_runtime(
     store: &Store,
     rt: &ContainerRuntime,
@@ -1885,7 +1889,6 @@ pub(crate) async fn start_v2_project_with_runtime(
     staging_dir: &Path,
 ) -> Result<PocketView, String> {
     let id = project.id.as_str();
-    crate::backup_v2::require_recovered(store, id)?;
     let _ = require_built(project)?;
     let installed = project
         .installed

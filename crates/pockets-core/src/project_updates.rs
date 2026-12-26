@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::creation::BuiltCandidate;
-use crate::data_snapshots::{SnapshotAttempt, SnapshotOutcome};
+use crate::data_snapshots::{SnapshotAttempt, SnapshotOutcome, SnapshotPolicy};
 use crate::pocket::{self, PocketState, ReplacementReceipt, Target};
 use crate::projects::{InstalledRevision, Phase, Project, Store};
 
@@ -175,14 +175,51 @@ async fn save_installation(
     .map_err(|_| "recording the installed revision was interrupted".to_owned())?
 }
 
+/// Snapshots a stopped Pocket's data as `policy` asks and records the result.
+/// The second value is why the update must stop, if it must.
+async fn take_snapshot(
+    store: &Store,
+    project_id: &str,
+    policy: SnapshotPolicy,
+    progress: Option<&crate::builder::BuildProgressHandle>,
+    capture: impl std::future::Future<
+        Output = Result<Option<crate::data_snapshots::DataSnapshot>, String>,
+    >,
+) -> (SnapshotAttempt, Result<(), String>) {
+    let captured = if policy == SnapshotPolicy::Skip {
+        Ok(None)
+    } else {
+        if let Some(p) = progress {
+            p.mark_running();
+            p.set_step("Saving a data snapshot");
+        }
+        capture.await
+    };
+    let attempt =
+        crate::data_snapshots::record_attempt(store, project_id, captured, policy, progress).await;
+    let proceed = if attempt.update_stopped {
+        let reason = attempt.error.as_deref().unwrap_or("unknown error").trim();
+        Err(format!(
+            "The update was stopped before the new version started, because a data snapshot could not be saved: {}.",
+            reason.trim_end_matches('.')
+        ))
+    } else {
+        Ok(())
+    };
+    (attempt, proceed)
+}
+
 /// Tells the owner what happened to saved data after a rolled-back update,
 /// pointing to a snapshot only when this update actually saved one.
 fn saved_data_note(snapshot: Option<&SnapshotAttempt>) -> &'static str {
+    if snapshot.is_some_and(|attempt| attempt.update_stopped) {
+        return "Saved data was not changed.";
+    }
     match snapshot.map(|attempt| attempt.outcome) {
         Some(SnapshotOutcome::Saved) => {
             "Saved data was not rolled back automatically (you can restore the pre-update snapshot under Data if needed)."
         }
-        Some(SnapshotOutcome::Failed) => {
+        Some(SnapshotOutcome::Failed | SnapshotOutcome::Skipped) => {
             "Saved data was not rolled back, and no snapshot was saved before this update."
         }
         _ => "Saved data was not rolled back.",
@@ -374,6 +411,7 @@ async fn apply_v2_candidate_with_runtime(
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
     progress: Option<&crate::builder::BuildProgressHandle>,
+    policy: SnapshotPolicy,
 ) -> Result<Project, String> {
     let installed = previous
         .installed
@@ -387,7 +425,7 @@ async fn apply_v2_candidate_with_runtime(
         .and_then(|rev| crate::revisions::revision_source_dir(store, &previous.id, rev))
         .unwrap_or_else(|| snapshot_dir.clone());
 
-    let (was_running, captured) = if installed.manifest.is_v2() {
+    let (was_running, (snapshot, proceed)) = if installed.manifest.is_v2() {
         let prev_plan = crate::compose::compile_app_plan(
             &installed.manifest,
             &prev_source_dir,
@@ -403,14 +441,14 @@ async fn apply_v2_candidate_with_runtime(
                 .running_address(store, current.status.url.as_deref())?;
             crate::orchestrator::stop_plan(rt, &previous.id, &prev_plan).await?;
         }
-        let captured = crate::data_snapshots::capture_pre_update_v2_with_runtime(
+        let capture = crate::data_snapshots::capture_pre_update_v2_with_runtime(
             store,
             rt,
             &previous,
             &prev_source_dir,
-        )
-        .await;
-        (running, captured)
+        );
+        let taken = take_snapshot(store, &previous.id, policy, progress, capture).await;
+        (running, taken)
     } else {
         let previous_target =
             Target::managed(&installed.manifest, &previous.id, &installed.image_id)?
@@ -424,17 +462,31 @@ async fn apply_v2_candidate_with_runtime(
         }
         let _ = pocket::stop_target_with_runtime(rt, &previous_target).await?;
         pocket::remove_target_with_runtime(rt, &previous_target).await?;
-        let captured = crate::data_snapshots::capture_pre_update_with_runtime(
+        let capture = crate::data_snapshots::capture_pre_update_with_runtime(
             store,
             rt,
             &previous,
             &previous_target,
-        )
-        .await;
-        (running, captured)
+        );
+        let taken = take_snapshot(store, &previous.id, policy, progress, capture).await;
+        (running, taken)
     };
-    let snapshot =
-        crate::data_snapshots::record_attempt(store, &previous.id, captured, progress).await;
+    if let Err(cause) = proceed {
+        return Err(restore_v2_after_failure(
+            store,
+            rt,
+            &previous,
+            &prev_source_dir,
+            &next,
+            &snapshot_dir,
+            was_running,
+            values,
+            staging_dir,
+            Some(&snapshot),
+            cause,
+        )
+        .await);
+    }
 
     if was_running {
         if let Some(p) = progress {
@@ -569,7 +621,16 @@ pub(crate) async fn apply_candidate_with_runtime(
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
 ) -> Result<Project, String> {
-    apply_candidate_with_progress(store, rt, candidate, values, staging_dir, None).await
+    apply_candidate_with_progress(
+        store,
+        rt,
+        candidate,
+        values,
+        staging_dir,
+        None,
+        SnapshotPolicy::Required,
+    )
+    .await
 }
 
 /// Same as [`apply_candidate_with_runtime`], streaming startup/health progress
@@ -582,6 +643,7 @@ pub(crate) async fn apply_candidate_with_progress(
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
     progress: Option<&crate::builder::BuildProgressHandle>,
+    policy: SnapshotPolicy,
 ) -> Result<Project, String> {
     let root = store.root().to_path_buf();
     let (previous, next) =
@@ -589,23 +651,66 @@ pub(crate) async fn apply_candidate_with_progress(
             .await
             .map_err(|_| "preparing the installed revision was interrupted".to_owned())??;
 
-    let Some(installed) = previous.installed.as_ref() else {
+    if previous.installed.is_none() {
         let saved = save_installation(store, &previous, next).await?;
         if let Some(p) = progress {
             p.mark_succeeded();
         }
         return Ok(saved);
-    };
+    }
+    let id = previous.id.clone();
+    // An engine that is already unreachable leaves nothing to recover.
+    let containers = format!("{}{id}", pocket::MANAGED_NAME_PREFIX);
+    rt.list_containers(Some(&containers)).await?;
+    crate::backup_v2::write_tx_journal(store, &crate::backup_v2::update_in_progress(&id))?;
+    let result = Box::pin(apply_over_installed(
+        store,
+        rt,
+        &previous,
+        &next,
+        values,
+        staging_dir,
+        progress,
+        policy,
+    ))
+    .await;
+    // If the engine went away, the new version may still be there. Keeping the
+    // journal makes the next start undo it.
+    if result.is_ok() || rt.list_containers(Some(&containers)).await.is_ok() {
+        if let Err(error) = crate::backup_v2::clear_tx_journal(store, &id) {
+            eprintln!("pockets: {error}");
+        }
+    }
+    result
+}
+
+/// Replaces an installed version. The caller journals the update around this.
+#[allow(clippy::too_many_arguments)]
+async fn apply_over_installed(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    previous: &Project,
+    next: &Project,
+    values: &crate::runtime_env::Values,
+    staging_dir: &Path,
+    progress: Option<&crate::builder::BuildProgressHandle>,
+    policy: SnapshotPolicy,
+) -> Result<Project, String> {
+    let installed = previous
+        .installed
+        .as_ref()
+        .ok_or("missing previous installed revision")?;
     let replacement = next.installed.as_ref().ok_or("the update has no image")?;
     if installed.manifest.is_v2() || replacement.manifest.is_v2() {
         return Box::pin(apply_v2_candidate_with_runtime(
             store,
             rt,
-            previous,
-            next,
+            previous.clone(),
+            next.clone(),
             values,
             staging_dir,
             progress,
+            policy,
         ))
         .await;
     }
@@ -616,14 +721,10 @@ pub(crate) async fn apply_candidate_with_progress(
         .with_network_mode(next.network_mode)
         .with_memory_limit_bytes(next.memory_limit_bytes);
     let current = pocket::inspect_target_with_runtime(rt, &previous_target).await?;
-    if current.state == PocketState::Running {
-        crate::local_sites::Site::Managed(&previous)
+    let was_running = current.state == PocketState::Running;
+    if was_running {
+        crate::local_sites::Site::Managed(previous)
             .running_address(store, current.url.as_deref())?;
-        if let Some(p) = progress {
-            p.mark_running();
-            p.set_step("Starting updated Pocket and checking health");
-            p.append_line("[pockets] Starting updated Pocket and checking health...");
-        }
     }
     let snapshot = std::sync::OnceLock::new();
     let receipt = pocket::replace_target_with_runtime(
@@ -634,17 +735,21 @@ pub(crate) async fn apply_candidate_with_progress(
         staging_dir,
         progress,
         || async {
-            let captured = crate::data_snapshots::capture_pre_update_with_runtime(
+            let capture = crate::data_snapshots::capture_pre_update_with_runtime(
                 store,
                 rt,
-                &previous,
+                previous,
                 &previous_target,
-            )
-            .await;
-            let attempt =
-                crate::data_snapshots::record_attempt(store, &previous.id, captured, progress)
-                    .await;
+            );
+            let (attempt, proceed) =
+                take_snapshot(store, &previous.id, policy, progress, capture).await;
             let _ = snapshot.set(attempt);
+            if let Some(p) = progress.filter(|_| was_running && proceed.is_ok()) {
+                p.mark_running();
+                p.set_step("Starting updated Pocket and checking health");
+                p.append_line("[pockets] Starting updated Pocket and checking health...");
+            }
+            proceed
         },
     )
     .await?;
@@ -687,7 +792,7 @@ pub(crate) async fn apply_candidate_with_progress(
         )
         .await);
     }
-    match save_installation(store, &previous, next).await {
+    match save_installation(store, previous, next.clone()).await {
         Ok(project) => {
             if let Some(p) = progress {
                 if receipt.was_running {
@@ -713,10 +818,14 @@ pub(crate) async fn apply_candidate_with_progress(
 }
 
 #[cfg(test)]
+#[path = "update_safety_tests.rs"]
+mod update_safety_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fixture() -> (tempfile::TempDir, Store, Project) {
+    pub(super) fn fixture() -> (tempfile::TempDir, Store, Project) {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         std::fs::create_dir(&source).unwrap();
@@ -731,7 +840,7 @@ mod tests {
         (temp, store, project)
     }
 
-    fn candidate(project: Project, digit: char) -> BuiltCandidate {
+    pub(super) fn candidate(project: Project, digit: char) -> BuiltCandidate {
         BuiltCandidate {
             project,
             image_id: format!("sha256:{}", digit.to_string().repeat(64)),
@@ -817,7 +926,7 @@ mod tests {
         assert!(working.has_pending_changes());
     }
 
-    fn v2_fixture() -> (tempfile::TempDir, Store, Project) {
+    pub(super) fn v2_fixture() -> (tempfile::TempDir, Store, Project) {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         std::fs::create_dir(&source).unwrap();
@@ -857,7 +966,7 @@ compose:
         (temp, store, project)
     }
 
-    fn v2_candidate(project: Project, digit: char) -> BuiltCandidate {
+    pub(super) fn v2_candidate(project: Project, digit: char) -> BuiltCandidate {
         let digest = format!("sha256:{}", digit.to_string().repeat(64));
         let mut service_images = std::collections::BTreeMap::new();
         service_images.insert("web".to_owned(), digest.clone());
@@ -965,7 +1074,7 @@ exit 0
         (bin, record, started_marker)
     }
 
-    fn spawn_health_server_on_marker(
+    pub(super) fn spawn_health_server_on_marker(
         port: u16,
         marker: std::path::PathBuf,
     ) -> tokio::task::JoinHandle<()> {
@@ -1103,115 +1212,6 @@ exit 0
             !log.lines().any(|l| l.starts_with("run ")),
             "stopped v2 pocket must stay stopped after update; got:\n{log}"
         );
-    }
-
-    /// Every update route keeps going after a failed snapshot and records it.
-    #[tokio::test]
-    async fn updates_continue_after_a_failed_snapshot_and_record_the_result() {
-        use crate::data_snapshots::last_attempt;
-        for v2 in [false, true] {
-            let (temp, store, project) = if v2 { v2_fixture() } else { fixture() };
-            let build = |project, digit| {
-                if v2 {
-                    v2_candidate(project, digit)
-                } else {
-                    candidate(project, digit)
-                }
-            };
-            let project = if v2 {
-                // The shared fixture has no volume to snapshot.
-                let source = temp.path().join("source");
-                let compose = std::fs::read_to_string(source.join("compose.yaml")).unwrap();
-                std::fs::write(
-                    source.join("compose.yaml"),
-                    format!("{compose}    volumes:\n      - data:/data\nvolumes:\n  data:\n"),
-                )
-                .unwrap();
-                crate::revisions::publish_working(&store, &project.id, &source, "Add data").unwrap()
-            } else {
-                project
-            };
-            let missing = Path::new("/missing-podman");
-            let installed = apply_candidate(&store, missing, build(project, 'a'))
-                .await
-                .unwrap();
-            assert!(
-                last_attempt(&store, &installed.id).is_none(),
-                "a first install has nothing to report"
-            );
-
-            let volume = if v2 {
-                let plan = crate::compose::compile_app_plan(
-                    installed.installed_manifest(),
-                    &store.source_path(&installed.id).unwrap(),
-                    &Default::default(),
-                    crate::compose::CompileMode::StaticValidation,
-                )
-                .unwrap();
-                let name = plan.volumes.keys().next().expect("fixture has a volume");
-                crate::orchestrator::service_volume_name(&installed.id, name)
-            } else {
-                format!("{}{}-data", pocket::MANAGED_NAME_PREFIX, installed.id)
-            };
-            let ownership = crate::orchestrator::project_ownership_value(&installed.id);
-            let fail = temp.path().join("fail-export");
-            std::fs::write(&fail, "").unwrap();
-            let bin = temp.path().join("stopped-podman");
-            std::fs::write(
-                &bin,
-                format!(
-                    r#"#!/bin/sh
-case "$1 $2" in
-  "volume ls") printf '[{{"Name":"{volume}"}}]' ;;
-  "volume inspect") printf '[{{"Name":"{volume}","Labels":{{"{label}":"{ownership}"}}}}]' ;;
-  "volume export")
-    if [ -f '{fail}' ]; then printf 'no space left on device' >&2; exit 1; fi
-    head -c 2048 /dev/zero ;;
-  *) printf '[]' ;;
-esac
-"#,
-                    label = pocket::OWNERSHIP_LABEL,
-                    fail = fail.display(),
-                ),
-            )
-            .unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-
-            let source = temp.path().join("source");
-            let mut previous = None;
-            for (digit, expected) in [
-                ('b', SnapshotOutcome::Failed),
-                ('c', SnapshotOutcome::Saved),
-            ] {
-                std::fs::write(source.join("index.html"), format!("<h1>{digit}</h1>")).unwrap();
-                let working =
-                    crate::revisions::publish_working(&store, &installed.id, &source, "Edit")
-                        .unwrap();
-                let updated = apply_candidate(&store, &bin, build(working, digit))
-                    .await
-                    .unwrap_or_else(|error| panic!("v2={v2}: update must continue: {error}"));
-                assert!(!updated.has_pending_changes());
-                let attempt = last_attempt(&store, &installed.id)
-                    .unwrap_or_else(|| panic!("v2={v2}: result must be recorded"));
-                assert_eq!(attempt.outcome, expected, "v2={v2}: {attempt:?}");
-                assert_eq!(attempt.error.is_some(), expected == SnapshotOutcome::Failed);
-                assert_ne!(previous, Some(attempt.id.clone()));
-                previous = Some(attempt.id);
-                let _ = std::fs::remove_file(&fail);
-            }
-            assert_eq!(
-                crate::data_snapshots::list(&store, &installed.id)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            crate::data_snapshots::remove_all(&store, &installed.id).unwrap();
-            assert!(last_attempt(&store, &installed.id).is_none());
-        }
     }
 
     #[test]
@@ -1375,6 +1375,7 @@ exit 0
             &Default::default(),
             temp.path(),
             Some(&progress),
+            SnapshotPolicy::BestEffort,
         )
         .await
         .expect_err("crashed replacement must fail update and roll back");

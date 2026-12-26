@@ -2,8 +2,9 @@
 //!
 //! Before replacing an installed Pocket container on Update, Pockets exports a
 //! `.tar` snapshot of its Podman data volume under `<data_dir>/backups/<id>/`
-//! (owner-only `0700` dir / `0600` files, capped at 500 MiB, retaining the last
-//! 3 snapshots). If a code update introduces an incompatible database schema
+//! (owner-only `0700` dir / `0600` files, capped at 4 GiB, retaining the last
+//! 2 snapshots). An update stops if its snapshot fails, unless the owner chose to
+//! go ahead without one. If a code update introduces an incompatible database schema
 //! change, the user can restore data from a pre-update snapshot in one click.
 
 use std::path::{Path, PathBuf};
@@ -15,12 +16,14 @@ use uuid::Uuid;
 use crate::pocket::{self, Target};
 use crate::projects::{validate_project_id, Project, Store};
 
-/// Maximum volume export size for automatic pre-update snapshots (500 MiB).
-/// Larger volumes are skipped with a warning; manual backups still support 4 GiB.
-pub const MAX_AUTO_SNAPSHOT_BYTES: u64 = 500 * 1024 * 1024;
+/// Maximum size of an automatic pre-update snapshot, the same as a manual backup.
+pub const MAX_AUTO_SNAPSHOT_BYTES: u64 = pocket::MAX_BACKUP_ARCHIVE_BYTES;
+
+/// Disk space a snapshot never uses, so the computer keeps working.
+const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Number of automatic pre-update snapshots retained per Pocket.
-pub const MAX_RETAINED_SNAPSHOTS: usize = 3;
+pub const MAX_RETAINED_SNAPSHOTS: usize = 2;
 
 const INDEX_FILE: &str = "snapshots.json";
 const MAX_INDEX_BYTES: usize = 64 * 1024;
@@ -51,7 +54,20 @@ pub enum SnapshotOutcome {
     Saved,
     /// No data exists that Pockets snapshots automatically.
     NothingToSave,
+    /// The owner chose to update without one.
+    Skipped,
     Failed,
+}
+
+/// Whether an update may go ahead without a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotPolicy {
+    /// A failed snapshot stops the update.
+    Required,
+    /// Try to save one, but continue without it.
+    BestEffort,
+    /// The owner chose to update without one, this time only.
+    Skip,
 }
 
 /// The snapshot result of a Pocket's most recent update, kept beside its
@@ -64,6 +80,9 @@ pub struct SnapshotAttempt {
     pub outcome: SnapshotOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The failure stopped the update, leaving the installed version as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_stopped: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -379,7 +398,14 @@ pub(crate) async fn capture_pre_update_with_runtime(
     project: &Project,
     target: &Target,
 ) -> Result<Option<DataSnapshot>, String> {
-    capture_pre_update_with_limit(store, rt, project, target, MAX_AUTO_SNAPSHOT_BYTES).await
+    if project.installed_manifest().is_v2() {
+        let source_dir = crate::project_lifecycle::installed_snapshot_dir(store, project)?;
+        return capture_pre_update_v2_with_runtime(store, rt, project, &source_dir).await;
+    }
+    let limit = snapshot_limit(free_bytes(&backups_root(store)), 1);
+    capture_pre_update_with_limit(store, rt, project, target, limit)
+        .await
+        .map_err(|err| explain_size_error(err, limit))
 }
 
 pub(crate) async fn capture_pre_update_v2_with_runtime(
@@ -388,7 +414,11 @@ pub(crate) async fn capture_pre_update_v2_with_runtime(
     project: &Project,
     source_dir: &Path,
 ) -> Result<Option<DataSnapshot>, String> {
-    capture_pre_update_v2_with_limit(store, rt, project, source_dir, MAX_AUTO_SNAPSHOT_BYTES).await
+    // Volumes are staged beside the finished bundle until it is packed.
+    let limit = snapshot_limit(free_bytes(&backups_root(store)), 2);
+    capture_pre_update_v2_with_limit(store, rt, project, source_dir, limit)
+        .await
+        .map_err(|err| explain_size_error(err, limit))
 }
 
 async fn capture_pre_update_v2_with_limit(
@@ -496,12 +526,6 @@ async fn capture_pre_update_with_limit(
     target: &Target,
     max_bytes: u64,
 ) -> Result<Option<DataSnapshot>, String> {
-    if project.installed_manifest().is_v2() {
-        let snapshot_dir = crate::project_lifecycle::installed_snapshot_dir(store, project)?;
-        return capture_pre_update_v2_with_limit(store, rt, project, &snapshot_dir, max_bytes)
-            .await;
-    }
-
     if !pocket::has_owned_volume_with_runtime(rt, target).await? {
         return Ok(None);
     }
@@ -557,6 +581,93 @@ async fn capture_pre_update_with_limit(
     Ok(Some(snapshot))
 }
 
+/// The largest snapshot allowed when the disk has `free` bytes left and saving
+/// one briefly needs room for `copies` of it.
+fn snapshot_limit(free: Option<u64>, copies: u64) -> u64 {
+    free.map_or(MAX_AUTO_SNAPSHOT_BYTES, |free| {
+        (free.saturating_sub(DISK_RESERVE_BYTES) / copies).min(MAX_AUTO_SNAPSHOT_BYTES)
+    })
+}
+
+/// Says whether data was too big for the fixed limit or for the disk.
+fn explain_size_error(error: String, limit: u64) -> String {
+    let too_big = [
+        "exceeds the maximum supported size",
+        "total size limit",
+        "limit including archive overhead",
+        "Automatic pre-update snapshot exceeded",
+    ];
+    if !too_big.iter().any(|text| error.contains(text)) {
+        error
+    } else if limit < MAX_AUTO_SNAPSHOT_BYTES {
+        format!(
+            "There is not enough free disk space: this Pocket's data needs more than the {} MiB available for a snapshot. Free up some space and try again.",
+            limit / (1024 * 1024)
+        )
+    } else {
+        format!(
+            "This Pocket's data is larger than the {} GiB snapshot limit.",
+            MAX_AUTO_SNAPSHOT_BYTES / (1024 * 1024 * 1024)
+        )
+    }
+}
+
+/// Free bytes for this user on the disk holding `path` or its nearest
+/// existing parent, or `None` if that cannot be measured.
+fn free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let existing = path.ancestors().find(|dir| dir.exists())?;
+        let path = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `path` is NUL-terminated and `stats` is a valid out-pointer,
+        // read only after the call reports that it filled it in.
+        let stats = unsafe {
+            if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+                return None;
+            }
+            stats.assume_init()
+        };
+        #[allow(clippy::unnecessary_cast)] // Field widths differ by platform.
+        Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Removes archives an interrupted snapshot left half-written. Finished
+/// snapshots never use these names.
+pub(crate) fn sweep_partial_archives(data_dir: &Path) {
+    let Ok(projects) = std::fs::read_dir(data_dir.join("backups")) else {
+        return;
+    };
+    for dir in projects.flatten().filter(|entry| {
+        entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|id| validate_project_id(id).is_ok())
+    }) {
+        for entry in std::fs::read_dir(dir.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            let partial = name
+                .to_str()
+                .is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp"));
+            if partial && is_regular_file(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 async fn archive_size(archive: &Path) -> Result<u64, String> {
     match tokio::fs::metadata(archive).await {
         Ok(meta) => Ok(meta.len()),
@@ -568,14 +679,20 @@ async fn archive_size(archive: &Path) -> Result<u64, String> {
 }
 
 /// Records what happened to an update's automatic snapshot and reports it in
-/// the update log. The update continues whatever the result was.
+/// the update log. Under [`SnapshotPolicy::Required`] a failure stops the update.
 pub(crate) async fn record_attempt(
     store: &Store,
     project_id: &str,
     result: Result<Option<DataSnapshot>, String>,
+    policy: SnapshotPolicy,
     progress: Option<&crate::builder::BuildProgressHandle>,
 ) -> SnapshotAttempt {
     let (outcome, error, line) = match result {
+        _ if policy == SnapshotPolicy::Skip => (
+            SnapshotOutcome::Skipped,
+            None,
+            "Updating without a data snapshot, as requested.".to_owned(),
+        ),
         Ok(Some(_)) => (
             SnapshotOutcome::Saved,
             None,
@@ -587,10 +704,13 @@ pub(crate) async fn record_attempt(
             "No data to snapshot.".to_owned(),
         ),
         Err(err) => {
-            eprintln!(
-                "pockets: skipped automatic pre-update data snapshot for {project_id}: {err}"
-            );
-            let line = format!("Data snapshot failed; continuing without one: {err}");
+            eprintln!("pockets: automatic pre-update data snapshot failed for {project_id}: {err}");
+            let next = if policy == SnapshotPolicy::Required {
+                "stopping the update"
+            } else {
+                "continuing without one"
+            };
+            let line = format!("Data snapshot failed; {next}: {err}");
             let error = err.chars().take(MAX_ATTEMPT_ERROR_CHARS).collect();
             (SnapshotOutcome::Failed, Some(error), line)
         }
@@ -606,6 +726,7 @@ pub(crate) async fn record_attempt(
             .unwrap_or(0),
         outcome,
         error,
+        update_stopped: outcome == SnapshotOutcome::Failed && policy == SnapshotPolicy::Required,
     };
     let saved = match project_backup_dir(store, project_id) {
         Ok(dir) => {
@@ -710,7 +831,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn pre_update_snapshots_retain_latest_three_and_enforce_size_cap() {
+    async fn pre_update_snapshots_retain_the_latest_two_and_enforce_size_cap() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("projects"));
         let project = sample_project(&store);
@@ -732,12 +853,11 @@ exit 1
         }
 
         let listed = list(&store, &project.id).unwrap();
-        assert_eq!(listed.len(), MAX_RETAINED_SNAPSHOTS);
-        assert!(
-            archive_path(&store, &project.id, &ids[0]).is_err(),
-            "oldest snapshot must be pruned from disk"
-        );
-        assert!(archive_path(&store, &project.id, &ids[3]).is_ok());
+        assert_eq!(listed.len(), 2);
+        for (n, id) in ids.iter().enumerate() {
+            let kept = archive_path(&store, &project.id, id).is_ok();
+            assert_eq!(kept, n >= 2, "only the latest two stay on disk");
+        }
 
         // Oversized volume is rejected cleanly without writing a stale archive.
         let rt = crate::engine::ContainerRuntime::podman(&bin);
@@ -756,6 +876,55 @@ exit 1
         // Project deletion cleans up all stored snapshots.
         remove_all(&store, &project.id).unwrap();
         assert!(list(&store, &project.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_snapshot_limit_is_4_gib_unless_the_disk_has_less_room() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(snapshot_limit(Some(100 * GIB), 1), 4 * GIB);
+        assert_eq!(snapshot_limit(None, 1), 4 * GIB);
+        assert_eq!(
+            snapshot_limit(Some(2 * GIB), 1),
+            2 * GIB - DISK_RESERVE_BYTES
+        );
+        // A multi-volume snapshot is staged first, so it needs room twice.
+        assert_eq!(
+            snapshot_limit(Some(2 * GIB), 2),
+            (2 * GIB - DISK_RESERVE_BYTES) / 2
+        );
+        assert_eq!(snapshot_limit(Some(1024), 1), 0);
+
+        let too_big = "Backup archive exceeds the maximum supported size of 9 bytes.";
+        let full = explain_size_error(too_big.to_owned(), 4 * GIB);
+        assert!(full.contains("4 GiB"), "{full}");
+        let short = explain_size_error(too_big.to_owned(), GIB);
+        assert!(short.contains("free disk space"), "{short}");
+        assert_eq!(
+            explain_size_error("engine error".to_owned(), GIB),
+            "engine error"
+        );
+
+        let here = tempfile::tempdir().unwrap();
+        assert!(free_bytes(here.path()).is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn startup_removes_half_written_archives_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("backups").join("a".repeat(32));
+        seed_archive(&dir, &"b".repeat(32), &complete_tar(1));
+        let partial = [
+            ".pockets-export-1-2.tmp".to_owned(),
+            format!(".{}.tar.x.tmp", "c".repeat(32)),
+        ];
+        for name in &partial {
+            std::fs::write(dir.join(name), "cut short").unwrap();
+        }
+        std::fs::write(dir.join(INDEX_FILE), "{}").unwrap();
+        sweep_partial_archives(temp.path());
+        assert!(partial.iter().all(|name| !dir.join(name).exists()));
+        assert!(dir.join(format!("{}.tar", "b".repeat(32))).exists());
+        assert!(dir.join(INDEX_FILE).exists());
     }
 
     /// The smallest archive a complete tar writer produces, tagged by `fill`.

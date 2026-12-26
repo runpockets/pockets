@@ -512,6 +512,42 @@ pub async fn stop_plan(
     inspect_plan(rt, project_id, plan).await
 }
 
+/// Stops and removes every installed container of a Pocket, whichever version
+/// created it, along with their injected secrets. Volumes are never touched.
+pub(crate) async fn remove_project_containers(
+    rt: &ContainerRuntime,
+    project_id: &str,
+) -> Result<(), String> {
+    validate_project_id(project_id)?;
+    let ownership = project_ownership_value(project_id);
+    let single = format!("{MANAGED_NAME_PREFIX}{project_id}");
+    let services = format!("{single}-");
+    for row in rt.list_containers(Some(&format!("^{single}"))).await? {
+        let Some(name) = row
+            .names
+            .iter()
+            .map(|name| name.trim_start_matches('/'))
+            .find(|name| *name == single || name.starts_with(&services))
+        else {
+            continue;
+        };
+        if let Some(found) = inspect_owned_service(rt, name, &ownership).await? {
+            if found.running || found.restarting {
+                rt.stop_container(&found.id, 10).await?;
+            }
+            rt.remove_container(&found.id, true).await?;
+        }
+    }
+    if rt.kind() == EngineKind::Podman {
+        let scope = crate::runtime_env::Scope::new(
+            project_id,
+            crate::runtime_settings::Environment::Installed,
+        )?;
+        let _ = crate::runtime_env::clear(rt.binary(), &scope).await;
+    }
+    Ok(())
+}
+
 /// Stops all containers, removes owned networks and **managed** volumes,
 /// leaving user-selected host storage and external folders untouched.
 pub async fn delete_plan_resources(

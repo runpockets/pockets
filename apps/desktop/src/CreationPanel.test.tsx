@@ -2680,6 +2680,80 @@ describe("CreationPanel page modes", () => {
     },
   );
 
+  it("offers a one-time update without a snapshot after a stopped update", async () => {
+    let project: object = {
+      ...INSTALLED,
+      installed: {
+        imageId: INSTALLED.builtImageId,
+        manifest: INSTALLED.manifest,
+        sourceDigest: `sha256:${"d".repeat(64)}`,
+      },
+      lastSnapshot: {
+        id: "stopped",
+        atSeconds: 1,
+        outcome: "failed",
+        error: "Not enough free disk space.",
+        updateStopped: true,
+      },
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [project];
+      if (cmd === "project_status")
+        return { state: "stopped", ready: false, url: null, message: "" };
+      if (cmd === "project_build_status")
+        return { state: "idle", log: "", truncated: false, error: null };
+      if (cmd === "build_project") {
+        project = {
+          ...project,
+          lastSnapshot: { id: "next", atSeconds: 2, outcome: "skipped" },
+        };
+        return project;
+      }
+      return null;
+    });
+    const { container } = render(
+      <CreationPanel runtimeReady={true} page="live" />,
+    );
+    const card = await within(container).findByRole("article", {
+      name: "Timer Pocket",
+    });
+    const builds = () =>
+      invokeMock.mock.calls.filter(([cmd]) => cmd === "build_project");
+
+    // Still offered after a reload, with the reason.
+    expect(
+      await within(card).findByText(/stopped the last update.*free disk space/),
+    ).toBeTruthy();
+    const offer = within(card).getByRole("button", {
+      name: "Update without a snapshot…",
+    });
+    fireEvent.click(offer);
+    let dialog = screen.getByRole("dialog", { name: /without a snapshot/ });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(builds()).toHaveLength(0);
+
+    fireEvent.click(offer);
+    dialog = screen.getByRole("dialog", { name: /without a snapshot/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Update without a snapshot" }),
+    );
+    expect(
+      await within(card).findByText(/chose to go ahead without one/),
+    ).toBeTruthy();
+    expect(builds()).toEqual([
+      ["build_project", { id: INSTALLED.id, withoutSnapshot: true }],
+    ]);
+    expect(
+      within(card).queryByRole("button", { name: /without a snapshot/ }),
+    ).toBeNull();
+
+    // The next update asks for a snapshot again.
+    fireEvent.click(within(card).getByRole("button", { name: /Update/ }));
+    await waitFor(() => expect(builds()).toHaveLength(2));
+    expect(builds()[1]).toEqual(["build_project", { id: INSTALLED.id }]);
+  });
+
   it.each([
     ["failed", true],
     ["saved", false],
