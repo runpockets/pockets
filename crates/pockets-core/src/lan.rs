@@ -533,9 +533,12 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let port = upstream.local_addr().unwrap().port();
-            let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap()
+            // Below every system's automatic range, so no parallel test can be
+            // given this port while the share is paused.
+            let first = 20_000 + (std::process::id() % 10_000) as u16;
+            let addr = (first..first + 100)
+                .find_map(|port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+                .expect("a free port")
                 .local_addr()
                 .unwrap();
             let shares = LanShares::default();
