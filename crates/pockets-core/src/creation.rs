@@ -240,6 +240,7 @@ pub async fn list_projects(ctx: &AppContext) -> Result<Vec<ProjectView>, String>
                 };
                 let image_update_pending = image_update_pending(&store, &project).unwrap_or(false);
                 ProjectView {
+                    last_snapshot: crate::data_snapshots::last_attempt(&store, &project.id),
                     image_update_pending,
                     project,
                     development_linked,
@@ -271,6 +272,9 @@ pub struct ProjectView {
     pub unsynced_changes: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub image_update_pending: bool,
+    /// Whether the most recent update saved a data snapshot first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_snapshot: Option<crate::data_snapshots::SnapshotAttempt>,
     pub ready_to_build: bool,
     pub placeholder_containerfile: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

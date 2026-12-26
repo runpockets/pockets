@@ -11,6 +11,31 @@ export interface DataSnapshot {
   version?: string | null;
   revisionId?: string | null;
   reason: string;
+  /** Found on disk after the snapshot list was lost or damaged. */
+  recovered?: boolean;
+}
+
+/** What happened to the automatic snapshot during the most recent update. */
+export interface SnapshotAttempt {
+  id: string;
+  atSeconds: number;
+  outcome: "saved" | "nothingToSave" | "failed";
+  error?: string | null;
+}
+
+/** Describes a snapshot result; `update` is "this update" or "the last update". */
+export function describeSnapshot(
+  { outcome, error }: SnapshotAttempt,
+  update: string,
+): string {
+  switch (outcome) {
+    case "saved":
+      return `A data snapshot was saved before ${update}.`;
+    case "nothingToSave":
+      return `There was nothing to save automatically before ${update}.`;
+    case "failed":
+      return `The data snapshot before ${update} failed, so changes that update made to saved data can't be undone. ${error ?? ""}`.trim();
+  }
 }
 
 export interface RestoreSnapshotResult {
@@ -40,6 +65,7 @@ interface PreUpdateSnapshotsProps {
   projectId: string;
   open: boolean;
   installedDigest: string | null;
+  lastSnapshot?: SnapshotAttempt | null;
   runtimeReady: boolean;
   busy: boolean;
   onRestored: (result: RestoreSnapshotResult) => void;
@@ -53,6 +79,7 @@ export function PreUpdateSnapshots({
   projectId,
   open,
   installedDigest,
+  lastSnapshot,
   runtimeReady,
   busy,
   onRestored,
@@ -133,18 +160,34 @@ export function PreUpdateSnapshots({
         {loading && <span className="hint">Loading…</span>}
       </div>
 
+      {lastSnapshot && (
+        <p className={lastSnapshot.outcome === "failed" ? "error" : "hint"}>
+          {describeSnapshot(lastSnapshot, "the last update")}
+        </p>
+      )}
+
       {error && (
         <p className="error" role="alert">
           {error}
         </p>
       )}
 
-      {snapshots !== null && snapshots.length === 0 && !error && (
+      {snapshots?.some((snap) => snap.recovered) && (
         <p className="hint">
-          Automatic pre-update data snapshots appear here after your first
-          Update (up to 500 MiB, last 3 kept).
+          Pockets&apos; list of snapshots was damaged, so it looked for saved
+          files. It keeps recovered snapshots until you delete this Pocket.
         </p>
       )}
+
+      {snapshots !== null &&
+        snapshots.length === 0 &&
+        !error &&
+        !lastSnapshot && (
+          <p className="hint">
+            Automatic pre-update data snapshots appear here after your first
+            Update (up to 500 MiB, last 3 kept).
+          </p>
+        )}
 
       {snapshots !== null && snapshots.length > 0 && (
         <ul className="creation-snapshots-list">

@@ -117,4 +117,64 @@ describe("PreUpdateSnapshots", () => {
     });
     expect(onRestored).toHaveBeenCalledWith(restoreResult);
   });
+
+  it.each([
+    ["saved", null, /data snapshot was saved before the last update/],
+    [
+      "nothingToSave",
+      null,
+      /nothing to save automatically before the last update/,
+    ],
+    [
+      "failed",
+      "no space left on device",
+      /before the last update failed.*no space left on device/,
+    ],
+  ] as const)(
+    "keeps showing a %s snapshot result from the last update",
+    async (outcome, error, expected) => {
+      invokeMock.mockResolvedValueOnce([]);
+      render(
+        <PreUpdateSnapshots
+          projectId="0123456789abcdef0123456789abcdef"
+          open={true}
+          installedDigest="digest-1"
+          lastSnapshot={{ id: "a1", atSeconds: 1730000000, outcome, error }}
+          runtimeReady={true}
+          busy={false}
+          onRestored={() => {}}
+        />,
+      );
+      expect((await screen.findByText(expected)).className).toContain(
+        outcome === "failed" ? "error" : "hint",
+      );
+      // The first-update explainer would contradict a recorded result.
+      await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+      expect(screen.queryByText(/after your first Update/)).toBeNull();
+    },
+  );
+
+  it("explains snapshots recovered after the list was damaged", async () => {
+    invokeMock.mockResolvedValueOnce([
+      {
+        id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        createdAtSeconds: 1730000000,
+        bytes: 4096,
+        reason: "Recovered snapshot",
+        recovered: true,
+      },
+    ]);
+    render(
+      <PreUpdateSnapshots
+        projectId="0123456789abcdef0123456789abcdef"
+        open={true}
+        installedDigest="digest-1"
+        runtimeReady={true}
+        busy={false}
+        onRestored={() => {}}
+      />,
+    );
+    expect(await screen.findByText("Recovered snapshot")).toBeTruthy();
+    expect(screen.getByText(/list of snapshots was damaged/)).toBeTruthy();
+  });
 });

@@ -45,8 +45,10 @@ import {
 } from "./memoryBudget";
 import { MemoryWarningModal } from "./MemoryWarningModal";
 import {
+  describeSnapshot,
   PreUpdateSnapshots,
   type RestoreSnapshotResult,
+  type SnapshotAttempt,
 } from "./PreUpdateSnapshots";
 import {
   QrCodeSvg,
@@ -174,6 +176,8 @@ export interface Project {
   /** Non-null when Live Preview is unsupported for this Pocket (e.g. Compose /
    *  v1alpha2, non-root-server.js stack, or package.json dependencies). */
   previewUnavailableReason?: string | null;
+  /** Whether the most recent update saved a data snapshot first. */
+  lastSnapshot?: SnapshotAttempt | null;
   manifest: ProjectManifest;
   phase: "draft" | "installed";
   /** Parent lineage, stamped natively only when this draft was imported as
@@ -346,6 +350,8 @@ interface ActiveBuild {
   running: boolean;
   status: BuildStatus | null;
   error: string | null;
+  /** The snapshot result on record before this build, to spot a new one. */
+  previousSnapshotId?: string;
 }
 
 function LiveUpdateProgress({ status }: { status: BuildStatus | null }) {
@@ -1342,6 +1348,7 @@ export default function CreationPanel({
         running: true,
         status: null,
         error: null,
+        previousSnapshotId: project.lastSnapshot?.id,
       });
 
       // Only one status read is ever in flight, so responses arrive in order
@@ -1441,6 +1448,10 @@ export default function CreationPanel({
         }
       } catch (err) {
         await finish(errorMessage(err));
+        // A failed update may still have tried to save a snapshot.
+        if (isBuilt(project) && seq === buildSeqRef.current) {
+          await refresh(true);
+        }
         if (isBuilt(project) && runtimeReady && seq === buildSeqRef.current) {
           await loadStatus(project.id);
         }
@@ -3305,6 +3316,13 @@ function ProjectCard({
   // The build promise only resolves with the persisted installed record, so
   // a settled, non-failed run is a success.
   const succeeded = build !== null && !build.running && !failed;
+  const updateSnapshot =
+    build !== null &&
+    !build.running &&
+    project.lastSnapshot &&
+    project.lastSnapshot.id !== build.previousSnapshotId
+      ? project.lastSnapshot
+      : null;
   const statusValue = status?.status === "ready" ? status.value : null;
   const running = statusValue?.state === "running";
   const degraded = statusValue?.state === "degraded";
@@ -3978,6 +3996,15 @@ function ProjectCard({
             </p>
           )}
 
+          {updateSnapshot && (
+            <p
+              className={updateSnapshot.outcome === "failed" ? "error" : "hint"}
+              role={updateSnapshot.outcome === "failed" ? "alert" : "status"}
+            >
+              {describeSnapshot(updateSnapshot, "this update")}
+            </p>
+          )}
+
           {canBuild && !runtimeReady && (
             <p className="hint">
               Building is available once the container runtime is ready.
@@ -4494,6 +4521,14 @@ function ProjectCard({
               <summary className="section-disclosure">
                 Data
                 <span className="creation-disclosure-meta">
+                  {project.lastSnapshot?.outcome === "failed" && (
+                    <>
+                      <span className="storage-meta-warn">
+                        Last snapshot failed
+                      </span>
+                      {" · "}
+                    </>
+                  )}
                   {storageTotal !== null && (
                     <>
                       <span className="creation-data-meta-size">
@@ -4657,6 +4692,7 @@ function ProjectCard({
                       projectId={project.id}
                       open={dataOpen}
                       installedDigest={installedDigest}
+                      lastSnapshot={project.lastSnapshot}
                       runtimeReady={runtimeReady}
                       busy={busy}
                       onRestored={(result) =>

@@ -46,7 +46,8 @@ installation and updates without needing a model connection for this workflow.
    are explicit deployment actions; editing source never deploys. Before
    replacing an installed container on **Update**, Pockets stops the container
    to quiesce writes and captures an automatic pre-update data volume snapshot
-   (up to 500 MiB, last 3 kept). The first install opens the Pocket's named
+   (up to 500 MiB, last 3 kept). If the snapshot fails, the update continues and
+   the result is shown on the Pocket and under **Data**. The first install opens the Pocket's named
    `.localhost` site on its assigned port. Installed-app **Open** starts the
    app and opens the same address. **Stop** retains data.
 

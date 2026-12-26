@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::creation::BuiltCandidate;
+use crate::data_snapshots::{SnapshotAttempt, SnapshotOutcome};
 use crate::pocket::{self, PocketState, ReplacementReceipt, Target};
 use crate::projects::{InstalledRevision, Phase, Project, Store};
 
@@ -174,6 +175,20 @@ async fn save_installation(
     .map_err(|_| "recording the installed revision was interrupted".to_owned())?
 }
 
+/// Tells the owner what happened to saved data after a rolled-back update,
+/// pointing to a snapshot only when this update actually saved one.
+fn saved_data_note(snapshot: Option<&SnapshotAttempt>) -> &'static str {
+    match snapshot.map(|attempt| attempt.outcome) {
+        Some(SnapshotOutcome::Saved) => {
+            "Saved data was not rolled back automatically (you can restore the pre-update snapshot under Data if needed)."
+        }
+        Some(SnapshotOutcome::Failed) => {
+            "Saved data was not rolled back, and no snapshot was saved before this update."
+        }
+        _ => "Saved data was not rolled back.",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn restore_after_failure(
     rt: &crate::engine::ContainerRuntime,
@@ -183,6 +198,7 @@ async fn restore_after_failure(
     previous_healthcheck: &str,
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
+    snapshot: Option<&SnapshotAttempt>,
     cause: String,
 ) -> String {
     let restored = pocket::restore_replacement_with_runtime(
@@ -206,7 +222,8 @@ async fn restore_after_failure(
     };
     match recovery {
         Ok(()) => format!(
-            "{cause} The previous installed version was restored. Saved data was not rolled back automatically (you can restore a pre-update snapshot under Data & Backups if needed)."
+            "{cause} The previous installed version was restored. {}",
+            saved_data_note(snapshot)
         ),
         Err(error) => format!(
             "{cause} Restoring the previous version also failed: {error}. \
@@ -248,6 +265,7 @@ async fn restore_v2_after_failure(
     was_running: bool,
     values: &crate::runtime_env::Values,
     staging_dir: &Path,
+    snapshot: Option<&SnapshotAttempt>,
     cause: String,
 ) -> String {
     // Best-effort teardown of any replacement containers before restoring the previous revision.
@@ -328,7 +346,8 @@ async fn restore_v2_after_failure(
 
     match recovery {
         Ok(()) => format!(
-            "{cause} The previous installed version was restored. Saved data was not rolled back automatically (you can restore a pre-update snapshot under Data & Backups if needed)."
+            "{cause} The previous installed version was restored. {}",
+            saved_data_note(snapshot)
         ),
         Err(error) => format!(
             "{cause} Restoring the previous version also failed: {error}. \
@@ -368,7 +387,7 @@ async fn apply_v2_candidate_with_runtime(
         .and_then(|rev| crate::revisions::revision_source_dir(store, &previous.id, rev))
         .unwrap_or_else(|| snapshot_dir.clone());
 
-    let was_running = if installed.manifest.is_v2() {
+    let (was_running, captured) = if installed.manifest.is_v2() {
         let prev_plan = crate::compose::compile_app_plan(
             &installed.manifest,
             &prev_source_dir,
@@ -384,20 +403,14 @@ async fn apply_v2_candidate_with_runtime(
                 .running_address(store, current.status.url.as_deref())?;
             crate::orchestrator::stop_plan(rt, &previous.id, &prev_plan).await?;
         }
-        if let Err(err) = crate::data_snapshots::capture_pre_update_v2_with_runtime(
+        let captured = crate::data_snapshots::capture_pre_update_v2_with_runtime(
             store,
             rt,
             &previous,
             &prev_source_dir,
         )
-        .await
-        {
-            eprintln!(
-                "pockets: skipped automatic pre-update data snapshot for {}: {err}",
-                previous.id
-            );
-        }
-        running
+        .await;
+        (running, captured)
     } else {
         let previous_target =
             Target::managed(&installed.manifest, &previous.id, &installed.image_id)?
@@ -411,21 +424,17 @@ async fn apply_v2_candidate_with_runtime(
         }
         let _ = pocket::stop_target_with_runtime(rt, &previous_target).await?;
         pocket::remove_target_with_runtime(rt, &previous_target).await?;
-        if let Err(err) = crate::data_snapshots::capture_pre_update_with_runtime(
+        let captured = crate::data_snapshots::capture_pre_update_with_runtime(
             store,
             rt,
             &previous,
             &previous_target,
         )
-        .await
-        {
-            eprintln!(
-                "pockets: skipped automatic pre-update data snapshot for {}: {err}",
-                previous.id
-            );
-        }
-        running
+        .await;
+        (running, captured)
     };
+    let snapshot =
+        crate::data_snapshots::record_attempt(store, &previous.id, captured, progress).await;
 
     if was_running {
         if let Some(p) = progress {
@@ -516,6 +525,7 @@ async fn apply_v2_candidate_with_runtime(
                 was_running,
                 values,
                 staging_dir,
+                Some(&snapshot),
                 format_unhealthy_cause(&error),
             )
             .await);
@@ -542,6 +552,7 @@ async fn apply_v2_candidate_with_runtime(
             was_running,
             values,
             staging_dir,
+            Some(&snapshot),
             format!("The updated image could not be recorded: {error}."),
         )
         .await),
@@ -614,6 +625,7 @@ pub(crate) async fn apply_candidate_with_progress(
             p.append_line("[pockets] Starting updated Pocket and checking health...");
         }
     }
+    let snapshot = std::sync::OnceLock::new();
     let receipt = pocket::replace_target_with_runtime(
         rt,
         &previous_target,
@@ -622,19 +634,17 @@ pub(crate) async fn apply_candidate_with_progress(
         staging_dir,
         progress,
         || async {
-            if let Err(err) = crate::data_snapshots::capture_pre_update_with_runtime(
+            let captured = crate::data_snapshots::capture_pre_update_with_runtime(
                 store,
                 rt,
                 &previous,
                 &previous_target,
             )
-            .await
-            {
-                eprintln!(
-                    "pockets: skipped automatic pre-update data snapshot for {}: {err}",
-                    previous.id
-                );
-            }
+            .await;
+            let attempt =
+                crate::data_snapshots::record_attempt(store, &previous.id, captured, progress)
+                    .await;
+            let _ = snapshot.set(attempt);
         },
     )
     .await?;
@@ -672,6 +682,7 @@ pub(crate) async fn apply_candidate_with_progress(
             &installed.manifest.web.healthcheck,
             values,
             staging_dir,
+            snapshot.get(),
             format_unhealthy_cause(&failure.format_concise()),
         )
         .await);
@@ -694,6 +705,7 @@ pub(crate) async fn apply_candidate_with_progress(
             &installed.manifest.web.healthcheck,
             values,
             staging_dir,
+            snapshot.get(),
             format!("The updated image could not be recorded: {error}."),
         )
         .await),
@@ -1032,6 +1044,12 @@ exit 0
             Some(&new_digest)
         );
         assert!(!updated.has_pending_changes());
+        assert_eq!(
+            crate::data_snapshots::last_attempt(&store, &installed.id)
+                .expect("update records its snapshot result")
+                .outcome,
+            crate::data_snapshots::SnapshotOutcome::NothingToSave
+        );
 
         let log = std::fs::read_to_string(&record).unwrap();
         let lines: Vec<&str> = log.lines().collect();
@@ -1085,6 +1103,115 @@ exit 0
             !log.lines().any(|l| l.starts_with("run ")),
             "stopped v2 pocket must stay stopped after update; got:\n{log}"
         );
+    }
+
+    /// Every update route keeps going after a failed snapshot and records it.
+    #[tokio::test]
+    async fn updates_continue_after_a_failed_snapshot_and_record_the_result() {
+        use crate::data_snapshots::last_attempt;
+        for v2 in [false, true] {
+            let (temp, store, project) = if v2 { v2_fixture() } else { fixture() };
+            let build = |project, digit| {
+                if v2 {
+                    v2_candidate(project, digit)
+                } else {
+                    candidate(project, digit)
+                }
+            };
+            let project = if v2 {
+                // The shared fixture has no volume to snapshot.
+                let source = temp.path().join("source");
+                let compose = std::fs::read_to_string(source.join("compose.yaml")).unwrap();
+                std::fs::write(
+                    source.join("compose.yaml"),
+                    format!("{compose}    volumes:\n      - data:/data\nvolumes:\n  data:\n"),
+                )
+                .unwrap();
+                crate::revisions::publish_working(&store, &project.id, &source, "Add data").unwrap()
+            } else {
+                project
+            };
+            let missing = Path::new("/missing-podman");
+            let installed = apply_candidate(&store, missing, build(project, 'a'))
+                .await
+                .unwrap();
+            assert!(
+                last_attempt(&store, &installed.id).is_none(),
+                "a first install has nothing to report"
+            );
+
+            let volume = if v2 {
+                let plan = crate::compose::compile_app_plan(
+                    installed.installed_manifest(),
+                    &store.source_path(&installed.id).unwrap(),
+                    &Default::default(),
+                    crate::compose::CompileMode::StaticValidation,
+                )
+                .unwrap();
+                let name = plan.volumes.keys().next().expect("fixture has a volume");
+                crate::orchestrator::service_volume_name(&installed.id, name)
+            } else {
+                format!("{}{}-data", pocket::MANAGED_NAME_PREFIX, installed.id)
+            };
+            let ownership = crate::orchestrator::project_ownership_value(&installed.id);
+            let fail = temp.path().join("fail-export");
+            std::fs::write(&fail, "").unwrap();
+            let bin = temp.path().join("stopped-podman");
+            std::fs::write(
+                &bin,
+                format!(
+                    r#"#!/bin/sh
+case "$1 $2" in
+  "volume ls") printf '[{{"Name":"{volume}"}}]' ;;
+  "volume inspect") printf '[{{"Name":"{volume}","Labels":{{"{label}":"{ownership}"}}}}]' ;;
+  "volume export")
+    if [ -f '{fail}' ]; then printf 'no space left on device' >&2; exit 1; fi
+    head -c 2048 /dev/zero ;;
+  *) printf '[]' ;;
+esac
+"#,
+                    label = pocket::OWNERSHIP_LABEL,
+                    fail = fail.display(),
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let source = temp.path().join("source");
+            let mut previous = None;
+            for (digit, expected) in [
+                ('b', SnapshotOutcome::Failed),
+                ('c', SnapshotOutcome::Saved),
+            ] {
+                std::fs::write(source.join("index.html"), format!("<h1>{digit}</h1>")).unwrap();
+                let working =
+                    crate::revisions::publish_working(&store, &installed.id, &source, "Edit")
+                        .unwrap();
+                let updated = apply_candidate(&store, &bin, build(working, digit))
+                    .await
+                    .unwrap_or_else(|error| panic!("v2={v2}: update must continue: {error}"));
+                assert!(!updated.has_pending_changes());
+                let attempt = last_attempt(&store, &installed.id)
+                    .unwrap_or_else(|| panic!("v2={v2}: result must be recorded"));
+                assert_eq!(attempt.outcome, expected, "v2={v2}: {attempt:?}");
+                assert_eq!(attempt.error.is_some(), expected == SnapshotOutcome::Failed);
+                assert_ne!(previous, Some(attempt.id.clone()));
+                previous = Some(attempt.id);
+                let _ = std::fs::remove_file(&fail);
+            }
+            assert_eq!(
+                crate::data_snapshots::list(&store, &installed.id)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            crate::data_snapshots::remove_all(&store, &installed.id).unwrap();
+            assert!(last_attempt(&store, &installed.id).is_none());
+        }
     }
 
     #[test]
@@ -1274,6 +1401,22 @@ exit 0
             !err.contains(".."),
             "error message should not contain double periods: {err}"
         );
+        // The snapshot failed too, so the rollback must not point to one.
+        assert!(
+            err.contains("no snapshot was saved") && !err.contains("you can restore"),
+            "rollback must be honest about the missing snapshot: {err}"
+        );
+        let attempt = crate::data_snapshots::last_attempt(&store, &installed.id)
+            .expect("failed update keeps its snapshot result");
+        assert_eq!(
+            attempt.outcome,
+            crate::data_snapshots::SnapshotOutcome::Failed
+        );
+        assert!(attempt.error.is_some_and(|error| !error.is_empty()));
+        assert!(progress
+            .snapshot()
+            .log
+            .contains("Data snapshot failed; continuing without one"));
 
         let snap = progress.snapshot();
         assert!(

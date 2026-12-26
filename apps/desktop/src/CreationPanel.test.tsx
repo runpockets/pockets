@@ -2614,6 +2614,105 @@ describe("CreationPanel page modes", () => {
     expect(within(card).getByText("Stopped")).toBeTruthy();
   });
 
+  it.each([
+    ["saved", false, /data snapshot was saved before this update/],
+    [
+      "nothingToSave",
+      false,
+      /nothing to save automatically before this update/,
+    ],
+    ["failed", false, /data snapshot before this update failed.*disk full/],
+    ["failed", true, /data snapshot before this update failed.*disk full/],
+  ] as const)(
+    "reports a %s snapshot after an update (update failed: %s)",
+    async (outcome, updateFails, expected) => {
+      const previous = { id: "old", atSeconds: 1, outcome: "failed" };
+      let project: object = {
+        ...INSTALLED,
+        lastSnapshot: previous,
+        installed: {
+          imageId: INSTALLED.builtImageId,
+          manifest: INSTALLED.manifest,
+          sourceDigest: `sha256:${"d".repeat(64)}`,
+        },
+      };
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "list_projects") return [project];
+        if (cmd === "pocket_thumb") return null;
+        if (cmd === "project_status")
+          return { state: "stopped", ready: false, url: null, message: "" };
+        if (cmd === "project_build_status")
+          return { state: "idle", log: "", truncated: false, error: null };
+        if (cmd === "build_project") {
+          project = {
+            ...project,
+            lastSnapshot: {
+              id: "new",
+              atSeconds: 2,
+              outcome,
+              error: outcome === "failed" ? "disk full" : null,
+            },
+          };
+          if (updateFails) throw new Error("It did not become healthy.");
+          return project;
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      });
+      const { container } = render(
+        <CreationPanel runtimeReady={true} page="live" />,
+      );
+      const card = await within(container).findByRole("article", {
+        name: "Timer Pocket",
+      });
+      // An older result is not news on the card.
+      expect(within(card).queryByText(/before this update/)).toBeNull();
+
+      fireEvent.click(
+        await within(card).findByRole("button", { name: /Update/ }),
+      );
+      const result = await within(card).findByText(expected);
+      expect(result.getAttribute("role")).toBe(
+        outcome === "failed" ? "alert" : "status",
+      );
+      if (updateFails) {
+        expect(within(card).getByText(/The update failed/)).toBeTruthy();
+      }
+    },
+  );
+
+  it.each([
+    ["failed", true],
+    ["saved", false],
+  ] as const)(
+    "flags the Data section only when the last snapshot failed (%s)",
+    async (outcome, flagged) => {
+      const project = {
+        ...INSTALLED,
+        lastSnapshot: { id: "a1", atSeconds: 1, outcome, error: null },
+      };
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "list_projects") return [project];
+        if (cmd === "project_status")
+          return { state: "stopped", ready: false, url: null, message: "" };
+        return null;
+      });
+      const host = manageHost();
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="live"
+          workspace={{ project: project as unknown as Project, host }}
+        />,
+      );
+      const summary = (await within(host).findByText("Data")).closest(
+        "summary",
+      )!;
+      expect(summary.textContent?.includes("Last snapshot failed")).toBe(
+        flagged,
+      );
+    },
+  );
+
   async function renderDataSection(state: "running" | "degraded" | "stopped") {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "list_projects") return [INSTALLED];
