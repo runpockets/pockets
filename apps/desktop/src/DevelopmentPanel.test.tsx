@@ -245,11 +245,11 @@ describe("External development", () => {
     const remoteLinked = {
       linked: true,
       folder: "~/pockets/tracker",
-      fullPath: "/home/ryan/pockets/tracker",
+      fullPath: "/home/alex/pockets/tracker",
       available: true,
       error: null,
       remoteHost: true,
-      sshTarget: "ryan@minipc.tail.ts.net",
+      sshTarget: "alex@minipc.tail.ts.net",
     };
     const onStatusChange = vi.fn();
     invokeMock.mockImplementation(async (command) =>
@@ -271,10 +271,10 @@ describe("External development", () => {
     expect(
       screen.getByRole("button", { name: "Copy folder path" }),
     ).toBeTruthy();
-    expect(screen.getByText("ryan@minipc.tail.ts.net")).toBeTruthy();
+    expect(screen.getByText("alex@minipc.tail.ts.net")).toBeTruthy();
     expect(
       screen.getByText(
-        "ssh -t ryan@minipc.tail.ts.net 'cd /home/ryan/pockets/tracker && exec $SHELL -l'",
+        "ssh -t alex@minipc.tail.ts.net 'cd /home/alex/pockets/tracker && exec $SHELL -l'",
       ),
     ).toBeTruthy();
     expect(onStatusChange).toHaveBeenCalledWith(remoteLinked);
@@ -283,26 +283,26 @@ describe("External development", () => {
       fireEvent.click(screen.getByRole("button", { name: "Copy SSH command" }));
     });
     expect(writeText).toHaveBeenCalledWith(
-      "ssh -t ryan@minipc.tail.ts.net 'cd /home/ryan/pockets/tracker && exec $SHELL -l'",
+      "ssh -t alex@minipc.tail.ts.net 'cd /home/alex/pockets/tracker && exec $SHELL -l'",
     );
     expect(await screen.findByText("SSH command copied.")).toBeTruthy();
   });
 
   it("safely quotes remote folder paths with spaces and shell characters", () => {
     expect(
-      buildRemoteSshCommand("ryan@minipc", "/home/ryan/pockets/habit-tracker"),
+      buildRemoteSshCommand("alex@minipc", "/home/alex/pockets/habit-tracker"),
     ).toBe(
-      "ssh -t ryan@minipc 'cd /home/ryan/pockets/habit-tracker && exec $SHELL -l'",
+      "ssh -t alex@minipc 'cd /home/alex/pockets/habit-tracker && exec $SHELL -l'",
     );
     expect(
-      buildRemoteSshCommand("ryan@minipc", "/home/ryan/my pockets/app"),
+      buildRemoteSshCommand("alex@minipc", "/home/alex/my pockets/app"),
     ).toBe(
-      "ssh -t ryan@minipc 'cd \"/home/ryan/my pockets/app\" && exec $SHELL -l'",
+      "ssh -t alex@minipc 'cd \"/home/alex/my pockets/app\" && exec $SHELL -l'",
     );
     expect(
-      buildRemoteSshCommand("ryan@minipc", "/home/ryan/it's $HOME/app"),
+      buildRemoteSshCommand("alex@minipc", "/home/alex/it's $HOME/app"),
     ).toBe(
-      "ssh -t ryan@minipc 'cd \"/home/ryan/it'\\''s \\$HOME/app\" && exec $SHELL -l'",
+      "ssh -t alex@minipc 'cd \"/home/alex/it'\\''s \\$HOME/app\" && exec $SHELL -l'",
     );
   });
 });

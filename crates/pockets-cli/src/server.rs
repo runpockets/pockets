@@ -2763,7 +2763,7 @@ mod tests {
             probe_running_daemon(&record).await,
             "probe_running_daemon must read past full security headers to verify /api/health body"
         );
-        let ts_host = format!("mac-mini.tail05bb5.ts.net:{port}");
+        let ts_host = format!("mac-mini.example.ts.net:{port}");
         let ts_origin = format!("https://{ts_host}");
 
         // Before enabling Tailscale, the tailnet Host header is refused.

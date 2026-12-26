@@ -865,7 +865,7 @@ describe("InstalledRuntimeControls", () => {
       target: { value: "smb://nas.local/Plex_/Movies" },
     });
     fireEvent.change(screen.getByLabelText("NAS username"), {
-      target: { value: "ryan" },
+      target: { value: "alex" },
     });
     fireEvent.change(screen.getByLabelText("NAS password"), {
       target: { value: "secret123" },
@@ -878,14 +878,14 @@ describe("InstalledRuntimeControls", () => {
         environment: "installed",
         service: "jellyfin",
         shareUrl: "smb://nas.local/Plex_/Movies",
-        username: "ryan",
+        username: "alex",
         password: "secret123",
         access: "read-only",
       });
     });
 
     await waitFor(() => {
-      expect(screen.getByText("//nas.local/Plex_/Movies · ryan")).toBeTruthy();
+      expect(screen.getByText("//nas.local/Plex_/Movies · alex")).toBeTruthy();
       expect(screen.getByText(/→ \/mnt\/movies/)).toBeTruthy();
     });
   });

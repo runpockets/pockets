@@ -1184,14 +1184,14 @@ mod tests {
                 Environment::Installed,
                 "movies",
                 NasCredentials {
-                    username: Some("ryan".into()),
+                    username: Some("alex".into()),
                     password: Some("s3cret!".into()),
                 },
             )
             .unwrap();
 
         let loaded = store.get(&pid, Environment::Installed, "movies").unwrap();
-        assert_eq!(loaded.username.as_deref(), Some("ryan"));
+        assert_eq!(loaded.username.as_deref(), Some("alex"));
         assert_eq!(loaded.password.as_deref(), Some("s3cret!"));
 
         store

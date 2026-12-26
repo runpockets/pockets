@@ -694,11 +694,11 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     mockedDevStatus = {
       linked: true,
       folder: "~/pockets/habit-tracker",
-      fullPath: "/home/ryan/pockets/habit-tracker",
+      fullPath: "/home/alex/pockets/habit-tracker",
       available: true,
       error: null,
       remoteHost: true,
-      sshTarget: "ryan@minipc",
+      sshTarget: "alex@minipc",
     };
 
     render(
@@ -723,7 +723,7 @@ describe("ExternalWorkspace pocketize handoff card", () => {
     );
 
     const card = screen.getByRole("region", { name: "Next steps" });
-    expect(card.textContent).toContain("ryan@minipc");
+    expect(card.textContent).toContain("alex@minipc");
     expect(card.textContent).toContain("SSH or Remote-SSH");
     expect(card.textContent).not.toContain("Open folder");
   });
