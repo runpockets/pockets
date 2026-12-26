@@ -171,27 +171,6 @@ function formatError(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure);
 }
 
-function isMacHost(): boolean {
-  if (typeof navigator !== "undefined") {
-    const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
-    if (/mac/i.test(platform)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hostRuntimeNote(activeEngine?: "podman" | "docker" | null): string {
-  const host = isMacHost() ? "this Mac" : "this computer";
-  if (activeEngine === "docker") {
-    return `Runs on ${host} with Docker`;
-  }
-  if (activeEngine === "podman") {
-    return `Runs on ${host} with Podman`;
-  }
-  return `Runs locally on ${host}`;
-}
-
 type ExistingTab = "hub" | "github" | "compose" | "folder";
 type CreationAction =
   | "starter"
@@ -323,9 +302,7 @@ function HubPocketCard({
   isPulling,
   onPullRepo,
   onSelectProject,
-  remoteHost,
 }: {
-  remoteHost?: string;
   pocket: HubPocket;
   activeEngine?: "podman" | "docker" | null;
   runtimeOverview?: MemoryRuntimeOverview | null;
@@ -351,9 +328,6 @@ function HubPocketCard({
     activeEngine,
     runtimeOverview,
   );
-  const footHint = remoteHost
-    ? `Runs on ${remoteHost}`
-    : hostRuntimeNote(activeEngine);
 
   return (
     <li className="new-project-hub-card">
@@ -455,11 +429,7 @@ function HubPocketCard({
                 <IconAlertTriangle size={12} />
                 <span>{memoryHeadsUp}</span>
               </span>
-            ) : (
-              <span className="new-project-hub-foot-hint" title={footHint}>
-                {footHint}
-              </span>
-            )}
+            ) : null}
             <button
               type="button"
               className="button-primary new-project-hub-action"
@@ -1476,7 +1446,6 @@ export default function NewProject({
                         <HubPocketCard
                           key={pocketKey}
                           pocket={pocket}
-                          remoteHost={remoteHost}
                           activeEngine={activeEngine}
                           runtimeOverview={runtimeOverview}
                           busy={busy}

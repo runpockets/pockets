@@ -244,9 +244,8 @@
   color: var(--text-2);
 }
 
-/* Keep the status/host note and action button on a single row so card footers
-   and their top dividers stay aligned across grid columns even with long
-   remote hostnames. */
+/* Keep the status note and action button on a single row so card footers
+   and their top dividers stay aligned across grid columns. */
 .new-project-hub-footer {
   display: flex;
   align-items: center;
@@ -263,17 +262,6 @@
   margin-left: auto;
   min-height: var(--control-height);
   white-space: nowrap;
-}
-
-.new-project-hub-foot-hint {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-sans);
-  font-size: 12px;
-  color: var(--text-dim);
 }
 
 .new-project-hub-foot-error {

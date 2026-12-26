@@ -739,7 +739,7 @@ describe("New project", () => {
     expect(repoLink.getAttribute("target")).toBe("_blank");
     expect(repoLink.getAttribute("rel")).toBe("noopener noreferrer");
     expect(within(hubPanel).queryByText(/web service|setting/)).toBeNull();
-    expect(within(hubPanel).getByText(/Runs locally on this/)).toBeTruthy();
+    expect(within(hubPanel).queryByText(/Runs (locally )?on /)).toBeNull();
 
     await act(async () => {
       fireEvent.click(
@@ -1511,36 +1511,28 @@ describe("New project", () => {
     });
   });
 
-  it("keeps long remote host hints on one footer row beside the Add button", async () => {
+  it("omits the host runtime hint on Hub cards and keeps the Add button aligned right", async () => {
     const footerRule = newProjectCss.match(
       /\.new-project-hub-footer\s*\{([^}]*)\}/,
-    )?.[1];
-    const hintRule = newProjectCss.match(
-      /\.new-project-hub-foot-hint\s*\{([^}]*)\}/,
     )?.[1];
     const actionRule = newProjectCss.match(
       /\.new-project-hub-action\s*\{([^}]*)\}/,
     )?.[1];
 
     expect(footerRule).toContain("flex-wrap: nowrap;");
-    expect(hintRule).toContain("min-width: 0;");
-    expect(hintRule).toContain("text-overflow: ellipsis;");
-    expect(hintRule).toContain("white-space: nowrap;");
     expect(actionRule).toContain("flex: none;");
+    expect(actionRule).toContain("margin-left: auto;");
     expect(actionRule).toContain("white-space: nowrap;");
 
     stubInvoke({
       list_hub_pockets: () => hubCatalog,
     });
 
-    renderForm("pockets-proxmox.tail05bb5.ts.net");
+    renderForm("pockets-proxmox.example.ts.net");
 
-    const hint = await screen.findByText(
-      "Runs on pockets-proxmox.tail05bb5.ts.net",
-    );
-    expect(hint.getAttribute("title")).toBe(
-      "Runs on pockets-proxmox.tail05bb5.ts.net",
-    );
+    const hubPanel = screen.getByRole("tabpanel", { name: "Pockets Hub" });
+    await within(hubPanel).findByText("CoinKiwi");
+    expect(within(hubPanel).queryByText(/Runs (locally )?on /)).toBeNull();
   });
 
   it("clips leading dot separators on wrapped Hub card fact lines", async () => {
