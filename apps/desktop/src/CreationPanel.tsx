@@ -827,6 +827,8 @@ export default function CreationPanel({
   const [restoreTarget, setRestoreTarget] = useState<Project | null>(null);
   const [restoringData, setRestoringData] = useState(false);
   const [restoreDataError, setRestoreDataError] = useState<string | null>(null);
+  const [exportTarget, setExportTarget] = useState<Project | null>(null);
+  const exportReturnFocusRef = useRef<HTMLElement | null>(null);
   const [exportingDataId, setExportingDataId] = useState<string | null>(null);
   const [cancellingExportId, setCancellingExportId] = useState<string | null>(
     null,
@@ -1608,6 +1610,7 @@ export default function CreationPanel({
     deleteTarget !== null ||
     resetTarget !== null ||
     restoreTarget !== null ||
+    exportTarget !== null ||
     enlarged !== null ||
     qrTarget !== null;
   useEffect(() => {
@@ -1726,6 +1729,40 @@ export default function CreationPanel({
     },
     [loadStatus],
   );
+
+  // Exporting stops the Pocket for the copy, so ask first unless it is known
+  // to be stopped already.
+  const handleAskExportData = useCallback(
+    (project: Project) => {
+      const status = statuses[project.id];
+      if (status?.status === "ready" && status.value.state === "stopped") {
+        void handleExportData(project);
+        return;
+      }
+      exportReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      setExportTarget(project);
+    },
+    [handleExportData, statuses],
+  );
+
+  const handleCloseExportData = useCallback(() => {
+    setExportTarget(null);
+    const opener = exportReturnFocusRef.current;
+    exportReturnFocusRef.current = null;
+    if (opener && opener.isConnected) opener.focus();
+  }, []);
+
+  useEffect(() => {
+    if (exportTarget === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") handleCloseExportData();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [exportTarget, handleCloseExportData]);
 
   const handleCancelExportData = useCallback(
     async (project: Project) => {
@@ -2400,7 +2437,7 @@ export default function CreationPanel({
       onStop={handleStop}
       onRestart={handleRestart}
       onAskDelete={handleAskDelete}
-      onExportData={handleExportData}
+      onExportData={handleAskExportData}
       onCancelExportData={handleCancelExportData}
       onAskRestoreData={handleAskRestoreData}
       onAskResetData={handleAskResetData}
@@ -2793,6 +2830,48 @@ export default function CreationPanel({
                   onClick={() => void handleConfirmResetData()}
                 >
                   {resetting ? "Resetting…" : "Reset data"}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+      {exportTarget &&
+        createPortal(
+          <div
+            className="creation-modal-backdrop"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) handleCloseExportData();
+            }}
+          >
+            <div
+              className="creation-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="creation-export-title"
+              onKeyDown={trapModalFocus}
+            >
+              <h3 id="creation-export-title" className="creation-modal-title">
+                Export backup for “{exportTarget.manifest.metadata.name}”?
+              </h3>
+              <p className="creation-modal-warning">
+                This Pocket goes offline while its data is copied, then starts
+                again. Anyone using it will be interrupted. Larger Pockets take
+                longer.
+              </p>
+              <div className="creation-modal-actions">
+                <button type="button" onClick={handleCloseExportData} autoFocus>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="button-primary"
+                  onClick={() => {
+                    handleCloseExportData();
+                    void handleExportData(exportTarget);
+                  }}
+                >
+                  Stop and export
                 </button>
               </div>
             </div>

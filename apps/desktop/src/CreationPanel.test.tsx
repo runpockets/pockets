@@ -2556,6 +2556,13 @@ describe("CreationPanel page modes", () => {
     fireEvent.click(
       within(dataDetails).getByRole("button", { name: "Export backup…" }),
     );
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", {
+          name: /Export backup for “Timer Pocket”/,
+        }),
+      ).getByRole("button", { name: "Stop and export" }),
+    );
     expect(
       await within(dataDetails).findByText(
         "Backup saved to timer-pocket-data-backup.tar.",
@@ -2607,6 +2614,87 @@ describe("CreationPanel page modes", () => {
     expect(within(card).getByText("Stopped")).toBeTruthy();
   });
 
+  async function renderDataSection(state: "running" | "degraded" | "stopped") {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [INSTALLED];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") {
+        return { state, ready: state === "running", url: null, message: state };
+      }
+      if (cmd === "export_project_data") return "timer-pocket-data-backup.tar";
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const host = manageHost();
+    const { container } = render(
+      <CreationPanel
+        runtimeReady={true}
+        page="live"
+        workspace={{ project: INSTALLED as Project, host }}
+      />,
+    );
+    const card = await within(container).findByRole("article", {
+      name: "Timer Pocket",
+    });
+    if (state !== "degraded") {
+      await within(card).findByText(
+        state === "running" ? "Running" : "Stopped",
+      );
+    }
+    const data = within(host).getByText("Data").closest("details")!;
+    data.open = true;
+    fireEvent(data, new Event("toggle"));
+    return data;
+  }
+
+  it.each(["running", "degraded"] as const)(
+    "warns that a %s Pocket goes offline before exporting its backup",
+    async (state) => {
+      const data = await renderDataSection(state);
+      const exportButton = within(data).getByRole("button", {
+        name: "Export backup…",
+      });
+
+      for (const dismiss of ["Cancel", "Escape"]) {
+        exportButton.focus();
+        fireEvent.click(exportButton);
+        const dialog = screen.getByRole("dialog", {
+          name: /Export backup for “Timer Pocket”/,
+        });
+        expect(dialog.textContent).toMatch(/offline while its data is copied/);
+        if (dismiss === "Cancel") {
+          fireEvent.click(
+            within(dialog).getByRole("button", { name: "Cancel" }),
+          );
+        } else {
+          fireEvent.keyDown(window, { key: "Escape" });
+        }
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(document.activeElement).toBe(exportButton);
+      }
+      expect(invokeMock).not.toHaveBeenCalledWith(
+        "export_project_data",
+        expect.anything(),
+      );
+
+      fireEvent.click(exportButton);
+      fireEvent.click(screen.getByRole("button", { name: "Stop and export" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(await within(data).findByText(/^Backup saved to/)).toBeTruthy();
+      expect(
+        invokeMock.mock.calls.filter(([cmd]) => cmd === "export_project_data"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("exports a stopped Pocket's backup without a warning", async () => {
+    const data = await renderDataSection("stopped");
+    fireEvent.click(
+      within(data).getByRole("button", { name: "Export backup…" }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(await within(data).findByText(/^Backup saved to/)).toBeTruthy();
+  });
+
   it("lets the user cancel an in-progress backup export and restores controls cleanly", async () => {
     let resolveExport!: (value: string | null) => void;
     let resolveCancel!: (value: boolean) => void;
@@ -2656,6 +2744,13 @@ describe("CreationPanel page modes", () => {
 
     fireEvent.click(
       within(dataDetails).getByRole("button", { name: "Export backup…" }),
+    );
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", {
+          name: /Export backup for “Timer Pocket”/,
+        }),
+      ).getByRole("button", { name: "Stop and export" }),
     );
 
     // While exporting, the Export button is disabled and Cancel export is available.
