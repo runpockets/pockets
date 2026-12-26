@@ -135,6 +135,33 @@ impl Live {
         Ok(())
     }
 
+    /// Undoes the last restore through its preview, as the dashboard does.
+    async fn undo(&self) -> Result<(), String> {
+        let snapshots =
+            project_lifecycle::list_project_data_snapshots(&self.ctx, self.id.clone()).await?;
+        let copies: Vec<_> = snapshots.iter().filter(|entry| entry.undo).collect();
+        let [copy] = copies[..] else {
+            return Err(format!("expected one undo copy, got {snapshots:?}"));
+        };
+        let preview = project_lifecycle::preview_project_data_snapshot(
+            &self.ctx,
+            self.id.clone(),
+            copy.id.clone(),
+        )
+        .await?;
+        eprintln!("[backup_recovery_live] undoing with {preview:?}");
+        let undone = project_lifecycle::restore_project_data_snapshot(
+            &self.ctx,
+            self.id.clone(),
+            copy.id.clone(),
+        )
+        .await?;
+        if !undone.undo_saved {
+            return Err("an undo must be undoable too".to_owned());
+        }
+        Ok(())
+    }
+
     /// Unreadable settings must refuse the export without interrupting anything.
     async fn refuses_without_settings(&self, container: &str) -> Result<(), String> {
         let dir = self.temp.path().join("runtime-secrets");
@@ -261,6 +288,20 @@ async fn drive_v1(live: &Live) -> Result<(), String> {
     }
     eprintln!("[backup_recovery_live] v1 archive restored exactly at batch {restored}");
 
+    live.undo().await?;
+    live.start().await?;
+    let later = live.exec(&container, &["cat", "/data/later"]).await?;
+    if later != "later" || live.exec(&container, &check).await? != exported {
+        return Err("undoing the v1 restore did not bring the data back".to_owned());
+    }
+    live.undo().await?;
+    live.start().await?;
+    let files = live.exec(&container, &["ls", "/data"]).await?;
+    if files.contains("later") || live.exec(&container, &check).await? != exported {
+        return Err(format!("undoing the undo left {files}"));
+    }
+    eprintln!("[backup_recovery_live] v1 restore undone and redone");
+
     // A stopped Pocket is backed up without being started.
     project_lifecycle::stop_project(&live.ctx, live.id.clone()).await?;
     let stopped = live.incarnation(&container).await?;
@@ -317,6 +358,16 @@ async fn drive_v2(live: &Live) -> Result<(), String> {
         return Err("the PostgreSQL archive was not restored exactly".to_owned());
     }
     eprintln!("[backup_recovery_live] v2 PostgreSQL recovered and restored exactly");
+    for expected in ["20001", "20000"] {
+        live.undo().await?;
+        live.start().await?;
+        if sql(count).await? != expected {
+            return Err(format!(
+                "the undone PostgreSQL restore is not at {expected}"
+            ));
+        }
+    }
+    eprintln!("[backup_recovery_live] v2 PostgreSQL restore undone and redone");
     Ok(())
 }
 

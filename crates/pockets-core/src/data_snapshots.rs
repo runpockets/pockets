@@ -3,7 +3,9 @@
 //! Before replacing an installed Pocket container on Update, Pockets exports a
 //! `.tar` snapshot of its Podman data volume under `<data_dir>/backups/<id>/`
 //! (owner-only `0700` dir / `0600` files, capped at 4 GiB, retaining the last
-//! 2 snapshots). An update stops if its snapshot fails, unless the owner chose to
+//! 2 snapshots). While updates keep failing, the snapshot from before the first
+//! failure is one of those two. A restore keeps one more archive here: the data
+//! it replaced, so that it can be undone. An update stops if its snapshot fails, unless the owner chose to
 //! go ahead without one. If a code update introduces an incompatible database schema
 //! change, the user can restore data from a pre-update snapshot in one click.
 
@@ -45,6 +47,17 @@ pub struct DataSnapshot {
     /// never prunes these automatically because it cannot vouch for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovered: bool,
+    /// The update after this snapshot has not finished: it failed, was
+    /// interrupted, or is still running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_pending: bool,
+    /// The data the last restore replaced, kept so that restore can be undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo: bool,
+    /// Volumes that did not exist yet when an undo copy was saved. Undoing
+    /// removes them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_volumes: Vec<String>,
 }
 
 /// What happened to the automatic snapshot during one update.
@@ -216,6 +229,9 @@ fn find_archives(dir: &Path) -> std::io::Result<Vec<DataSnapshot>> {
             revision_id: None,
             reason: "Recovered snapshot".to_owned(),
             recovered: true,
+            update_pending: false,
+            undo: false,
+            absent_volumes: Vec::new(),
         });
     }
     Ok(found)
@@ -272,20 +288,186 @@ fn add_to_index(dir: &Path, snapshot: DataSnapshot) -> Result<Vec<String>, Strin
     index
         .snapshots
         .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_seconds));
-    let mut kept = 0;
-    let mut evicted = Vec::new();
-    index.snapshots.retain(|entry| {
-        if entry.recovered {
-            return true;
-        }
-        kept += 1;
-        if kept > MAX_RETAINED_SNAPSHOTS {
-            evicted.push(entry.id.clone());
-        }
-        kept <= MAX_RETAINED_SNAPSHOTS
-    });
+    let evicted = over_limit(&index.snapshots);
+    index.snapshots.retain(|entry| !evicted.contains(&entry.id));
     write_index(dir, &index)?;
     Ok(evicted)
+}
+
+/// Which snapshots, given newest first, no longer fit the limit. While updates
+/// keep failing, the one from before the first failure outlasts later ones,
+/// because every later one may hold data a failed update already changed.
+fn over_limit(snapshots: &[DataSnapshot]) -> Vec<String> {
+    let counted: Vec<_> = snapshots
+        .iter()
+        .filter(|entry| !entry.recovered && !entry.undo)
+        .collect();
+    let before_failures = counted
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, entry)| entry.update_pending)
+        .last()
+        .map(|(position, _)| position)
+        .filter(|position| *position >= MAX_RETAINED_SNAPSHOTS);
+    let newest = MAX_RETAINED_SNAPSHOTS - usize::from(before_failures.is_some());
+    counted
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| *position >= newest && Some(*position) != before_failures)
+        .map(|(_, entry)| entry.id.clone())
+        .collect()
+}
+
+/// Changes a stored list in place. A missing or damaged one is left alone.
+fn edit_index(dir: &Path, edit: impl FnOnce(&mut Vec<DataSnapshot>)) -> Result<(), String> {
+    if !is_regular_file(&dir.join(INDEX_FILE)) {
+        return Ok(());
+    }
+    let LoadedIndex { mut index, rebuilt } = read_index(dir)?;
+    let before = index.snapshots.clone();
+    edit(&mut index.snapshots);
+    if rebuilt || index.snapshots == before {
+        return Ok(());
+    }
+    write_index(dir, &index)
+}
+
+/// Notes that an update finished, so its snapshots follow the usual limit.
+pub(crate) fn update_finished(store: &Store, project_id: &str) {
+    let result = project_backup_dir(store, project_id).and_then(|dir| {
+        edit_index(&dir, |snapshots| {
+            for entry in snapshots {
+                entry.update_pending = false;
+            }
+        })
+    });
+    if let Err(err) = result {
+        // Only makes Pockets keep an older snapshot for longer.
+        eprintln!("pockets: could not mark the update of {project_id} finished: {err}");
+    }
+}
+
+/// The copy of current data a restore saves before replacing it. It doubles as
+/// the restore's own rollback archive, then stays so the owner can undo it.
+pub(crate) struct UndoCopy {
+    dir: PathBuf,
+    id: String,
+    version: String,
+    revision_id: Option<String>,
+}
+
+impl UndoCopy {
+    pub(crate) fn prepare(store: &Store, project: &Project) -> Result<Self, String> {
+        let dir = project_backup_dir(store, &project.id)?;
+        ensure_private_dir(&backups_root(store))?;
+        ensure_private_dir(&dir)?;
+        Ok(Self {
+            dir,
+            id: Uuid::new_v4().simple().to_string(),
+            version: project.installed_manifest().metadata.version.clone(),
+            revision_id: project
+                .installed
+                .as_ref()
+                .and_then(|installed| installed.revision_id.clone()),
+        })
+    }
+
+    pub(crate) fn path(&self) -> PathBuf {
+        self.dir.join(format!("{}.tar", self.id))
+    }
+
+    /// The most this copy may take, up to `max`, when saving it briefly needs
+    /// room for `copies` of it.
+    pub(crate) fn limit(&self, copies: u64, max: u64) -> u64 {
+        room_for(free_bytes(&self.dir), copies).min(max)
+    }
+
+    /// Explains why the copy could not be saved, before anything was replaced.
+    pub(crate) fn explain(error: &str, limit: u64) -> String {
+        let engine_cap = error.contains(&MAX_AUTO_SNAPSHOT_BYTES.to_string());
+        let reason = if is_size_error(error) && !engine_cap {
+            format!(
+                "There is not enough free disk space: it needs more than the {} MiB available. Free up some space and try again.",
+                limit / (1024 * 1024)
+            )
+        } else {
+            error.to_owned()
+        };
+        format!("Nothing was restored and your data was not changed, because a copy of it could not be saved first. {reason}")
+    }
+
+    /// Lists the finished copy. Called before any data is replaced, so a list
+    /// that cannot be saved stops the restore. Older copies stay for now.
+    pub(crate) fn record(&self, absent_volumes: Vec<String>) -> Result<(), String> {
+        let bytes = std::fs::metadata(self.path())
+            .map_err(|err| format!("Could not check the copy of current data: {err}"))?
+            .len();
+        let created_at_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        commit_snapshot(
+            &self.dir,
+            &self.path(),
+            DataSnapshot {
+                id: self.id.clone(),
+                created_at_seconds,
+                bytes,
+                version: Some(self.version.clone()),
+                revision_id: self.revision_id.clone(),
+                reason: "Before restore".to_owned(),
+                recovered: false,
+                update_pending: false,
+                undo: true,
+                absent_volumes,
+            },
+        )
+    }
+
+    /// The restore finished, so this copy replaces any older one.
+    pub(crate) fn keep(&self) {
+        let mut older = Vec::new();
+        let result = edit_index(&self.dir, |snapshots| {
+            snapshots.retain(|entry| {
+                let keep = !entry.undo || entry.id == self.id;
+                if !keep {
+                    older.push(entry.id.clone());
+                }
+                keep
+            });
+        });
+        match result {
+            Ok(()) => {
+                for id in older.iter().filter(|id| validate_snapshot_id(id).is_ok()) {
+                    let _ = std::fs::remove_file(self.dir.join(format!("{id}.tar")));
+                }
+            }
+            Err(err) => eprintln!("pockets: could not drop an older undo copy: {err}"),
+        }
+    }
+
+    /// The restore changed nothing after all, so there is nothing to undo.
+    pub(crate) fn discard(&self) {
+        let _ = std::fs::remove_file(self.path());
+        // Without its file the entry is never offered, so this is only tidying.
+        let _ = edit_index(&self.dir, |snapshots| {
+            snapshots.retain(|entry| entry.id != self.id);
+        });
+    }
+}
+
+/// Finds one stored snapshot whose archive is still there.
+pub(crate) fn find(
+    store: &Store,
+    project_id: &str,
+    snapshot_id: &str,
+) -> Result<DataSnapshot, String> {
+    validate_snapshot_id(snapshot_id)?;
+    list(store, project_id)?
+        .into_iter()
+        .find(|entry| entry.id == snapshot_id)
+        .ok_or_else(|| "That data snapshot could not be found.".to_owned())
 }
 
 fn write_index(dir: &Path, index: &SnapshotIndex) -> Result<(), String> {
@@ -511,6 +693,9 @@ async fn capture_pre_update_v2_with_limit(
         revision_id,
         reason: "Before update".to_owned(),
         recovered: false,
+        update_pending: true,
+        undo: false,
+        absent_volumes: Vec::new(),
     };
     let committed = entry.clone();
     tokio::task::spawn_blocking(move || commit_snapshot(&dir, &dest, committed))
@@ -572,6 +757,9 @@ async fn capture_pre_update_with_limit(
         revision_id,
         reason: "Before update".to_owned(),
         recovered: false,
+        update_pending: true,
+        undo: false,
+        absent_volumes: Vec::new(),
     };
 
     let committed = snapshot.clone();
@@ -584,20 +772,29 @@ async fn capture_pre_update_with_limit(
 /// The largest snapshot allowed when the disk has `free` bytes left and saving
 /// one briefly needs room for `copies` of it.
 fn snapshot_limit(free: Option<u64>, copies: u64) -> u64 {
-    free.map_or(MAX_AUTO_SNAPSHOT_BYTES, |free| {
-        (free.saturating_sub(DISK_RESERVE_BYTES) / copies).min(MAX_AUTO_SNAPSHOT_BYTES)
+    room_for(free, copies).min(MAX_AUTO_SNAPSHOT_BYTES)
+}
+
+fn room_for(free: Option<u64>, copies: u64) -> u64 {
+    free.map_or(u64::MAX, |free| {
+        free.saturating_sub(DISK_RESERVE_BYTES) / copies
     })
 }
 
-/// Says whether data was too big for the fixed limit or for the disk.
-fn explain_size_error(error: String, limit: u64) -> String {
-    let too_big = [
+fn is_size_error(error: &str) -> bool {
+    [
         "exceeds the maximum supported size",
         "total size limit",
         "limit including archive overhead",
         "Automatic pre-update snapshot exceeded",
-    ];
-    if !too_big.iter().any(|text| error.contains(text)) {
+    ]
+    .iter()
+    .any(|text| error.contains(text))
+}
+
+/// Says whether data was too big for the fixed limit or for the disk.
+fn explain_size_error(error: String, limit: u64) -> String {
+    if !is_size_error(&error) {
         error
     } else if limit < MAX_AUTO_SNAPSHOT_BYTES {
         format!(
@@ -849,6 +1046,7 @@ exit 1
                 .await
                 .expect("snapshot succeeds")
                 .expect("volume exists");
+            update_finished(&store, &project.id);
             ids.push(snap.id);
         }
 

@@ -674,6 +674,9 @@ pub(crate) async fn apply_candidate_with_progress(
         policy,
     ))
     .await;
+    if result.is_ok() {
+        crate::data_snapshots::update_finished(store, &id);
+    }
     // If the engine went away, the new version may still be there. Keeping the
     // journal makes the next start undo it.
     if result.is_ok() || rt.list_containers(Some(&containers)).await.is_ok() {

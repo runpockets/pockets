@@ -50,7 +50,12 @@ installation and updates without needing a model connection for this workflow.
    update stops, the installed version comes back with its data unchanged, and
    the Pocket offers a one-time **Update without a snapshot**. If Pockets or the
    container engine stops partway through an update, the installed version is
-   brought back the next time the Pocket starts. The first install opens the Pocket's named
+   brought back the next time the Pocket starts. If an update keeps failing, one
+   of the two kept snapshots is always the one from before the first failure.
+   Under **Data**, **Restore…** checks a snapshot and lists what it will change
+   before you confirm. Pockets saves your current data first and keeps the latest
+   copy, so **Undo restore…** can bring it back. If there is no room for that
+   copy, nothing is restored. The first install opens the Pocket's named
    `.localhost` site on its assigned port. Installed-app **Open** starts the
    app and opens the same address. **Stop** retains data.
 

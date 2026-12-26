@@ -470,7 +470,10 @@ function restoreMessage(result: RestoreSnapshotResult): string {
   const notice = skipped?.length
     ? ` The current backup policy excluded ${skipped.join(", ")}. That data stayed unchanged.`
     : "";
-  return `Backup restored from ${result.fileName}.${notice} Start this Pocket to use the restored data.`;
+  const undo = result.undoSaved
+    ? " The data it replaced was saved, so you can undo this under Data snapshots."
+    : "";
+  return `Backup restored from ${result.fileName}.${notice}${undo} Start this Pocket to use the restored data.`;
 }
 
 function errorMessage(err: unknown): string {
@@ -843,6 +846,7 @@ export default function CreationPanel({
   const [cancellingExportId, setCancellingExportId] = useState<string | null>(
     null,
   );
+  const [restoreCount, setRestoreCount] = useState(0);
   const [dataFeedback, setDataFeedback] = useState<{
     id: string;
     tone: "ok" | "error";
@@ -1917,6 +1921,7 @@ export default function CreationPanel({
         return;
       }
       applyStatus(target.id, { status: "ready", value: result.status });
+      setRestoreCount((count) => count + 1);
       setRestoreTarget(null);
       setDataFeedback({
         id: target.id,
@@ -2485,6 +2490,7 @@ export default function CreationPanel({
       onAskResetData={handleAskResetData}
       exportingData={exportingDataId === project.id}
       cancellingExport={cancellingExportId === project.id}
+      restoreCount={restoreCount}
       dataFeedback={
         dataFeedback && dataFeedback.id === project.id ? dataFeedback : null
       }
@@ -2993,7 +2999,8 @@ export default function CreationPanel({
               <p className="creation-modal-warning">
                 Choosing a backup stops the Pocket if it is running and replaces
                 data in the eligible volumes in the archive. Excluded volumes,
-                the Pocket app and your source folder stay unchanged.
+                the Pocket app and your source folder stay unchanged. Your
+                current data is saved first so you can undo this.
               </p>
               {restoreDataError && <p className="error">{restoreDataError}</p>}
               <div className="creation-modal-actions">
@@ -3159,6 +3166,7 @@ function ProjectCard({
   exportingData,
   cancellingExport,
   dataFeedback,
+  restoreCount,
   onDismissDataFeedback,
   tailscaleBusy,
   tailscaleError,
@@ -3239,6 +3247,8 @@ function ProjectCard({
   exportingData: boolean;
   cancellingExport: boolean;
   dataFeedback: { tone: "ok" | "error"; message: string } | null;
+  /** Counts restores from a backup file, which add an undo copy. */
+  restoreCount: number;
   onDismissDataFeedback: () => void;
   tailscaleBusy: boolean;
   tailscaleError: string | null;
@@ -4744,7 +4754,7 @@ function ProjectCard({
                             </div>
                             <div className="creation-data-storage-row">
                               <dt>
-                                Pre-update backups
+                                Data snapshots
                                 {storage.backupCount > 0
                                   ? ` (${storage.backupCount})`
                                   : ""}
@@ -4809,6 +4819,7 @@ function ProjectCard({
                       lastSnapshot={project.lastSnapshot}
                       runtimeReady={runtimeReady}
                       busy={busy}
+                      reloadKey={restoreCount}
                       onRestored={(result) =>
                         onSnapshotRestored(project.id, result)
                       }

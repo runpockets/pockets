@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app_plan::AppPlan;
+use crate::data_snapshots::UndoCopy;
 use crate::engine::{ContainerRuntime, EngineKind};
 use crate::manifest::{BackupPolicy, VolumeType, WorkloadKind};
 use crate::orchestrator;
@@ -759,7 +760,36 @@ pub(crate) fn stage_restore(
 ) -> Result<StagedRestore, String> {
     let mut manifest = inspect_v2_bundle(source_bundle)?
         .ok_or("Expected a v2 multi-volume backup bundle containing backup-manifest.json.")?;
+    apply_current_policy(plan, &mut manifest)?;
 
+    // Unpack verified volume `.tar` files into staging dir and validate every inner
+    // volume archive before mutating any live container or volume.
+    let work_dir = staging_dir.join(format!(
+        "pockets-v2-restore-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("Could not create restore staging dir: {e}"))?;
+    let _guard = RemoveDirGuard(work_dir.clone());
+    let unpacked = unpack_v2_volume_tars(source_bundle, &work_dir)?;
+    for (vol_name, tar_path) in &unpacked {
+        validate_inner_volume_tar(tar_path, MAX_VOLUME_TAR_BYTES)
+            .map_err(|e| format!("Unsafe backup archive for volume {vol_name:?}: {e}"))?;
+    }
+
+    Ok(StagedRestore {
+        manifest,
+        unpacked,
+        _guard,
+    })
+}
+
+/// Checks a bundle belongs to `plan` and leaves in `manifest` only the volumes
+/// a restore would replace, listing the rest as skipped.
+pub(crate) fn apply_current_policy(
+    plan: &AppPlan,
+    manifest: &mut BackupManifestV2,
+) -> Result<(), String> {
     if manifest.pocket_id != plan.pocket_id {
         return Err(format!(
             "Backup belongs to Pocket {:?}, not {:?}; refusing cross-Pocket restore.",
@@ -802,27 +832,24 @@ pub(crate) fn stage_restore(
     if manifest.volumes.is_empty() {
         return Err("All volumes in this backup are excluded by the current backup policy. No data was changed.".into());
     }
+    Ok(())
+}
 
-    // Unpack verified volume `.tar` files into staging dir and validate every inner
-    // volume archive before mutating any live container or volume.
-    let work_dir = staging_dir.join(format!(
-        "pockets-v2-restore-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| format!("Could not create restore staging dir: {e}"))?;
-    let _guard = RemoveDirGuard(work_dir.clone());
-    let unpacked = unpack_v2_volume_tars(source_bundle, &work_dir)?;
-    for (vol_name, tar_path) in &unpacked {
-        validate_inner_volume_tar(tar_path, MAX_VOLUME_TAR_BYTES)
-            .map_err(|e| format!("Unsafe backup archive for volume {vol_name:?}: {e}"))?;
-    }
-
-    Ok(StagedRestore {
-        manifest,
-        unpacked,
-        _guard,
-    })
+/// The volumes in `names` that a restore may remove from this Pocket.
+pub(crate) fn removable_volumes(plan: &AppPlan, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            plan.volumes.get(*name).is_some_and(|volume| {
+                volume.volume_type == VolumeType::Managed
+                    && matches!(
+                        volume.backup_policy,
+                        BackupPolicy::Auto | BackupPolicy::Manual
+                    )
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Restores a v2 `.pockets-backup.tar` bundle transactionally with persisted
@@ -836,6 +863,34 @@ pub async fn restore_plan_backup(
     source_bundle: &Path,
     staging_dir: &Path,
 ) -> Result<BackupManifestV2, String> {
+    restore_plan_with_undo(
+        store,
+        rt,
+        project_id,
+        plan,
+        source_bundle,
+        staging_dir,
+        &[],
+        None,
+    )
+    .await
+    .map(|(manifest, _)| manifest)
+}
+
+/// Same as [`restore_plan_backup`], also removing the `absent` volumes and
+/// keeping the replaced data in `undo`. The second value is whether there was
+/// any to keep.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn restore_plan_with_undo(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project_id: &str,
+    plan: &AppPlan,
+    source_bundle: &Path,
+    staging_dir: &Path,
+    absent: &[String],
+    undo: Option<&UndoCopy>,
+) -> Result<(BackupManifestV2, bool), String> {
     validate_project_id(project_id)?;
 
     require_recovered(store, project_id)?;
@@ -844,10 +899,21 @@ pub async fn restore_plan_backup(
     let manifest = staged.manifest;
     let unpacked = staged.unpacked;
 
-    let target_volumes: Vec<String> = manifest.volumes.iter().map(|v| v.name.clone()).collect();
+    let restored: Vec<String> = manifest.volumes.iter().map(|v| v.name.clone()).collect();
+    let mut removed = removable_volumes(plan, absent);
+    removed.retain(|name| !restored.contains(name));
+    let target_volumes = [restored.as_slice(), removed.as_slice()].concat();
     let tx_id = uuid::Uuid::new_v4().simple().to_string();
-    let rollback_path =
-        staging_dir.join(format!("pockets-restore-rollback-{project_id}-{tx_id}.tar"));
+    let rollback_path = undo.map_or_else(
+        || staging_dir.join(format!("pockets-restore-rollback-{project_id}-{tx_id}.tar")),
+        UndoCopy::path,
+    );
+    let discard = || match undo {
+        Some(undo) => undo.discard(),
+        None => {
+            let _ = std::fs::remove_file(&rollback_path);
+        }
+    };
 
     // 2. Stop all services cleanly.
     orchestrator::stop_plan(rt, project_id, plan).await?;
@@ -864,7 +930,10 @@ pub async fn restore_plan_backup(
     };
     write_tx_journal(store, &tx)?;
 
-    if let Err(err) = export_plan_backup(
+    // Volumes are staged beside the finished bundle until it is packed.
+    let max = MAX_VOLUME_TAR_BYTES * 4;
+    let limit = undo.map_or(max, |undo| undo.limit(2, max));
+    let saved = export_plan_backup_with_limit(
         rt,
         project_id,
         plan,
@@ -872,30 +941,54 @@ pub async fn restore_plan_backup(
         staging_dir,
         BackupScope::RollbackExact,
         Some(&target_volumes),
+        Some(limit),
     )
     .await
-    {
-        clear_tx_journal(store, project_id)?;
-        let _ = std::fs::remove_file(&rollback_path);
-        return Err(format!(
-            "Could not capture pre-restore safety snapshot before restoring: {err}"
-        ));
-    }
+    .and_then(|current| {
+        // Without any earlier data there is nothing to go back to.
+        let undo = undo.filter(|_| !current.volumes.is_empty());
+        if let Some(undo) = undo {
+            let absent = target_volumes
+                .iter()
+                .filter(|name| !current.volumes.iter().any(|v| &v.name == *name));
+            undo.record(absent.cloned().collect())?;
+        }
+        Ok(undo)
+    });
+    let kept = match saved {
+        Ok(kept) => kept,
+        Err(err) => {
+            clear_tx_journal(store, project_id)?;
+            discard();
+            return Err(match undo {
+                Some(_) => UndoCopy::explain(&err, limit),
+                None => {
+                    format!("Could not capture pre-restore safety snapshot before restoring: {err}")
+                }
+            });
+        }
+    };
 
     // 4. Persist tx.json (`Applying`) and import each volume cleanly!
     tx.phase = TxPhase::Applying;
     write_tx_journal(store, &tx)?;
 
-    if let Err(apply_err) =
-        import_volumes_for_plan(rt, project_id, &target_volumes, &unpacked).await
-    {
+    let applied = async {
+        import_volumes_for_plan(rt, project_id, &restored, &unpacked).await?;
+        for name in &removed {
+            remove_owned_volume_if_present(rt, project_id, name).await?;
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(apply_err) = applied {
         // Automatic rollback!
         tx.phase = TxPhase::RollingBack;
         let _ = write_tx_journal(store, &tx);
         match rollback_from_bundle(rt, plan, &tx, &rollback_path, staging_dir).await {
             Ok(()) => {
                 clear_tx_journal(store, project_id)?;
-                let _ = std::fs::remove_file(&rollback_path);
+                discard();
                 return Err(format!(
                     "Restore failed ({apply_err}). Pockets automatically rolled back all volumes to their previous state."
                 ));
@@ -910,10 +1003,13 @@ pub async fn restore_plan_backup(
         }
     }
 
-    // 5. Commit: remove tx.json and temporary rollback bundle.
+    // 5. Commit: remove tx.json, then keep the replaced data or delete it.
     clear_tx_journal(store, project_id)?;
-    let _ = std::fs::remove_file(&rollback_path);
-    Ok(manifest)
+    match kept {
+        Some(undo) => undo.keep(),
+        None => discard(),
+    }
+    Ok((manifest, kept.is_some()))
 }
 
 /// Resets (deletes) all managed volumes for a `v1alpha2` Pocket after stopping

@@ -196,7 +196,7 @@ Pick the simplest shape that fits what the user wants to build:
   uses a 0-second timeout because preview data is disposable.
 - **Automatic pre-update backups:** Before replacing an installed Pocket on
   **Update**, Pockets automatically snapshots its managed `/data` volume (up to
-  4 GiB, retaining the last 2 snapshots with one-click restore in the UI), so
+  4 GiB, retaining the last 2 snapshots, with previewed, undoable restores in the UI), so
   apps don't need to build their own pre-update backup rotation.
 - **Host sleep/wake clock jumps:** Pockets often runs on laptops whose
   container VM sleeps and wakes. For timers, schedulers, or countdowns, check

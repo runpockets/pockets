@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backup_v2::{self, TxPhase};
+use crate::data_snapshots::{self, DataSnapshot};
 use crate::engine::ContainerRuntime;
 use crate::lan::LanShares;
 use crate::local_sites::Site;
 use crate::pocket::{self, Target};
-use crate::project_lifecycle::{export_data_with_runtime, BackupExport, BackupExportError};
+use crate::project_lifecycle::{
+    export_data_with_runtime, preview_snapshot, restore_data_with_runtime, BackupExport,
+    BackupExportError,
+};
 use crate::projects::{Project, Store};
 use crate::CancelToken;
 
@@ -218,8 +222,73 @@ compose:
             &self.target(),
             &source,
             &self.path("tmp"),
+            None,
         )
         .await
+        .map(|_| ())
+    }
+
+    fn volume(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.path("volume")).ok()
+    }
+
+    fn snapshots(&self) -> Vec<DataSnapshot> {
+        data_snapshots::list(&self.store, &self.project.id).unwrap()
+    }
+
+    /// The undo copies on offer.
+    fn undo_copies(&self) -> Vec<DataSnapshot> {
+        let mut all = self.snapshots();
+        all.retain(|entry| entry.undo);
+        all
+    }
+
+    /// Every archive kept for this Pocket, listed or not.
+    fn stored_archives(&self) -> usize {
+        std::fs::read_dir(self.path("backups").join(&self.project.id))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tar"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Saves the current volume as an ordinary pre-update snapshot.
+    async fn snapshot(&self) -> DataSnapshot {
+        self.stop();
+        data_snapshots::capture_pre_update_with_runtime(
+            &self.store,
+            &self.rt,
+            &self.project,
+            &self.target(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    fn stop(&self) {
+        for flag in ["running", "container"] {
+            let _ = std::fs::remove_file(self.path(flag));
+        }
+    }
+
+    async fn restore_snapshot(&self, snapshot: &DataSnapshot) -> Result<bool, String> {
+        let archive =
+            data_snapshots::archive_path(&self.store, &self.project.id, &snapshot.id).unwrap();
+        std::fs::create_dir_all(self.path("tmp")).unwrap();
+        restore_data_with_runtime(
+            &self.store,
+            &self.rt,
+            &self.project,
+            &archive,
+            &snapshot.absent_volumes,
+            &self.path("tmp"),
+        )
+        .await
+        .map(|(_, undo_saved)| undo_saved)
     }
 
     /// Runs a restore and drops it mid-import, as a killed daemon would.
@@ -322,10 +391,12 @@ case "$1 $2" in
   "volume create") : > volume; exit 0 ;;
   "volume export")
     if [ -f hang-export ]; then touch exporting; exec sleep 30; fi
+    if [ -f fail-export ]; then echo 'no space left on device' >&2; exit 1; fi
     if [ -f running ]; then printf 'copied while running'; else cat volume; fi
     exit 0 ;;
   "volume import")
     if [ -f hang-import ]; then printf 'partial' > volume; touch importing; exec sleep 30; fi
+    if [ -f fail-import-once ]; then rm fail-import-once; echo 'disk full' >&2; exit 1; fi
     if [ -f fail-import ]; then echo 'disk full' >&2; exit 1; fi
     cat > volume
     exit 0 ;;
@@ -549,4 +620,236 @@ async fn v1_restore_whose_rollback_fails_blocks_start_until_recovered() {
     std::fs::remove_file(f.path("fail-import")).unwrap();
     f.recover().await.unwrap();
     assert_eq!(std::fs::read(f.path("volume")).unwrap(), tar_with(b"old"));
+}
+
+// --- restore preview and undo ------------------------------------------------
+
+#[tokio::test]
+async fn a_restore_can_be_undone_and_the_undo_undone() {
+    for v2 in [false, true] {
+        let f = if v2 {
+            Fixture::v2().await
+        } else {
+            Fixture::v1().await
+        };
+        let saved = f.snapshot().await;
+        std::fs::write(f.path("volume"), tar_with(b"later")).unwrap();
+
+        assert!(f.restore_snapshot(&saved).await.unwrap(), "v2={v2}");
+        assert_eq!(f.volume(), Some(tar_with(b"old")));
+        let first = f.undo_copies();
+        assert_eq!(first.len(), 1, "v2={v2}");
+        assert_eq!(first[0].reason, "Before restore");
+        assert_eq!(f.rollback_archives(), 0);
+
+        assert!(f.restore_snapshot(&first[0]).await.unwrap());
+        assert_eq!(f.volume(), Some(tar_with(b"later")), "v2={v2}: undone");
+        let second = f.undo_copies();
+        assert_eq!(second.len(), 1, "only the latest copy is kept");
+        assert_ne!(second[0].id, first[0].id);
+        assert_eq!(f.stored_archives(), 2, "the older copy is deleted");
+
+        assert!(f.restore_snapshot(&second[0]).await.unwrap());
+        assert_eq!(f.volume(), Some(tar_with(b"old")), "v2={v2}: redone");
+        // The undo copy never takes a pre-update snapshot's place.
+        assert!(f.snapshots().iter().any(|entry| entry.id == saved.id));
+        for _ in 0..3 {
+            f.snapshot().await;
+        }
+        assert_eq!(f.undo_copies().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_restore_without_a_saved_copy_changes_nothing() {
+    for v2 in [false, true] {
+        let f = if v2 {
+            Fixture::v2().await
+        } else {
+            Fixture::v1().await
+        };
+        let saved = f.snapshot().await;
+        std::fs::write(f.path("volume"), tar_with(b"later")).unwrap();
+        assert!(f.restore_snapshot(&saved).await.unwrap());
+        let undo = f.undo_copies();
+
+        f.flag("fail-export");
+        let error = f.restore_snapshot(&undo[0]).await.unwrap_err();
+        assert!(error.contains("Nothing was restored"), "v2={v2}: {error}");
+        assert!(error.contains("no space left"), "v2={v2}: {error}");
+        assert_eq!(f.volume(), Some(tar_with(b"old")));
+        assert_eq!(f.undo_copies(), undo, "the earlier copy is still there");
+        assert_eq!(f.stored_archives(), 2);
+        assert!(backup_v2::read_tx_journal(&f.store, &f.project.id)
+            .unwrap()
+            .is_none());
+
+        // A failed import puts the data back and leaves the earlier copy too.
+        std::fs::remove_file(f.path("fail-export")).unwrap();
+        f.flag("fail-import-once");
+        f.restore_snapshot(&undo[0]).await.unwrap_err();
+        assert_eq!(f.volume(), Some(tar_with(b"old")), "v2={v2}");
+        assert_eq!(f.undo_copies(), undo);
+        assert_eq!(f.stored_archives(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_restore_recovers_and_keeps_the_earlier_undo_copy() {
+    for v2 in [false, true] {
+        let f = if v2 {
+            Fixture::v2().await
+        } else {
+            Fixture::v1().await
+        };
+        let saved = f.snapshot().await;
+        std::fs::write(f.path("volume"), tar_with(b"later")).unwrap();
+        assert!(f.restore_snapshot(&saved).await.unwrap());
+        let undo = f.undo_copies();
+
+        f.flag("hang-import");
+        let importing = f.path("importing");
+        tokio::select! {
+            result = f.restore_snapshot(&undo[0]) => panic!("should hang, got {result:?}"),
+            () = wait_for(&importing) => {}
+        }
+        std::fs::remove_file(f.path("hang-import")).unwrap();
+        f.recover().await.unwrap();
+        assert_eq!(f.volume(), Some(tar_with(b"old")), "v2={v2}");
+        assert_eq!(f.undo_copies(), undo);
+        assert_eq!(f.stored_archives(), 2);
+        assert!(f.restore_snapshot(&undo[0]).await.unwrap());
+        assert_eq!(f.volume(), Some(tar_with(b"later")));
+        assert_eq!(f.undo_copies().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn restoring_into_an_empty_pocket_leaves_nothing_to_undo() {
+    for v2 in [false, true] {
+        let f = if v2 {
+            Fixture::v2().await
+        } else {
+            Fixture::v1().await
+        };
+        let saved = f.snapshot().await;
+        std::fs::remove_file(f.path("volume")).unwrap();
+        assert!(!f.restore_snapshot(&saved).await.unwrap(), "v2={v2}");
+        assert_eq!(f.volume(), Some(tar_with(b"old")));
+        assert!(f.undo_copies().is_empty());
+        assert_eq!(f.stored_archives(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_preview_describes_the_restore_without_touching_anything() {
+    for v2 in [false, true] {
+        let f = if v2 {
+            Fixture::v2().await
+        } else {
+            Fixture::v1().await
+        };
+        let saved = f.snapshot().await;
+        let calls = f.calls().len();
+        let preview = preview_snapshot(&f.store, &f.project, &saved.id).unwrap();
+        assert_eq!(preview.snapshot, saved);
+        assert_eq!(
+            preview.installed_version,
+            f.project.installed_manifest().metadata.version
+        );
+        assert_eq!(preview.replaced, if v2 { vec!["data"] } else { vec![] });
+        assert!(preview.removed.is_empty() && preview.unchanged.is_empty());
+        assert_eq!(f.calls().len(), calls, "the engine is not used");
+
+        // Damage shows up here, before the owner confirms anything.
+        let archive = data_snapshots::archive_path(&f.store, &f.project.id, &saved.id).unwrap();
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let position = if v2 {
+            bytes.windows(3).rposition(|part| part == b"old").unwrap()
+        } else {
+            0
+        };
+        bytes[position] ^= 1;
+        std::fs::write(&archive, bytes).unwrap();
+        preview_snapshot(&f.store, &f.project, &saved.id).unwrap_err();
+        std::fs::remove_file(&archive).unwrap();
+        let error = preview_snapshot(&f.store, &f.project, &saved.id).unwrap_err();
+        assert!(error.contains("could not be found"), "{error}");
+    }
+}
+
+/// One volume had data and the other did not exist yet, so undoing the restore
+/// must put one back and remove the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn undoing_a_restore_removes_volumes_it_created() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::v2().await;
+    let source = f.path("source");
+    let compose = std::fs::read_to_string(source.join("compose.yaml")).unwrap();
+    std::fs::write(
+        source.join("compose.yaml"),
+        compose.replace(
+            "      - data:/data\n",
+            "      - data:/data\n      - extra:/extra\n",
+        ) + "  extra:\n",
+    )
+    .unwrap();
+    let project =
+        crate::revisions::publish_working(&f.store, &f.project.id, &source, "Two").unwrap();
+    let image_id = f.project.built_image_id.clone().unwrap();
+    f.stop();
+    f.project = crate::project_updates::apply_candidate(
+        &f.store,
+        f.rt.binary(),
+        crate::creation::BuiltCandidate {
+            project,
+            service_images: [("web".to_owned(), image_id.clone())].into(),
+            image_id,
+            image_sources: Default::default(),
+            runtime_binding: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // An engine that keeps each volume in a file of its own.
+    let bin = f.path("engine");
+    let script = include_str!("../tests/fixtures/podman-backup.sh").replace(
+        "project-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &format!("project-{}", f.project.id),
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.rt = ContainerRuntime::podman(bin);
+    let volume = |name| {
+        f.path(&crate::orchestrator::service_volume_name(
+            &f.project.id,
+            name,
+        ))
+    };
+    std::fs::write(volume("data"), tar_with(b"saved")).unwrap();
+    std::fs::write(volume("extra"), tar_with(b"extra")).unwrap();
+    let saved = f.snapshot().await;
+
+    std::fs::write(volume("data"), tar_with(b"current")).unwrap();
+    std::fs::remove_file(volume("extra")).unwrap();
+    assert!(f.restore_snapshot(&saved).await.unwrap());
+    assert_eq!(std::fs::read(volume("data")).unwrap(), tar_with(b"saved"));
+    assert_eq!(std::fs::read(volume("extra")).unwrap(), tar_with(b"extra"));
+
+    let undo = f.undo_copies().remove(0);
+    assert_eq!(undo.absent_volumes, ["extra"]);
+    let preview = preview_snapshot(&f.store, &f.project, &undo.id).unwrap();
+    assert_eq!(preview.replaced, ["data"]);
+    assert_eq!(preview.removed, ["extra"]);
+    assert!(f.restore_snapshot(&undo).await.unwrap());
+    assert_eq!(std::fs::read(volume("data")).unwrap(), tar_with(b"current"));
+    assert!(!volume("extra").exists(), "it did not exist before");
+
+    // The undo's own copy holds both volumes again.
+    let redo = f.undo_copies().remove(0);
+    assert!(redo.absent_volumes.is_empty());
+    assert!(f.restore_snapshot(&redo).await.unwrap());
+    assert_eq!(std::fs::read(volume("extra")).unwrap(), tar_with(b"extra"));
 }

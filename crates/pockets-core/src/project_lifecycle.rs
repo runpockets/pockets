@@ -1180,6 +1180,23 @@ pub struct RestoreDataResult {
     pub status: PocketView,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_volumes: Vec<String>,
+    /// The replaced data was kept, so this restore can be undone.
+    pub undo_saved: bool,
+}
+
+/// What restoring one stored snapshot would do. Nothing is changed to find out.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePreview {
+    pub snapshot: crate::data_snapshots::DataSnapshot,
+    pub installed_version: String,
+    /// Volumes whose current data is replaced. Empty for a Pocket whose single
+    /// data folder is replaced as a whole.
+    pub replaced: Vec<String>,
+    /// Volumes removed again, because they did not exist when this was saved.
+    pub removed: Vec<String>,
+    /// Volumes and folders that stay as they are.
+    pub unchanged: Vec<String>,
 }
 
 /// Restores one built project's data volume(s) from a `.tar` archive at `source`.
@@ -1190,7 +1207,53 @@ pub async fn restore_project_data_from_path(
     display_name: Option<String>,
 ) -> Result<RestoreDataResult, String> {
     let _serializing = ctx.controller.lifecycle_guard().await;
-    restore_project_data_locked(ctx, id, source, display_name).await
+    restore_project_data_locked(ctx, id, source, display_name, &[]).await
+}
+
+/// Replaces an installed project's data with `source`, keeping what was there
+/// as the undo copy. Returns the skipped volumes and whether a copy was kept.
+pub(crate) async fn restore_data_with_runtime(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    project: &Project,
+    source: &Path,
+    absent: &[String],
+    staging_dir: &Path,
+) -> Result<(Vec<String>, bool), String> {
+    let undo = crate::data_snapshots::UndoCopy::prepare(store, project)?;
+    if project.installed_manifest().is_v2() {
+        let plan = compile_installed_plan(
+            store,
+            project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        )?;
+        let (restored, undo_saved) = crate::backup_v2::restore_plan_with_undo(
+            store,
+            rt,
+            &project.id,
+            &plan,
+            source,
+            staging_dir,
+            absent,
+            Some(&undo),
+        )
+        .await?;
+        let skipped = restored.skipped_volumes.into_iter().map(|vol| vol.name);
+        return Ok((skipped.collect(), undo_saved));
+    }
+    let target = managed_target(project, require_built(project)?)?;
+    let undo_saved = pocket::restore_project_volume_with_runtime(
+        store,
+        &project.id,
+        rt,
+        &target,
+        source,
+        staging_dir,
+        Some(&undo),
+    )
+    .await?;
+    Ok((Vec::new(), undo_saved))
 }
 
 async fn restore_project_data_locked(
@@ -1198,6 +1261,7 @@ async fn restore_project_data_locked(
     id: String,
     source: &Path,
     display_name: Option<String>,
+    absent: &[String],
 ) -> Result<RestoreDataResult, String> {
     let store = ctx.store();
     crate::backup_v2::require_recovered(&store, &id)?;
@@ -1207,58 +1271,19 @@ async fn restore_project_data_locked(
     let staging_dir = ctx.staging_dir()?;
 
     ctx.controller.lan.pause(&id).await;
-    let mut skipped_volumes = Vec::new();
-    if project.installed_manifest().is_v2() {
-        let plan = compile_installed_plan(
-            &store,
-            &project,
-            &Default::default(),
-            crate::compose::CompileMode::StaticValidation,
-        )?;
-        let restore_outcome =
-            crate::backup_v2::restore_plan_backup(&store, &rt, &id, &plan, source, &staging_dir)
-                .await;
-        let restored = match restore_outcome {
-            Ok(restored) => restored,
-            Err(err) => {
-                // Validation errors leave running services and their share intact.
-                if crate::orchestrator::inspect_plan(&rt, &id, &plan)
-                    .await
-                    .is_ok_and(|s| s.status.state == PocketState::Stopped)
-                {
-                    let _ = set_desired_running(&store, &id, false);
-                    let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
-                }
-                return Err(err);
-            }
-        };
-        skipped_volumes = restored
-            .skipped_volumes
-            .into_iter()
-            .map(|vol| vol.name)
-            .collect();
-    } else {
-        let target = managed_target(&project, require_built(&project)?)?;
-        let restore_outcome = pocket::restore_project_volume_with_runtime(
-            &store,
-            &id,
-            &rt,
-            &target,
-            source,
-            &staging_dir,
-        )
-        .await;
-        if let Err(err) = restore_outcome {
-            let is_running = pocket::inspect_target_with_runtime(&rt, &target)
-                .await
-                .is_ok_and(|s| s.state == PocketState::Running);
-            if !is_running {
+    let outcome =
+        restore_data_with_runtime(&store, &rt, &project, source, absent, &staging_dir).await;
+    let (skipped_volumes, undo_saved) = match outcome {
+        Ok(restored) => restored,
+        Err(err) => {
+            // Validation errors leave a running Pocket and its share intact.
+            if !still_running(&store, &rt, &project).await {
                 let _ = set_desired_running(&store, &id, false);
                 let _ = tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await;
             }
             return Err(err);
         }
-    }
+    };
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
     }
@@ -1274,7 +1299,36 @@ async fn restore_project_data_locked(
         file_name,
         status,
         skipped_volumes,
+        undo_saved,
     })
+}
+
+/// Whether a Pocket whose restore failed was left running. A v2 Pocket counts
+/// as running unless every service is known to be stopped.
+async fn still_running(
+    store: &Store,
+    rt: &crate::engine::ContainerRuntime,
+    project: &Project,
+) -> bool {
+    if project.installed_manifest().is_v2() {
+        let Ok(plan) = compile_installed_plan(
+            store,
+            project,
+            &Default::default(),
+            crate::compose::CompileMode::StaticValidation,
+        ) else {
+            return true;
+        };
+        return !crate::orchestrator::inspect_plan(rt, &project.id, &plan)
+            .await
+            .is_ok_and(|s| s.status.state == PocketState::Stopped);
+    }
+    let Ok(target) = require_built(project).and_then(|image| managed_target(project, image)) else {
+        return false;
+    };
+    pocket::inspect_target_with_runtime(rt, &target)
+        .await
+        .is_ok_and(|s| s.state == PocketState::Running)
 }
 
 /// Lists automatic pre-update data volume snapshots saved for a Pocket.
@@ -1301,13 +1355,83 @@ pub async fn restore_project_data_snapshot(
     let store = ctx.store();
     let resolve_id = id.clone();
     let resolve_snap = snapshot_id.clone();
-    let archive = tokio::task::spawn_blocking(move || {
-        crate::data_snapshots::archive_path(&store, &resolve_id, &resolve_snap)
+    let (snapshot, archive) = tokio::task::spawn_blocking(move || {
+        Ok::<_, String>((
+            crate::data_snapshots::find(&store, &resolve_id, &resolve_snap)?,
+            crate::data_snapshots::archive_path(&store, &resolve_id, &resolve_snap)?,
+        ))
     })
     .await
     .map_err(|_| "Resolving data snapshot path was interrupted.".to_owned())??;
-    let display = format!("pre-update-{}.tar", &snapshot_id[..8]);
-    restore_project_data_locked(ctx, id, &archive, Some(display)).await
+    let kind = if snapshot.undo {
+        "before-restore"
+    } else {
+        "pre-update"
+    };
+    let display = format!("{kind}-{}.tar", &snapshot_id[..8]);
+    restore_project_data_locked(ctx, id, &archive, Some(display), &snapshot.absent_volumes).await
+}
+
+/// Checks a stored snapshot and describes what restoring it would change.
+pub async fn preview_project_data_snapshot(
+    ctx: &AppContext,
+    id: String,
+    snapshot_id: String,
+) -> Result<RestorePreview, String> {
+    let store = ctx.store();
+    tokio::task::spawn_blocking(move || preview_snapshot(&store, &store.load(&id)?, &snapshot_id))
+        .await
+        .map_err(|_| "Checking the data snapshot was interrupted.".to_owned())?
+}
+
+pub(crate) fn preview_snapshot(
+    store: &Store,
+    project: &Project,
+    snapshot_id: &str,
+) -> Result<RestorePreview, String> {
+    let mut snapshot = crate::data_snapshots::find(store, &project.id, snapshot_id)?;
+    let archive = crate::data_snapshots::archive_path(store, &project.id, snapshot_id)?;
+    let installed_version = project.installed_manifest().metadata.version.clone();
+    if !project.installed_manifest().is_v2() {
+        pocket::validate_tar_backup(&archive)?;
+        return Ok(RestorePreview {
+            snapshot,
+            installed_version,
+            replaced: Vec::new(),
+            removed: Vec::new(),
+            unchanged: Vec::new(),
+        });
+    }
+    let plan = compile_installed_plan(
+        store,
+        project,
+        &Default::default(),
+        crate::compose::CompileMode::StaticValidation,
+    )?;
+    let mut manifest = crate::backup_v2::inspect_v2_bundle(&archive)?.ok_or(
+        "This snapshot is from before the Pocket used multiple volumes, so the installed version cannot use it.",
+    )?;
+    crate::backup_v2::apply_current_policy(&plan, &mut manifest)?;
+    if snapshot.version.is_none() {
+        snapshot.version = Some(manifest.pocket_version);
+    }
+    let replaced: Vec<String> = manifest.volumes.into_iter().map(|vol| vol.name).collect();
+    let mut removed = crate::backup_v2::removable_volumes(&plan, &snapshot.absent_volumes);
+    removed.retain(|name| !replaced.contains(name));
+    let unchanged = plan
+        .volumes
+        .keys()
+        .filter(|name| !replaced.contains(name) && !removed.contains(name))
+        .chain(plan.external_folders.keys())
+        .cloned()
+        .collect();
+    Ok(RestorePreview {
+        snapshot,
+        installed_version,
+        replaced,
+        removed,
+        unchanged,
+    })
 }
 
 pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketView, String> {

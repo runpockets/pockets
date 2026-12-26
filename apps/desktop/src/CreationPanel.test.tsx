@@ -5131,9 +5131,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
         within(dataDetails).getByText("Container images (2)"),
       ).toBeTruthy();
       expect(within(dataDetails).getByText("500.0 MiB")).toBeTruthy();
-      expect(
-        within(dataDetails).getByText("Pre-update backups (1)"),
-      ).toBeTruthy();
+      expect(within(dataDetails).getByText("Data snapshots (1)")).toBeTruthy();
       expect(within(dataDetails).getByText("25.0 MiB")).toBeTruthy();
 
       fireEvent.click(

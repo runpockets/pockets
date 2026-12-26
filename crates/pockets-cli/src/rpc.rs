@@ -542,6 +542,7 @@ pub async fn dispatch(
         | "set_project_memory_limit"
         | "list_project_data_snapshots"
         | "project_backup_coverage"
+        | "preview_project_data_snapshot"
         | "restore_project_data_snapshot"
         | "project_runtime_settings"
         | "change_project_runtime_settings" => {
@@ -950,6 +951,13 @@ async fn dispatch_lifecycle(
         "cancel_export_project_data" => {
             let args: IdArg = parse_args(body)?;
             to_json(project_lifecycle::cancel_project_data_export(ctx, args.id).await)
+        }
+        "preview_project_data_snapshot" => {
+            let args: RestoreDataSnapshotArgs = parse_args(body)?;
+            to_json(
+                project_lifecycle::preview_project_data_snapshot(ctx, args.id, args.snapshot_id)
+                    .await?,
+            )
         }
         "restore_project_data_snapshot" => {
             let args: RestoreDataSnapshotArgs = parse_args(body)?;

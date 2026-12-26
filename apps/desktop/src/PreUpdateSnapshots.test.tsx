@@ -65,29 +65,48 @@ describe("PreUpdateSnapshots", () => {
     expect(screen.getByText("Before update (v0.2.0)")).toBeTruthy();
   });
 
-  it("requires explicit confirmation before restoring a pre-update snapshot", async () => {
-    const onRestored = vi.fn();
-    const restoreResult = {
-      fileName: "pre-update-aaaaaaaa.tar",
-      status: {
-        state: "stopped" as const,
-        url: null,
-        message: "Stopped.",
-        ready: false,
-      },
-    };
-    invokeMock
-      .mockResolvedValueOnce([
-        {
-          id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          createdAtSeconds: 1730000000,
-          bytes: 8192,
-          version: "0.3.0",
-          reason: "Before update",
-        },
-      ])
-      .mockResolvedValueOnce(restoreResult);
+  const SNAPSHOT = {
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    createdAtSeconds: 1730000000,
+    bytes: 8192,
+    version: "0.3.0",
+    reason: "Before update",
+  };
+  const UNDO = {
+    id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    createdAtSeconds: 1730000500,
+    bytes: 4096,
+    version: "0.4.0",
+    reason: "Before restore",
+    undo: true,
+  };
+  const PREVIEW = {
+    snapshot: SNAPSHOT,
+    installedVersion: "0.3.0",
+    replaced: [],
+    removed: [],
+    unchanged: [],
+  };
+  const RESTORED = {
+    fileName: "pre-update-aaaaaaaa.tar",
+    status: {
+      state: "stopped" as const,
+      url: null,
+      message: "Stopped.",
+      ready: false,
+    },
+    undoSaved: true,
+  };
 
+  function answer(answers: Record<string, unknown>) {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      const value = answers[cmd];
+      if (value instanceof Error) throw value;
+      return value;
+    });
+  }
+
+  function open(onRestored = vi.fn()) {
     render(
       <PreUpdateSnapshots
         projectId="0123456789abcdef0123456789abcdef"
@@ -98,24 +117,120 @@ describe("PreUpdateSnapshots", () => {
         onRestored={onRestored}
       />,
     );
+    return onRestored;
+  }
 
-    const restoreButton = await screen.findByRole("button", {
-      name: "Restore…",
-    });
-    fireEvent.click(restoreButton);
+  const restores = () =>
+    invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === "restore_project_data_snapshot",
+    );
 
-    const confirmButton = screen.getByRole("button", {
-      name: "Confirm restore",
+  it("previews a restore and changes nothing until it is confirmed", async () => {
+    answer({
+      list_project_data_snapshots: [SNAPSHOT],
+      preview_project_data_snapshot: {
+        ...PREVIEW,
+        installedVersion: "0.4.0",
+        replaced: ["db", "files"],
+        removed: ["search"],
+        unchanged: ["cache"],
+      },
+      restore_project_data_snapshot: RESTORED,
     });
-    fireEvent.click(confirmButton);
+    const onRestored = open();
+    fireEvent.click(await screen.findByRole("button", { name: "Restore…" }));
 
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith("restore_project_data_snapshot", {
-        id: "0123456789abcdef0123456789abcdef",
-        snapshotId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      });
+    const preview = await screen.findByRole("group", {
+      name: "Before you restore",
     });
-    expect(onRestored).toHaveBeenCalledWith(restoreResult);
+    expect(invokeMock).toHaveBeenCalledWith("preview_project_data_snapshot", {
+      id: "0123456789abcdef0123456789abcdef",
+      snapshotId: SNAPSHOT.id,
+    });
+    expect(preview.textContent).toMatch(/Replaces the data in db, files\./);
+    expect(preview.textContent).toMatch(/Removes search/);
+    expect(preview.textContent).toMatch(/Leaves cache as is\./);
+    expect(preview.textContent).toMatch(/v0\.3\.0.*v0\.4\.0 is installed/);
+    expect(preview.textContent).toMatch(/saves your current data first/);
+    expect(restores()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(restores()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore…" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Confirm restore" }),
+    );
+    await waitFor(() => expect(onRestored).toHaveBeenCalledWith(RESTORED));
+    expect(restores()).toEqual([
+      [
+        "restore_project_data_snapshot",
+        {
+          id: "0123456789abcdef0123456789abcdef",
+          snapshotId: SNAPSHOT.id,
+        },
+      ],
+    ]);
+  });
+
+  it("offers no confirmation for a snapshot that fails its check", async () => {
+    answer({
+      list_project_data_snapshots: [SNAPSHOT],
+      preview_project_data_snapshot: new Error("checksum mismatch"),
+    });
+    open();
+    fireEvent.click(await screen.findByRole("button", { name: "Restore…" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "checksum mismatch",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Confirm restore" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Restore…" })).toBeTruthy();
+  });
+
+  it("offers to undo the last restore and refreshes afterwards", async () => {
+    answer({
+      list_project_data_snapshots: [SNAPSHOT, UNDO],
+      preview_project_data_snapshot: { ...PREVIEW, snapshot: UNDO },
+      restore_project_data_snapshot: RESTORED,
+    });
+    const onRestored = open();
+    expect(
+      await screen.findByText("Your data before the last restore (v0.4.0)"),
+    ).toBeTruthy();
+    // The undo copy comes first, whatever order the list arrives in.
+    expect(screen.getAllByRole("listitem")[0].textContent).toContain(
+      "before the last restore",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Undo restore…" }));
+    const preview = await screen.findByRole("group", {
+      name: "Before you undo",
+    });
+    expect(preview.textContent).toMatch(
+      /Replaces all of this Pocket's saved data\./,
+    );
+    const lists = () =>
+      invokeMock.mock.calls.filter(
+        ([cmd]) => cmd === "list_project_data_snapshots",
+      ).length;
+    const before = lists();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm undo" }));
+    await waitFor(() => expect(onRestored).toHaveBeenCalled());
+    expect(restores()[0][1]).toMatchObject({ snapshotId: UNDO.id });
+    await waitFor(() => expect(lists()).toBe(before + 1));
+  });
+
+  it("marks snapshots whose update did not finish", async () => {
+    answer({
+      list_project_data_snapshots: [
+        { ...SNAPSHOT, updatePending: true },
+        { ...SNAPSHOT, id: "c".repeat(32) },
+      ],
+    });
+    open();
+    expect(await screen.findAllByText(/update didn't finish/)).toHaveLength(1);
   });
 
   it.each([

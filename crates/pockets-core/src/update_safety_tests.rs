@@ -157,6 +157,7 @@ case "$1" in
   inspect) printf '[{{"Id":"{CID}","Name":"{name}","RestartCount":0,"State":{{"Status":"running","Running":true,"Restarting":false,"ExitCode":0}},"Config":{{"Labels":{labels}}},"NetworkSettings":{{"Ports":{{"8080/tcp":[{{"HostIp":"127.0.0.1","HostPort":"{port}"}}]}}}}}}]' ;;
   stop|rm) rm -f image ;;
   run)
+    if [ -f fail-run ]; then echo 'exec format error' >&2; exit 1; fi
     for arg in "$@"; do case "$arg" in sha256:*) printf '%s' "$arg" > image ;; esac; done
     touch started
     if [ -f die-after-run ]; then touch down; fi
@@ -321,5 +322,62 @@ async fn an_engine_lost_during_an_update_leaves_it_to_be_recovered() {
             "v2={v2}: the new version may still be there"
         );
         scene.assert_still_on_first_version();
+    }
+}
+
+#[tokio::test]
+async fn retrying_a_broken_update_keeps_the_snapshot_from_before_the_first_try() {
+    for v2 in [false, true] {
+        let scene = Scene::new(v2, false).await;
+        let ids = || -> Vec<String> {
+            list(&scene.store, &scene.project.id)
+                .unwrap()
+                .into_iter()
+                .map(|snapshot| snapshot.id)
+                .collect()
+        };
+        // Updates that finish keep the newest two, as before.
+        let mut finished = Vec::new();
+        for digit in ['b', 'c', 'd'] {
+            scene
+                .update(digit, SnapshotPolicy::Required)
+                .await
+                .unwrap_or_else(|error| panic!("v2={v2}: {error}"));
+            finished.insert(0, ids()[0].clone());
+        }
+        assert_eq!(ids(), finished[..2], "v2={v2}");
+
+        // The new version never answers its health check.
+        scene.set("image", &digest('d'));
+        scene.set("fail-run", "");
+        let mut failed = Vec::new();
+        for digit in ['e', 'f', '1', '2'] {
+            scene.set("image", &digest('d'));
+            scene
+                .update(digit, SnapshotPolicy::Required)
+                .await
+                .expect_err("the new version cannot start");
+            let newest = list(&scene.store, &scene.project.id).unwrap();
+            assert!(newest[0].update_pending);
+            failed.push(newest[0].id.clone());
+        }
+        assert_eq!(
+            ids(),
+            [failed[3].clone(), failed[0].clone()],
+            "v2={v2}: the newest, and the one from before anything went wrong"
+        );
+
+        // Once an update finishes, the usual newest two are kept again.
+        std::fs::remove_file(scene.path("fail-run")).unwrap();
+        let _ = std::fs::remove_file(scene.path("image"));
+        scene.update('3', SnapshotPolicy::Required).await.unwrap();
+        assert!(list(&scene.store, &scene.project.id)
+            .unwrap()
+            .iter()
+            .all(|snapshot| !snapshot.update_pending));
+        let good = ids()[0].clone();
+        scene.update('4', SnapshotPolicy::Required).await.unwrap();
+        assert_eq!(ids()[1], good, "v2={v2}");
+        assert!(!ids().contains(&failed[0]));
     }
 }

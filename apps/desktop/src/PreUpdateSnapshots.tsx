@@ -13,6 +13,20 @@ export interface DataSnapshot {
   reason: string;
   /** Found on disk after the snapshot list was lost or damaged. */
   recovered?: boolean;
+  /** The update after this snapshot failed, stopped or is still running. */
+  updatePending?: boolean;
+  /** The data the last restore replaced, kept so it can be undone. */
+  undo?: boolean;
+}
+
+/** What restoring one snapshot would change, worked out before it runs. */
+export interface RestorePreview {
+  snapshot: DataSnapshot;
+  installedVersion: string;
+  /** Empty when the Pocket's single data folder is replaced as a whole. */
+  replaced: string[];
+  removed: string[];
+  unchanged: string[];
 }
 
 /** What happened to the automatic snapshot during the most recent update. */
@@ -49,6 +63,8 @@ export interface RestoreSnapshotResult {
   fileName: string;
   status: PocketStatus;
   skippedVolumes?: string[];
+  /** The replaced data was kept, so this restore can be undone. */
+  undoSaved?: boolean;
 }
 
 function errorMessage(err: unknown): string {
@@ -68,6 +84,38 @@ function formatSnapshotDate(unixSeconds: number): string {
   });
 }
 
+/** Says in plain words what confirming this restore will do. */
+function describeRestore(
+  { snapshot, installedVersion, replaced, removed, unchanged }: RestorePreview,
+  undoCopy: DataSnapshot | undefined,
+): string[] {
+  const lines = [
+    replaced.length > 0
+      ? `Replaces the data in ${replaced.join(", ")}.`
+      : "Replaces all of this Pocket's saved data.",
+  ];
+  if (removed.length > 0) {
+    lines.push(
+      `Removes ${removed.join(", ")}, which didn't exist when this was saved.`,
+    );
+  }
+  if (unchanged.length > 0) {
+    lines.push(`Leaves ${unchanged.join(", ")} as is.`);
+  }
+  if (snapshot.version && snapshot.version !== installedVersion) {
+    lines.push(
+      `This data was saved by ${formatVersionTag(snapshot.version)}, but ${formatVersionTag(installedVersion)} is installed. The app may not be able to read it.`,
+    );
+  }
+  lines.push(
+    undoCopy
+      ? `Pockets saves your current data first so you can undo this. It replaces the undo copy from ${formatSnapshotDate(undoCopy.createdAtSeconds)}.`
+      : "Pockets saves your current data first so you can undo this.",
+    "The Pocket stops if it is running, and stays stopped until you start it.",
+  );
+  return lines;
+}
+
 interface PreUpdateSnapshotsProps {
   projectId: string;
   open: boolean;
@@ -75,12 +123,15 @@ interface PreUpdateSnapshotsProps {
   lastSnapshot?: SnapshotAttempt | null;
   runtimeReady: boolean;
   busy: boolean;
+  /** Changes when data was restored elsewhere, so the list is loaded again. */
+  reloadKey?: number;
   onRestored: (result: RestoreSnapshotResult) => void;
 }
 
 /**
- * Displays automatic pre-update data volume snapshots saved by Pockets before
- * container replacement and lets the user restore one with explicit confirmation.
+ * Displays the data snapshots Pockets saved before updates, and the copy it
+ * saved before the last restore. Restoring either one shows what will change
+ * and asks for confirmation first.
  */
 export function PreUpdateSnapshots({
   projectId,
@@ -89,22 +140,31 @@ export function PreUpdateSnapshots({
   lastSnapshot,
   runtimeReady,
   busy,
+  reloadKey,
   onRestored,
 }: PreUpdateSnapshotsProps) {
   const [snapshots, setSnapshots] = useState<DataSnapshot[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
+
+  const closePreview = useCallback(() => {
+    previewSeqRef.current += 1;
+    setCheckingId(null);
+    setPreview(null);
+  }, []);
 
   useEffect(() => {
     loadSeqRef.current += 1;
     setSnapshots(null);
     setError(null);
-    setConfirmId(null);
+    closePreview();
     setLoading(false);
-  }, [projectId]);
+  }, [projectId, closePreview]);
 
   const loadSnapshots = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -132,7 +192,28 @@ export function PreUpdateSnapshots({
   useEffect(() => {
     if (!open) return;
     void loadSnapshots();
-  }, [open, installedDigest, loadSnapshots]);
+  }, [open, installedDigest, lastSnapshot?.id, reloadKey, loadSnapshots]);
+
+  const handlePreview = useCallback(
+    async (snapshotId: string) => {
+      closePreview();
+      const seq = previewSeqRef.current;
+      setCheckingId(snapshotId);
+      setError(null);
+      try {
+        const result = await invoke<RestorePreview>(
+          "preview_project_data_snapshot",
+          { id: projectId, snapshotId },
+        );
+        if (previewSeqRef.current === seq) setPreview(result);
+      } catch (err) {
+        if (previewSeqRef.current === seq) setError(errorMessage(err));
+      } finally {
+        if (previewSeqRef.current === seq) setCheckingId(null);
+      }
+    },
+    [closePreview, projectId],
+  );
 
   const handleConfirmRestore = useCallback(
     async (snapshotId: string) => {
@@ -147,23 +228,30 @@ export function PreUpdateSnapshots({
             snapshotId,
           },
         );
-        setConfirmId(null);
+        closePreview();
         onRestored(result);
+        void loadSnapshots();
       } catch (err) {
         setError(errorMessage(err));
       } finally {
         setRestoringId(null);
       }
     },
-    [busy, onRestored, projectId, restoringId],
+    [busy, closePreview, loadSnapshots, onRestored, projectId, restoringId],
   );
 
   if (!open) return null;
 
+  const undoCopy = snapshots?.find((snap) => snap.undo);
+  const rows = snapshots && [
+    ...snapshots.filter((snap) => snap.undo),
+    ...snapshots.filter((snap) => !snap.undo),
+  ];
+
   return (
     <div className="creation-snapshots">
       <div className="creation-snapshots-header">
-        <span className="creation-snapshots-title">Pre-update snapshots</span>
+        <span className="creation-snapshots-title">Data snapshots</span>
         {loading && <span className="hint">Loading…</span>}
       </div>
 
@@ -196,54 +284,83 @@ export function PreUpdateSnapshots({
           </p>
         )}
 
-      {snapshots !== null && snapshots.length > 0 && (
+      {rows !== null && rows.length > 0 && (
         <ul className="creation-snapshots-list">
-          {snapshots.map((snap) => {
-            const confirming = confirmId === snap.id;
+          {rows.map((snap) => {
+            const confirming = preview?.snapshot.id === snap.id;
+            const checking = checkingId === snap.id;
             const restoring = restoringId === snap.id;
+            const label = snap.undo
+              ? "Your data before the last restore"
+              : snap.reason;
             return (
               <li key={snap.id} className="creation-snapshot-row">
                 <div className="creation-snapshot-info">
                   <span className="creation-snapshot-label">
-                    {snap.reason}
+                    {label}
                     {snap.version ? ` (${formatVersionTag(snap.version)})` : ""}
                   </span>
                   <span className="hint">
                     {formatSnapshotDate(snap.createdAtSeconds)} ·{" "}
                     {formatBytes(snap.bytes)}
+                    {snap.updatePending && !busy
+                      ? " · update didn't finish"
+                      : ""}
                   </span>
-                  {confirming && (
-                    <span className="hint">
-                      Restore replaces eligible volumes in this snapshot.
-                      Excluded volumes stay unchanged.
-                    </span>
-                  )}
                 </div>
                 {confirming ? (
-                  <div className="creation-snapshot-confirm">
-                    <button
-                      type="button"
-                      className="creation-delete"
-                      disabled={busy || !runtimeReady || restoring}
-                      onClick={() => void handleConfirmRestore(snap.id)}
+                  <>
+                    <div
+                      role="group"
+                      aria-label={
+                        snap.undo ? "Before you undo" : "Before you restore"
+                      }
+                      className="creation-snapshot-preview hint"
                     >
-                      {restoring ? "Restoring…" : "Confirm restore"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={restoring}
-                      onClick={() => setConfirmId(null)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
+                      <ul>
+                        {describeRestore(preview, undoCopy).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="creation-snapshot-confirm">
+                      <button
+                        type="button"
+                        className="creation-delete"
+                        disabled={busy || !runtimeReady || restoring}
+                        onClick={() => void handleConfirmRestore(snap.id)}
+                      >
+                        {restoring
+                          ? "Restoring…"
+                          : snap.undo
+                            ? "Confirm undo"
+                            : "Confirm restore"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={restoring}
+                        onClick={closePreview}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </>
                 ) : (
                   <button
                     type="button"
-                    disabled={busy || !runtimeReady || restoringId !== null}
-                    onClick={() => setConfirmId(snap.id)}
+                    disabled={
+                      busy ||
+                      !runtimeReady ||
+                      checkingId !== null ||
+                      restoringId !== null
+                    }
+                    onClick={() => void handlePreview(snap.id)}
                   >
-                    Restore…
+                    {checking
+                      ? "Checking…"
+                      : snap.undo
+                        ? "Undo restore…"
+                        : "Restore…"}
                   </button>
                 )}
               </li>

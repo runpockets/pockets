@@ -1636,12 +1636,14 @@ button.creation-lightbox-close {
 
 .creation-snapshot-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-12);
 }
 
 .creation-snapshot-info {
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1657,6 +1659,15 @@ button.creation-lightbox-close {
   align-items: center;
   gap: 6px;
   flex: none;
+}
+
+.creation-snapshot-preview {
+  flex-basis: 100%;
+}
+
+.creation-snapshot-preview ul {
+  margin: 0;
+  padding-left: 18px;
 }
 
 /* ------------------------------------------------ services list (installed) */

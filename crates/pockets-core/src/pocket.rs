@@ -1225,7 +1225,8 @@ pub async fn restore_volume(
 
 /// Restores an installed project's data volume under a persisted `tx.json`
 /// journal, so a restore interrupted by a crash is rolled back before the
-/// Pocket can start again.
+/// Pocket can start again. Data it replaces is kept in `undo`; returns whether
+/// there was any.
 pub(crate) async fn restore_project_volume_with_runtime(
     store: &crate::projects::Store,
     project_id: &str,
@@ -1233,9 +1234,11 @@ pub(crate) async fn restore_project_volume_with_runtime(
     target: &Target,
     source: &Path,
     staging_dir: &Path,
-) -> Result<(), String> {
+    undo: Option<&crate::data_snapshots::UndoCopy>,
+) -> Result<bool, String> {
     crate::backup_v2::require_recovered(store, project_id)?;
-    restore_volume_inner(rt, target, source, staging_dir, Some((store, project_id))).await
+    let journal = Some((store, project_id));
+    restore_volume_inner(rt, target, source, staging_dir, journal, undo).await
 }
 
 /// Restores a volume without a journal, for callers such as the Podman VM
@@ -1246,7 +1249,9 @@ pub(crate) async fn restore_volume_with_runtime(
     source: &Path,
     staging_dir: &Path,
 ) -> Result<(), String> {
-    restore_volume_inner(rt, target, source, staging_dir, None).await
+    restore_volume_inner(rt, target, source, staging_dir, None, None)
+        .await
+        .map(|_| ())
 }
 
 async fn restore_volume_inner(
@@ -1255,8 +1260,10 @@ async fn restore_volume_inner(
     source: &Path,
     staging_dir: &Path,
     journal: Option<(&crate::projects::Store, &str)>,
-) -> Result<(), String> {
+    undo: Option<&crate::data_snapshots::UndoCopy>,
+) -> Result<bool, String> {
     use crate::backup_v2::{self, TxPhase};
+    use crate::data_snapshots::UndoCopy;
 
     reject_bundled_removal(target)?;
     validate_tar_backup(source)?;
@@ -1264,13 +1271,25 @@ async fn restore_volume_inner(
     let rollback_path = if had_volume {
         std::fs::create_dir_all(staging_dir)
             .map_err(|err| format!("Could not prepare rollback staging directory: {err}"))?;
-        Some(staging_dir.join(format!(
-            "pockets-restore-rollback-{}-{}.tar",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        )))
+        Some(undo.map_or_else(
+            || {
+                staging_dir.join(format!(
+                    "pockets-restore-rollback-{}-{}.tar",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                ))
+            },
+            UndoCopy::path,
+        ))
     } else {
         None
+    };
+    let discard = || match (undo, rollback_path.as_deref()) {
+        (Some(undo), Some(_)) => undo.discard(),
+        (None, Some(path)) => {
+            let _ = std::fs::remove_file(path);
+        }
+        _ => {}
     };
 
     // Quiesce container writes before exporting the pre-restore snapshot.
@@ -1290,15 +1309,19 @@ async fn restore_volume_inner(
 
     record(&tx)?;
     if let Some(path) = rollback_path.as_deref() {
-        if let Err(err) = rt
-            .volume_export(&target.volume(), path, BACKUP_TRANSFER_TIMEOUT, None)
+        // An undo copy over the archive limit could never be restored.
+        let limit = undo.map(|undo| undo.limit(1, MAX_BACKUP_ARCHIVE_BYTES));
+        let saved = rt
+            .volume_export(&target.volume(), path, BACKUP_TRANSFER_TIMEOUT, limit)
             .await
-        {
+            .and_then(|_| undo.map_or(Ok(()), |undo| undo.record(Vec::new())));
+        if let Err(err) = saved {
             clear()?;
-            let _ = tokio::fs::remove_file(path).await;
-            return Err(format!(
-                "Could not snapshot existing data before restoring: {err}"
-            ));
+            discard();
+            return Err(match limit {
+                Some(limit) => UndoCopy::explain(&err, limit),
+                None => format!("Could not snapshot existing data before restoring: {err}"),
+            });
         }
     }
     // From here the volume may be missing or partial until this is cleared.
@@ -1308,9 +1331,7 @@ async fn restore_volume_inner(
     if let Err(err) = record(&tx) {
         // The volume is still intact, so the safety copy is not needed.
         clear()?;
-        if let Some(path) = rollback_path.as_deref() {
-            let _ = tokio::fs::remove_file(path).await;
-        }
+        discard();
         return Err(err);
     }
 
@@ -1332,17 +1353,21 @@ async fn restore_volume_inner(
             });
         }
         clear()?;
-        if let Some(backup) = rollback_path.as_deref() {
-            let _ = tokio::fs::remove_file(backup).await;
-        }
+        discard();
         return Err(err);
     }
 
     clear()?;
-    if let Some(backup) = rollback_path.as_deref() {
-        let _ = tokio::fs::remove_file(backup).await;
+    match undo.filter(|_| had_volume) {
+        Some(undo) => {
+            undo.keep();
+            Ok(true)
+        }
+        None => {
+            discard();
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 /// Replaces the target's volume with `archive`, or leaves no volume at all
