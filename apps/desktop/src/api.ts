@@ -334,7 +334,7 @@ function selectBackupFile(): Promise<File | null> {
   });
 }
 
-async function uploadBackup<T>(id: string): Promise<T | null> {
+async function uploadBackup<T>(id: string, recover = false): Promise<T | null> {
   const file = await selectBackupFile();
   if (file === null) return null;
   const response = await fetch(
@@ -345,6 +345,7 @@ async function uploadBackup<T>(id: string): Promise<T | null> {
       headers: authHeaders({
         "Content-Type": "application/x-tar",
         "X-Backup-Filename": file.name,
+        ...(recover ? { "X-Pockets-Recover": "1" } : {}),
       }),
       body: file,
     },
@@ -524,6 +525,10 @@ export async function invoke<T = unknown>(
 
   if (command === "cancel_export_project_data") {
     return cancelBackupExport(String(args?.id ?? "")) as Promise<T>;
+  }
+
+  if (command === "recover_project" && args?.upload === true) {
+    return uploadBackup<T>(String(args.id ?? ""), true) as Promise<T>;
   }
 
   if (command === "restore_project_data") {

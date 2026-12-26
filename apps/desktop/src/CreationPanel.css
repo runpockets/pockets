@@ -1670,6 +1670,22 @@ button.creation-lightbox-close {
   padding-left: 18px;
 }
 
+.creation-recovery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.creation-recovery p {
+  margin: 0;
+}
+
+.creation-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* ------------------------------------------------ services list (installed) */
 
 .runtime-engine-list {

@@ -222,6 +222,132 @@ impl Live {
     }
 }
 
+/// Makes the test Pocket look like one copied over from another computer: its
+/// records name another engine, and this one has neither its data nor the
+/// images it was built from.
+async fn move_to_new_machine(live: &Live, v2: bool) -> Result<(), String> {
+    let problems = if v2 {
+        cleanup_v2(live).await
+    } else {
+        cleanup_v1(live).await
+    };
+    if !problems.is_empty() {
+        return Err(format!("could not clear the old machine: {problems:?}"));
+    }
+    let store = live.ctx.store();
+    let mut project = store.load(&live.id)?;
+    let binding = project
+        .runtime_binding
+        .as_mut()
+        .ok_or("an installed Pocket must record its engine")?;
+    binding.instance_id = Some("another-computer".to_owned());
+    // Public images are shared with real Pockets, so name ones that are absent.
+    let gone = format!("sha256:{}", "e".repeat(64));
+    project.built_image_id = Some(gone.clone());
+    let installed = project.installed.as_mut().ok_or("not installed")?;
+    installed.image_id.clone_from(&gone);
+    for image in installed.service_images.values_mut() {
+        image.clone_from(&gone);
+    }
+    store.save(&project)?;
+    if live.start().await.is_ok() {
+        return Err("a Pocket from another computer must not start by itself".to_owned());
+    }
+    Ok(())
+}
+
+/// Recovers the way the dashboard does: a refused empty start, then a backup.
+async fn recover(live: &Live, archive: &Path) -> Result<(), String> {
+    let check = project_lifecycle::check_project_recovery(&live.ctx, live.id.clone()).await?;
+    if !check.needed || check.data != crate::recovery::DataState::Missing {
+        return Err(format!("recovery should be needed: {check:?}"));
+    }
+    let from = |from| project_lifecycle::recover_project(&live.ctx, live.id.clone(), from);
+    let empty = project_lifecycle::RecoverFrom::Current { allow_empty: false };
+    if from(empty).await.is_ok() {
+        return Err("recovery must not start empty unless told to".to_owned());
+    }
+    let started = std::time::Instant::now();
+    let backup = project_lifecycle::RecoverFrom::Backup {
+        path: archive.to_path_buf(),
+        display_name: None,
+    };
+    let recovered = from(backup).await?;
+    if recovered.status.status.state != PocketState::Stopped
+        || !recovered.missing_volumes.is_empty()
+    {
+        return Err(format!("unexpected recovery result: {recovered:?}"));
+    }
+    let check = project_lifecycle::check_project_recovery(&live.ctx, live.id.clone()).await?;
+    if check.needed {
+        return Err("a recovered Pocket must not need recovering again".to_owned());
+    }
+    eprintln!(
+        "[backup_recovery_live] recovered in {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+async fn drive_new_machine_v1(live: &Live) -> Result<(), String> {
+    creation::build_project(&live.ctx, live.id.clone()).await?;
+    live.start().await?;
+    let container = format!("pockets-project-{}", live.id);
+    live.exec(&container, &["sh", "-c", "echo kept > /data/note"])
+        .await?;
+    let archive = live.export("moved-v1.tar").await?;
+    move_to_new_machine(live, false).await?;
+    recover(live, &archive).await?;
+    live.start().await?;
+    match live
+        .exec(&container, &["cat", "/data/note"])
+        .await?
+        .as_str()
+    {
+        "kept" => Ok(()),
+        other => Err(format!("the recovered data is wrong: {other:?}")),
+    }
+}
+
+async fn drive_new_machine_v2(live: &Live) -> Result<(), String> {
+    set_password(live).await?;
+    creation::build_project(&live.ctx, live.id.clone()).await?;
+    live.start().await?;
+    let database = orchestrator::service_container_name(&live.id, "database");
+    let sql = |query: &'static str| {
+        let database = &database;
+        async move {
+            let args = ["psql", "-U", "pockets", "-d", "finance", "-tAc", query];
+            live.exec(database, &args).await
+        }
+    };
+    let count = "SELECT count(*) FROM ledger";
+    sql("CREATE TABLE ledger AS SELECT g AS id FROM generate_series(1, 5000) g").await?;
+    let archive = live.export("moved-v2.tar").await?;
+    move_to_new_machine(live, true).await?;
+    recover(live, &archive).await?;
+    live.start().await?;
+    if sql(count).await? != "5000" {
+        return Err("the recovered PostgreSQL data is wrong".to_owned());
+    }
+    // An engine that only lost its images rebuilds them on the next start.
+    project_lifecycle::stop_project(&live.ctx, live.id.clone()).await?;
+    let store = live.ctx.store();
+    let mut project = store.load(&live.id)?;
+    let gone = format!("sha256:{}", "e".repeat(64));
+    let installed = project.installed.as_mut().ok_or("not installed")?;
+    for image in installed.service_images.values_mut() {
+        image.clone_from(&gone);
+    }
+    store.save(&project)?;
+    live.start().await?;
+    if sql(count).await? != "5000" {
+        return Err("rebuilding missing images lost PostgreSQL data".to_owned());
+    }
+    eprintln!("[backup_recovery_live] missing service images were rebuilt on start");
+    Ok(())
+}
+
 fn finish(outcome: Result<(), String>, problems: Vec<String>) {
     assert!(
         outcome.is_ok() && problems.is_empty(),
@@ -312,7 +438,7 @@ async fn drive_v1(live: &Live) -> Result<(), String> {
     Ok(())
 }
 
-async fn drive_v2(live: &Live) -> Result<(), String> {
+async fn set_password(live: &Live) -> Result<(), String> {
     crate::runtime_settings::change_project_runtime_settings(
         &live.ctx,
         live.id.clone(),
@@ -324,7 +450,12 @@ async fn drive_v2(live: &Live) -> Result<(), String> {
             replace: false,
         },
     )
-    .await?;
+    .await
+    .map(|_| ())
+}
+
+async fn drive_v2(live: &Live) -> Result<(), String> {
+    set_password(live).await?;
     creation::build_project(&live.ctx, live.id.clone()).await?;
     live.start().await?;
     let database = orchestrator::service_container_name(&live.id, "database");
@@ -450,4 +581,27 @@ async fn docker_v1_sqlite_export_restore_and_crash_recovery() {
 #[ignore = "requires Docker; runs an isolated PostgreSQL fixture"]
 async fn docker_v2_postgres_export_restore_and_crash_recovery() {
     verify_v2(EngineKind::Docker).await;
+}
+
+async fn verify_new_machine(engine: EngineKind) {
+    let _ports = local_sites::lock_live_test_ports().unwrap();
+    let live = Live::import(engine, &example_dir()).await.unwrap();
+    let outcome = drive_new_machine_v1(&live).await;
+    finish(outcome, cleanup_v1(&live).await);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgres-backup-demo");
+    let live = Live::import(engine, &fixture).await.unwrap();
+    let outcome = drive_new_machine_v2(&live).await;
+    finish(outcome, cleanup_v2(&live).await);
+}
+
+#[tokio::test]
+#[ignore = "requires Podman; builds isolated fixtures"]
+async fn podman_new_machine_recovery() {
+    verify_new_machine(EngineKind::Podman).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; builds isolated fixtures"]
+async fn docker_new_machine_recovery() {
+    verify_new_machine(EngineKind::Docker).await;
 }

@@ -248,6 +248,17 @@ struct SetPodmanMemoryArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RecoverProjectArgs {
+    id: String,
+    /// Recover from this stored snapshot instead of the data on this engine.
+    #[serde(default)]
+    snapshot_id: Option<String>,
+    #[serde(default)]
+    allow_empty: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RestoreDataSnapshotArgs {
     id: String,
     snapshot_id: String,
@@ -544,6 +555,8 @@ pub async fn dispatch(
         | "project_backup_coverage"
         | "preview_project_data_snapshot"
         | "restore_project_data_snapshot"
+        | "check_project_recovery"
+        | "recover_project"
         | "project_runtime_settings"
         | "change_project_runtime_settings" => {
             Box::pin(dispatch_lifecycle(ctx, command, body, remote_client)).await
@@ -958,6 +971,20 @@ async fn dispatch_lifecycle(
                 project_lifecycle::preview_project_data_snapshot(ctx, args.id, args.snapshot_id)
                     .await?,
             )
+        }
+        "check_project_recovery" => {
+            let args: IdArg = parse_args(body)?;
+            to_json(project_lifecycle::check_project_recovery(ctx, args.id).await?)
+        }
+        "recover_project" => {
+            let args: RecoverProjectArgs = parse_args(body)?;
+            let from = match args.snapshot_id {
+                Some(snapshot) => project_lifecycle::RecoverFrom::Snapshot(snapshot),
+                None => project_lifecycle::RecoverFrom::Current {
+                    allow_empty: args.allow_empty,
+                },
+            };
+            to_json(project_lifecycle::recover_project(ctx, args.id, from).await?)
         }
         "restore_project_data_snapshot" => {
             let args: RestoreDataSnapshotArgs = parse_args(body)?;

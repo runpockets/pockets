@@ -50,6 +50,7 @@ import {
   type RestoreSnapshotResult,
   type SnapshotAttempt,
 } from "./PreUpdateSnapshots";
+import { describeRecovery, RecoverPocket } from "./RecoverPocket";
 import {
   QrCodeSvg,
   type TailscaleReport,
@@ -2525,6 +2526,12 @@ export default function CreationPanel({
       onRestored={handleRefreshAll}
       upstream={upstreamByProject?.[project.id] ?? null}
       onUpstreamStatusChange={onUpstreamStatusChange}
+      onRecovered={(projectId, result) => {
+        applyStatus(projectId, { status: "ready", value: result.status });
+        onRefreshStorage?.();
+        // The rebuilt images and new engine are part of the record.
+        void refresh(true);
+      }}
       onSnapshotRestored={(projectId, result) => {
         applyStatus(projectId, { status: "ready", value: result.status });
         setDataFeedback({
@@ -3181,6 +3188,7 @@ function ProjectCard({
   upstream,
   onUpstreamStatusChange,
   onSnapshotRestored,
+  onRecovered,
 }: {
   project: Project;
   inWorkspace: boolean;
@@ -3266,9 +3274,12 @@ function ProjectCard({
     projectId: string,
     result: RestoreSnapshotResult,
   ) => void;
+  onRecovered: (projectId: string, result: RestoreSnapshotResult) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [dataOpen, setDataOpen] = useState(false);
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryNote, setRecoveryNote] = useState<string | null>(null);
   const [pullEstimate, setPullEstimate] = useState<ProjectPullEstimate | null>(
     null,
   );
@@ -4218,6 +4229,19 @@ function ProjectCard({
             ) : (
               <p className="muted">Checking the Pocket status…</p>
             )}
+
+            {runtimeReady && (status?.status === "error" || recovering) && (
+              <RecoverPocket
+                projectId={project.id}
+                busy={busy}
+                onRunningChange={setRecovering}
+                onRecovered={(result) => {
+                  setRecoveryNote(describeRecovery(result));
+                  onRecovered(project.id, result);
+                }}
+              />
+            )}
+            {recoveryNote && stopped && <p role="status">{recoveryNote}</p>}
 
             {operation && (
               <p className="hint strong">

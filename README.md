@@ -83,7 +83,7 @@ Open the Pocket folder in your preferred coding tool and click **Start** in **Li
 
 - Each installed Pocket gets a persistent loopback address (`http://<name>.localhost:18788+`) backed by managed Docker or Podman named volumes (plus optional user-selected external drives and direct SMB/CIFS NAS shares for `v1alpha2` Compose Pockets), an optional **Offline mode** toggle (zero outbound internet, LAN, or DNS), and an installed container **Logs** viewer.
 - Store plain config and API secrets separately per environment (**Preview** vs **Installed app**) in an owner-only (`0600`) local vault inside Pockets' data directory.
-- Export and restore `.tar` data volume backups right from the browser (plus automatic pre-update data volume snapshots before every Update, up to 4 GiB, last 2 kept), preview what a snapshot restore will change and undo the last restore, inspect version diffs, roll back installed versions, and monitor per-Pocket CPU & memory.
+- Export and restore `.tar` data volume backups right from the browser (plus automatic pre-update data volume snapshots before every Update, up to 4 GiB, last 2 kept), preview what a snapshot restore will change and undo the last restore, recover a Pocket on a new computer from a copy of Pockets' data folder and a backup, inspect version diffs, roll back installed versions, and monitor per-Pocket CPU & memory.
 - Toggle **Share on your tailnet** to publish a Pocket privately over HTTPS via `tailscale serve` (plus a port `443` Pocket Launcher and scannable QR code). Containers stay strictly on `127.0.0.1` and `tailscale funnel` is never used.
 
 ### Share an installed Pocket on your local network

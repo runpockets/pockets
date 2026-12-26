@@ -479,8 +479,7 @@ async fn discover_stopped_podman_machine() -> Option<(PathBuf, String)> {
 
 /// Freeze only verified installed bytes before any VM changes. Legacy
 /// projects without an archive can use the working copy only on a digest match.
-#[cfg(any(target_os = "macos", test))]
-fn stage_installed_source(
+pub(crate) fn stage_installed_source(
     store: &crate::projects::Store,
     project: &Project,
     output: &std::path::Path,
@@ -493,8 +492,7 @@ fn stage_installed_source(
         let files = crate::revisions::revision_files(store, &project.id, rev)?;
         if crate::source::snapshot_digest(&files) != installed.source_digest {
             return Err(
-                "Archived source differs from the installed revision. VM migration cancelled."
-                    .into(),
+                "Archived source differs from the installed revision. Nothing was changed.".into(),
             );
         }
         let context = output.join("installed");
@@ -509,6 +507,24 @@ fn stage_installed_source(
         ));
     }
     crate::source::prepare_build_context(store, project, output)
+}
+
+/// Points `plan` at the image references the installed version was built from.
+pub(crate) fn pin_image_sources(
+    plan: &mut crate::app_plan::AppPlan,
+    installed: &crate::projects::InstalledRevision,
+) -> Result<(), String> {
+    for (service, image) in &installed.image_sources {
+        let Some(crate::app_plan::ServiceImageSource::Prebuilt { image: source }) =
+            plan.services.get_mut(service).map(|s| &mut s.source)
+        else {
+            return Err(format!(
+                "Missing installed image source for {service}. Nothing was changed."
+            ));
+        };
+        source.clone_from(image);
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -661,16 +677,7 @@ async fn reconfigure_podman_external_drives_macos(
                 CompileMode::StaticValidation,
             )?;
             if let Some(installed) = &project.installed {
-                for (service, image) in &installed.image_sources {
-                    let Some(crate::app_plan::ServiceImageSource::Prebuilt { image: source }) =
-                        plan.services.get_mut(service).map(|s| &mut s.source)
-                    else {
-                        return Err(format!(
-                            "Missing installed image source for {service}. VM migration cancelled."
-                        ));
-                    };
-                    source.clone_from(image);
-                }
+                pin_image_sources(&mut plan, installed)?;
             }
             // This private transfer replaces the entire VM. Even cache volumes
             // excluded from ordinary backups must survive the move.

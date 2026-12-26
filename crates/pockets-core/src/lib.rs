@@ -57,6 +57,7 @@ pub mod project_lifecycle;
 pub mod project_preview;
 pub mod project_updates;
 pub mod projects;
+pub mod recovery;
 pub mod releases;
 pub mod resource_monitor;
 pub mod revision_commands;
@@ -396,6 +397,7 @@ pub(crate) fn sweep_stale_staging_files(staging_dir: &Path) {
         {
             let _ = std::fs::remove_file(&path);
         } else if name.starts_with("pockets-v2-export-")
+            || name.starts_with("pockets-recover-")
             || name.starts_with("pockets-v2-restore-")
             || name.starts_with("pockets-v2-rollback-")
         {

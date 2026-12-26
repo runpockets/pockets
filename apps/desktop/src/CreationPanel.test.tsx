@@ -2614,6 +2614,33 @@ describe("CreationPanel page modes", () => {
     expect(within(card).getByText("Stopped")).toBeTruthy();
   });
 
+  it("offers recovery on a card whose Pocket came from another computer", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_projects") return [INSTALLED];
+      if (cmd === "pocket_thumb") return null;
+      if (cmd === "project_status") throw new Error("a different Podman");
+      if (cmd === "check_project_recovery") {
+        return { needed: true, engine: "Podman", data: "found", snapshots: [] };
+      }
+      if (cmd === "recover_project") {
+        return {
+          fileName: "",
+          status: {
+            state: "stopped",
+            ready: false,
+            url: null,
+            message: "stopped",
+          },
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    render(<CreationPanel runtimeReady={true} page="live" />);
+    fireEvent.click(await screen.findByText("Use the data already here"));
+    expect(await screen.findByText(/^Pocket recovered\./)).toBeTruthy();
+    expect(screen.queryByLabelText("Recover this Pocket")).toBeNull();
+  });
+
   it.each([
     ["saved", false, /data snapshot was saved before this update/],
     [

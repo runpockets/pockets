@@ -220,6 +220,69 @@ pub async fn set_project_tailscale(
     Ok(view)
 }
 
+/// Rebuilds images the engine has lost, through the same checked path as an
+/// update. Call it without holding the lifecycle guard.
+async fn rebuild_missing_images(
+    ctx: &AppContext,
+    store: &Store,
+    rt: &ContainerRuntime,
+    identity: &RuntimeIdentity,
+    project: &Project,
+) -> Result<(), String> {
+    let engine = rt.kind().display_name();
+    if project.has_pending_changes() {
+        return Err(format!(
+            "This Pocket's built image is missing from {engine} (for example after \
+             reinstalling or resetting {engine}). Click Update to rebuild it from your \
+             current source.",
+        ));
+    }
+    let Some(_build_guard) = ctx.build_jobs.try_claim() else {
+        return Err(
+            "This Pocket's image needs to be rebuilt, and another Pocket is building right now. \
+             Wait for that build to finish and click Open again."
+                .to_owned(),
+        );
+    };
+    let progress = ctx.build_jobs.begin(&project.id);
+    let values = crate::runtime_settings::launch_values(
+        store,
+        &project.id,
+        crate::runtime_settings::Environment::Installed,
+    )
+    .await?;
+    let staging_dir = ctx.staging_dir()?;
+    let rebuilt = async {
+        let candidate = crate::creation::build_candidate_image_with_runtime(
+            store,
+            rt,
+            Some(PocketRuntimeBinding::from_identity(identity)),
+            &project.id,
+            &progress,
+        )
+        .await?;
+        let _rebuild_lock = ctx.controller.lifecycle_guard().await;
+        crate::project_updates::apply_candidate_with_progress(
+            store,
+            rt,
+            candidate,
+            &values,
+            &staging_dir,
+            Some(&progress),
+            crate::data_snapshots::SnapshotPolicy::BestEffort,
+        )
+        .await
+    };
+    // Boxed so that starting a Pocket keeps a small future.
+    if let Err(err) = Box::pin(rebuilt).await {
+        progress.fail(&err);
+        return Err(format!(
+            "This Pocket's built image was missing from {engine} and could not be rebuilt automatically: {err}"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, String> {
     let store = ctx.store();
     let initial_project = store.load(&id)?;
@@ -234,6 +297,12 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
     crate::backup_v2::recover_if_needed(&store, &project, &staging_dir).await?;
     let view = if project.installed_manifest().is_v2() {
         drop(serializing);
+        // A changed image selection needs an explicit update instead.
+        if crate::recovery::images_missing(&rt, &project).await
+            && !crate::creation::image_update_pending(&store, &project)?
+        {
+            rebuild_missing_images(ctx, &store, &rt, &identity, &project).await?;
+        }
         let values = crate::runtime_settings::launch_values(
             &store,
             &id,
@@ -253,59 +322,8 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
         } else {
             let image_exists = rt.image_exists(image_id).await.unwrap_or(false);
             if !image_exists {
-                if project.has_pending_changes() {
-                    return Err(format!(
-                        "This Pocket's built image is missing from {} (for example after \
-                         reinstalling or resetting {}). Click Update to rebuild it from your \
-                         current source.",
-                        rt.kind().display_name(),
-                        rt.kind().display_name()
-                    ));
-                }
                 drop(serializing);
-                let Some(_build_guard) = ctx.build_jobs.try_claim() else {
-                    return Err(
-                        "This Pocket's image needs to be rebuilt, and another Pocket is building right now. \
-                         Wait for that build to finish and click Open again."
-                            .to_owned(),
-                    );
-                };
-                let progress = ctx.build_jobs.begin(&project.id);
-                let values_for_rebuild = crate::runtime_settings::launch_values(
-                    &store,
-                    &id,
-                    crate::runtime_settings::Environment::Installed,
-                )
-                .await?;
-                let rebuilt = async {
-                    let candidate = crate::creation::build_candidate_image_with_runtime(
-                        &store,
-                        &rt,
-                        Some(PocketRuntimeBinding::from_identity(&identity)),
-                        &project.id,
-                        &progress,
-                    )
-                    .await?;
-                    let _rebuild_lock = ctx.controller.lifecycle_guard().await;
-                    crate::project_updates::apply_candidate_with_progress(
-                        &store,
-                        &rt,
-                        candidate,
-                        &values_for_rebuild,
-                        &staging_dir,
-                        Some(&progress),
-                        crate::data_snapshots::SnapshotPolicy::BestEffort,
-                    )
-                    .await
-                }
-                .await;
-                if let Err(err) = rebuilt {
-                    progress.fail(&err);
-                    return Err(format!(
-                        "This Pocket's built image was missing from {} and could not be rebuilt automatically: {err}",
-                        rt.kind().display_name()
-                    ));
-                }
+                rebuild_missing_images(ctx, &store, &rt, &identity, &project).await?;
             } else {
                 // Keychain / vault reads happen outside the lifecycle lock.
                 drop(serializing);
@@ -1180,6 +1198,9 @@ pub struct RestoreDataResult {
     pub status: PocketView,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_volumes: Vec<String>,
+    /// Volumes a recovered Pocket has no data for, which start out empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_volumes: Vec<String>,
     /// The replaced data was kept, so this restore can be undone.
     pub undo_saved: bool,
 }
@@ -1299,7 +1320,143 @@ async fn restore_project_data_locked(
         file_name,
         status,
         skipped_volumes,
+        missing_volumes: Vec::new(),
         undo_saved,
+    })
+}
+
+/// What the dashboard needs to offer recovery.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryCheck {
+    /// The Pocket is installed on another engine than the one running now.
+    pub needed: bool,
+    pub engine: String,
+    pub data: crate::recovery::DataState,
+    pub snapshots: Vec<crate::data_snapshots::DataSnapshot>,
+}
+
+/// The data to recover a Pocket with, as chosen by its owner.
+#[derive(Debug)]
+pub enum RecoverFrom {
+    Backup {
+        path: std::path::PathBuf,
+        display_name: Option<String>,
+    },
+    Snapshot(String),
+    /// Data already on this engine; missing volumes start empty if allowed.
+    Current {
+        allow_empty: bool,
+    },
+}
+
+/// The engine this Pocket would be recovered onto, or `None` while the Pocket
+/// is already on it.
+async fn recovery_runtime(
+    project: &Project,
+) -> Result<Option<(ContainerRuntime, RuntimeIdentity)>, String> {
+    let binding = project.effective_runtime_binding();
+    let (rt, detection) = engine::resolve_runtime(binding.engine).await?;
+    let identity = detection.identity.ok_or_else(|| {
+        format!(
+            "{} did not report a verifiable runtime identity.",
+            binding.engine.display_name()
+        )
+    })?;
+    if binding.verify_against(&identity).is_ok() {
+        return Ok(None);
+    }
+    Ok(Some((rt, identity)))
+}
+
+/// Reports whether a Pocket has to be recovered before it can be used here.
+pub async fn check_project_recovery(ctx: &AppContext, id: String) -> Result<RecoveryCheck, String> {
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    require_built(&project)?;
+    let engine = project.effective_runtime_binding().engine;
+    let mut check = RecoveryCheck {
+        needed: false,
+        engine: engine.display_name().to_owned(),
+        data: crate::recovery::DataState::None,
+        snapshots: Vec::new(),
+    };
+    if let Some((rt, _)) = recovery_runtime(&project).await? {
+        check.needed = true;
+        check.data = crate::recovery::data_state(&store, &rt, &project).await?;
+        check.snapshots = list_project_data_snapshots(ctx, id).await?;
+    }
+    Ok(check)
+}
+
+/// Moves a Pocket installed on another engine onto the one running now, with
+/// its data. It stays stopped, and stays locked if anything fails.
+pub async fn recover_project(
+    ctx: &AppContext,
+    id: String,
+    from: RecoverFrom,
+) -> Result<RestoreDataResult, String> {
+    use crate::recovery::RecoverySource;
+
+    let store = ctx.store();
+    let project = store.load(&id)?;
+    require_built(&project)?;
+    let Some((rt, identity)) = recovery_runtime(&project).await? else {
+        return Err("This Pocket is already set up here, so it does not need recovering.".into());
+    };
+    let (source, file_name) = match from {
+        RecoverFrom::Backup { path, display_name } => {
+            let name = display_name.unwrap_or_else(|| "the backup".to_owned());
+            let absent = Vec::new();
+            (RecoverySource::Archive { path, absent }, name)
+        }
+        RecoverFrom::Snapshot(snapshot) => {
+            let found = crate::data_snapshots::find(&store, &id, &snapshot)?;
+            let source = RecoverySource::Archive {
+                path: crate::data_snapshots::archive_path(&store, &id, &snapshot)?,
+                absent: found.absent_volumes,
+            };
+            (source, "a data snapshot".to_owned())
+        }
+        RecoverFrom::Current { allow_empty } => {
+            (RecoverySource::Current { allow_empty }, String::new())
+        }
+    };
+    let Some(_building) = ctx.build_jobs.try_claim() else {
+        return Err(
+            "Another Pocket is building right now. Wait for it to finish, then recover this one."
+                .into(),
+        );
+    };
+    let progress = ctx.build_jobs.begin(&id);
+    let recovered = crate::recovery::recover_with_runtime(
+        &store,
+        &rt,
+        &identity,
+        &project,
+        &source,
+        &ctx.staging_dir()?,
+        &progress,
+        ctx.controller.lifecycle_guard(),
+    )
+    .await;
+    let recovered = match recovered {
+        Ok(recovered) => recovered,
+        Err(err) => {
+            progress.fail(&err);
+            return Err(err);
+        }
+    };
+    progress.mark_succeeded();
+    let _serializing = ctx.controller.lifecycle_guard().await;
+    let mut status = status_for_project_with_runtime(&store, &rt, &recovered.project).await?;
+    status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
+    Ok(RestoreDataResult {
+        file_name,
+        status,
+        skipped_volumes: recovered.skipped_volumes,
+        missing_volumes: recovered.missing_volumes,
+        undo_saved: recovered.undo_saved,
     })
 }
 
@@ -1928,7 +2085,7 @@ pub(crate) fn installed_snapshot_dir(
     store.source_path(&project.id)
 }
 
-fn compile_installed_plan(
+pub(crate) fn compile_installed_plan(
     store: &Store,
     project: &Project,
     runtime_values: &crate::runtime_env::Values,

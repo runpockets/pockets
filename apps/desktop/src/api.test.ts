@@ -258,6 +258,30 @@ describe("api RPC bridge", () => {
     click.mockRestore();
   });
 
+  it.each([
+    ["recover_project", { id: "p-3", upload: true }, "1"],
+    ["restore_project_data", { id: "p-3" }, undefined],
+  ])("%s asks for recovery only by name", async (command, args, header) => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, result: { fileName: "a" } }), {
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const click = vi
+      .spyOn(HTMLInputElement.prototype, "click")
+      .mockImplementation(function (this: HTMLInputElement) {
+        Object.defineProperty(this, "files", {
+          value: [new File(["tar"], "notes.tar")],
+        });
+        this.dispatchEvent(new Event("change"));
+      });
+    expect(await invoke(command, args)).toEqual({ fileName: "a" });
+    const headers = new Headers(fetchMock.mock.calls[0][1].headers);
+    expect(headers.get("X-Pockets-Recover") ?? undefined).toBe(header);
+    click.mockRestore();
+  });
+
   it("treats an HTTP 499 cancelled backup response as null rather than an error", async () => {
     vi.stubGlobal(
       "fetch",

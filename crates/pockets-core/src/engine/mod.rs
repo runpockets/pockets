@@ -236,7 +236,7 @@ impl PocketRuntimeBinding {
                 return Err(format!(
                     "This Pocket's saved data belongs to {} ({expected_provider}), but {} is \
                      currently connected to {} ({actual_provider}). Switch back to the original \
-                     runtime environment so Pockets does not create empty replacement volumes.",
+                     one, or recover this Pocket here.",
                     self.engine.display_name(),
                     self.engine.display_name(),
                     live.display_provider(),
@@ -250,8 +250,8 @@ impl PocketRuntimeBinding {
             if expected_id != actual_id {
                 return Err(format!(
                     "This Pocket's saved data belongs to a different {} instance ({}) than the \
-                     currently active engine ({}). Reconnect the original runtime environment or \
-                     restore from a backup before starting.",
+                     one running now ({}). Switch back to the original one, or recover this \
+                     Pocket here.",
                     self.engine.display_name(),
                     self.provider.as_deref().unwrap_or(expected_id),
                     live.display_provider(),

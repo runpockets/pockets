@@ -63,6 +63,8 @@ export interface RestoreSnapshotResult {
   fileName: string;
   status: PocketStatus;
   skippedVolumes?: string[];
+  /** Volumes a recovered Pocket has no data for, which start out empty. */
+  missingVolumes?: string[];
   /** The replaced data was kept, so this restore can be undone. */
   undoSaved?: boolean;
 }
@@ -73,7 +75,7 @@ function errorMessage(err: unknown): string {
   return "Something went wrong.";
 }
 
-function formatSnapshotDate(unixSeconds: number): string {
+export function formatSnapshotDate(unixSeconds: number): string {
   if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) return "Unknown time";
   const date = new Date(unixSeconds * 1000);
   return date.toLocaleString(undefined, {

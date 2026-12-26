@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::backup_v2::{self, TxPhase};
 use crate::data_snapshots::{self, DataSnapshot};
-use crate::engine::ContainerRuntime;
+use crate::engine::{ContainerRuntime, EngineKind, PocketRuntimeBinding, RuntimeIdentity};
 use crate::lan::LanShares;
 use crate::local_sites::Site;
 use crate::pocket::{self, Target};
@@ -16,6 +16,7 @@ use crate::project_lifecycle::{
     BackupExportError,
 };
 use crate::projects::{Project, Store};
+use crate::recovery::{self, DataState, Recovered, RecoverySource};
 use crate::CancelToken;
 
 const CID: &str = "6e1f2c3d4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4";
@@ -403,8 +404,16 @@ case "$1 $2" in
   "network inspect")
     printf '[{{"Id":"net1","Name":"n","Driver":"bridge","Internal":false,{labels}}}]'; exit 0 ;;
   "network ls"|"secret ls") printf '[]'; exit 0 ;;
+  "image exists") if [ -f images-gone ]; then exit 1; fi; exit 0 ;;
 esac
 case "$1" in
+  build)
+    if [ -f fail-build ]; then echo 'no network' >&2; exit 1; fi
+    while [ $# -gt 0 ]; do
+      if [ "$1" = --iidfile ]; then printf 'sha256:{rebuilt}' > "$2"; fi
+      shift
+    done
+    rm -f images-gone ;;
   ps)
     if [ -f fail-ps-once ]; then rm fail-ps-once; echo 'engine busy' >&2; exit 1; fi
     if [ -f container ]; then printf '[{{"Id":"{CID}","Names":["{name}"]}}]'; else printf '[]'; fi ;;
@@ -424,6 +433,7 @@ esac
 exit 0
 "#,
         dir = dir.display(),
+        rebuilt = "b".repeat(64),
     );
     let bin = dir.join("fake-podman");
     std::fs::write(&bin, script).unwrap();
@@ -852,4 +862,236 @@ async fn undoing_a_restore_removes_volumes_it_created() {
     assert!(redo.absent_volumes.is_empty());
     assert!(f.restore_snapshot(&redo).await.unwrap());
     assert_eq!(std::fs::read(volume("extra")).unwrap(), tar_with(b"extra"));
+}
+
+// --- recovery on a new machine ----------------------------------------------
+
+/// The engine every fixture is recovered onto.
+fn new_engine() -> RuntimeIdentity {
+    RuntimeIdentity {
+        engine: EngineKind::Podman,
+        provider: Some("podman-machine-applehv".to_owned()),
+        context: None,
+        instance_id: Some("podman-machine-default:new".to_owned()),
+        endpoint: None,
+        binary_path: "/missing-podman".into(),
+    }
+}
+
+impl Fixture {
+    /// Leaves the records as they are, on a machine with an empty engine.
+    fn move_to_new_machine(&mut self) {
+        for name in ["container", "running", "volume"] {
+            std::fs::remove_file(self.path(name)).unwrap();
+        }
+        self.flag("images-gone");
+        let mut old = new_engine();
+        old.instance_id = Some("podman-machine-default:old".to_owned());
+        self.project.runtime_binding = Some(PocketRuntimeBinding::from_identity(&old));
+        self.project.desired_running = true;
+        self.store.save(&self.project).unwrap();
+        std::fs::create_dir_all(self.path("tmp")).unwrap();
+    }
+
+    fn record(&self) -> Project {
+        self.store.load(&self.project.id).unwrap()
+    }
+
+    fn locked(&self) -> bool {
+        self.record()
+            .effective_runtime_binding()
+            .verify_against(&new_engine())
+            .is_err()
+    }
+
+    async fn relocate(&self, source: RecoverySource) -> Result<Recovered, String> {
+        recovery::recover_with_runtime(
+            &self.store,
+            &self.rt,
+            &new_engine(),
+            &self.record(),
+            &source,
+            &self.path("tmp"),
+            &Default::default(),
+            async {},
+        )
+        .await
+    }
+
+    fn incoming(&self) -> RecoverySource {
+        let archive = self.path("incoming.tar");
+        std::fs::write(&archive, tar_with(b"new")).unwrap();
+        RecoverySource::Archive {
+            path: archive,
+            absent: Vec::new(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_rebuilds_restores_and_only_then_unlocks() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    assert!(f.locked());
+    let recovered = f.relocate(f.incoming()).await.unwrap();
+    assert!(recovered.missing_volumes.is_empty());
+    assert_eq!(f.volume(), Some(tar_with(b"new")));
+    assert!(!f.locked());
+    let record = f.record();
+    let rebuilt = format!("sha256:{}", "b".repeat(64));
+    assert_eq!(record.built_image_id.as_deref(), Some(rebuilt.as_str()));
+    assert_eq!(record.installed.unwrap().image_id, rebuilt);
+    assert!(
+        !record.desired_running,
+        "it must wait for the owner to start it"
+    );
+    assert!(f.call_index("build ") < f.call_index("volume import"));
+}
+
+#[tokio::test]
+async fn recovery_refuses_a_bad_backup_before_changing_anything() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    let path = f.path("bad.tar");
+    std::fs::write(&path, b"not an archive").unwrap();
+    let source = RecoverySource::Archive {
+        path,
+        absent: Vec::new(),
+    };
+    assert!(f.relocate(source).await.is_err());
+    assert!(f.locked());
+    assert_eq!(f.volume(), None);
+    assert!(!f.calls().iter().any(|line| line.starts_with("build ")));
+}
+
+#[tokio::test]
+async fn a_failed_recovery_stays_locked_and_can_be_retried() {
+    for flag in ["fail-build", "fail-import"] {
+        let mut f = Fixture::v1().await;
+        f.move_to_new_machine();
+        f.flag(flag);
+        assert!(f.relocate(f.incoming()).await.is_err(), "{flag}");
+        assert!(f.locked(), "{flag}");
+        assert_eq!(f.volume(), None, "{flag} must not leave partial data");
+        std::fs::remove_file(f.path(flag)).unwrap();
+        f.relocate(f.incoming()).await.unwrap();
+        assert_eq!(f.volume(), Some(tar_with(b"new")), "{flag}");
+        assert!(!f.locked(), "{flag}");
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_killed_midway_never_passes_partial_data_off_as_found() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    f.flag("hang-import");
+    let importing = f.path("importing");
+    tokio::select! {
+        _ = f.relocate(f.incoming()) => panic!("recovery should hang"),
+        () = wait_for(&importing) => {}
+    }
+    std::fs::remove_file(f.path("hang-import")).unwrap();
+    assert!(f.locked());
+    assert!(f.volume().is_some(), "partial data is left behind");
+    let state = recovery::data_state(&f.store, &f.rt, &f.record()).await;
+    assert_eq!(state.unwrap(), DataState::Missing);
+    let refused = f
+        .relocate(RecoverySource::Current { allow_empty: false })
+        .await;
+    assert!(refused.is_err());
+    assert!(f.locked());
+    f.relocate(f.incoming()).await.unwrap();
+    assert_eq!(f.volume(), Some(tar_with(b"new")));
+    assert!(!f.locked());
+}
+
+#[tokio::test]
+async fn recovery_starts_empty_only_when_told_to() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    let refused = f
+        .relocate(RecoverySource::Current { allow_empty: false })
+        .await;
+    assert!(refused.unwrap_err().contains("no saved data"));
+    assert!(f.locked());
+    let recovered = f
+        .relocate(RecoverySource::Current { allow_empty: true })
+        .await
+        .unwrap();
+    assert_eq!(recovered.missing_volumes, ["data"]);
+    assert!(!f.locked());
+}
+
+#[tokio::test]
+async fn recovery_keeps_data_already_on_this_engine() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    std::fs::write(f.path("volume"), tar_with(b"here")).unwrap();
+    let state = recovery::data_state(&f.store, &f.rt, &f.record()).await;
+    assert_eq!(state.unwrap(), DataState::Found);
+    f.relocate(RecoverySource::Current { allow_empty: false })
+        .await
+        .unwrap();
+    assert_eq!(f.volume(), Some(tar_with(b"here")));
+    assert!(!f.locked());
+}
+
+#[tokio::test]
+async fn recovery_over_existing_data_can_be_undone() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    std::fs::write(f.path("volume"), tar_with(b"here")).unwrap();
+    let recovered = f.relocate(f.incoming()).await.unwrap();
+    assert!(recovered.undo_saved);
+    let copies = f.snapshots();
+    let copy = copies.iter().find(|entry| entry.undo).unwrap();
+    let archive = data_snapshots::archive_path(&f.store, &f.project.id, &copy.id).unwrap();
+    assert_eq!(std::fs::read(archive).unwrap(), tar_with(b"here"));
+}
+
+#[tokio::test]
+async fn a_failed_recovery_keeps_the_old_engines_unfinished_restore_on_record() {
+    let mut f = Fixture::v1().await;
+    let target = f.target().volume();
+    f.move_to_new_machine();
+    let mut tx = backup_v2::single_volume_restore(&f.project.id, target, Some(f.path("gone.tar")));
+    tx.phase = TxPhase::Applying;
+    backup_v2::write_tx_journal(&f.store, &tx).unwrap();
+    f.flag("fail-import");
+    assert!(f.relocate(f.incoming()).await.is_err());
+    let kept = backup_v2::read_tx_journal(&f.store, &f.project.id).unwrap();
+    assert_eq!(kept.unwrap().tx_id, tx.tx_id);
+    std::fs::remove_file(f.path("fail-import")).unwrap();
+    f.relocate(f.incoming()).await.unwrap();
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_ok());
+    assert!(!f.locked());
+}
+
+#[tokio::test]
+async fn v2_recovery_rebuilds_every_service_image() {
+    let mut f = Fixture::v2().await;
+    f.move_to_new_machine();
+    let refused = f
+        .relocate(RecoverySource::Current { allow_empty: false })
+        .await;
+    assert!(refused.unwrap_err().contains("no saved data"));
+    let recovered = f
+        .relocate(RecoverySource::Current { allow_empty: true })
+        .await
+        .unwrap();
+    assert_eq!(recovered.missing_volumes, ["data"]);
+    let installed = f.record().installed.unwrap();
+    let rebuilt = format!("sha256:{}", "b".repeat(64));
+    assert_eq!(installed.image_id, rebuilt);
+    assert_eq!(installed.service_images["web"], rebuilt);
+    assert!(!f.locked());
+}
+
+#[tokio::test]
+async fn missing_images_are_noticed_for_every_kind_of_pocket() {
+    for f in [Fixture::v1().await, Fixture::v2().await] {
+        assert!(!recovery::images_missing(&f.rt, &f.record()).await);
+        f.flag("images-gone");
+        assert!(recovery::images_missing(&f.rt, &f.record()).await);
+    }
 }

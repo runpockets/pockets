@@ -59,6 +59,16 @@ installation and updates without needing a model connection for this workflow.
    `.localhost` site on its assigned port. Installed-app **Open** starts the
    app and opens the same address. **Stop** retains data.
 
+   A Pocket stays tied to the container engine it was installed on, so it never
+   starts with empty data by accident. If you copy Pockets' data folder to a new
+   computer, or recreate the Podman machine, the Pocket's card offers
+   **Recover this Pocket**. Pockets rebuilds the installed version, puts back
+   the data from a backup file or stored snapshot, and leaves the Pocket
+   stopped for you to start. If recovery fails, nothing is unlocked and you can
+   try again. Starting without the old data takes a separate confirmation. An
+   exported backup holds only a Pocket's data, so the data folder (records,
+   source, settings and secrets) has to be copied as well.
+
 Live Preview supports both dependency-free root `server.js` apps (instant live
 reload with cached Node) and adapted custom `Containerfile` stacks (cached preview
 builds into the isolated preview sandbox) on Docker or Podman. Use **Preview API

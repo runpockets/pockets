@@ -1860,7 +1860,9 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
-                handle_backup_upload(&state.ctx, id, display_name, req.into_body()).await
+                // Recovery onto another engine is always asked for by name.
+                let recover = req.headers().contains_key("x-pockets-recover");
+                handle_backup_upload(&state.ctx, id, display_name, recover, req.into_body()).await
             }
         }
 
@@ -2126,6 +2128,7 @@ async fn handle_backup_upload(
     ctx: &AppContext,
     id: String,
     display_name: Option<String>,
+    recover: bool,
     body: Incoming,
 ) -> Response<ResponseBody> {
     // Validate project id and built status BEFORE streaming up to 4 GiB to disk.
@@ -2173,8 +2176,15 @@ async fn handle_backup_upload(
             }
         };
     }
-    let outcome =
-        project_lifecycle::restore_project_data_from_path(ctx, id, &temp, display_name).await;
+    let outcome = if recover {
+        let from = project_lifecycle::RecoverFrom::Backup {
+            path: temp.clone(),
+            display_name,
+        };
+        project_lifecycle::recover_project(ctx, id, from).await
+    } else {
+        project_lifecycle::restore_project_data_from_path(ctx, id, &temp, display_name).await
+    };
     match outcome {
         Ok(result) => json_response(StatusCode::OK, json!({ "ok": true, "result": result })),
         Err(error) => json_response(
