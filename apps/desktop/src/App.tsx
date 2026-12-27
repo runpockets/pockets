@@ -552,6 +552,7 @@ export default function App() {
   ]);
   const [resourceMonitorOpen, setResourceMonitorOpen] = useState(false);
   const [encryptedBackupsOpen, setEncryptedBackupsOpen] = useState(false);
+  const [backupsNeedAttention, setBackupsNeedAttention] = useState(false);
   const [tailscaleReport, setTailscaleReport] = useState<
     | { status: "idle" }
     | { status: "loading" }
@@ -1905,11 +1906,19 @@ export default function App() {
                                 )
                               }
                             >
-                              <summary>Encrypted backups</summary>
+                              <summary>
+                                Encrypted backups
+                                {backupsNeedAttention && (
+                                  <span className="encrypted-backups-attention">
+                                    Needs attention
+                                  </span>
+                                )}
+                              </summary>
                               <EncryptedBackups
                                 open={encryptedBackupsOpen}
                                 runtimeReady={runtimeReady}
                                 reloadKey={refreshKey}
+                                onAttention={setBackupsNeedAttention}
                                 onRestored={() =>
                                   setRefreshKey((key) => key + 1)
                                 }

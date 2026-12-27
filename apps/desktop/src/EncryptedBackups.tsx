@@ -5,6 +5,30 @@ import { formatBytes } from "./formatBytes";
 import { formatSnapshotDate } from "./PreUpdateSnapshots";
 import "./EncryptedBackups.css";
 
+/** What daily backups did last, and what is happening now. */
+export interface BackupSchedule {
+  pockets: Record<
+    string,
+    {
+      automatic: boolean;
+      lastSuccessSeconds: number | null;
+      problem: string | null;
+      /** A backup is due, but its drive is not connected. */
+      waiting: boolean;
+    }
+  >;
+  /** The last time every backup was read back in full. */
+  check: { atSeconds: number; problem: string | null } | null;
+  cleanUpProblem: string | null;
+  running:
+    | { kind: "backUp"; pocketId: string }
+    | { kind: "restore" | "cleanUp" | "check" }
+    | null;
+  needsAttention: boolean;
+  /** Why the choices could not be read. */
+  problem: string | null;
+}
+
 export interface EncryptedBackupStatus {
   location: {
     path: string;
@@ -16,6 +40,7 @@ export interface EncryptedBackupStatus {
   } | null;
   /** Why backups can't run on this computer. */
   problem: string | null;
+  schedule: BackupSchedule;
 }
 
 export interface EncryptedBackup {
@@ -24,7 +49,13 @@ export interface EncryptedBackup {
   pocketName: string;
   createdAtSeconds: number;
   bytes: number;
+  /** Made by the schedule, which also removes it one day. */
+  automatic: boolean;
 }
+
+/** How often to look for work the schedule started, and for new problems. */
+const POLL_OPEN_MS = 10_000;
+const POLL_CLOSED_MS = 5 * 60_000;
 
 type SetUpResult =
   { result: "ready"; status: EncryptedBackupStatus } | { result: "keyNeeded" };
@@ -98,6 +129,8 @@ interface EncryptedBackupsProps {
   /** Changes when Pockets were added, removed or updated elsewhere. */
   reloadKey?: number;
   onRestored: () => void;
+  /** Hears about failed or missing backups, even while this is closed. */
+  onAttention?: (needed: boolean) => void;
 }
 
 /** Sets up encrypted backups to another folder or drive, and runs them. */
@@ -106,6 +139,7 @@ export function EncryptedBackups({
   runtimeReady,
   reloadKey,
   onRestored,
+  onAttention,
 }: EncryptedBackupsProps) {
   const [status, setStatus] = useState<EncryptedBackupStatus | null>(null);
   const [rows, setRows] = useState<PocketRow[] | null>(null);
@@ -121,6 +155,17 @@ export function EncryptedBackups({
   const [confirming, setConfirming] = useState<string | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
   const loadSeq = useRef(0);
+  /** What the page last knew, to notice when scheduled work ends. */
+  const seen = useRef("");
+
+  const show = useCallback(
+    (next: EncryptedBackupStatus) => {
+      seen.current = JSON.stringify([next.schedule.running, next.location]);
+      setStatus(next);
+      onAttention?.(next.schedule.needsAttention);
+    },
+    [onAttention],
+  );
 
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
@@ -129,7 +174,7 @@ export function EncryptedBackups({
         "encrypted_backup_status",
       );
       if (loadSeq.current !== seq) return;
-      setStatus(next);
+      show(next);
       if (!next.location?.available || next.problem) {
         setRows(null);
         return;
@@ -142,13 +187,42 @@ export function EncryptedBackups({
     } catch (err) {
       if (loadSeq.current === seq) setError(errorMessage(err));
     }
-  }, []);
+  }, [show]);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
     void load();
   }, [open, reloadKey, load]);
+
+  const idle = working === null;
+  useEffect(() => {
+    if (open && !idle) return;
+    let stopped = false;
+    const poll = async () => {
+      const seq = loadSeq.current;
+      const before = seen.current;
+      try {
+        const next = await invoke<EncryptedBackupStatus>(
+          "encrypted_backup_status",
+        );
+        if (stopped || loadSeq.current !== seq) return;
+        show(next);
+        if (open && seen.current !== before) await load();
+      } catch {
+        // Opening this section reports what is wrong.
+      }
+    };
+    if (!open) void poll();
+    const timer = window.setInterval(
+      () => void poll(),
+      open ? POLL_OPEN_MS : POLL_CLOSED_MS,
+    );
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [open, idle, load, show]);
 
   const run = async (what: string, work: () => Promise<void>) => {
     if (working !== null) return;
@@ -178,7 +252,7 @@ export function EncryptedBackups({
       }
       setJoinFolder(null);
       setTypedKey("");
-      setStatus(outcome.status);
+      show(outcome.status);
     });
 
   const chooseFolder = async () => {
@@ -206,6 +280,16 @@ export function EncryptedBackups({
     );
   };
 
+  const setDaily = (row: PocketRow, automatic: boolean) =>
+    run(`daily:${row.id}`, async () => {
+      show(
+        await invoke<EncryptedBackupStatus>("set_automatic_encrypted_backup", {
+          id: row.id,
+          automatic,
+        }),
+      );
+    });
+
   const restore = (row: PocketRow, backup: EncryptedBackup) =>
     run(backup.id, async () => {
       setConfirming(null);
@@ -218,7 +302,17 @@ export function EncryptedBackups({
 
   if (!open) return null;
   const location = status?.location ?? null;
+  const schedule = status?.schedule;
+  const running = schedule?.running ?? null;
   const busy = working !== null;
+  // A full check gives way to anything its owner asks for.
+  const occupied = busy || (running !== null && running.kind !== "check");
+  const isBackingUp = (row: PocketRow) =>
+    working === row.id ||
+    (running?.kind === "backUp" && running.pocketId === row.id);
+  const waiting = Object.values(schedule?.pockets ?? {}).filter(
+    (pocket) => pocket.waiting,
+  ).length;
 
   return (
     <section className="card encrypted-backups" aria-label="Encrypted backups">
@@ -229,6 +323,15 @@ export function EncryptedBackups({
         </p>
       )}
       {status?.problem && <p className="error">{status.problem}</p>}
+      {schedule?.problem && <p className="error">{schedule.problem}</p>}
+      {schedule?.check?.problem && (
+        <p className="error">
+          The last full check failed. {schedule.check.problem}
+        </p>
+      )}
+      {schedule?.cleanUpProblem && (
+        <p className="error">{schedule.cleanUpProblem}</p>
+      )}
       {notice && <p role="status">{notice}</p>}
 
       {status !== null && location === null && (
@@ -311,7 +414,7 @@ export function EncryptedBackups({
               disabled={busy || !keyStored}
               onClick={() =>
                 void run("key", async () => {
-                  setStatus(
+                  show(
                     await invoke<EncryptedBackupStatus>(
                       "confirm_encrypted_backup_key",
                     ),
@@ -335,6 +438,8 @@ export function EncryptedBackups({
             <div className="error-row">
               <p className="error">
                 This location isn&apos;t available. Connect the drive it is on.
+                {waiting > 0 &&
+                  ` ${waiting} daily ${waiting === 1 ? "backup is" : "backups are"} waiting for it.`}
               </p>
               <button
                 type="button"
@@ -356,6 +461,32 @@ export function EncryptedBackups({
       {rows?.length === 0 && (
         <p className="hint">There are no installed Pockets to back up yet.</p>
       )}
+      {rows?.some((row) => row.installed) && (
+        <p className="hint">
+          A daily backup stops its Pocket for a moment, once a day while this
+          computer is on. Pockets keeps a daily backup for 7 days, a weekly one
+          for 4 weeks and a monthly one for 6 months, and never removes backups
+          you make yourself.
+        </p>
+      )}
+      {running?.kind === "check" ? (
+        <p className="hint" role="status">
+          Checking every backup… You can still back up and restore.
+        </p>
+      ) : running?.kind === "cleanUp" ? (
+        <p className="hint" role="status">
+          Removing old automatic backups…
+        </p>
+      ) : (
+        schedule?.check &&
+        !schedule.check.problem && (
+          <p className="hint">
+            Every backup was read back without problems on{" "}
+            {formatSnapshotDate(schedule.check.atSeconds)}. This happens once a
+            month.
+          </p>
+        )
+      )}
       {rows !== null && rows.length > 0 && (
         <ul className="encrypted-backups-list">
           {rows.map((row) => (
@@ -371,7 +502,7 @@ export function EncryptedBackups({
                   </span>
                 </div>
                 <div className="encrypted-backups-actions">
-                  {working === row.id ? (
+                  {isBackingUp(row) ? (
                     <button
                       type="button"
                       disabled={cancelling}
@@ -384,7 +515,7 @@ export function EncryptedBackups({
                       <button
                         type="button"
                         aria-label={`Back up ${row.name} now`}
-                        disabled={busy || !runtimeReady}
+                        disabled={occupied || !runtimeReady}
                         onClick={() => void backUp(row)}
                       >
                         Back up now
@@ -406,7 +537,24 @@ export function EncryptedBackups({
                   )}
                 </div>
               </div>
-              {working === row.id && (
+              {row.installed && (
+                <label className="encrypted-backups-stored">
+                  <input
+                    type="checkbox"
+                    aria-label={`Back up ${row.name} daily`}
+                    checked={schedule?.pockets[row.id]?.automatic ?? false}
+                    disabled={busy}
+                    onChange={(event) =>
+                      void setDaily(row, event.target.checked)
+                    }
+                  />
+                  Back up daily
+                </label>
+              )}
+              {schedule?.pockets[row.id]?.problem && !isBackingUp(row) && (
+                <p className="error">{schedule.pockets[row.id].problem}</p>
+              )}
+              {isBackingUp(row) && (
                 <p className="hint" role="status">
                   Backing up… The Pocket stops briefly while its data is copied.
                 </p>
@@ -419,6 +567,7 @@ export function EncryptedBackups({
                         <span>
                           {formatSnapshotDate(backup.createdAtSeconds)} ·{" "}
                           {formatBytes(backup.bytes)}
+                          {backup.automatic && " · automatic"}
                         </span>
                         {working === backup.id ? (
                           <span role="status">Restoring…</span>
@@ -426,7 +575,7 @@ export function EncryptedBackups({
                           confirming !== backup.id && (
                             <button
                               type="button"
-                              disabled={busy || !runtimeReady}
+                              disabled={occupied || !runtimeReady}
                               onClick={() => setConfirming(backup.id)}
                             >
                               {row.here ? "Restore this" : "Bring back"}
@@ -448,7 +597,7 @@ export function EncryptedBackups({
                           <div className="encrypted-backups-actions">
                             <button
                               type="button"
-                              disabled={busy || !runtimeReady}
+                              disabled={occupied || !runtimeReady}
                               onClick={() => void restore(row, backup)}
                             >
                               {row.here ? "Replace data" : "Bring back"}

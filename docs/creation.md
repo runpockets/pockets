@@ -84,7 +84,14 @@ installation and updates without needing a model connection for this workflow.
    else opens the backups if the computer is lost. **Back up now** saves the same
    contents as a whole-Pocket file, with the same limit, and adds only what
    changed. The Pocket stops while its data is copied and runs again before the
-   copy is encrypted. Nothing is scheduled or deleted automatically yet.
+   copy is encrypted.
+   Tick **Back up daily** to have Pockets do this once a day while it is running.
+   If the drive is not connected, the backup waits for it. Of these automatic
+   backups, Pockets keeps the newest for each of the last 7 days, 4 weeks and 6
+   months that have one, and removes the rest; it never removes backups you make
+   yourself. Once a month it reads every backup back in full. The section says
+   **Needs attention** when something fails or a Pocket goes 3 days without its
+   daily backup.
    **Restore…** puts a backup's data back into its Pocket and keeps an undo copy.
    On another computer, choose the same folder and enter the recovery key, then
    **Bring back** each Pocket.

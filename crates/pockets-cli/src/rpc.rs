@@ -33,6 +33,13 @@ struct SetUpEncryptedBackupsArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetAutomaticEncryptedBackupArgs {
+    id: String,
+    automatic: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RestoreEncryptedBackupArgs {
     backup_id: String,
 }
@@ -581,7 +588,8 @@ pub async fn dispatch(
         | "disconnect_encrypted_backups"
         | "list_encrypted_backups"
         | "create_encrypted_backup"
-        | "restore_encrypted_backup" => {
+        | "restore_encrypted_backup"
+        | "set_automatic_encrypted_backup" => {
             Box::pin(dispatch_encrypted_backups(ctx, command, body)).await
         }
 
@@ -646,6 +654,12 @@ async fn dispatch_encrypted_backups(
         }
         "confirm_encrypted_backup_key" => to_json(encrypted_backups::confirm_key(ctx).await?),
         "disconnect_encrypted_backups" => to_json(encrypted_backups::disconnect(ctx).await?),
+        "set_automatic_encrypted_backup" => {
+            let args: SetAutomaticEncryptedBackupArgs = parse_args(body)?;
+            to_json(
+                encrypted_backups::schedule::set_automatic(ctx, &args.id, args.automatic).await?,
+            )
+        }
         "list_encrypted_backups" => to_json(encrypted_backups::list(ctx).await?),
         "create_encrypted_backup" => {
             let args: IdArg = parse_args(body)?;

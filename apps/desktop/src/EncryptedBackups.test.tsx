@@ -8,6 +8,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EncryptedBackups,
+  type BackupSchedule,
   type EncryptedBackup,
   type EncryptedBackupStatus,
 } from "./EncryptedBackups";
@@ -33,6 +34,7 @@ const BACKUPS: EncryptedBackup[] = [
     pocketName: "Notes",
     createdAtSeconds: 1730000000,
     bytes: 2048,
+    automatic: true,
   },
   {
     id: "lost",
@@ -40,14 +42,32 @@ const BACKUPS: EncryptedBackup[] = [
     pocketName: "Recipes",
     createdAtSeconds: 1720000000,
     bytes: 1024,
+    automatic: false,
   },
 ];
 
+const IDLE: BackupSchedule = {
+  pockets: {},
+  check: null,
+  cleanUpProblem: null,
+  running: null,
+  needsAttention: false,
+  problem: null,
+};
+const DAILY = {
+  automatic: true,
+  lastSuccessSeconds: 1730000000,
+  problem: null,
+  waiting: false,
+};
+
 function connected(
   changes: Partial<NonNullable<EncryptedBackupStatus["location"]>> = {},
+  schedule: Partial<BackupSchedule> = {},
 ): EncryptedBackupStatus {
   return {
     problem: null,
+    schedule: { ...IDLE, ...schedule },
     location: {
       path: "/Volumes/Drive/Pockets Backups",
       available: true,
@@ -61,6 +81,7 @@ function connected(
 function setup(
   status: EncryptedBackupStatus,
   handlers: Record<string, (args: Record<string, unknown>) => unknown> = {},
+  open = true,
 ) {
   invokeMock.mockImplementation(
     async (command: string, args: Record<string, unknown> = {}) => {
@@ -72,8 +93,17 @@ function setup(
     },
   );
   const onRestored = vi.fn();
-  render(<EncryptedBackups open runtimeReady onRestored={onRestored} />);
-  return { onRestored };
+  const onAttention = vi.fn();
+  const view = (open: boolean) => (
+    <EncryptedBackups
+      open={open}
+      runtimeReady
+      onRestored={onRestored}
+      onAttention={onAttention}
+    />
+  );
+  const { rerender } = render(view(open));
+  return { onRestored, onAttention, show: () => rerender(view(true)) };
 }
 
 const calls = (command: string) =>
@@ -87,7 +117,11 @@ describe("EncryptedBackups", () => {
   afterEach(cleanup);
 
   it("shows the recovery key until its owner says it is stored", async () => {
-    let status: EncryptedBackupStatus = { location: null, problem: null };
+    let status: EncryptedBackupStatus = {
+      location: null,
+      problem: null,
+      schedule: IDLE,
+    };
     setup(status, {
       encrypted_backup_status: () => status,
       pick_backup_folder: () => "/Volumes/Drive",
@@ -105,7 +139,7 @@ describe("EncryptedBackups", () => {
     const hide = await button("Hide the key");
     expect(hide).toHaveProperty("disabled", true);
     expect(screen.queryByText("Use a different location…")).toBeNull();
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("checkbox", { name: /stored it away/ }));
     await waitFor(() => expect(hide).toHaveProperty("disabled", false));
     fireEvent.click(hide);
     await waitFor(() => expect(screen.queryByText(KEY)).toBeNull());
@@ -113,7 +147,7 @@ describe("EncryptedBackups", () => {
 
   it("asks for the key of a folder that already holds backups", async () => {
     setup(
-      { location: null, problem: null },
+      { location: null, problem: null, schedule: IDLE },
       {
         pick_backup_folder: () => "/Volumes/Drive",
         set_up_encrypted_backups: ({ key }) => {
@@ -141,7 +175,11 @@ describe("EncryptedBackups", () => {
     await screen.findByText(/Connect the drive/);
     expect(calls("list_encrypted_backups")).toHaveLength(0);
     cleanup();
-    setup({ location: null, problem: "restic is missing." });
+    setup({
+      location: null,
+      problem: "restic is missing.",
+      schedule: IDLE,
+    });
     await screen.findByText("restic is missing.");
     expect(await button("Choose folder…")).toHaveProperty("disabled", true);
   });
@@ -199,5 +237,89 @@ describe("EncryptedBackups", () => {
       backupId: "lost",
     });
     expect(onRestored).toHaveBeenCalledTimes(2);
+  });
+
+  it("turns daily backups on for one Pocket", async () => {
+    let status = connected();
+    setup(status, {
+      encrypted_backup_status: () => status,
+      set_automatic_encrypted_backup: () =>
+        (status = connected({}, { pockets: { [HERE]: DAILY } })),
+    });
+    const daily = await screen.findByRole("checkbox", {
+      name: "Back up Notes daily",
+    });
+    expect(daily).toHaveProperty("checked", false);
+    // A Pocket that is only in the backups has nothing to back up.
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    fireEvent.click(daily);
+    await waitFor(() => expect(daily).toHaveProperty("checked", true));
+    expect(calls("set_automatic_encrypted_backup")).toEqual([
+      ["set_automatic_encrypted_backup", { id: HERE, automatic: true }],
+    ]);
+  });
+
+  it("shows what failed, and warns even while closed", async () => {
+    const { onAttention, show } = setup(
+      connected(
+        {},
+        {
+          needsAttention: true,
+          pockets: { [HERE]: { ...DAILY, problem: "The drive is full." } },
+          check: { atSeconds: 1730000000, problem: "Backups are damaged." },
+          cleanUpProblem: "Old backups could not be cleaned up.",
+        },
+      ),
+      {},
+      false,
+    );
+    await waitFor(() => expect(onAttention).toHaveBeenCalledWith(true));
+    expect(calls("list_encrypted_backups")).toHaveLength(0);
+    show();
+    await screen.findByText(/The drive is full/);
+    await screen.findByText(/Backups are damaged/);
+    await screen.findByText(/could not be cleaned up/);
+  });
+
+  it("says when a backup waits for its drive", async () => {
+    setup(
+      connected(
+        { available: false },
+        { pockets: { [HERE]: { ...DAILY, waiting: true } } },
+      ),
+    );
+    await screen.findByText(/1 daily backup is waiting/);
+  });
+
+  it("can cancel an automatic backup, and updates when it ends", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let running: BackupSchedule["running"] = {
+        kind: "backUp",
+        pocketId: HERE,
+      };
+      setup(connected(), {
+        encrypted_backup_status: () =>
+          connected({}, { running, pockets: { [HERE]: DAILY } }),
+      });
+      fireEvent.click(await button("Cancel backup"));
+      expect(calls("cancel_export_project_data")).toHaveLength(1);
+      fireEvent.click(await button("Restore Notes"));
+      expect(await button("Restore this")).toHaveProperty("disabled", true);
+      running = null;
+      await vi.advanceTimersByTimeAsync(11_000);
+      await button("Back up Notes now");
+      await waitFor(() =>
+        expect(calls("list_encrypted_backups")).toHaveLength(2),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets the owner go before a full check", async () => {
+    setup(connected({}, { running: { kind: "check" } }));
+    await screen.findByText(/Checking every backup/);
+    expect(await button("Back up Notes now")).toHaveProperty("disabled", false);
   });
 });

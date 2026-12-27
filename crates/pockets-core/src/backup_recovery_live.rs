@@ -403,6 +403,44 @@ async fn relocate_whole(live: &Live, v2: bool) -> Result<Live, String> {
     Ok(moved)
 }
 
+/// Lets the schedule back a running Pocket up: first with Pockets closing
+/// halfway, which must leave the Pocket running and the backup still due.
+async fn back_up_on_schedule(live: &Live) -> Result<(), String> {
+    use crate::encrypted_backups::{self as encrypted, schedule};
+    // Forgets the manual backups, so that one is due.
+    encrypted::confirm_key(&live.ctx).await?;
+    let settings = live.ctx.data_dir().join("encrypted-backups/schedule.json");
+    std::fs::remove_file(settings).map_err(|err| err.to_string())?;
+    schedule::set_automatic(&live.ctx, &live.id, true).await?;
+    let before = encrypted::list(&live.ctx).await?.len();
+
+    let stop = crate::CancelToken::new();
+    let closing = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        stop.cancel();
+    };
+    tokio::join!(schedule::tick(&live.ctx, &stop), closing);
+    let closed = encrypted::status(&live.ctx).await?.schedule;
+    let status = project_lifecycle::project_status(&live.ctx, live.id.clone()).await?;
+    let count = encrypted::list(&live.ctx).await?.len();
+    if closed.needs_attention || !status.ready || count != before {
+        return Err(format!("closing left a mess: {closed:?}, {count} backups"));
+    }
+
+    schedule::tick(&live.ctx, &crate::CancelToken::new()).await;
+    let done = encrypted::status(&live.ctx).await?.schedule;
+    let status = project_lifecycle::project_status(&live.ctx, live.id.clone()).await?;
+    let all = encrypted::list(&live.ctx).await?;
+    let checked = done.check.as_ref().is_some_and(|c| c.problem.is_none());
+    if done.needs_attention || !checked || !status.ready {
+        return Err(format!("the schedule did not finish cleanly: {done:?}"));
+    }
+    if all.len() != before + 1 || !all[0].automatic {
+        return Err(format!("no automatic backup was added: {all:?}"));
+    }
+    Ok(())
+}
+
 /// Backs a Pocket up to an encrypted folder, puts its data back, then brings
 /// the Pocket back on a "new computer" that has only the recovery key.
 async fn relocate_encrypted(live: &Live, v2: bool) -> Result<Live, String> {
@@ -431,6 +469,7 @@ async fn relocate_encrypted(live: &Live, v2: bool) -> Result<Live, String> {
             return Err(format!("the Pocket is not running again: {made:?}"));
         }
     }
+    back_up_on_schedule(live).await?;
     let newest = encrypted::list(&live.ctx).await?.remove(0);
     match encrypted::restore(&live.ctx, &newest.id).await? {
         Restored::Data(result) if result.undo_saved => {}

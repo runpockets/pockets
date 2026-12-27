@@ -4,20 +4,20 @@
 
 use super::*;
 
-struct Setup {
-    temp: tempfile::TempDir,
-    ctx: AppContext,
+pub(super) struct Setup {
+    pub(super) temp: tempfile::TempDir,
+    pub(super) ctx: AppContext,
 }
 
 impl Setup {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("drive")).unwrap();
         let ctx = AppContext::new(temp.path().join("pockets"));
         Self { temp, ctx }
     }
 
-    fn drive(&self) -> PathBuf {
+    pub(super) fn drive(&self) -> PathBuf {
         self.temp.path().join("drive")
     }
 
@@ -26,28 +26,36 @@ impl Setup {
         AppContext::new(self.temp.path().join("another"))
     }
 
-    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    pub(super) fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let dir = self.temp.path().join("work");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), bytes).unwrap();
         dir.join(name)
     }
 
-    async fn save(&self, id: &str, name: &str, bytes: &[u8]) -> u64 {
+    pub(super) async fn save(&self, id: &str, name: &str, bytes: &[u8]) -> u64 {
+        self.save_as(id, name, bytes, false).await
+    }
+
+    pub(super) async fn save_automatic(&self, id: &str, name: &str, bytes: &[u8]) -> u64 {
+        self.save_as(id, name, bytes, true).await
+    }
+
+    async fn save_as(&self, id: &str, name: &str, bytes: &[u8], automatic: bool) -> u64 {
         let file = self.file("pocket.tar", bytes);
         let repo = Repository::open(&self.ctx).unwrap();
-        repo.save(&file, id, name, &CancelToken::new())
+        repo.save(&file, id, name, automatic, &CancelToken::new())
             .await
             .unwrap()
     }
 }
 
-fn id(digit: &str) -> String {
+pub(super) fn id(digit: &str) -> String {
     digit.repeat(32)
 }
 
 /// Bytes that do not compress and hold a marker to search for.
-fn noise(len: usize) -> Vec<u8> {
+pub(super) fn noise(len: usize) -> Vec<u8> {
     let mut out = b"FIND-THIS-SECRET".to_vec();
     let mut block = Sha256::digest(b"seed").to_vec();
     while out.len() < len {
@@ -57,7 +65,7 @@ fn noise(len: usize) -> Vec<u8> {
     out
 }
 
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         if entry.path().is_dir() {
@@ -108,11 +116,43 @@ fn the_dashboard_can_read_every_answer() {
             recovery_key: None,
         }),
         problem: None,
+        schedule: schedule::Schedule {
+            pockets: [(
+                id("a"),
+                schedule::PocketSchedule {
+                    automatic: true,
+                    last_success_seconds: Some(5),
+                    problem: None,
+                    waiting: true,
+                },
+            )]
+            .into(),
+            check: Some(schedule::Check {
+                at_seconds: 7,
+                problem: None,
+            }),
+            clean_up_problem: None,
+            running: Some(schedule::Running::BackUp { pocket_id: id("a") }),
+            needs_attention: false,
+            problem: None,
+        },
     });
     let location = serde_json::json!({
         "path": "/drive", "available": true, "sameDisk": false, "recoveryKey": null
     });
-    let status = serde_json::json!({ "location": location, "problem": null });
+    let schedule = serde_json::json!({
+        "pockets": { id("a"): {
+            "automatic": true, "lastSuccessSeconds": 5, "problem": null, "waiting": true
+        } },
+        "check": { "atSeconds": 7, "problem": null },
+        "cleanUpProblem": null,
+        "running": { "kind": "backUp", "pocketId": id("a") },
+        "needsAttention": false,
+        "problem": null
+    });
+    let status = serde_json::json!({
+        "location": location, "problem": null, "schedule": schedule
+    });
     let ready_json = serde_json::json!({ "result": "ready", "status": status });
     assert_eq!(json(&ready), ready_json);
     let key_needed = serde_json::json!({ "result": "keyNeeded" });
@@ -256,7 +296,7 @@ async fn an_unplugged_drive_is_reported_and_never_replaced() {
     ] {
         assert!(err.contains("Connect the drive"), "{err}");
     }
-    let busy = s.ctx.encrypted_backups.lock().await;
+    let busy = s.ctx.encrypted_backups.only_one.lock().await;
     let waiting = back_up(&s.ctx, id("a"), CancelToken::new()).await;
     assert!(waiting.unwrap_err().contains("running"));
     drop(busy);
@@ -274,7 +314,7 @@ async fn damage_and_cancelling_never_pass_for_a_good_backup() {
     let repo = Repository::open(&s.ctx).unwrap();
     let cancel = CancelToken::new();
     let (id, saving) = (id("a"), cancel.clone());
-    let (saved, ()) = tokio::join!(repo.save(&file, &id, "Notes", &saving), async {
+    let (saved, ()) = tokio::join!(repo.save(&file, &id, "Notes", false, &saving), async {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         cancel.cancel();
     });

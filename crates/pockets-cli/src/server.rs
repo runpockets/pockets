@@ -992,6 +992,11 @@ pub async fn run_daemon(
             .await;
         }
     }));
+    let stop_backups = pockets_core::CancelToken::new();
+    let automatic_backups = tokio::spawn(pockets_core::encrypted_backups::schedule::run(
+        ctx.clone(),
+        stop_backups.clone(),
+    ));
 
     loop {
         tokio::select! {
@@ -1039,6 +1044,9 @@ pub async fn run_daemon(
         }
     }
 
+    // A Pocket stopped for its backup is started again before Pockets closes.
+    stop_backups.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(15), automatic_backups).await;
     drop(_storage_monitor_guard);
     drop(lan_monitor);
     drop(listener);

@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,10 @@ use crate::project_lifecycle::{
 };
 use crate::runtime::BACKUP_EXPORT_CANCELLED;
 use crate::{AppContext, CancelToken};
+
+#[path = "encrypted_backup_schedule.rs"]
+pub mod schedule;
+use schedule::{Running, Schedule};
 
 /// The folder Pockets makes inside the one its owner chose.
 const FOLDER_NAME: &str = "Pockets Backups";
@@ -64,11 +69,13 @@ pub struct Status {
     pub location: Option<Location>,
     /// Why backups cannot run on this computer, if they cannot.
     pub problem: Option<String>,
+    pub schedule: Schedule,
 }
 
 /// The outcome of choosing a location.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase", tag = "result", content = "status")]
+#[allow(clippy::large_enum_variant)]
 pub enum SetUp {
     Ready(Status),
     /// It already holds backups, which only their recovery key opens.
@@ -84,6 +91,8 @@ pub struct EncryptedBackup {
     pub pocket_name: String,
     pub created_at_seconds: u64,
     pub bytes: u64,
+    /// Made by the schedule, which also removes it one day.
+    pub automatic: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,11 +158,64 @@ fn normalize_key(typed: &str) -> Result<String, String> {
 
 // ---- Saved settings
 
-/// Allows one backup or change of location at a time.
-fn claim(ctx: &AppContext) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-    ctx.encrypted_backups
-        .try_lock()
-        .map_err(|_| "An encrypted backup is running. Try again when it has finished.".to_owned())
+/// Coordinates everything that uses the backup location.
+#[derive(Default)]
+pub struct Work {
+    /// Held while a backup, restore, clean-up, check or change of location runs.
+    only_one: tokio::sync::Mutex<()>,
+    schedule_file: Mutex<()>,
+    running: Mutex<Option<(Running, CancelToken)>>,
+}
+
+/// Shows work as running until dropped.
+struct RunningGuard<'a>(&'a Work);
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.running) = None;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+impl Work {
+    fn begin(&self, what: Running, give_way: CancelToken) -> RunningGuard<'_> {
+        *lock(&self.running) = Some((what, give_way));
+        RunningGuard(self)
+    }
+
+    fn running(&self) -> Option<Running> {
+        lock(&self.running).as_ref().map(|(what, _)| what.clone())
+    }
+
+    fn schedule_file(&self) -> MutexGuard<'_, ()> {
+        lock(&self.schedule_file)
+    }
+}
+
+/// Allows one thing at a time. A full check can take hours, so it is stopped
+/// to let its owner go first.
+async fn claim(ctx: &AppContext) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    let work = &ctx.encrypted_backups;
+    let checking = match &*lock(&work.running) {
+        Some((Running::Check, give_way)) => {
+            give_way.cancel();
+            true
+        }
+        _ => false,
+    };
+    let claimed = if checking {
+        tokio::time::timeout(Duration::from_secs(10), work.only_one.lock())
+            .await
+            .ok()
+    } else {
+        work.only_one.try_lock().ok()
+    };
+    claimed.ok_or_else(|| {
+        "Another encrypted backup or restore is running. Try again when it has finished.".to_owned()
+    })
 }
 
 fn settings_dir(ctx: &AppContext) -> PathBuf {
@@ -210,6 +272,7 @@ pub async fn status(ctx: &AppContext) -> Result<Status, String> {
         return Ok(Status {
             location: None,
             problem,
+            schedule: schedule::describe(ctx, false),
         });
     };
     let available = is_repository(&saved.path);
@@ -226,13 +289,14 @@ pub async fn status(ctx: &AppContext) -> Result<Status, String> {
             recovery_key,
         }),
         problem,
+        schedule: schedule::describe(ctx, available),
     })
 }
 
 /// Starts keeping backups inside `folder`. Backups already there are joined
 /// with their recovery key instead of being replaced.
 pub async fn set_up(ctx: &AppContext, folder: &Path, key: Option<&str>) -> Result<SetUp, String> {
-    let _only_one = claim(ctx)?;
+    let _only_one = claim(ctx).await?;
     if read_location(ctx)?.is_some() {
         return Err(
             "Encrypted backups are already set up. Disconnect the current location first."
@@ -310,7 +374,7 @@ pub async fn set_up(ctx: &AppContext, folder: &Path, key: Option<&str>) -> Resul
 /// Records that the recovery key is stored elsewhere, and stops showing it.
 pub async fn confirm_key(ctx: &AppContext) -> Result<Status, String> {
     {
-        let _only_one = claim(ctx)?;
+        let _only_one = claim(ctx).await?;
         let mut saved = read_location(ctx)?.ok_or(NOT_SET_UP)?;
         saved.key_confirmed = true;
         write_location(ctx, &saved)?;
@@ -323,13 +387,14 @@ pub async fn confirm_key(ctx: &AppContext) -> Result<Status, String> {
 /// until the owner has stored that.
 pub async fn disconnect(ctx: &AppContext) -> Result<Status, String> {
     {
-        let _only_one = claim(ctx)?;
+        let _only_one = claim(ctx).await?;
         if read_location(ctx)?.is_some_and(|saved| !saved.key_confirmed) {
             return Err(
                 "Store the recovery key first. Without it, these backups can't be opened again."
                     .to_owned(),
             );
         }
+        schedule::forget_results(ctx)?;
         for name in [LOCATION_FILE, KEY_FILE] {
             match std::fs::remove_file(settings_dir(ctx).join(name)) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
@@ -528,6 +593,7 @@ impl Repository {
         file: &Path,
         pocket_id: &str,
         pocket_name: &str,
+        automatic: bool,
         cancel: &CancelToken,
     ) -> Result<u64, String> {
         use base64::Engine as _;
@@ -541,6 +607,9 @@ impl Repository {
         let mut command = self.command(&["backup", "--host", "pockets"]);
         for tag in &tags {
             command.args(["--tag", tag]);
+        }
+        if automatic {
+            command.args(["--tag", schedule::AUTOMATIC]);
         }
         command
             .arg(BACKUP_FILE)
@@ -563,9 +632,10 @@ impl Repository {
             .ok_or_else(|| "restic did not confirm that the backup was saved.".to_owned())
     }
 
-    /// Every backup Pockets made here, newest first.
+    /// Every backup Pockets made here, newest first. Reading needs no lock, so
+    /// this also works during a clean-up.
     async fn list(&self) -> Result<Vec<EncryptedBackup>, String> {
-        let json = self.run_quick(&["snapshots"]).await?;
+        let json = self.run_quick(&["snapshots", "--no-lock"]).await?;
         let snapshots: Vec<Snapshot> = serde_json::from_slice(&json)
             .map_err(|err| format!("The list of backups could not be read: {err}"))?;
         // restic lists them oldest first.
@@ -586,7 +656,7 @@ impl Repository {
             .open(out)
             .map_err(|err| format!("Could not make room for the backup: {err}"))?;
         let path = format!("/{BACKUP_FILE}");
-        let mut command = self.command(&["dump", &backup.id, &path]);
+        let mut command = self.command(&["dump", "--no-lock", &backup.id, &path]);
         // Not `output()`, which would capture the backup instead.
         let finished = match command.stdout(file).spawn() {
             Ok(child) => child.wait_with_output().await,
@@ -633,6 +703,7 @@ impl Snapshot {
             pocket_name: String::from_utf8(name).ok()?,
             created_at_seconds: tag("at:")?.parse().ok()?,
             bytes: summary.total_bytes_processed,
+            automatic: self.tags.iter().any(|tag| tag == schedule::AUTOMATIC),
             id: self.id,
             pocket_id,
         })
@@ -652,18 +723,40 @@ pub async fn back_up(
     id: String,
     cancel: CancelToken,
 ) -> Result<BackedUp, String> {
-    let _only_one = claim(ctx)?;
+    let _only_one = claim(ctx).await?;
+    let started = unix_now();
+    let made = back_up_now(ctx, &id, &cancel, false).await?;
+    // The backup itself is safe, so this only delays the next automatic one.
+    if let Err(err) = schedule::succeeded(ctx, &id, started, made.warning.clone()) {
+        eprintln!("encrypted backup: {err}");
+    }
+    Ok(made)
+}
+
+/// The caller has claimed the location.
+async fn back_up_now(
+    ctx: &AppContext,
+    id: &str,
+    cancel: &CancelToken,
+    automatic: bool,
+) -> Result<BackedUp, String> {
+    let _running = ctx.encrypted_backups.begin(
+        Running::BackUp {
+            pocket_id: id.to_owned(),
+        },
+        cancel.clone(),
+    );
     // Everything that could refuse comes before the Pocket is interrupted.
     let repo = Repository::saved(ctx, Restic::find().await?)?;
     // Clears only locks whose owner is gone, such as a cancelled backup.
     repo.run_quick(&["unlock"]).await?;
-    let name = ctx.store().load(&id)?.manifest.metadata.name;
+    let name = ctx.store().load(id)?.manifest.metadata.name;
 
     let staging = crate::whole_pocket::Staging::create(&ctx.staging_dir()?)?;
     let file = staging.0.join(BACKUP_FILE);
     let export = project_lifecycle::export_backup_to_path_cancellable(
         ctx,
-        id.clone(),
+        id.to_owned(),
         BackupContents::WholePocket,
         &file,
         cancel.clone(),
@@ -673,12 +766,13 @@ pub async fn back_up(
         BackupExportError::Cancelled => BACKUP_EXPORT_CANCELLED.to_owned(),
         BackupExportError::Failed(message) => message,
     })?;
-    let added_bytes = repo.save(&file, &id, &name, &cancel).await.map_err(|err| {
-        match &export.restart_warning {
+    let added_bytes = repo
+        .save(&file, id, &name, automatic, cancel)
+        .await
+        .map_err(|err| match &export.restart_warning {
             Some(warning) if err != BACKUP_EXPORT_CANCELLED => format!("{err} {warning}"),
             _ => err,
-        }
-    })?;
+        })?;
     Ok(BackedUp {
         added_bytes,
         warning: export.restart_warning,
@@ -688,6 +782,10 @@ pub async fn back_up(
 /// Restores one backup: into its Pocket if that is here, or else as a Pocket
 /// added from scratch. Either way it stays stopped.
 pub async fn restore(ctx: &AppContext, backup_id: &str) -> Result<Restored, String> {
+    let _only_one = claim(ctx).await?;
+    let _running = ctx
+        .encrypted_backups
+        .begin(Running::Restore, CancelToken::new());
     let repo = Repository::saved(ctx, Restic::find().await?)?;
     let backup = repo
         .list()

@@ -257,8 +257,8 @@ pub struct AppContext {
     pub previews: preview::Previews,
     pub project_previews: project_preview::ProjectPreviews,
     pub backup_exports: BackupExports,
-    /// Held while encrypted backups run or their location changes.
-    pub encrypted_backups: Arc<tokio::sync::Mutex<()>>,
+    /// Keeps encrypted backups, restores and checks out of each other's way.
+    pub encrypted_backups: Arc<encrypted_backups::Work>,
     pub tailscale_portal: Arc<tailscale_portal::TailscalePortal>,
     pub tailscale_preview_shares: tailscale::PreviewShares,
 }
@@ -271,7 +271,7 @@ impl AppContext {
         let previews = preview::Previews::default();
         let project_previews = project_preview::ProjectPreviews::default();
         let backup_exports = BackupExports::default();
-        let encrypted_backups = Arc::new(tokio::sync::Mutex::new(()));
+        let encrypted_backups = Arc::new(encrypted_backups::Work::default());
         let tailscale_portal = Arc::new(tailscale_portal::TailscalePortal::default());
         let tailscale_preview_shares = tailscale::PreviewShares::default();
 
