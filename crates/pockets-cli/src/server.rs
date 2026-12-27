@@ -3313,6 +3313,9 @@ mod tests {
         drop(page);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(staged(), 1, "the restore was abandoned with its page");
+        // Ends the restore before it reaches this computer's container engine,
+        // which can take a while to answer.
+        std::fs::remove_dir_all(ctx.store().root().join(&project.id)).unwrap();
         drop(busy);
         assert!(settled(0).await, "a finished restore leaves nothing staged");
         handle.abort();
