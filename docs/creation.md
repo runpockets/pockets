@@ -66,6 +66,11 @@ installation and updates without needing a model connection for this workflow.
    the data from a backup file or stored snapshot, and leaves the Pocket
    stopped for you to start. If recovery fails, nothing is unlocked and you can
    try again. Starting without the old data takes a separate confirmation.
+   Pockets also checks for previously initialized volumes that have disappeared.
+   Recover the missing data before starting, updating or backing up the Pocket.
+   On native Linux with Podman, Pockets also checks which host owns the data.
+   Pockets from older versions keep working after an update if their data is
+   there. Otherwise recover them once.
 
    To move a Pocket without copying the data folder, choose **Data → Back up
    whole Pocket…**. One file holds its data, settings, secrets, working source
@@ -84,12 +89,17 @@ installation and updates without needing a model connection for this workflow.
    else opens the backups if the computer is lost. **Back up now** saves the same
    contents as a whole-Pocket file, with the same limit, and adds only what
    changed. The Pocket stops while its data is copied and runs again before the
-   copy is encrypted.
+   copy is encrypted. Pockets reads each new encrypted backup back and compares
+   it with the export before listing it. If you upgraded a standalone copy
+   from an older release and the helper is missing, choose **Install restic**
+   here to download it from the matching Pockets release.
    Tick **Back up daily** to have Pockets do this once a day while it is running.
    If the drive is not connected, the backup waits for it. Of these automatic
    backups, Pockets keeps the newest for each of the last 7 days, 4 weeks and 6
-   months that have one, and removes the rest; it never removes backups you make
-   yourself. Once a month it reads every backup back in full. The section says
+   months that have one. Backups you make yourself are kept. Old ones
+   are removed about once a week. Pockets reads every backup in full once a
+   month and again before removing old ones, and removes nothing if it finds
+   damage. You can still back up and restore while it reads. The section says
    **Needs attention** when something fails or a Pocket goes 3 days without its
    daily backup.
    **Restore…** puts a backup's data back into its Pocket and keeps an undo copy.

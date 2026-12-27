@@ -107,7 +107,10 @@ fn data_volumes(
         .iter()
         .filter(|(_, volume)| {
             volume.volume_type == VolumeType::Managed
-                && volume.backup_policy != BackupPolicy::Exclude
+                && matches!(
+                    volume.backup_policy,
+                    BackupPolicy::Auto | BackupPolicy::Manual
+                )
         })
         .map(|(name, _)| {
             let volume = crate::orchestrator::service_volume_name(&project.id, name);
@@ -143,27 +146,114 @@ pub(crate) async fn data_bytes(
     Some(known.sum())
 }
 
-/// How many of a Pocket's data volumes there should be, and how many exist.
+/// Machine-local record of initialized volumes. An explicit reset, undo
+/// or recovery may legitimately change which names should exist.
 pub(crate) struct VolumeCounts {
     pub expected: usize,
     pub present: usize,
+    pub lost: Vec<String>,
+}
+
+impl VolumeCounts {
+    pub fn require_intact(&self) -> Result<(), String> {
+        if self.lost.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Saved data is missing for {}. Recover this Pocket before continuing.",
+            self.lost.join(", ")
+        ))
+    }
+}
+
+fn inventory_path(store: &Store, id: &str) -> Result<PathBuf, String> {
+    crate::projects::validate_project_id(id)?;
+    Ok(store.root().join(id).join("initialized-volumes.json"))
+}
+
+pub(crate) async fn record_restored_volumes(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+) -> Result<Vec<String>, String> {
+    let plan = installed_plan(store, project)?;
+    let volumes = data_volumes(project, plan.as_ref())?;
+    let missing = missing_volumes(rt, &volumes).await?;
+    record_volumes(store, project, &missing)?;
+    Ok(missing)
+}
+
+pub(crate) fn record_volumes(
+    store: &Store,
+    project: &Project,
+    missing: &[String],
+) -> Result<(), String> {
+    let plan = installed_plan(store, project)?;
+    let names: Vec<_> = data_volumes(project, plan.as_ref())?
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !missing.contains(name))
+        .collect();
+    save_inventory(store, project, &names)
+}
+
+pub(crate) fn save_inventory(
+    store: &Store,
+    project: &Project,
+    names: &[String],
+) -> Result<(), String> {
+    let path = inventory_path(store, &project.id)?;
+    let json = serde_json::to_vec(names).map_err(|err| err.to_string())?;
+    crate::projects::write_project_file(&path, &json)
 }
 
 pub(crate) async fn volume_counts(
     store: &Store,
     rt: &ContainerRuntime,
     project: &Project,
+    remember: bool,
 ) -> Result<VolumeCounts, String> {
     let plan = installed_plan(store, project)?;
     let volumes = data_volumes(project, plan.as_ref())?;
-    let missing = missing_volumes(rt, &volumes).await?.len();
+    let missing = missing_volumes(rt, &volumes).await?;
+    let previous: Vec<String> = match std::fs::read(inventory_path(store, &project.id)?) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|_| "Cannot read the saved volume inventory.")?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Records predating the inventory have only these launch signals.
+            if project.desired_running || project.previewed {
+                volumes.iter().map(|(name, _)| name.clone()).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Err(e) => return Err(format!("Cannot check saved volumes: {e}")),
+    };
+    let lost: Vec<_> = missing
+        .iter()
+        .filter(|name| previous.contains(name))
+        .cloned()
+        .collect();
+    if remember && lost.is_empty() {
+        let present: Vec<_> = volumes
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !missing.contains(name))
+            .collect();
+        if previous != present {
+            save_inventory(store, project, &present)?;
+        }
+    }
     Ok(VolumeCounts {
         expected: volumes.len(),
-        present: volumes.len() - missing,
+        present: volumes.len() - missing.len(),
+        lost,
     })
 }
 
 pub(crate) async fn data_state(
+    identity: &RuntimeIdentity,
     store: &Store,
     rt: &ContainerRuntime,
     project: &Project,
@@ -173,7 +263,9 @@ pub(crate) async fn data_state(
     if volumes.is_empty() {
         return Ok(DataState::None);
     }
-    let unfinished = backup_v2::read_tx_journal(store, &project.id)?.is_some();
+    let destination = destination_store(store, &PocketRuntimeBinding::from_identity(identity))?;
+    let unfinished = backup_v2::read_tx_journal(&destination, &project.id)?.is_some()
+        || backup_v2::read_tx_journal(store, &project.id)?.is_some();
     if unfinished || !missing_volumes(rt, &volumes).await?.is_empty() {
         return Ok(DataState::Missing);
     }
@@ -249,32 +341,24 @@ async fn rebuild_installed_images(
     Ok(())
 }
 
-/// Settles a restore or update that never finished. Returns the journal if it
-/// was only set aside, because this engine has nothing for it to act on: it
-/// then describes the old engine, which still needs it if recovery fails.
-async fn settle_unfinished_work(
-    store: &Store,
-    rt: &ContainerRuntime,
-    project: &Project,
-    volumes: &[(String, String)],
-    staging_dir: &Path,
-) -> Result<Option<backup_v2::LifecycleTransaction>, String> {
-    let Some(tx) = backup_v2::read_tx_journal(store, &project.id)? else {
-        return Ok(None);
-    };
-    if missing_volumes(rt, volumes).await?.len() == volumes.len() {
-        backup_v2::clear_tx_journal(store, &project.id)?;
-        return Ok(Some(tx));
-    }
-    backup_v2::recover_transaction(store, project, tx, staging_dir, Some(rt.clone())).await?;
-    Ok(None)
+const DESTINATION_JOURNAL: &str = "recovery-";
+
+/// Each destination has a separate journal, even while the installed
+/// record still points at the original engine. Its journal and rollback
+/// archive must survive a failed or interrupted move.
+fn destination_store(store: &Store, binding: &PocketRuntimeBinding) -> Result<Store, String> {
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::to_vec(binding).map_err(|e| e.to_string())?;
+    let mut destination = store.clone();
+    destination.journal_name = format!("{DESTINATION_JOURNAL}{:x}.json", Sha256::digest(identity));
+    Ok(destination)
 }
 
 /// Recovers `project` onto the engine behind `rt`. Images are prepared first,
 /// as that is slow and changes nothing; `gate` then yields the guard that
 /// keeps other lifecycle work out while data is replaced.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn recover_with_runtime<G: Future>(
+pub(crate) async fn recover_with_runtime<T, G: Future<Output = Result<T, String>>>(
     store: &Store,
     rt: &ContainerRuntime,
     identity: &RuntimeIdentity,
@@ -303,18 +387,64 @@ pub(crate) async fn recover_with_runtime<G: Future>(
     let mut next = project.clone();
     rebuild_installed_images(store, rt, &mut next, staging_dir, progress).await?;
 
-    let _guard = gate.await;
+    let _guard = gate.await?;
     if store.load(&project.id)? != *project {
         return Err("This Pocket changed while it was being recovered. Try again.".to_owned());
     }
-    let set_aside = settle_unfinished_work(store, rt, &next, &volumes, staging_dir).await?;
-    let moved = move_data(store, rt, identity, next, source, &volumes, staging_dir).await;
-    if let (Err(_), Some(tx)) = (&moved, set_aside) {
-        if backup_v2::read_tx_journal(store, &project.id)?.is_none() {
-            backup_v2::write_tx_journal(store, &tx)?;
-        }
+    let binding = PocketRuntimeBinding::from_identity(identity);
+    // On the same engine startup must see and settle any interrupted
+    // restore through the normal journal, even before the final save.
+    if project
+        .effective_runtime_binding()
+        .verify_against(identity)
+        .is_ok()
+    {
+        backup_v2::require_recovered(store, &project.id)?;
+        return move_data(store, rt, identity, next, source, &volumes, staging_dir).await;
     }
-    moved
+    let destination = destination_store(store, &binding)?;
+    next.runtime_binding = Some(binding.clone());
+    if let Some(tx) = backup_v2::read_tx_journal(&destination, &project.id)? {
+        if tx.binding.as_ref() != Some(&binding) {
+            return Err("Cannot verify the engine for this interrupted recovery.".into());
+        }
+        backup_v2::recover_transaction(&destination, &next, tx, staging_dir, Some(rt.clone()))
+            .await?;
+    }
+    let original = backup_v2::read_tx_journal(store, &project.id)?;
+    if let Some(mut tx) = original.clone() {
+        // Upgrade legacy journals before changing the binding. If killed
+        // after saving the project, startup must still refuse cross-replay.
+        tx.binding
+            .get_or_insert_with(|| project.effective_runtime_binding());
+        tx.superseded_by = Some(binding);
+        backup_v2::write_tx_journal(store, &tx)?;
+    }
+    let moved = move_data(
+        &destination,
+        rt,
+        identity,
+        next,
+        source,
+        &volumes,
+        staging_dir,
+    )
+    .await?;
+    if original.is_some() {
+        archive_previous(store, &project.id)?;
+    }
+    Ok(moved)
+}
+
+pub(crate) fn archive_previous(store: &Store, id: &str) -> Result<(), String> {
+    let path = backup_v2::tx_journal_path(store, id)?;
+    std::fs::rename(
+        &path,
+        path.with_file_name(format!("previous-{}.json", uuid::Uuid::new_v4())),
+    )
+    .map_err(|e| {
+        format!("The data was restored but the previous journal could not be archived: {e}")
+    })
 }
 
 async fn move_data(
@@ -338,6 +468,7 @@ async fn move_data(
     {
         return Err(no_saved_data(&missing_volumes));
     }
+    record_volumes(store, &project, &missing_volumes)?;
     project.runtime_binding = Some(PocketRuntimeBinding::from_identity(identity));
     project.desired_running = false;
     store.save(&project)?;
@@ -347,4 +478,94 @@ async fn move_data(
         missing_volumes,
         undo_saved,
     })
+}
+
+/// Older versions told Linux hosts apart only by the path of their Podman
+/// storage. Keeps the Pockets that were installed on this one, so that an
+/// update does not ask their owner to recover them. Runs before anything asks
+/// which engine a Pocket belongs to.
+pub(crate) async fn keep_pockets_on_this_host(
+    ctx: &crate::AppContext,
+    only: Option<&str>,
+) -> Result<(), String> {
+    let store = ctx.store();
+    let projects = match only {
+        Some(id) => vec![store.load(id)?],
+        None => store.list()?,
+    };
+    let older: Vec<_> = projects
+        .into_iter()
+        .filter(|project| older_storage_path(project).is_some())
+        .map(|project| project.id)
+        .collect();
+    if older.is_empty() {
+        return Ok(());
+    }
+    let (rt, detection) = crate::engine::resolve_runtime(crate::engine::EngineKind::Podman).await?;
+    let identity = detection
+        .identity
+        .ok_or("Podman could not be identified.")?;
+    let machine = crate::engine::podman::local_machine_id();
+    let _guard = ctx.controller.lifecycle_guard().await?;
+    for id in older {
+        if let Err(err) = keep_on_this_host(&store, &rt, &identity, &id, machine.as_deref()).await {
+            eprintln!("pockets: could not check where Pocket {id} is installed: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// The storage path that an older version saved as the identity of an engine.
+fn older_storage_path(project: &Project) -> Option<String> {
+    let binding = project.runtime_binding.as_ref()?;
+    let path = binding.instance_id.as_deref()?.strip_prefix("native:")?;
+    (binding.engine == crate::engine::EngineKind::Podman).then(|| path.to_owned())
+}
+
+/// Updates one such record, if the data shows that it was installed here. A
+/// data folder copied from another computer has the same path but not the
+/// data, and an unfinished recovery may have left only part of it.
+pub(crate) async fn keep_on_this_host(
+    store: &Store,
+    rt: &ContainerRuntime,
+    identity: &RuntimeIdentity,
+    id: &str,
+    machine: Option<&str>,
+) -> Result<bool, String> {
+    let mut project = store.load(id)?;
+    let Some(path) = older_storage_path(&project) else {
+        return Ok(false);
+    };
+    let mut binding = project.effective_runtime_binding();
+    binding.instance_id = Some(crate::engine::podman::native_identity(&path, machine));
+    if machine.is_none() || binding.verify_against(identity).is_err() {
+        return Ok(false);
+    }
+    if project.built_image_id.is_some() {
+        let plan = installed_plan(store, &project)?;
+        let volumes = data_volumes(&project, plan.as_ref())?;
+        if has_unfinished_work(store, id)? || !missing_volumes(rt, &volumes).await?.is_empty() {
+            return Ok(false);
+        }
+    }
+    project.runtime_binding = Some(binding);
+    store.save(&project)?;
+    Ok(true)
+}
+
+/// Whether a restore, update or recovery onto any engine never finished.
+fn has_unfinished_work(store: &Store, id: &str) -> Result<bool, String> {
+    let folder = store.root().join(id);
+    let entries = std::fs::read_dir(&folder)
+        .map_err(|err| format!("Could not check {}: {err}", folder.display()))?;
+    for entry in entries {
+        let name = entry.map_err(|err| err.to_string())?.file_name();
+        let name = name.to_string_lossy();
+        if name == store.journal_name
+            || (name.starts_with(DESTINATION_JOURNAL) && name.ends_with(".json"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

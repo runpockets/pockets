@@ -41,6 +41,8 @@ struct SetAutomaticEncryptedBackupArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestoreEncryptedBackupArgs {
+    pocket_id: String,
+    mode: pockets_core::encrypted_backups::RestoreMode,
     backup_id: String,
 }
 
@@ -498,6 +500,9 @@ pub async fn dispatch(
             .await?;
             to_json(ctx.controller.lan.list().await)
         }
+        "repair_restic" => {
+            to_json(run_to_completion(pockets_core::app_update::repair_restic()).await?)
+        }
         "check_app_update"
         | "apply_app_update"
         | "detect_runtime"
@@ -678,7 +683,8 @@ async fn dispatch_encrypted_backups(
             let ctx = ctx.clone();
             to_json(
                 run_to_completion(async move {
-                    encrypted_backups::restore(&ctx, &args.backup_id).await
+                    encrypted_backups::restore(&ctx, &args.backup_id, &args.pocket_id, args.mode)
+                        .await
                 })
                 .await?,
             )

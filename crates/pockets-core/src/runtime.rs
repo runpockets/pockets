@@ -660,7 +660,7 @@ pub(crate) async fn run_with_env(
 /// Canonical error message returned when a backup export is cancelled.
 pub(crate) const BACKUP_EXPORT_CANCELLED: &str = "Backup export cancelled.";
 
-/// Run a runtime command and stream its stdout directly into `destination` via
+/// Run a volume export and stream its tar output into `destination` via
 /// a sibling temporary file with owner-only (`0600` on Unix) permissions,
 /// atomically replacing `destination` only after the command succeeds. Cleans
 /// up the temp file on any spawn, I/O, size-limit, timeout, or non-zero exit
@@ -852,6 +852,14 @@ pub(crate) async fn run_to_file_cancellable(
         return Err(BACKUP_EXPORT_CANCELLED.to_owned());
     }
 
+    // An engine may exit successfully with an incomplete stream. Check the
+    // staged archive before replacing any existing file or listing a snapshot.
+    crate::pocket::validate_tar_backup(&temp_path)?;
+    if !crate::data_snapshots::is_complete_tar(&temp_path)
+        .map_err(|e| format!("Could not check the exported volume: {e}"))?
+    {
+        return Err("The exported volume archive is incomplete.".into());
+    }
     if let Err(err) = tokio::fs::rename(&temp_path, destination).await {
         let _ = tokio::fs::remove_file(&temp_path).await;
         return Err(format!("Could not save the backup file: {err}"));

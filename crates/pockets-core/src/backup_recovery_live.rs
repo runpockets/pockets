@@ -416,6 +416,25 @@ async fn relocate_whole(live: &Live, v2: bool) -> Result<Live, String> {
 
 /// Lets the schedule back a running Pocket up: first with Pockets closing
 /// halfway, which must leave the Pocket running and the backup still due.
+/// A Pocket that has no data yet is backed up daily without a complaint.
+async fn back_up_without_data(live: &Live) -> Result<(), String> {
+    use crate::encrypted_backups::{self as encrypted, schedule};
+    project_lifecycle::reset_project_data(&live.ctx, live.id.clone()).await?;
+    let settings = live.ctx.data_dir().join("encrypted-backups/schedule.json");
+    std::fs::remove_file(settings).map_err(|err| err.to_string())?;
+    schedule::set_automatic(&live.ctx, &live.id, true).await?;
+    let before = encrypted::list(&live.ctx).await?.len();
+    schedule::tick(&live.ctx, &crate::CancelToken::new()).await;
+    let done = encrypted::status(&live.ctx).await?.schedule;
+    let count = encrypted::list(&live.ctx).await?.len();
+    if done.needs_attention || count != before + 1 {
+        return Err(format!(
+            "no data was taken for a failure: {done:?}, {count}"
+        ));
+    }
+    live.start().await.map(|_| ())
+}
+
 async fn back_up_on_schedule(live: &Live) -> Result<(), String> {
     use crate::encrypted_backups::{self as encrypted, schedule};
     // Forgets the manual backups, so that one is due.
@@ -482,7 +501,15 @@ async fn relocate_encrypted(live: &Live, v2: bool) -> Result<Live, String> {
     }
     back_up_on_schedule(live).await?;
     let newest = encrypted::list(&live.ctx).await?.remove(0);
-    match encrypted::restore(&live.ctx, &newest.id).await? {
+    back_up_without_data(live).await?;
+    match encrypted::restore(
+        &live.ctx,
+        &newest.id,
+        &newest.pocket_id,
+        encrypted::RestoreMode::Replace,
+    )
+    .await?
+    {
         Restored::Data(result) if result.undo_saved => {}
         other => return Err(format!("the data was not put back: {other:?}")),
     }
@@ -508,7 +535,14 @@ async fn relocate_encrypted(live: &Live, v2: bool) -> Result<Live, String> {
     };
     crate::engine::set_default_engine(moved.ctx.data_dir(), live.rt.kind()).await?;
     encrypted::set_up(&moved.ctx, drive.path(), Some(&key)).await?;
-    match encrypted::restore(&moved.ctx, &newest.id).await? {
+    match encrypted::restore(
+        &moved.ctx,
+        &newest.id,
+        &newest.pocket_id,
+        encrypted::RestoreMode::Add,
+    )
+    .await?
+    {
         Restored::Added(added) if added.problem.is_none() => Ok(moved),
         other => Err(format!("the Pocket did not come back: {other:?}")),
     }

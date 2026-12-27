@@ -431,7 +431,7 @@ pub async fn set_update_channel(
     id: &str,
     channel: UpdateChannel,
 ) -> Result<(), String> {
-    let _guard = ctx.controller.lifecycle_guard().await;
+    let _guard = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -2985,7 +2985,7 @@ async fn pull_from_api_base(
     mode: PullMode,
     api: &str,
 ) -> Result<UpstreamPullResult, String> {
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let _building = ctx
         .build_jobs
         .try_claim()

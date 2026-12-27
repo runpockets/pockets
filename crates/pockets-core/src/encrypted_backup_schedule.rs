@@ -32,6 +32,7 @@ const KEEP: [&str; 6] = [
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
 const CHECK_EVERY: u64 = 30 * DAY;
+const CLEAN_UP_EVERY: u64 = 7 * DAY;
 /// A drive may be away for a few days before its owner is warned.
 const OVERDUE: u64 = 3 * DAY;
 
@@ -49,6 +50,8 @@ struct Saved {
     pockets: BTreeMap<String, Record>,
     check: Option<Check>,
     clean_up_problem: Option<String>,
+    /// When old backups were last cleaned up, or that last failed.
+    cleaned_up: Option<u64>,
 }
 
 impl Default for Saved {
@@ -58,6 +61,7 @@ impl Default for Saved {
             pockets: BTreeMap::new(),
             check: None,
             clean_up_problem: None,
+            cleaned_up: None,
         }
     }
 }
@@ -169,6 +173,26 @@ impl Saved {
             Some(check) => at_least(CHECK_EVERY, check.at_seconds, now),
             None => self.pockets.values().any(|r| r.last_success.is_some()),
         }
+    }
+
+    /// Each clean-up reads every backup first, which is too much for daily.
+    fn clean_up_is_due(&self, now: u64) -> bool {
+        let wait = match self.clean_up_problem {
+            Some(_) => DAY,
+            None => CLEAN_UP_EVERY,
+        };
+        self.may_clean_up()
+            && self.cleaned_up.is_none_or(|then| at_least(wait, then, now))
+            && self.thinned().next().is_some()
+    }
+
+    /// The Pockets whose old automatic backups may go.
+    fn thinned(&self) -> impl Iterator<Item = &String> {
+        let chosen = |record: &Record| record.automatic_since.is_some();
+        self.pockets
+            .iter()
+            .filter(move |(_, record)| chosen(record) && record.last_success.is_some())
+            .map(|(id, _)| id)
     }
 
     /// While backups may be damaged, an old one could be the only good one.
@@ -349,7 +373,7 @@ pub(crate) async fn tick(ctx: &AppContext, stop: &CancelToken) {
         .filter(|(id, record)| record.is_due(now) && is_installed(ctx, id))
         .map(|(id, _)| id.clone())
         .collect();
-    if due.is_empty() && !saved.check_is_due(now) {
+    if due.is_empty() && !saved.check_is_due(now) && !saved.clean_up_is_due(now) {
         return;
     }
     // A drive that is not connected is waited for, not a failure.
@@ -365,6 +389,10 @@ pub(crate) async fn tick(ctx: &AppContext, stop: &CancelToken) {
     let check_is_due = read(ctx).is_ok_and(|saved| saved.check_is_due(unix_now()));
     if check_is_due && !stop.is_cancelled() {
         check_everything(ctx, stop).await;
+    }
+    let clean_up_is_due = read(ctx).is_ok_and(|saved| saved.clean_up_is_due(unix_now()));
+    if clean_up_is_due && !stop.is_cancelled() {
+        clean_up(ctx, stop).await;
     }
 }
 
@@ -405,13 +433,7 @@ async fn back_up_automatically(ctx: &AppContext, id: &str, stop: &CancelToken) {
         }
     };
     let recorded = match made {
-        Ok(made) => {
-            let recorded = succeeded(ctx, id, started, made.warning);
-            if recorded.is_ok() && read(ctx).is_ok_and(|saved| saved.may_clean_up()) {
-                clean_up(ctx, id, stop).await;
-            }
-            recorded
-        }
+        Ok(made) => succeeded(ctx, id, started, made.warning),
         // Pockets is closing, which says nothing about the backup.
         Err(err) if err == BACKUP_EXPORT_CANCELLED && stop.is_cancelled() => {
             set_record(ctx, id, |record| {
@@ -437,19 +459,34 @@ fn set_record(ctx: &AppContext, id: &str, change: impl FnOnce(&mut Record)) -> R
     })
 }
 
-async fn clean_up(ctx: &AppContext, id: &str, stop: &CancelToken) {
+async fn clean_up(ctx: &AppContext, stop: &CancelToken) {
+    let Ok(_only_one) = ctx.encrypted_backups.only_one.try_lock() else {
+        return;
+    };
+    let Ok(saved) = read(ctx) else { return };
+    let ids: Vec<_> = saved.thinned().cloned().collect();
+    // Without a way to save the result, this would repeat every minute.
+    if update(ctx, |_| ()).is_err() {
+        return;
+    }
+    let give_way = CancelToken::new();
     let _running = ctx
         .encrypted_backups
-        .begin(Running::CleanUp, CancelToken::new());
+        .begin(Running::CleanUp, give_way.clone());
     let cleaned = async {
         let repo = Repository::saved(ctx, Restic::find().await?)?;
-        repo.clean_up(id, stop).await
+        repo.clean_up(&ids, &give_way, stop).await
     }
     .await;
-    if stop.is_cancelled() {
+    // Unplugging the drive says nothing about the backups on it.
+    if matches!(cleaned, Ok(CleanedUp::Interrupted))
+        || stop.is_cancelled()
+        || (cleaned.is_err() && !is_connected(ctx))
+    {
         return;
     }
     let recorded = update(ctx, |saved| {
+        saved.cleaned_up = Some(unix_now());
         saved.clean_up_problem = cleaned
             .err()
             .map(|err| format!("Old backups could not be cleaned up. {err}"));
@@ -457,6 +494,13 @@ async fn clean_up(ctx: &AppContext, id: &str, stop: &CancelToken) {
     if let Err(err) = recorded {
         eprintln!("automatic backup clean-up: {err}");
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum CleanedUp {
+    Done,
+    /// Its owner or closing Pockets came first. Nothing is lost by that.
+    Interrupted,
 }
 
 /// Reads back every stored backup. It gives way when the owner wants to back
@@ -499,28 +543,47 @@ async fn check_everything(ctx: &AppContext, stop: &CancelToken) {
 }
 
 impl Repository {
-    /// Removes the automatic backups of one Pocket that are no longer worth
+    /// Removes the automatic backups of these Pockets that are no longer worth
     /// keeping, and frees their space. restic counts only days that have a
     /// backup, so the newest one always stays, however old it is.
-    async fn clean_up(&self, pocket_id: &str, stop: &CancelToken) -> Result<(), String> {
+    async fn clean_up(
+        &self,
+        pocket_ids: &[String],
+        give_way: &CancelToken,
+        stop: &CancelToken,
+    ) -> Result<CleanedUp, String> {
         // Made while the clock was wrong, these would count as the newest and
         // push out every real one.
         let tomorrow = unix_now() + DAY;
         let from_the_future = |backup: &super::EncryptedBackup| {
-            backup.pocket_id == pocket_id && backup.created_at_seconds > tomorrow
+            pocket_ids.contains(&backup.pocket_id) && backup.created_at_seconds > tomorrow
         };
         if self.list().await?.iter().any(from_the_future) {
             return Err("Some of them have a date in the future, so none were removed.".to_owned());
         }
-        let tags = format!("pocket:{pocket_id},{AUTOMATIC}");
-        let mut forget = vec!["forget", "--host", "pockets", "--tag", &tags];
-        forget.extend(["--group-by", ""]);
-        forget.extend(KEEP);
+        // Only delete IDs selected before verification. A concurrent writer
+        // cannot change this decision by adding a newer snapshot.
+        let mut remove = Vec::new();
+        for id in pocket_ids {
+            remove.extend(self.not_worth_keeping(id).await?);
+        }
+        if remove.is_empty() {
+            return Ok(CleanedUp::Done);
+        }
+        // Never trust a previous monthly check for a destructive operation.
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(CleanedUp::Interrupted),
+            _ = give_way.cancelled() => return Ok(CleanedUp::Interrupted),
+            checked = self.check_everything() => checked?,
+        }
+        let mut forget = vec!["forget"];
+        forget.extend(remove.iter().map(String::as_str));
         // Pruning also removes what an interrupted backup left behind.
         for args in [&forget[..], &["prune"]] {
             let mut command = self.command(args);
             let out = tokio::select! {
-                _ = stop.cancelled() => return Ok(()),
+                _ = stop.cancelled() => return Ok(CleanedUp::Interrupted),
                 out = command.output() => out,
             };
             let out = out.map_err(|err| format!("restic could not be started: {err}"))?;
@@ -528,7 +591,27 @@ impl Repository {
                 return Err(self.failure(&out));
             }
         }
-        Ok(())
+        Ok(CleanedUp::Done)
+    }
+
+    /// The automatic backups of one Pocket that clean-up would remove.
+    async fn not_worth_keeping(&self, pocket_id: &str) -> Result<Vec<String>, String> {
+        let tags = format!("pocket:{pocket_id},{AUTOMATIC}");
+        let mut forget = vec!["forget", "--host", "pockets", "--tag", &tags];
+        forget.extend(["--group-by", ""]);
+        forget.extend(KEEP);
+        forget.push("--dry-run");
+        let preview = self.run_quick(&forget).await?;
+        // Without any such backup, there is no list at all.
+        let groups: Option<Vec<serde_json::Value>> = serde_json::from_slice(&preview)
+            .map_err(|_| "Could not verify the proposed backup cleanup.")?;
+        Ok(groups
+            .iter()
+            .flatten()
+            .filter_map(|group| group["remove"].as_array())
+            .flatten()
+            .filter_map(|snapshot| snapshot["id"].as_str().map(str::to_owned))
+            .collect())
     }
 
     async fn check_everything(&self) -> Result<(), String> {

@@ -149,7 +149,7 @@ where
         .build_jobs
         .try_claim()
         .ok_or("Wait for the current Build/Update to finish.")?;
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     if let Some(id) = id {
         if require_stopped && ctx.project_previews.active(id) {

@@ -217,6 +217,11 @@ async fn times(repo: &Repository, tag: &str) -> Vec<String> {
     all.iter().map(time).collect()
 }
 
+async fn thin(repo: &Repository) -> Result<CleanedUp, String> {
+    let never = CancelToken::new();
+    repo.clean_up(&[id("a")], &never, &never).await
+}
+
 #[tokio::test]
 #[ignore = "requires restic"]
 async fn clean_up_thins_only_old_automatic_backups_of_one_pocket() {
@@ -241,7 +246,7 @@ async fn clean_up_thins_only_old_automatic_backups_of_one_pocket() {
         backup_at(&repo, dir, &[&other, AUTOMATIC], &time).await;
     }
 
-    repo.clean_up(&id("a"), &CancelToken::new()).await.unwrap();
+    thin(&repo).await.unwrap();
     let kept = times(&repo, &format!("{mine},{AUTOMATIC}")).await;
     let expected = [
         // Six months, the newest of which is a daily one too.
@@ -269,7 +274,7 @@ async fn clean_up_thins_only_old_automatic_backups_of_one_pocket() {
     assert_eq!(times(&repo, &other).await.len(), 2, "another Pocket");
 
     // Again changes nothing, however long the Pocket goes without backups.
-    repo.clean_up(&id("a"), &CancelToken::new()).await.unwrap();
+    thin(&repo).await.unwrap();
     assert_eq!(times(&repo, &format!("{mine},{AUTOMATIC}")).await, kept);
 }
 
@@ -297,7 +302,7 @@ async fn clean_up_frees_space_and_the_rest_still_reads_back() {
     s.save_automatic(&id("a"), "Notes", &bytes).await;
     // The same day as another one, so the first of the two goes.
     backup_at(&repo, dir, &[&mine, AUTOMATIC], "2025-09-01 11:00:00").await;
-    repo.clean_up(&id("a"), &CancelToken::new()).await.unwrap();
+    thin(&repo).await.unwrap();
     assert!(stored(()) < 3 << 20, "{}", stored(()));
     let backup = list(&s.ctx).await.unwrap().remove(0);
     assert!(backup.automatic);
@@ -318,7 +323,7 @@ async fn backups_from_a_wrong_clock_never_push_out_new_ones() {
     let tags = [mine.as_str(), "name:Tm90ZXM", &at, AUTOMATIC];
     backup_at(&repo, dir, &tags, "2045-01-01 10:00:00").await;
     s.save_automatic(&id("a"), "Notes", b"today").await;
-    let err = repo.clean_up(&id("a"), &CancelToken::new()).await;
+    let err = thin(&repo).await;
     assert!(err.unwrap_err().contains("future"));
     assert_eq!(times(&repo, &mine).await.len(), 2);
 }
@@ -387,4 +392,155 @@ async fn a_full_check_gives_way_to_the_owner() {
     assert_eq!(s.ctx.encrypted_backups.running(), None);
     tick(&s.ctx, &stop).await;
     assert_eq!(saved(&s).check.unwrap().problem, None);
+}
+
+#[tokio::test]
+#[ignore = "requires restic"]
+async fn damaged_shared_chunks_fail_save_and_preserve_the_only_readable_backup() {
+    let s = Setup::new();
+    set_up(&s.ctx, &s.drive(), None).await.unwrap();
+    let data = noise(5 << 20);
+    let repo = Repository::open(&s.ctx).unwrap();
+    // Only the middle snapshot is readable. Retention would keep the
+    // oldest and newest, both referencing the same damaged chunk.
+    let mine = format!("pocket:{}", id("a"));
+    let tags = [mine.as_str(), "name:RGVtbw", "at:1700000000", AUTOMATIC];
+    let file = s.file(BACKUP_FILE, &data);
+    let dir = file.parent().unwrap();
+    backup_at(&repo, dir, &tags, "2025-01-01 10:00:00").await;
+    s.file(BACKUP_FILE, b"distinct and intact");
+    backup_at(&repo, dir, &tags, "2025-01-01 11:00:00").await;
+    s.file(BACKUP_FILE, &data);
+    backup_at(&repo, dir, &tags, "2025-01-01 12:00:00").await;
+    let good = repo.list().await.unwrap().remove(1);
+    damage(&s);
+    repo.read_back(&good, &s.temp.path().join("intact"))
+        .await
+        .unwrap();
+    let file = s.file(BACKUP_FILE, &data);
+    let error = repo
+        .save(&file, &id("a"), "Demo", true, &CancelToken::new())
+        .await
+        .unwrap_err();
+    assert!(error.contains("verified"), "{error}");
+    assert_eq!(
+        repo.list().await.unwrap().len(),
+        3,
+        "failed save was published"
+    );
+    let mut before = 0;
+    for b in repo.list().await.unwrap() {
+        before += usize::from(
+            repo.read_back(&b, &s.temp.path().join(format!("before-{}", b.id)))
+                .await
+                .is_ok(),
+        );
+    }
+    assert!(saved(&s).may_clean_up());
+    let cleanup = thin(&repo).await;
+    let left = repo.list().await.unwrap();
+    let mut after = 0;
+    for b in &left {
+        after += usize::from(
+            repo.read_back(b, &s.temp.path().join(format!("after-{}", b.id)))
+                .await
+                .is_ok(),
+        );
+    }
+    assert!(cleanup.is_err());
+    assert_eq!(left.len(), 3);
+    assert_eq!((before, after), (1, 1));
+}
+
+#[test]
+fn old_backups_are_cleaned_up_weekly() {
+    let after = |days: u64, changes: fn(&mut Saved)| {
+        let mut saved = Saved::default();
+        saved.pockets.insert(id("a"), record(|_| ()));
+        saved.cleaned_up = Some(NOW - days * DAY);
+        changes(&mut saved);
+        saved.clean_up_is_due(NOW)
+    };
+    assert!(!after(6, |_| ()));
+    assert!(after(7, |_| ()));
+    assert!(after(0, |s| s.cleaned_up = None));
+    assert!(!after(0, |s| s.clean_up_problem = Some("full".to_owned())));
+    assert!(after(1, |s| s.clean_up_problem = Some("full".to_owned())));
+    assert!(!after(9, |s| s.pockets.clear()), "nothing to clean up");
+    assert!(!after(9, |s| {
+        s.pockets
+            .values_mut()
+            .for_each(|r| r.automatic_since = None);
+    }));
+    assert!(!after(9, |s| {
+        let problem = Some("damaged".to_owned());
+        s.check = Some(Check {
+            at_seconds: NOW,
+            problem,
+        });
+    }));
+}
+
+/// Two chosen Pockets that each have one backup too many, and nothing else due.
+async fn two_to_clean_up(s: &Setup, bytes: usize) -> Repository {
+    set_up(&s.ctx, &s.drive(), None).await.unwrap();
+    let repo = Repository::open(&s.ctx).unwrap();
+    for digit in ["a", "b"] {
+        broken_pocket(s, digit);
+        set_automatic(&s.ctx, &id(digit), true).await.unwrap();
+        succeeded(&s.ctx, &id(digit), unix_now(), None).unwrap();
+        let mine = format!("pocket:{}", id(digit));
+        let tags = [mine.as_str(), "name:RGVtbw", "at:1700000000", AUTOMATIC];
+        for hour in [10, 11, 12] {
+            let file = s.file(BACKUP_FILE, &noise(bytes + hour));
+            let time = format!("2025-01-01 {hour}:00:00");
+            backup_at(&repo, file.parent().unwrap(), &tags, &time).await;
+        }
+    }
+    let at_seconds = unix_now();
+    let check = Some(Check {
+        at_seconds,
+        problem: None,
+    });
+    update(&s.ctx, |saved| saved.check = check).unwrap();
+    repo
+}
+
+#[tokio::test]
+#[ignore = "requires restic"]
+async fn one_clean_up_covers_every_chosen_pocket_without_a_new_backup() {
+    let s = Setup::new();
+    let repo = two_to_clean_up(&s, 1000).await;
+    tick(&s.ctx, &CancelToken::new()).await;
+    // restic also keeps the oldest one until there are enough others.
+    for digit in ["a", "b"] {
+        let left = times(&repo, &format!("pocket:{}", id(digit))).await;
+        assert_eq!(left, ["2025-01-01T10", "2025-01-01T12"], "{digit}");
+    }
+    let done = saved(&s);
+    assert_eq!(done.clean_up_problem, None);
+    assert!(!done.clean_up_is_due(unix_now()));
+}
+
+#[tokio::test]
+#[ignore = "requires restic"]
+async fn a_clean_up_gives_way_to_the_owner_before_it_removes_anything() {
+    let s = Setup::new();
+    let repo = two_to_clean_up(&s, 24 << 20).await;
+    let stop = CancelToken::new();
+    let owner = async {
+        while s.ctx.encrypted_backups.running().is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(s.ctx.encrypted_backups.running(), Some(Running::CleanUp));
+        back_up(&s.ctx, id("c"), CancelToken::new()).await
+    };
+    let both = async { tokio::join!(tick(&s.ctx, &stop), owner) };
+    let limit = Duration::from_secs(60);
+    let ((), asked) = tokio::time::timeout(limit, both).await.unwrap();
+    let err = asked.unwrap_err();
+    assert!(!err.contains("Try again when"), "it had its turn: {err}");
+    assert_eq!(repo.list().await.unwrap().len(), 6);
+    assert!(saved(&s).clean_up_is_due(unix_now()), "still to be done");
+    assert_eq!(saved(&s).clean_up_problem, None);
 }

@@ -312,11 +312,14 @@ async fn drive_cross_engine_steps(
     write_tx_journal(
         &store_d,
         &LifecycleTransaction {
+            binding: None,
+            superseded_by: None,
             tx_id: "simcrash".to_owned(),
             project_id: docker_id.to_owned(),
             kind: TxKind::MultiVolumeRestore,
             phase: TxPhase::Applying,
             started_at_seconds: 1_700_000_000,
+            rollback_digest: None,
             rollback_bundle_path: Some(simulated_rb.clone()),
             target_volumes: vec!["pgdata".to_owned(), "app_files".to_owned()],
         },

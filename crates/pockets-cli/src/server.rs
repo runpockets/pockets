@@ -822,6 +822,7 @@ pub async fn run_daemon(
     options: DaemonOptions,
     on_ready: Option<tokio::sync::oneshot::Sender<DaemonReady>>,
 ) -> Result<(), String> {
+    let _daemon = ctx.claim_daemon().await?;
     let mut initial_origins = Vec::new();
     let mut primary_remote_url: Option<String> = None;
     let mut public_origin: Option<TrustedOrigin> = None;

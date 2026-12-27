@@ -556,7 +556,7 @@ async fn reconfigure_podman_external_drives_macos(
     share_volumes: bool,
 ) -> Result<EnableExternalDrivesResult, String> {
     let _settings_guard = ctx.runtime_settings.0.lock().await;
-    let _lifecycle_guard = ctx.controller.lifecycle_guard().await;
+    let _lifecycle_guard = ctx.controller.lifecycle_guard().await?;
     let Some(_build_guard) = ctx.build_jobs.try_claim() else {
         return Err(
             "Cannot reconfigure the Podman VM while a build or update is in progress. Wait for it to finish and try again."
@@ -1048,7 +1048,7 @@ pub async fn set_podman_machine_memory(
     #[cfg(target_os = "macos")]
     {
         let settings_guard = ctx.runtime_settings.0.lock().await;
-        let lifecycle_guard = ctx.controller.lifecycle_guard().await;
+        let lifecycle_guard = ctx.controller.lifecycle_guard().await?;
         let Some(build_guard) = ctx.build_jobs.try_claim() else {
             return Err(
                 "Cannot resize Podman VM memory while a build or update is in progress. Wait for it to finish and try again."

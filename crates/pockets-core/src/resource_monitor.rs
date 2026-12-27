@@ -166,7 +166,7 @@ fn installed_targets(projects: &[Project]) -> Vec<PocketTarget> {
 // ---------------------------------------------------------------------------
 
 pub async fn resource_snapshot(ctx: &crate::AppContext) -> Result<ResourceSnapshot, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     Ok(sample_store(Ok(ctx.store())).await)
 }
 

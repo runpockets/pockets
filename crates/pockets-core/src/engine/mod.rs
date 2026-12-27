@@ -143,7 +143,8 @@ pub struct RuntimeIdentity {
     /// Engine-level unique instance identifier:
     /// - Docker: daemon `info.ID` UUID
     /// - Podman (macOS VM): `<machine_name>:<created_timestamp>` (plus graph root)
-    /// - Podman (native Linux): `native:<graph_root>`
+    /// - Podman (native Linux): `native-v2:<hash of machine ID and graph root>`,
+    ///   or `native:<graph_root>` in records from older versions
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
     /// Human-readable provider classification (e.g. `podman-machine-libkrun`,

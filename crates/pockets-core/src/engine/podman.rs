@@ -530,6 +530,35 @@ impl PodmanAdapter {
 
 // ---------------------------------------------------------------------------
 // Podman discovery & identity inspection
+
+// Keep the raw machine ID private. The graph root alone is often identical
+// on two Linux hosts with the same account name.
+pub(crate) fn local_machine_id() -> Option<String> {
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find(|id| !matches!(id.trim(), "" | "uninitialized"))
+}
+
+pub(crate) fn native_identity(root: &str, machine: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    match machine.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!(
+            "native-v2:{:x}",
+            Sha256::digest(format!("pockets-podman\0{id}\0{root}"))
+        ),
+        None => format!("native:{root}"),
+    }
+}
+
+#[test]
+fn same_graph_root_on_different_hosts_requires_recovery() {
+    let root = "/home/user/.local/share/containers/storage";
+    let a = native_identity(root, Some("host-a"));
+    assert_ne!(a, native_identity(root, Some("host-b")));
+    assert!(!a.contains("host-a"));
+    assert_eq!(a, native_identity(root, Some("host-a\n")));
+}
 // ---------------------------------------------------------------------------
 
 pub async fn detect_podman() -> EngineDetection {
@@ -658,7 +687,7 @@ pub(crate) async fn probe_podman_binary(bin: &Path) -> EngineDetection {
     let mut instance_id = parsed
         .graph_root
         .as_ref()
-        .map(|root| format!("native:{root}"));
+        .map(|root| native_identity(root, local_machine_id().as_deref()));
 
     #[cfg(target_os = "macos")]
     {
@@ -696,6 +725,23 @@ pub(crate) async fn probe_podman_binary(bin: &Path) -> EngineDetection {
                 }
             }
         }
+    }
+
+    // A path alone cannot distinguish a copied data directory from
+    // this machine. Never apply a pending rollback on that evidence.
+    #[cfg(target_os = "linux")]
+    if !instance_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("native-v2:"))
+    {
+        return EngineDetection {
+            engine: EngineKind::Podman,
+            state: RuntimeState::Unavailable,
+            message: "Pockets needs a local machine ID and Podman storage path to identify this engine safely.".into(),
+            identity: None,
+            capabilities: caps,
+            warnings: Vec::new(),
+        };
     }
 
     let endpoint = parsed.remote_socket.clone();
@@ -1200,7 +1246,13 @@ esac
         );
         assert_eq!(
             identity.instance_id.as_deref(),
-            Some("native:/home/ubuntu/.local/share/containers/storage")
+            Some(
+                native_identity(
+                    "/home/ubuntu/.local/share/containers/storage",
+                    local_machine_id().as_deref()
+                )
+                .as_str()
+            )
         );
     }
 

@@ -94,16 +94,22 @@ function setup(
   );
   const onRestored = vi.fn();
   const onAttention = vi.fn();
-  const view = (open: boolean) => (
+  const view = (open: boolean, reloadKey = 0) => (
     <EncryptedBackups
       open={open}
+      reloadKey={reloadKey}
       runtimeReady
       onRestored={onRestored}
       onAttention={onAttention}
     />
   );
   const { rerender } = render(view(open));
-  return { onRestored, onAttention, show: () => rerender(view(true)) };
+  return {
+    onRestored,
+    onAttention,
+    show: () => rerender(view(true)),
+    refresh: () => rerender(view(true, 1)),
+  };
 }
 
 const calls = (command: string) =>
@@ -212,6 +218,41 @@ describe("EncryptedBackups", () => {
     );
   });
 
+  it("offers repair for an older standalone upgrade and reloads its status", async () => {
+    const status = {
+      ...connected(),
+      problem: "Missing restic",
+      canRepairRestic: true,
+    };
+    setup(status, {
+      repair_restic: () =>
+        Object.assign(status, { problem: null, canRepairRestic: false }),
+    });
+    fireEvent.click(await button("Install restic"));
+    await waitFor(() => expect(calls("repair_restic")).toHaveLength(1));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Install restic" }),
+      ).toBeNull(),
+    );
+    expect(calls("apply_app_update")).toHaveLength(0);
+  });
+
+  it("requires a fresh confirmation if the Pocket appeared during restore", async () => {
+    let present = false;
+    const { refresh } = setup(connected(), {
+      list_projects: () => (present ? [PROJECT] : []),
+    });
+    fireEvent.click(await button("Restore Notes"));
+    fireEvent.click(await button("Bring back"));
+    await screen.findByText(/Adds this Pocket with its data/);
+    present = true;
+    refresh();
+    await button("Restore this");
+    expect(screen.queryByText("Replace data")).toBeNull();
+    expect(calls("restore_encrypted_backup")).toHaveLength(0);
+  });
+
   it("confirms before replacing data, and brings back a missing Pocket", async () => {
     const { onRestored } = setup(connected(), {
       restore_encrypted_backup: ({ backupId }) =>
@@ -233,8 +274,15 @@ describe("EncryptedBackups", () => {
     fireEvent.click(await button("Bring back"));
     fireEvent.click(await button("Bring back"));
     await screen.findByText(/“Recipes” is back/);
+    expect(calls("restore_encrypted_backup")[0][1]).toEqual({
+      backupId: "new",
+      pocketId: HERE,
+      mode: "replace",
+    });
     expect(calls("restore_encrypted_backup")[1][1]).toEqual({
       backupId: "lost",
+      pocketId: GONE,
+      mode: "add",
     });
     expect(onRestored).toHaveBeenCalledTimes(2);
   });
@@ -355,6 +403,12 @@ describe("EncryptedBackups", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("lets the owner go before a clean-up", async () => {
+    setup(connected({}, { running: { kind: "cleanUp" } }));
+    await screen.findByText(/Removing old automatic backups/);
+    expect(await button("Back up Notes now")).toHaveProperty("disabled", false);
   });
 
   it("lets the owner go before a full check", async () => {

@@ -252,9 +252,10 @@ pub(crate) async fn create_with_runtime(
     if cancel.is_cancelled() {
         return Err(BackupExportError::Cancelled);
     }
-    let volumes = crate::recovery::volume_counts(store, rt, project)
+    let volumes = crate::recovery::volume_counts(store, rt, project, true)
         .await
         .map_err(failed)?;
+    volumes.require_intact().map_err(failed)?;
     let mut warning = None;
     let mut data = None;
     if volumes.present > 0 {
@@ -271,6 +272,12 @@ pub(crate) async fn create_with_runtime(
         )
         .await?;
         warning = export.restart_warning;
+        if volumes.present == volumes.expected && export.note.is_some() {
+            return Err(export_failure(
+                "A volume disappeared during backup.".to_owned(),
+                warning.as_deref(),
+            ));
+        }
         data = Some(path);
     }
     let note = (volumes.present < volumes.expected).then(|| {

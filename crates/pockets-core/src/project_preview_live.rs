@@ -289,7 +289,7 @@ async fn external_edits_refresh_recover_and_stop_without_ai_or_reimporting() {
         let old = service.desktop_status(&id, 0).api_access.ok_or("The running preview did not request access.")?;
         let new_request = declared.replace("api.example.com", "prices.example.com");
         {
-            let _lock = controller.lifecycle_guard().await;
+            let _lock = controller.lifecycle_guard().await.unwrap();
             atomic_write(&source, "pocket.yaml", &new_request)?;
             let refreshed = service.review_api_access_locked(&id, ApiDecision { token: old.token, allow: true }).await?;
             let current = refreshed.api_access.ok_or("The edited API request was not returned for review.")?;
@@ -320,7 +320,7 @@ async fn external_edits_refresh_recover_and_stop_without_ai_or_reimporting() {
         }
         sessions.cancel(&id);
         {
-            let _lock = controller.lifecycle_guard().await;
+            let _lock = controller.lifecycle_guard().await.unwrap();
             preview::stop(&bin, &id, &previews).await?;
         }
         let filter = format!("name=^pockets-runtime-preview-{id}-");
@@ -380,7 +380,7 @@ async fn external_edits_refresh_recover_and_stop_without_ai_or_reimporting() {
     sessions.cancel(&id);
     let joined = tokio::time::timeout(Duration::from_secs(10), watcher).await;
     let cleanup = {
-        let _lock = controller.lifecycle_guard().await;
+        let _lock = controller.lifecycle_guard().await.unwrap();
         preview::stop(&bin, &id, &previews).await
     };
     assert!(joined.is_ok(), "Watcher did not stop after cancellation.");
@@ -431,7 +431,7 @@ async fn desktop_created_starter_runs_and_refreshes_without_waiting_for_api_appr
         .unwrap();
     let result: Result<(), String> = async {
         let start = {
-            let _lock = controller.lifecycle_guard().await;
+            let _lock = controller.lifecycle_guard().await.unwrap();
             service.start_locked(id.clone()).await?
         };
         let review = start
@@ -463,7 +463,7 @@ async fn desktop_created_starter_runs_and_refreshes_without_waiting_for_api_appr
             );
         }
         {
-            let _lock = controller.lifecycle_guard().await;
+            let _lock = controller.lifecycle_guard().await.unwrap();
             let ignored = service
                 .review_api_access_locked(
                     &id,
@@ -512,7 +512,7 @@ async fn desktop_created_starter_runs_and_refreshes_without_waiting_for_api_appr
     }
     .await;
     let cleanup = {
-        let _lock = controller.lifecycle_guard().await;
+        let _lock = controller.lifecycle_guard().await.unwrap();
         service.stop_locked(&id).await
     };
     assert!(cleanup.is_ok(), "Starter cleanup failed: {cleanup:?}");

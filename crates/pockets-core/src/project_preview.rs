@@ -529,7 +529,7 @@ async fn update(
         progress.built_digest = None;
     }
 
-    let _lifecycle = controller.lifecycle_guard().await;
+    let _lifecycle = controller.lifecycle_guard().await?;
     if !session.is_active() {
         return Ok(false);
     }
@@ -637,7 +637,9 @@ async fn watch_project(
                     .await
                     {
                         Err(error) => {
-                            let _lifecycle = controller.lifecycle_guard().await;
+                            let Ok(_lifecycle) = controller.lifecycle_guard().await else {
+                                break;
+                            };
                             if session.is_active() {
                                 report(&previews, &id, &error);
                             }
@@ -648,7 +650,9 @@ async fn watch_project(
                 }
             }
             Err(error) => {
-                let _lifecycle = controller.lifecycle_guard().await;
+                let Ok(_lifecycle) = controller.lifecycle_guard().await else {
+                    break;
+                };
                 if !session.is_active() {
                     break;
                 }
@@ -1083,7 +1087,9 @@ impl PreviewService {
             {
                 Ok(values) => values,
                 Err(error) => {
-                    let _guard = service.controller.lifecycle_guard().await;
+                    let Ok(_guard) = service.controller.lifecycle_guard().await else {
+                        return;
+                    };
                     if session.is_active() {
                         report(&service.previews, &id, &error);
                     }
@@ -1265,7 +1271,7 @@ pub async fn set_project_preview_network(
     hosts: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let service = PreviewService::from_ctx(ctx);
-    let _lifecycle = service.controller.lifecycle_guard().await;
+    let _lifecycle = service.controller.lifecycle_guard().await?;
     if service.sessions.active(&project_id)
         || service.status(&project_id, 0).state != PreviewState::Stopped
     {
@@ -1306,7 +1312,7 @@ pub async fn project_preview_start(
     prefer_remote: bool,
 ) -> Result<DesktopPreviewStatus, String> {
     let service = PreviewService::from_ctx(ctx);
-    let _lifecycle = service.controller.lifecycle_guard().await;
+    let _lifecycle = service.controller.lifecycle_guard().await?;
     let mut status = service.start_locked(project_id.clone()).await?;
     attach_remote_url(ctx, &project_id, &mut status, prefer_remote).await;
     Ok(status)
@@ -1319,7 +1325,7 @@ pub async fn project_preview_review_api_access(
     prefer_remote: bool,
 ) -> Result<DesktopPreviewStatus, String> {
     let service = PreviewService::from_ctx(ctx);
-    let _lifecycle = service.controller.lifecycle_guard().await;
+    let _lifecycle = service.controller.lifecycle_guard().await?;
     let mut status = service
         .review_api_access_locked(&project_id, decision)
         .await?;
@@ -1350,7 +1356,7 @@ pub async fn project_preview_stop(ctx: &AppContext, project_id: String) -> Resul
     let service = PreviewService::from_ctx(ctx);
     service.store.load(&project_id)?;
     service.sessions.cancel(&project_id);
-    let _lifecycle = service.controller.lifecycle_guard().await;
+    let _lifecycle = service.controller.lifecycle_guard().await?;
     let stopped = service.stop_locked(&project_id).await?;
     ctx.tailscale_preview_shares.clear(&project_id).await;
     Ok(stopped)
@@ -1388,7 +1394,7 @@ pub async fn project_preview_open(
 pub async fn project_preview_logs(ctx: &AppContext, project_id: String) -> Result<String, String> {
     let store = ctx.store();
     store.load(&project_id)?;
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     if ctx
         .previews
         .status(&project_id, 0)
@@ -1410,7 +1416,7 @@ pub async fn project_preview_logs_direct(
 ) -> Result<String, String> {
     let store = ctx.store();
     store.load(&project_id)?;
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let rt = resolve_preview_runtime(&store, &project_id).await?;
     preview::logs_with_runtime(&rt, &project_id, tail).await
 }

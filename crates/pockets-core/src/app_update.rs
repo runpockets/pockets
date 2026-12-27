@@ -256,7 +256,7 @@ pub async fn apply_update() -> Result<ApplyUpdateResult, String> {
             })
         }
         InstallMethod::Binary { exe_path } => {
-            upgrade_standalone_binary(&exe_path, &target_version).await?;
+            install_standalone_release(&exe_path, &target_version, InstallPart::All).await?;
             clear_cache().await;
             schedule_restart(RestartStrategy::Binary { exe_path });
             Ok(ApplyUpdateResult {
@@ -626,7 +626,46 @@ fn parse_checksum_for_asset(sums_text: &str, asset_name: &str) -> Option<String>
 const MAX_SUMS_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 
-async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq)]
+enum InstallPart {
+    All,
+    MissingRestic,
+}
+
+fn repair_target(method: InstallMethod, version: &str) -> Option<PathBuf> {
+    let InstallMethod::Binary { exe_path } = method else {
+        return None;
+    };
+    let (a, b, c) = parse_semver(version)?;
+    let helper = exe_path.with_file_name(crate::encrypted_backups::BUNDLED_RESTIC);
+    (version == format!("{a}.{b}.{c}")
+        && release_target_triple().is_some()
+        && matches!(std::fs::symlink_metadata(helper), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .then_some(exe_path)
+}
+
+pub(crate) fn can_repair_restic() -> bool {
+    std::env::var_os("POCKETS_RESTIC").is_none()
+        && repair_target(current_install_method(), APP_VERSION).is_some()
+}
+
+/// Updaters through 0.9.2 extracted only the main executable. Reuse the
+/// current release's verified archive, without updating or restarting Pockets.
+pub async fn repair_restic() -> Result<(), String> {
+    let _guard = apply_lock()
+        .try_lock()
+        .map_err(|_| "An update is already in progress.")?;
+    let exe = repair_target(current_install_method(), APP_VERSION)
+        .filter(|_| std::env::var_os("POCKETS_RESTIC").is_none())
+        .ok_or("Only a missing standalone backup helper can be installed.")?;
+    install_standalone_release(&exe, APP_VERSION, InstallPart::MissingRestic).await
+}
+
+async fn install_standalone_release(
+    exe_path: &Path,
+    target_version: &str,
+    part: InstallPart,
+) -> Result<(), String> {
     let triple = release_target_triple().ok_or_else(|| {
         "Automatic binary replacement is not supported on this platform yet.".to_owned()
     })?;
@@ -740,6 +779,9 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
                 .map_err(|err| format!("Could not mark updated binary executable: {err}"))?;
         }
         verify_installed_version(&extracted, &canonical_version).await?;
+        if part == InstallPart::MissingRestic {
+            return install_missing_restic(&staging, parent);
+        }
         install_bundled_restic(&staging, parent)?;
         std::fs::rename(&extracted, exe_path).map_err(|err| {
             format!(
@@ -754,6 +796,18 @@ async fn upgrade_standalone_binary(exe_path: &Path, target_version: &str) -> Res
     let cleanup_staging = staging.clone();
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(cleanup_staging)).await;
     result
+}
+
+fn install_missing_restic(unpacked: &Path, install_dir: &Path) -> Result<(), String> {
+    let name = crate::encrypted_backups::BUNDLED_RESTIC;
+    let helper = unpacked.join(name);
+    if !std::fs::symlink_metadata(&helper).is_ok_and(|m| m.is_file()) {
+        return Err(format!("The release archive is missing {name}."));
+    }
+    // Both locations are on the same filesystem. Never overwrite an
+    // installation that appeared while this release was downloading.
+    std::fs::hard_link(helper, install_dir.join(name))
+        .map_err(|e| format!("Cannot install {name}: {e}"))
 }
 
 /// Puts the archive's restic beside the Pockets program that uses it.
@@ -810,6 +864,31 @@ fn schedule_restart(strategy: RestartStrategy) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairing_an_old_upgrade_adds_only_the_missing_helper() {
+        let temp = tempfile::tempdir().unwrap();
+        let unpacked = temp.path().join("archive");
+        std::fs::create_dir(&unpacked).unwrap();
+        let exe = temp.path().join("pockets");
+        std::fs::write(&exe, b"running").unwrap();
+        let method = InstallMethod::Binary {
+            exe_path: exe.clone(),
+        };
+        assert_eq!(repair_target(method.clone(), "0.10.0"), Some(exe.clone()));
+        assert!(repair_target(InstallMethod::Development, "0.10.0").is_none());
+        assert!(repair_target(method.clone(), "0.10.0-dev").is_none());
+        assert!(install_missing_restic(&unpacked, temp.path()).is_err());
+        std::fs::write(unpacked.join("pockets-restic"), b"helper").unwrap();
+        install_missing_restic(&unpacked, temp.path()).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"running");
+        assert_eq!(
+            std::fs::read(temp.path().join("pockets-restic")).unwrap(),
+            b"helper"
+        );
+        assert!(repair_target(method, "0.10.0").is_none());
+        assert!(install_missing_restic(&unpacked, temp.path()).is_err());
+    }
 
     #[test]
     fn updating_replaces_the_bundled_restic() {

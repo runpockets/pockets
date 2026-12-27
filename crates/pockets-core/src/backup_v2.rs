@@ -169,6 +169,11 @@ pub enum TxPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LifecycleTransaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::engine::PocketRuntimeBinding>,
+    /// If this binding was committed, only archiving the old journal remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<crate::engine::PocketRuntimeBinding>,
     pub tx_id: String,
     pub project_id: String,
     pub kind: TxKind,
@@ -176,6 +181,8 @@ pub struct LifecycleTransaction {
     pub started_at_seconds: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_bundle_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_digest: Option<(u64, String)>,
     #[serde(default)]
     pub target_volumes: Vec<String>,
 }
@@ -183,14 +190,26 @@ pub struct LifecycleTransaction {
 /// A journal for an update about to stop the installed version.
 pub(crate) fn update_in_progress(project_id: &str) -> LifecycleTransaction {
     LifecycleTransaction {
+        binding: None,
+        superseded_by: None,
         tx_id: uuid::Uuid::new_v4().simple().to_string(),
         project_id: project_id.to_owned(),
         kind: TxKind::Update,
         phase: TxPhase::Applying,
         started_at_seconds: now_secs(),
+        rollback_digest: None,
         rollback_bundle_path: None,
         target_volumes: Vec::new(),
     }
+}
+
+pub(crate) fn verify_rollback(path: &Path, tx: &LifecycleTransaction) -> Result<(), String> {
+    if let Some(expected) = &tx.rollback_digest {
+        if &file_size_and_sha256_cancellable(path, None)? != expected {
+            return Err("The rollback archive is damaged. The Pocket will stay stopped.".into());
+        }
+    }
+    crate::pocket::validate_tar_backup(path)
 }
 
 /// A journal for a `v1alpha1` restore that has not replaced anything yet.
@@ -200,11 +219,14 @@ pub(crate) fn single_volume_restore(
     rollback_path: Option<PathBuf>,
 ) -> LifecycleTransaction {
     LifecycleTransaction {
+        binding: None,
+        superseded_by: None,
         tx_id: uuid::Uuid::new_v4().simple().to_string(),
         project_id: project_id.to_owned(),
         kind: TxKind::SingleVolumeRestore,
         phase: TxPhase::BackingUpRollback,
         started_at_seconds: now_secs(),
+        rollback_digest: None,
         rollback_bundle_path: rollback_path,
         target_volumes: vec![volume],
     }
@@ -215,7 +237,7 @@ pub fn tx_journal_path(store: &Store, project_id: &str) -> Result<PathBuf, Strin
     let proj_dir = source
         .parent()
         .ok_or_else(|| format!("Could not resolve project directory for {project_id}"))?;
-    Ok(proj_dir.join("tx.json"))
+    Ok(proj_dir.join(&store.journal_name))
 }
 
 pub fn write_tx_journal(store: &Store, tx: &LifecycleTransaction) -> Result<(), String> {
@@ -528,6 +550,8 @@ pub(crate) async fn export_plan_backup_with_limit_cancellable(
         let hash_path = vol_tar.clone();
         let hash_cancel = cancel.cloned();
         let (bytes, sha256) = tokio::task::spawn_blocking(move || {
+            validate_inner_volume_tar(&hash_path, MAX_VOLUME_TAR_BYTES)
+                .map_err(|e| format!("This volume cannot be restored safely: {e}"))?;
             file_size_and_sha256_cancellable(&hash_path, hash_cancel.as_ref())
         })
         .await
@@ -748,7 +772,7 @@ pub fn inspect_v2_bundle(archive_path: &Path) -> Result<Option<BackupManifestV2>
 /// Keep the extracted volume files alive until the transaction completes.
 /// VM migration performs the same preflight before removing the old VM.
 pub(crate) struct StagedRestore {
-    manifest: BackupManifestV2,
+    pub(crate) manifest: BackupManifestV2,
     unpacked: BTreeMap<String, PathBuf>,
     _guard: RemoveDirGuard,
 }
@@ -918,13 +942,20 @@ pub(crate) async fn restore_plan_with_undo(
     // 2. Stop all services cleanly.
     orchestrator::stop_plan(rt, project_id, plan).await?;
 
+    crate::project_lifecycle::set_desired_running(store, project_id, false)?;
     // 3. Persist tx.json (`BackingUpRollback`) and capture complete pre-restore rollback bundle!
     let mut tx = LifecycleTransaction {
+        binding: Some(match undo {
+            Some(copy) => copy.binding.clone(),
+            None => store.load(project_id)?.effective_runtime_binding(),
+        }),
+        superseded_by: None,
         tx_id: tx_id.clone(),
         project_id: project_id.to_owned(),
         kind: TxKind::MultiVolumeRestore,
         phase: TxPhase::BackingUpRollback,
         started_at_seconds: now_secs(),
+        rollback_digest: None,
         rollback_bundle_path: Some(rollback_path.clone()),
         target_volumes: target_volumes.clone(),
     };
@@ -951,7 +982,7 @@ pub(crate) async fn restore_plan_with_undo(
             let absent = target_volumes
                 .iter()
                 .filter(|name| !current.volumes.iter().any(|v| &v.name == *name));
-            undo.record(absent.cloned().collect())?;
+            undo.record(absent.cloned().collect(), None)?;
         }
         Ok(undo)
     });
@@ -1047,7 +1078,10 @@ pub async fn reset_plan_managed_volumes(
 /// journals and cleanly rolls back any half-applied multi-volume restore
 /// before Pockets auto-starts installed applications.
 pub async fn recover_interrupted_transactions(ctx: &crate::AppContext) -> Vec<String> {
-    let _guard = ctx.controller.lifecycle_guard().await;
+    let _guard = match ctx.controller.lifecycle_guard().await {
+        Ok(lock) => lock,
+        Err(error) => return vec![error],
+    };
     let store = ctx.store();
     let Ok(projects) = store.list() else {
         return Vec::new();
@@ -1087,6 +1121,16 @@ pub(crate) async fn recover_transaction(
 ) -> Result<(), String> {
     if tx.project_id != project.id {
         return Err("Restore journal belongs to a different project.".into());
+    }
+    if tx
+        .binding
+        .as_ref()
+        .is_some_and(|binding| binding != &project.effective_runtime_binding())
+    {
+        if tx.superseded_by.as_ref() == Some(&project.effective_runtime_binding()) {
+            return crate::recovery::archive_previous(store, &project.id);
+        }
+        return Err("The interrupted operation belongs to a different engine. Recover it on its original engine.".into());
     }
     let resolve = async || match &runtime {
         Some(rt) => Ok(rt.clone()),
@@ -1144,6 +1188,9 @@ pub(crate) async fn recover_transaction(
                 let target = crate::project_lifecycle::managed_target(project, image_id)?;
                 if project.installed_manifest().is_v2() || tx.target_volumes != [target.volume()] {
                     return Err("The rollback target does not match this installed Pocket.".into());
+                }
+                if let Some(path) = path {
+                    verify_rollback(path, &tx)?;
                 }
                 crate::pocket::roll_back_interrupted_restore(&rt, &target, path)
                     .await
@@ -1496,17 +1543,129 @@ fn unpack_v2_volume_tars(
     Ok(extracted)
 }
 
+const MAX_EXTENDED_HEADER_BYTES: u64 = 1024 * 1024;
+
+/// What the headers before a tar entry say in place of its own header, which
+/// has no room for long names.
+#[derive(Default)]
+struct ExtendedHeader {
+    path: Option<String>,
+    link: Option<String>,
+    size: Option<u64>,
+}
+
+impl ExtendedHeader {
+    fn read(&mut self, typeflag: u8, content: &[u8]) -> Result<(), String> {
+        const INVALID: &str = "invalid extended tar header";
+        match typeflag {
+            b'L' => self.path = Some(cstr_slice(content)),
+            b'K' => self.link = Some(cstr_slice(content)),
+            _ => {
+                // Records are "<length> <key>=<value>\n", with any bytes as value.
+                let mut rest = content;
+                while !rest.is_empty() {
+                    let space = rest.iter().position(|b| *b == b' ').ok_or(INVALID)?;
+                    let length: usize = std::str::from_utf8(&rest[..space])
+                        .ok()
+                        .and_then(|digits| digits.parse().ok())
+                        .filter(|length| (space + 2..=rest.len()).contains(length))
+                        .ok_or(INVALID)?;
+                    let record = &rest[space + 1..length - 1];
+                    let equals = record.iter().position(|b| *b == b'=').ok_or(INVALID)?;
+                    let value = String::from_utf8_lossy(&record[equals + 1..]).into_owned();
+                    match &record[..equals] {
+                        // One name for every entry makes no sense in a backup.
+                        b"path" | b"linkpath" | b"size" if typeflag == b'g' => {
+                            return Err(INVALID.to_owned())
+                        }
+                        b"path" => self.path = (!value.is_empty()).then_some(value),
+                        b"linkpath" => self.link = (!value.is_empty()).then_some(value),
+                        b"size" => self.size = Some(value.parse().map_err(|_| INVALID)?),
+                        key if key.starts_with(b"GNU.sparse.") => {
+                            return Err("disallowed tar entry type (sparse file)".to_owned())
+                        }
+                        _ => {}
+                    }
+                    rest = &rest[length..];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Splits a path inside a volume, or refuses one that leaves it.
+fn inner_path(path: &str) -> Option<Vec<&str>> {
+    let parts: Vec<_> = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    (!path.starts_with('/') && !parts.contains(&"..")).then_some(parts)
+}
+
+/// A link is only a name until something is written through it, and apps
+/// often use them. So links may point anywhere in the volume, or at a full
+/// path as the app sees it, but no entry may go through one or replace it.
+fn check_entry_path(
+    links: &mut std::collections::HashSet<String>,
+    typeflag: u8,
+    name: &str,
+    link: &str,
+) -> Result<(), String> {
+    let through_link = |parts: &[&str]| {
+        !links.is_empty() && (1..=parts.len()).any(|end| links.contains(&parts[..end].join("/")))
+    };
+    let parts = inner_path(name).ok_or_else(|| format!("unsafe entry path {name:?}"))?;
+    if through_link(&parts) {
+        return Err(format!("unsafe entry path {name:?} through a link"));
+    }
+    let unsafe_link = || format!("unsafe link target {link:?}");
+    match typeflag {
+        // Hard links are read when they are created, so theirs must be inside.
+        b'1' => {
+            let target = inner_path(link).ok_or_else(unsafe_link)?;
+            if through_link(&target[..target.len().saturating_sub(1)]) {
+                return Err(unsafe_link());
+            }
+            // One made to a symbolic link is another way through it.
+            if links.contains(&target.join("/")) {
+                links.insert(parts.join("/"));
+            }
+        }
+        b'2' => {
+            let mut depth = parts.len().checked_sub(1).ok_or_else(unsafe_link)?;
+            if !link.starts_with('/') {
+                for part in link.split('/') {
+                    match part {
+                        "" | "." => {}
+                        ".." => depth = depth.checked_sub(1).ok_or_else(unsafe_link)?,
+                        _ => depth += 1,
+                    }
+                }
+            }
+            links.insert(parts.join("/"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Validates an inner `volumes/<name>.tar` archive before passing it to
 /// `podman volume import` / Docker `tar -xf`: rejects compressed streams (which
 /// could bypass size caps via auto-decompression bombs), verifies tar headers
 /// and total unpacked bytes, blocks device/FIFO/sparse entries, and rejects
-/// absolute or `..`-escaping paths and link targets.
+/// paths that leave the volume, directly or through a link.
 fn validate_inner_volume_tar(tar_path: &Path, max_bytes: u64) -> Result<(), String> {
     let mut file =
         std::fs::File::open(tar_path).map_err(|e| format!("could not open volume tar: {e}"))?;
     let mut header = [0u8; 512];
+    if file.metadata().map_err(|e| e.to_string())?.len() < 512 {
+        return Err("truncated volume archive".into());
+    }
     let mut total_bytes = 0u64;
     let mut first_block = true;
+    let mut links = std::collections::HashSet::new();
+    let mut extended = ExtendedHeader::default();
     loop {
         if !read_exact_or_eof(&mut file, &mut header)? {
             break;
@@ -1549,23 +1708,37 @@ fn validate_inner_volume_tar(tar_path: &Path, max_bytes: u64) -> Result<(), Stri
                 typeflag as char
             ));
         }
-        let name = extract_ustar_name(&header);
-        if name.starts_with('/') || name.split('/').any(|s| s == "..") {
-            return Err(format!("unsafe entry path {name:?}"));
-        }
-        if matches!(typeflag, b'1' | b'2') {
-            let link_end = header[157..257].iter().position(|&b| b == 0).unwrap_or(100);
-            let link_target = String::from_utf8_lossy(&header[157..157 + link_end]);
-            if link_target.starts_with('/') || link_target.split('/').any(|s| s == "..") {
-                return Err(format!("unsafe link target {link_target:?}"));
-            }
-        }
-        let size = parse_octal(&header[124..136]).ok_or("invalid tar entry size field")?;
+        let size = match extended.size {
+            Some(size) if !matches!(typeflag, b'x' | b'g' | b'L' | b'K') => size,
+            _ => parse_octal(&header[124..136]).ok_or("invalid tar entry size field")?,
+        };
         total_bytes = total_bytes.saturating_add(size);
         if total_bytes > max_bytes {
             return Err("volume archive contents exceed maximum allowed byte limit".to_owned());
         }
         let padded = size.div_ceil(512) * 512;
+        if matches!(typeflag, b'x' | b'g' | b'L' | b'K') {
+            if size > MAX_EXTENDED_HEADER_BYTES {
+                return Err("extended tar header is too large".to_owned());
+            }
+            let mut content = vec![0u8; padded as usize];
+            if padded > 0 && !read_exact_or_eof(&mut file, &mut content)? {
+                return Err("truncated volume tar data".to_owned());
+            }
+            content.truncate(size as usize);
+            extended.read(typeflag, &content)?;
+            continue;
+        }
+        let ExtendedHeader { path, link, .. } = std::mem::take(&mut extended);
+        let short = extract_ustar_name(&header);
+        // Not every tar reads the long name, so the short one has to stay
+        // inside too. Without some letters it may start with a slash.
+        if path.is_some() && inner_path(short.trim_start_matches('/')).is_none() {
+            return Err(format!("unsafe entry path {short:?}"));
+        }
+        let name = path.unwrap_or(short);
+        let link = link.unwrap_or_else(|| cstr_slice(&header[157..257]));
+        check_entry_path(&mut links, typeflag, &name, &link)?;
         if padded > 0 {
             let mut skipped = 0u64;
             let mut discard = [0u8; 8192];
@@ -1700,6 +1873,111 @@ impl Drop for RemoveDirGuard {
 mod tests {
     use super::*;
 
+    /// A tar whose entries are (type, name, link target, contents).
+    fn check_tar(entries: &[(u8, &str, &str, &[u8])]) -> Result<(), String> {
+        let mut tar = Vec::new();
+        for (kind, name, link, body) in entries {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[124..135].copy_from_slice(format!("{:011o}", body.len()).as_bytes());
+            header[156] = *kind;
+            header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            header[148..156].fill(b' ');
+            let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+            header[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+            header[154] = 0;
+            tar.extend(header);
+            tar.extend(*body);
+            tar.resize(tar.len().next_multiple_of(512), 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), tar).unwrap();
+        validate_inner_volume_tar(file.path(), 1 << 20)
+    }
+
+    #[test]
+    fn links_are_allowed_but_nothing_may_be_written_through_them() {
+        check_tar(&[
+            (b'2', "a/b/up", "../../c", b""),
+            (b'2', "absolute", "/data/releases/1", b""),
+            (b'0', "absolute-not", "", b"x"),
+            (b'1', "copy", "absolute-not", b""),
+        ])
+        .unwrap();
+        for (why, entries) in [
+            ("escapes", &[(b'2', "a/up", "../../c", &b""[..])][..]),
+            ("hard link outside", &[(b'1', "copy", "/etc/passwd", b"")]),
+            ("hard link up", &[(b'1', "a/copy", "../x", b"")]),
+            (
+                "file through a link",
+                &[(b'2', "etc", "/etc", b""), (b'0', "etc/passwd", "", b"x")],
+            ),
+            (
+                "deeper, spelled differently",
+                &[
+                    (b'2', "./a/etc", "/etc", b""),
+                    (b'5', "a//./etc/ssh/", "", b""),
+                ],
+            ),
+            (
+                "in place of a link",
+                &[(b'2', "etc", "/etc", b""), (b'5', "etc/", "", b"")],
+            ),
+            (
+                "file through a copy of a link",
+                &[
+                    (b'2', "etc", "/etc", b""),
+                    (b'1', "copy", "etc", b""),
+                    (b'0', "copy/passwd", "", b"x"),
+                ],
+            ),
+            (
+                "hard link through a link",
+                &[
+                    (b'2', "etc", "/etc", b""),
+                    (b'1', "copy", "etc/passwd", b""),
+                ],
+            ),
+        ] {
+            assert!(check_tar(entries).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn long_names_cannot_hide_unsafe_entries() {
+        // Extended headers replace the name or target in the entry after them.
+        let pax = |key: &str, value: &str| {
+            let rest = format!(" {key}={value}\n");
+            let digits = (rest.len() + 2).to_string().len();
+            format!("{}{rest}", rest.len() + digits).into_bytes()
+        };
+        let link = (b'2', "etc", "/etc", &b""[..]);
+        let file = (b'0', "short", "", &b"x"[..]);
+        check_tar(&[(b'x', "pax", "", &pax("path", "long/name")), file]).unwrap();
+        check_tar(&[(b'L', "././@LongLink", "", b"long/name\0"), file]).unwrap();
+        for path in ["etc/passwd", "../outside", "/etc/passwd"] {
+            let hidden = pax("path", path);
+            assert!(check_tar(&[link, (b'x', "pax", "", &hidden), file]).is_err());
+            let hidden = format!("{path}\0").into_bytes();
+            assert!(check_tar(&[link, (b'L', "././@LongLink", "", &hidden), file]).is_err());
+        }
+        // An empty value brings back the name in the entry itself, and some
+        // versions of tar never look at the long one.
+        let outside = (b'0', "../outside", "", &b"x"[..]);
+        for path in ["", "harmless"] {
+            assert!(check_tar(&[(b'x', "pax", "", &pax("path", path)), outside]).is_err());
+        }
+        // Go leaves other letters out of the short name: "\u{e9}/x" is "/x".
+        let accented = (b'0', "/x", "", &b"x"[..]);
+        check_tar(&[(b'x', "pax", "", &pax("path", "\u{e9}/x")), accented]).unwrap();
+        let short = (b'2', "a", "b", &b""[..]);
+        assert!(check_tar(&[(b'x', "pax", "", &pax("linkpath", "../b")), short]).is_err());
+        assert!(check_tar(&[(b'K', "././@LongLink", "", b"../b\0"), short]).is_err());
+        assert!(check_tar(&[(b'g', "pax", "", &pax("path", "../b")), file]).is_err());
+        assert!(check_tar(&[(b'x', "pax", "", b"nonsense"), file]).is_err());
+    }
+
     #[test]
     fn v2_bundle_packs_verifies_checksums_and_detects_tampering() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1801,11 +2079,14 @@ mod tests {
 
         assert!(read_tx_journal(&store, &proj.id).unwrap().is_none());
         let tx = LifecycleTransaction {
+            binding: None,
+            superseded_by: None,
             tx_id: "tx123".into(),
             project_id: proj.id.clone(),
             kind: TxKind::MultiVolumeRestore,
             phase: TxPhase::Applying,
             started_at_seconds: 1_700_000_000,
+            rollback_digest: None,
             rollback_bundle_path: Some(PathBuf::from("/tmp/rb.tar")),
             target_volumes: vec!["pgdata".into()],
         };
@@ -1826,11 +2107,14 @@ mod tests {
         )
         .unwrap();
         let tx = LifecycleTransaction {
+            binding: None,
+            superseded_by: None,
             tx_id: "pending".into(),
             project_id: project.id.clone(),
             kind: TxKind::MultiVolumeRestore,
             phase: TxPhase::Applying,
             started_at_seconds: 1,
+            rollback_digest: None,
             rollback_bundle_path: Some(temp.path().join("missing.tar")),
             target_volumes: vec!["data".into()],
         };

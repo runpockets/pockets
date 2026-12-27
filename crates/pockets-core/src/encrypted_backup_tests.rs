@@ -109,6 +109,7 @@ fn versions_below_the_minimum_are_refused() {
 fn the_dashboard_can_read_every_answer() {
     let json = |value: &SetUp| serde_json::to_value(value).unwrap();
     let ready = SetUp::Ready(Status {
+        can_repair_restic: false,
         location: Some(Location {
             path: "/drive".into(),
             available: true,
@@ -151,7 +152,7 @@ fn the_dashboard_can_read_every_answer() {
         "problem": null
     });
     let status = serde_json::json!({
-        "location": location, "problem": null, "schedule": schedule
+        "location": location, "problem": null, "schedule": schedule, "canRepairRestic":false
     });
     let ready_json = serde_json::json!({ "result": "ready", "status": status });
     assert_eq!(json(&ready), ready_json);
@@ -338,4 +339,31 @@ async fn damage_and_cancelling_never_pass_for_a_good_backup() {
     }
     assert!(repo.read_back(&backup, &out).await.is_err());
     assert!(!out.exists(), "a partial file must not remain");
+}
+#[tokio::test]
+#[ignore = "requires restic"]
+async fn saves_with_a_relative_data_directory() {
+    let s = Setup::new();
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let ctx = AppContext::new(dir.path().file_name().unwrap().into());
+    set_up(&ctx, &s.drive(), None).await.unwrap();
+    let repo = Repository::open(&ctx).unwrap();
+    repo.list().await.unwrap();
+    let file = s.file("pocket.tar", b"data");
+    repo.save(&file, &id("a"), "demo", false, &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(repo.list().await.unwrap().len(), 1);
+}
+
+#[test]
+fn stale_confirmation_cannot_change_an_add_into_a_replacement() {
+    let s = Setup::new();
+    let pocket = id("a");
+    check_target(&s.ctx, &pocket, &pocket, RestoreMode::Add).unwrap();
+    assert!(check_target(&s.ctx, &pocket, &pocket, RestoreMode::Replace).is_err());
+    std::fs::create_dir_all(s.ctx.store().root().join(&pocket)).unwrap();
+    assert!(check_target(&s.ctx, &pocket, &pocket, RestoreMode::Add).is_err());
+    assert!(check_target(&s.ctx, &pocket, &id("b"), RestoreMode::Replace).is_err());
+    check_target(&s.ctx, &pocket, &pocket, RestoreMode::Replace).unwrap();
 }

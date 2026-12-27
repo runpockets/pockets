@@ -405,7 +405,7 @@ pub async fn build_project_with_policy(
         );
     };
     let project = {
-        let _lifecycle = ctx.controller.lifecycle_guard().await;
+        let _lifecycle = ctx.controller.lifecycle_guard().await?;
         let sync_store = store.clone();
         let sync_id = id.clone();
         tokio::task::spawn_blocking(move || sync_if_linked(&sync_store, &sync_id))
@@ -471,7 +471,7 @@ pub async fn build_project_with_policy(
             )
             .await?;
             let staging_dir = ctx.staging_dir()?;
-            let _lifecycle = ctx.controller.lifecycle_guard().await;
+            let _lifecycle = ctx.controller.lifecycle_guard().await?;
             ctx.controller.lan.pause(&project.id).await;
             let committed = Box::pin(crate::project_updates::apply_candidate_with_progress(
                 &store,

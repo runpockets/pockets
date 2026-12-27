@@ -97,12 +97,22 @@ fn apply_managed_site(
 }
 
 pub async fn project_status(ctx: &AppContext, id: String) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let project = store.load(&id)?;
     let mut view = if project.built_image_id.is_some() {
         let (rt, _) = resolve_project_runtime(&project).await?;
-        status_for_project_with_runtime(&store, &rt, &project).await?
+        let view = status_for_project_with_runtime(&store, &rt, &project).await?;
+        // The dashboard offers recovery on a status error. An interrupted
+        // restore is settled separately on start before checking inventory.
+        if view.status.state == PocketState::Stopped
+            && crate::backup_v2::read_tx_journal(&store, &id)?.is_none()
+        {
+            crate::recovery::volume_counts(&store, &rt, &project, false)
+                .await?
+                .require_intact()?;
+        }
+        view
     } else {
         draft_status(&project)
     };
@@ -161,7 +171,7 @@ pub async fn set_project_lan(
         return Ok(());
     };
     settings.validate()?;
-    let _guard = ctx.controller.lifecycle_guard().await;
+    let _guard = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let project = store.load(&id)?;
     let endpoint = ready_lan_endpoint(&store, &project).await?;
@@ -200,7 +210,7 @@ pub async fn set_project_tailscale(
     id: String,
     enabled: bool,
 ) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let project = store.load(&id)?;
     require_built(&project)?;
@@ -261,7 +271,7 @@ async fn rebuild_missing_images(
             &progress,
         )
         .await?;
-        let _rebuild_lock = ctx.controller.lifecycle_guard().await;
+        let _rebuild_lock = ctx.controller.lifecycle_guard().await?;
         crate::project_updates::apply_candidate_with_progress(
             store,
             rt,
@@ -284,17 +294,41 @@ async fn rebuild_missing_images(
 }
 
 pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, String> {
+    start_requested(ctx, id, false).await
+}
+
+async fn start_requested(
+    ctx: &AppContext,
+    id: String,
+    automatic: bool,
+) -> Result<PocketView, String> {
     let store = ctx.store();
+    crate::recovery::keep_pockets_on_this_host(ctx, Some(&id)).await?;
     let initial_project = store.load(&id)?;
     let (rt, identity) = resolve_project_runtime(&initial_project).await?;
     if rt.kind() == EngineKind::Podman {
         let _ = crate::runtime::ensure_engine_cpu_cores(rt.binary()).await;
     }
-    let mut serializing = ctx.controller.lifecycle_guard().await;
-    let project = store.load(&id)?;
+    // A restore, engine move or stop can finish during a slow probe,
+    // rebuild or settings lookup. Check again at each lock acquisition.
+    let requested = || -> Result<Project, String> {
+        let project = store.load(&id)?;
+        project
+            .effective_runtime_binding()
+            .verify_against(&identity)?;
+        if automatic && !project.desired_running {
+            return Err("The Pocket is now set to stay stopped.".into());
+        }
+        Ok(project)
+    };
+    let mut serializing = ctx.controller.lifecycle_guard().await?;
+    let project = requested()?;
     let image_id = require_built(&project)?;
     let staging_dir = ctx.staging_dir()?;
     crate::backup_v2::recover_if_needed(&store, &project, &staging_dir).await?;
+    crate::recovery::volume_counts(&store, &rt, &project, true)
+        .await?
+        .require_intact()?;
     let view = if project.installed_manifest().is_v2() {
         drop(serializing);
         // A changed image selection needs an explicit update instead.
@@ -309,8 +343,8 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
             crate::runtime_settings::Environment::Installed,
         )
         .await?;
-        serializing = ctx.controller.lifecycle_guard().await;
-        if crate::creation::image_update_pending(&store, &store.load(&id)?)? {
+        serializing = ctx.controller.lifecycle_guard().await?;
+        if crate::creation::image_update_pending(&store, &requested()?)? {
             return Err("The selected container image changed. Choose Update to build and verify it before starting.".into());
         }
         start_v2_with_runtime(&store, &rt, &id, &values, &staging_dir).await?
@@ -334,12 +368,14 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
                 crate::runtime_settings::Environment::Installed,
             )
             .await?;
-            serializing = ctx.controller.lifecycle_guard().await;
+            serializing = ctx.controller.lifecycle_guard().await?;
+            requested()?;
             start_with_runtime(&store, &rt, &id, &values, &staging_dir).await?
         }
     };
     let _ = persist_runtime_binding_if_missing(&store, &id, &identity);
     let project = store.load(&id)?;
+    crate::recovery::record_volumes(&store, &project, &[])?;
     if let Err(err) = set_desired_running(&store, &id, true) {
         eprintln!("pockets: could not persist running state for {id}: {err}");
     }
@@ -369,7 +405,7 @@ pub async fn start_project(ctx: &AppContext, id: String) -> Result<PocketView, S
 }
 
 pub async fn stop_project(ctx: &AppContext, id: String) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let project = store.load(&id)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
@@ -424,7 +460,7 @@ pub async fn set_project_network_mode(
     id: String,
     mode: NetworkMode,
 ) -> Result<Project, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let mut project = store.load(&id)?;
     if mode == NetworkMode::Offline
@@ -495,7 +531,7 @@ pub async fn set_project_memory_limit(
         }
         None => None,
     };
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let mut project = store.load(&id)?;
     match normalized_service {
@@ -738,7 +774,7 @@ pub async fn reconcile_desired_running(ctx: &AppContext) {
         }
     };
     for id in candidates {
-        if let Err(err) = start_project(ctx, id.clone()).await {
+        if let Err(err) = start_requested(ctx, id.clone(), true).await {
             eprintln!("pockets: could not auto-start Pocket {id} on startup: {err}");
         }
     }
@@ -750,7 +786,7 @@ pub async fn open_project(
     open_host_browser: bool,
     prefer_remote: bool,
 ) -> Result<String, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let project = store.load(&id)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
@@ -815,7 +851,7 @@ pub async fn open_project(
 
 pub async fn delete_project(ctx: &AppContext, id: String) -> Result<(), String> {
     let _settings = ctx.runtime_settings.0.lock().await;
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let Some(_build_guard) = ctx.build_jobs.try_claim() else {
         return Err(
             "Cannot delete a Pocket while a build or update is in progress. Wait for it to finish and try again."
@@ -994,7 +1030,7 @@ pub async fn export_backup_to_path_cancellable(
     let _serializing = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
-        guard = ctx.controller.lifecycle_guard() => guard,
+        guard = ctx.controller.lifecycle_guard() => guard.map_err(BackupExportError::Failed)?,
     };
     if cancel.is_cancelled() {
         return Err(BackupExportError::Cancelled);
@@ -1116,7 +1152,10 @@ pub(crate) async fn export_data_with_runtime(
             let _ = std::fs::remove_file(destination);
             return Err(BackupExportError::Cancelled);
         }
-        export_res.map_err(|err| export_failure(err, restart_warning.as_deref()))?;
+        let manifest = export_res.map_err(|err| export_failure(err, restart_warning.as_deref()))?;
+        let coverage = crate::backup_v2::backup_coverage(&plan);
+        let incomplete =
+            manifest.volumes.len() < coverage.auto_volumes.len() + coverage.manual_volumes.len();
         let v2_name = default_name
             .strip_suffix("-data-backup.tar")
             .map(|base| format!("{base}.pockets-backup.tar"))
@@ -1124,7 +1163,7 @@ pub(crate) async fn export_data_with_runtime(
         return Ok(BackupExport {
             file_name: v2_name,
             restart_warning,
-            note: None,
+            note: incomplete.then(|| "Some managed volumes were missing during export.".to_owned()),
         });
     }
 
@@ -1253,10 +1292,16 @@ async fn resume_values(
 /// Describes a Pocket that could not be started again after an export.
 fn restart_warning(id: &str, restarted: Result<PocketView, String>) -> Option<String> {
     let err = restarted.err()?;
-    eprintln!("pockets: could not restart Pocket {id} after backup export: {err}");
-    Some(format!(
-        "The Pocket could not be restarted after the backup. {err}"
-    ))
+    // Engine errors can contain arbitrary application logs, including
+    // credentials. Only fixed text may reach stderr, history or HTTP headers.
+    let hint = if err.to_ascii_lowercase().contains("port already in use") {
+        "Check for a port already in use."
+    } else {
+        "Check the Pocket’s logs and start it again."
+    };
+    let warning = format!("The Pocket could not be restarted after the backup. {hint}");
+    eprintln!("pockets: {id}: {warning}");
+    Some(warning)
 }
 
 pub(crate) fn export_failure(err: String, restart_warning: Option<&str>) -> BackupExportError {
@@ -1323,7 +1368,7 @@ pub async fn restore_project_data_from_path(
     let whole = whole_pocket_data(ctx, &id, source).await?;
     let data = whole.as_ref().and_then(|whole| whole.data());
     let source = data.as_deref().unwrap_or(source);
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     restore_project_data_locked(ctx, id, source, display_name, &[]).await
 }
 
@@ -1414,9 +1459,7 @@ async fn restore_project_data_locked(
             return Err(err);
         }
     };
-    if let Err(err) = set_desired_running(&store, &id, false) {
-        eprintln!("pockets: could not persist stopped state for {id}: {err}");
-    }
+    let missing_volumes = crate::recovery::record_restored_volumes(&store, &rt, &project).await?;
     let mut status = status_for_project_with_runtime(&store, &rt, &project).await?;
     status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
     let file_name = display_name.unwrap_or_else(|| {
@@ -1429,7 +1472,7 @@ async fn restore_project_data_locked(
         file_name,
         status,
         skipped_volumes,
-        missing_volumes: Vec::new(),
+        missing_volumes,
         undo_saved,
     })
 }
@@ -1462,6 +1505,7 @@ pub enum RecoverFrom {
 /// The engine this Pocket would be recovered onto, or `None` while the Pocket
 /// is already on it.
 async fn recovery_runtime(
+    store: &Store,
     project: &Project,
 ) -> Result<Option<(ContainerRuntime, RuntimeIdentity)>, String> {
     let binding = project.effective_runtime_binding();
@@ -1472,7 +1516,13 @@ async fn recovery_runtime(
             binding.engine.display_name()
         )
     })?;
-    if binding.verify_against(&identity).is_ok() {
+    if binding.verify_against(&identity).is_ok()
+        && (crate::backup_v2::read_tx_journal(store, &project.id)?.is_some()
+            || crate::recovery::volume_counts(store, &rt, project, false)
+                .await?
+                .lost
+                .is_empty())
+    {
         return Ok(None);
     }
     Ok(Some((rt, identity)))
@@ -1490,9 +1540,9 @@ pub async fn check_project_recovery(ctx: &AppContext, id: String) -> Result<Reco
         data: crate::recovery::DataState::None,
         snapshots: Vec::new(),
     };
-    if let Some((rt, _)) = recovery_runtime(&project).await? {
+    if let Some((rt, identity)) = recovery_runtime(&store, &project).await? {
         check.needed = true;
-        check.data = crate::recovery::data_state(&store, &rt, &project).await?;
+        check.data = crate::recovery::data_state(&identity, &store, &rt, &project).await?;
         check.snapshots = list_project_data_snapshots(ctx, id).await?;
     }
     Ok(check)
@@ -1510,7 +1560,7 @@ pub async fn recover_project(
     let store = ctx.store();
     let project = store.load(&id)?;
     require_built(&project)?;
-    let Some((rt, identity)) = recovery_runtime(&project).await? else {
+    let Some((rt, identity)) = recovery_runtime(&store, &project).await? else {
         return Err("This Pocket is already set up here, so it does not need recovering.".into());
     };
     // Holds the unpacked data until recovery has used it.
@@ -1579,7 +1629,7 @@ async fn run_recovery(
         }
     };
     progress.mark_succeeded();
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let mut status = status_for_project_with_runtime(&store, &rt, &recovered.project).await?;
     status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, id).await);
     Ok(RestoreDataResult {
@@ -1610,6 +1660,15 @@ pub async fn add_pocket_from_backup(
     source: &Path,
     display_name: Option<String>,
 ) -> Result<AddedPocket, String> {
+    add_expected_pocket(ctx, source, display_name, None).await
+}
+
+pub(crate) async fn add_expected_pocket(
+    ctx: &AppContext,
+    source: &Path,
+    display_name: Option<String>,
+    expected: Option<&str>,
+) -> Result<AddedPocket, String> {
     use crate::recovery::RecoverySource;
     use crate::whole_pocket;
 
@@ -1624,13 +1683,16 @@ pub async fn add_pocket_from_backup(
     })
     .await
     .map_err(interrupted)??;
-    let runtime = recovery_runtime(&incoming)
+    if expected.is_some_and(|id| id != incoming.id) {
+        return Err("The backup belongs to a different Pocket.".into());
+    }
+    let runtime = recovery_runtime(&store, &incoming)
         .await?
         .ok_or("This Pocket is already set up here, so it does not need recovering.")?;
     let _building = claim_recovery_build(ctx)?;
     let (unpacked, project) = {
         let _settings = ctx.runtime_settings.0.lock().await;
-        let _serializing = ctx.controller.lifecycle_guard().await;
+        let _serializing = ctx.controller.lifecycle_guard().await?;
         tokio::task::spawn_blocking(move || {
             let project = whole_pocket::place(&store, &unpacked, &staging)?;
             Ok::<_, String>((unpacked, project))
@@ -1706,7 +1768,7 @@ pub async fn restore_project_data_snapshot(
     id: String,
     snapshot_id: String,
 ) -> Result<RestoreDataResult, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     let resolve_id = id.clone();
     let resolve_snap = snapshot_id.clone();
@@ -1734,15 +1796,19 @@ pub async fn preview_project_data_snapshot(
     snapshot_id: String,
 ) -> Result<RestorePreview, String> {
     let store = ctx.store();
-    tokio::task::spawn_blocking(move || preview_snapshot(&store, &store.load(&id)?, &snapshot_id))
-        .await
-        .map_err(|_| "Checking the data snapshot was interrupted.".to_owned())?
+    let staging = ctx.staging_dir()?;
+    tokio::task::spawn_blocking(move || {
+        preview_snapshot(&store, &store.load(&id)?, &snapshot_id, &staging)
+    })
+    .await
+    .map_err(|_| "Checking the data snapshot was interrupted.".to_owned())?
 }
 
 pub(crate) fn preview_snapshot(
     store: &Store,
     project: &Project,
     snapshot_id: &str,
+    staging: &Path,
 ) -> Result<RestorePreview, String> {
     let mut snapshot = crate::data_snapshots::find(store, &project.id, snapshot_id)?;
     let archive = crate::data_snapshots::archive_path(store, &project.id, snapshot_id)?;
@@ -1763,10 +1829,7 @@ pub(crate) fn preview_snapshot(
         &Default::default(),
         crate::compose::CompileMode::StaticValidation,
     )?;
-    let mut manifest = crate::backup_v2::inspect_v2_bundle(&archive)?.ok_or(
-        "This snapshot is from before the Pocket used multiple volumes, so the installed version cannot use it.",
-    )?;
-    crate::backup_v2::apply_current_policy(&plan, &mut manifest)?;
+    let manifest = crate::backup_v2::stage_restore(&plan, &archive, staging)?.manifest;
     if snapshot.version.is_none() {
         snapshot.version = Some(manifest.pocket_version);
     }
@@ -1790,13 +1853,14 @@ pub(crate) fn preview_snapshot(
 }
 
 pub async fn reset_project_data(ctx: &AppContext, id: String) -> Result<PocketView, String> {
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     crate::backup_v2::require_recovered(&store, &id)?;
     let project = store.load(&id)?;
     let (rt, _) = resolve_project_runtime(&project).await?;
     ctx.controller.lan.pause(&id).await;
     let mut view = reset_data_with_runtime(&store, &rt, &id).await?;
+    crate::recovery::save_inventory(&store, &project, &[])?;
     if let Err(err) = set_desired_running(&store, &id, false) {
         eprintln!("pockets: could not persist stopped state for {id}: {err}");
     }
@@ -2353,6 +2417,9 @@ pub(crate) async fn start_v2_with_runtime(
 ) -> Result<PocketView, String> {
     crate::backup_v2::require_recovered(store, id)?;
     let project = store.load(id)?;
+    crate::recovery::volume_counts(store, rt, &project, true)
+        .await?
+        .require_intact()?;
     let snapshot_dir = installed_snapshot_dir(store, &project)?;
     start_v2_project_with_runtime(store, rt, &project, &snapshot_dir, values, staging_dir).await
 }
@@ -2523,6 +2590,9 @@ async fn start_with_runtime(
 ) -> Result<PocketView, String> {
     crate::backup_v2::require_recovered(store, id)?;
     let project = store.load(id)?;
+    crate::recovery::volume_counts(store, rt, &project, true)
+        .await?
+        .require_intact()?;
     let image_id = require_built(&project)?;
     let target = managed_target(&project, image_id)?;
 
@@ -2694,7 +2764,11 @@ fn build_first_message(project: &Project) -> String {
 /// record's validated id, the image is pinned to the record's immutable
 /// built digest, and the port and mount path come from its pinned installed
 /// manifest, never pending working source. Arbitrary arguments are impossible.
-fn set_desired_running(store: &Store, id: &str, desired_running: bool) -> Result<(), String> {
+pub(crate) fn set_desired_running(
+    store: &Store,
+    id: &str,
+    desired_running: bool,
+) -> Result<(), String> {
     let mut project = store.load(id)?;
     if project.desired_running == desired_running {
         return Ok(());

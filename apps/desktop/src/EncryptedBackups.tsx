@@ -30,6 +30,7 @@ export interface BackupSchedule {
 }
 
 export interface EncryptedBackupStatus {
+  canRepairRestic?: boolean;
   location: {
     path: string;
     /** False while its drive is not connected. */
@@ -213,7 +214,11 @@ export function EncryptedBackups({
         invoke<Project[]>("list_projects"),
         invoke<EncryptedBackup[]>("list_encrypted_backups"),
       ]);
-      if (loadSeq.current === seq) setRows(pocketRows(projects, backups));
+      if (loadSeq.current === seq) {
+        // A refresh may have changed an add into a replacement.
+        setConfirming(null);
+        setRows(pocketRows(projects, backups));
+      }
     } catch (err) {
       if (loadSeq.current === seq) setError(errorMessage(err));
     }
@@ -326,6 +331,8 @@ export function EncryptedBackups({
       setConfirming(null);
       const restored = await invoke<RestoreResult>("restore_encrypted_backup", {
         backupId: backup.id,
+        pocketId: row.id,
+        mode: row.here ? "replace" : "add",
       });
       setNotice(describeRestored(row.name, restored));
       onRestored();
@@ -337,7 +344,11 @@ export function EncryptedBackups({
   const running = schedule?.running ?? null;
   const busy = working !== null;
   // A full check gives way to anything its owner asks for.
-  const occupied = busy || (running !== null && running.kind !== "check");
+  const occupied =
+    busy ||
+    (running !== null &&
+      running.kind !== "check" &&
+      running.kind !== "cleanUp");
   const isBackingUp = (row: PocketRow) =>
     working === row.id ||
     (running?.kind === "backUp" && running.pocketId === row.id);
@@ -353,7 +364,28 @@ export function EncryptedBackups({
           {error}
         </p>
       )}
-      {status?.problem && <p className="error">{status.problem}</p>}
+      {status?.problem && !status.canRepairRestic && (
+        <p className="error">{status.problem}</p>
+      )}
+      {status?.canRepairRestic && (
+        <div>
+          <p>
+            Older standalone updaters skipped restic. Download it from your
+            current Pockets release without restarting Pockets.
+          </p>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void run("repair", async () => {
+                await invoke("repair_restic");
+              })
+            }
+          >
+            {working === "repair" ? "Installing restic…" : "Install restic"}
+          </button>
+        </div>
+      )}
       {schedule?.problem && <p className="error">{schedule.problem}</p>}
       {schedule?.check?.problem && (
         <p className="error">
@@ -513,7 +545,7 @@ export function EncryptedBackups({
         </p>
       ) : running?.kind === "cleanUp" ? (
         <p className="hint" role="status">
-          Removing old automatic backups…
+          Removing old automatic backups… You can still back up and restore.
         </p>
       ) : (
         schedule?.check &&

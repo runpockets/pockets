@@ -1298,6 +1298,12 @@ async fn restore_volume_inner(
     let mut tx = journal.map(|(_, project_id)| {
         backup_v2::single_volume_restore(project_id, target.volume(), rollback_path.clone())
     });
+    if let (Some((store, id)), Some(tx)) = (journal, &mut tx) {
+        tx.binding = Some(match undo {
+            Some(copy) => copy.binding.clone(),
+            None => store.load(id)?.effective_runtime_binding(),
+        });
+    }
     let record = |tx: &Option<backup_v2::LifecycleTransaction>| match (journal, tx) {
         (Some((store, _)), Some(tx)) => backup_v2::write_tx_journal(store, tx),
         _ => Ok(()),
@@ -1307,6 +1313,9 @@ async fn restore_volume_inner(
         None => Ok(()),
     };
 
+    if let Some((store, id)) = journal {
+        crate::project_lifecycle::set_desired_running(store, id, false)?;
+    }
     record(&tx)?;
     if let Some(path) = rollback_path.as_deref() {
         // An undo copy over the archive limit could never be restored.
@@ -1314,7 +1323,21 @@ async fn restore_volume_inner(
         let saved = rt
             .volume_export(&target.volume(), path, BACKUP_TRANSFER_TIMEOUT, limit)
             .await
-            .and_then(|_| undo.map_or(Ok(()), |undo| undo.record(Vec::new())));
+            .and_then(|_| {
+                validate_tar_backup(path)?;
+                if let Some(tx) = &mut tx {
+                    tx.rollback_digest =
+                        Some(backup_v2::file_size_and_sha256_cancellable(path, None)?);
+                }
+                undo.map_or(Ok(()), |undo| {
+                    undo.record(
+                        Vec::new(),
+                        tx.as_ref()
+                            .and_then(|t| t.rollback_digest.as_ref())
+                            .map(|(_, sha)| sha.clone()),
+                    )
+                })
+            });
         if let Err(err) = saved {
             clear()?;
             discard();
@@ -1340,6 +1363,9 @@ async fn restore_volume_inner(
             tx.phase = TxPhase::RollingBack;
         }
         let _ = record(&tx);
+        if let (Some(path), Some(tx)) = (&rollback_path, &tx) {
+            backup_v2::verify_rollback(path, tx)?;
+        }
         if let Err(rollback_err) = replace_volume(rt, target, rollback_path.as_deref()).await {
             return Err(match rollback_path.as_deref() {
                 Some(backup) => format!(
@@ -2735,8 +2761,7 @@ exit 0
                 r#"if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{}'; fi"#,
                 managed_volume_inspect_json(true)
             ),
-            r#"if [ "$1" = "volume" ] && [ "$2" = "export" ]; then printf 'tar-archive-bytes'; fi"#
-                .to_owned(),
+            crate::backup_safety_tests::export_script(dir.path(), b"tar-archive-bytes"),
         ]
         .join("\n");
         let (bin, record) = fake_podman(dir.path(), &owned_script);
@@ -2745,7 +2770,7 @@ exit 0
             .expect("owned volume should export");
         assert_eq!(
             std::fs::read(&dest).expect("exported file should exist"),
-            b"tar-archive-bytes"
+            crate::backup_safety_tests::tar_with(b"tar-archive-bytes")
         );
         assert_eq!(
             invocations(&record),
@@ -2930,8 +2955,7 @@ exit 0
                 r#"if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{}'; fi"#,
                 managed_volume_inspect_json(true)
             ),
-            r#"if [ "$1" = "volume" ] && [ "$2" = "export" ]; then printf 'old-snapshot'; fi"#
-                .to_owned(),
+            crate::backup_safety_tests::export_script(ok_dir.path(), b"old-snapshot"),
             format!(
                 r#"if [ "$1" = "volume" ] && [ "$2" = "rm" ]; then touch "{}"; fi"#,
                 ok_dir.path().join("removed").display()
@@ -2994,8 +3018,7 @@ exit 0
                 r#"if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{}'; fi"#,
                 managed_volume_inspect_json(true)
             ),
-            r#"if [ "$1" = "volume" ] && [ "$2" = "export" ]; then printf 'previous-volume-bytes'; fi"#
-                .to_owned(),
+            crate::backup_safety_tests::export_script(fail_dir.path(), b"previous-volume-bytes"),
             format!(
                 r#"if [ "$1" = "volume" ] && [ "$2" = "rm" ]; then touch "{}"; fi"#,
                 fail_dir.path().join("removed").display()
@@ -3026,7 +3049,7 @@ exit 0
         assert!(err.contains("corrupt tar payload"), "got {err}");
         assert_eq!(
             std::fs::read(&rollback_capture).expect("rollback should have re-imported"),
-            b"previous-volume-bytes"
+            crate::backup_safety_tests::tar_with(b"previous-volume-bytes")
         );
     }
 
@@ -3058,8 +3081,7 @@ exit 0
                 r#"if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{}'; fi"#,
                 managed_volume_inspect_json(true)
             ),
-            r#"if [ "$1" = "volume" ] && [ "$2" = "export" ]; then printf 'precious-existing-data'; fi"#
-                .to_owned(),
+            crate::backup_safety_tests::export_script(dir.path(), b"precious-existing-data"),
             format!(
                 r#"if [ "$1" = "volume" ] && [ "$2" = "rm" ]; then touch "{}"; fi"#,
                 removed_flag.display()
@@ -3109,7 +3131,7 @@ exit 0
         );
         assert_eq!(
             std::fs::read(&recovery_path).expect("read preserved rollback archive"),
-            b"precious-existing-data"
+            crate::backup_safety_tests::tar_with(b"precious-existing-data")
         );
         #[cfg(unix)]
         {
@@ -3152,8 +3174,7 @@ exit 0
                 r#"if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then printf '{}'; fi"#,
                 managed_volume_inspect_json(true)
             ),
-            r#"if [ "$1" = "volume" ] && [ "$2" = "export" ]; then printf '0123456789abcdef'; fi"#
-                .to_owned(),
+            crate::backup_safety_tests::export_script(dir.path(), b"0123456789abcdef"),
         ]
         .join("\n");
         let (bin, _) = fake_podman(dir.path(), &script);
@@ -3180,10 +3201,13 @@ exit 0
         assert!(leftovers.is_empty(), "temp export file must be cleaned up");
 
         // Within the limit succeeds with 0600 permissions on Unix.
-        export_volume_with_limit(&rt, &managed_target(), &dest, Some(16))
+        export_volume_with_limit(&rt, &managed_target(), &dest, Some(2048))
             .await
             .expect("export within limit should succeed");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789abcdef");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            crate::backup_safety_tests::tar_with(b"0123456789abcdef")
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

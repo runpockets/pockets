@@ -1381,7 +1381,10 @@ pub(crate) async fn sweep_at_launch(ctx: &crate::AppContext) -> Vec<String> {
     if ready.is_empty() {
         return Vec::new();
     }
-    let _serializing = ctx.controller.lifecycle_guard().await;
+    let _serializing = match ctx.controller.lifecycle_guard().await {
+        Ok(lock) => lock,
+        Err(error) => return vec![error],
+    };
     let protected: std::collections::HashSet<String> = ctx
         .previews
         .lock()

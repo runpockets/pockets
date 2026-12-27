@@ -1197,7 +1197,7 @@ async fn clone_pocket(
 
     // If this exact repository was already cloned earlier (branch-tracking), relink it cleanly.
     if stable.is_none() && dest.is_dir() && dest.join("pocket.yaml").is_file() {
-        let _lifecycle = ctx.controller.lifecycle_guard().await;
+        let _lifecycle = ctx.controller.lifecycle_guard().await?;
         if dest.is_dir() && dest.join("pocket.yaml").is_file() {
             let store = ctx.store();
             let canonical = std::fs::canonicalize(&dest).unwrap_or(dest);
@@ -1295,7 +1295,7 @@ async fn clone_pocket(
     .map_err(|_| "Validating the GitHub Pocket was interrupted.".to_owned())?
     .map_err(|err| format!("Cloned {display_slug} but it is not a valid Pocket: {err}"))?;
 
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let _building = ctx
         .build_jobs
         .try_claim()
@@ -2174,7 +2174,7 @@ pub async fn import_pasted_compose(
     std::fs::write(staging.join("compose.yaml"), normalized_yaml.as_bytes())
         .map_err(|err| format!("Could not write compose.yaml: {err}"))?;
 
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let _building = ctx
         .build_jobs
         .try_claim()
@@ -2991,7 +2991,7 @@ async fn import_github_repo_from_bases_with_ghcr(
         }
     }
 
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let _building = ctx
         .build_jobs
         .try_claim()

@@ -66,6 +66,7 @@ pub struct Location {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    pub can_repair_restic: bool,
     pub location: Option<Location>,
     /// Why backups cannot run on this computer, if they cannot.
     pub problem: Option<String>,
@@ -198,12 +199,12 @@ impl Work {
     }
 }
 
-/// Allows one thing at a time. A full check can take hours, so it is stopped
-/// to let its owner go first.
+/// Allows one thing at a time. Reading every backup, for a check or before a
+/// clean-up, can take hours, so it is stopped to let its owner go first.
 async fn claim(ctx: &AppContext) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
     let work = &ctx.encrypted_backups;
     let checking = match &*lock(&work.running) {
-        Some((Running::Check, give_way)) => {
+        Some((Running::Check | Running::CleanUp, give_way)) => {
             give_way.cancel();
             true
         }
@@ -271,8 +272,10 @@ fn same_disk(ctx: &AppContext, path: &Path) -> bool {
 
 pub async fn status(ctx: &AppContext) -> Result<Status, String> {
     let problem = Restic::find().await.err();
+    let can_repair_restic = problem.is_some() && crate::app_update::can_repair_restic();
     let Some(saved) = read_location(ctx)? else {
         return Ok(Status {
+            can_repair_restic,
             location: None,
             problem,
             schedule: schedule::describe(ctx, false),
@@ -285,6 +288,7 @@ pub async fn status(ctx: &AppContext) -> Result<Status, String> {
         std::fs::read_to_string(settings_dir(ctx).join(KEY_FILE)).ok()
     };
     Ok(Status {
+        can_repair_restic,
         location: Some(Location {
             available,
             same_disk: available && same_disk(ctx, &saved.path),
@@ -523,7 +527,8 @@ impl Repository {
         Ok(Self {
             restic,
             path: saved.path,
-            key_file: settings_dir(ctx).join(KEY_FILE),
+            key_file: std::path::absolute(settings_dir(ctx).join(KEY_FILE))
+                .map_err(|err| format!("Could not resolve the recovery key file: {err}"))?,
         })
     }
 
@@ -603,16 +608,13 @@ impl Repository {
         // Tags cannot hold commas, and names can hold anything.
         let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pocket_name);
         let tags = [
-            format!("pocket:{pocket_id}"),
+            format!("pending:{pocket_id}"),
             format!("name:{name}"),
             format!("at:{}", unix_now()),
         ];
         let mut command = self.command(&["backup", "--host", "pockets"]);
         for tag in &tags {
             command.args(["--tag", tag]);
-        }
-        if automatic {
-            command.args(["--tag", schedule::AUTOMATIC]);
         }
         command
             .arg(BACKUP_FILE)
@@ -627,12 +629,71 @@ impl Repository {
         if !out.status.success() {
             return Err(self.failure(&out));
         }
-        String::from_utf8_lossy(&out.stdout)
+        let summary = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|value| value["message_type"] == "summary" && value["snapshot_id"].is_string())
-            .and_then(|summary| summary["data_added_packed"].as_u64())
-            .ok_or_else(|| "restic did not confirm that the backup was saved.".to_owned())
+            .find(|value| value["message_type"] == "summary")
+            .ok_or("restic did not confirm that the backup was saved.")?;
+        let id = summary["snapshot_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("restic did not return a snapshot ID.")?;
+        let added = summary["data_added_packed"]
+            .as_u64()
+            .ok_or("Missing backup size.")?;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(BACKUP_EXPORT_CANCELLED.to_owned()),
+            result = self.verify_saved(file, id) => result?,
+        }
+        // Only publish verified snapshots. A crash or failed read-back leaves
+        // no pocket: tag for either listing or retention to pick up.
+        let mut published = format!("pocket:{pocket_id}");
+        if automatic {
+            published.push(',');
+            published.push_str(schedule::AUTOMATIC);
+        }
+        self.run_quick(&["tag", "--remove", &tags[0], "--add", &published, id])
+            .await?;
+        Ok(added)
+    }
+
+    /// A successful save can reference a previously damaged chunk. Compare
+    /// the actual decrypted bytes with the export before recording success.
+    async fn verify_saved(&self, file: &Path, id: &str) -> Result<(), String> {
+        use tokio::io::AsyncReadExt;
+        const FAILED: &str = "The new backup could not be verified. Keep earlier backups and check the backup drive.";
+        let mut original = tokio::fs::File::open(file).await.map_err(|_| FAILED)?;
+        let mut child = self
+            .command(&["dump", id, "/pocket.tar"])
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| FAILED)?;
+        let mut restored = child.stdout.take().ok_or(FAILED)?;
+        let mut actual = vec![0; 64 * 1024];
+        let mut expected = vec![0; actual.len()];
+        loop {
+            let count = restored.read(&mut actual).await.map_err(|_| FAILED)?;
+            if count == 0 {
+                break;
+            }
+            original
+                .read_exact(&mut expected[..count])
+                .await
+                .map_err(|_| FAILED)?;
+            if actual[..count] != expected[..count] {
+                return Err(FAILED.into());
+            }
+        }
+        if !child.wait().await.map_err(|_| FAILED)?.success()
+            || original
+                .read(&mut expected[..1])
+                .await
+                .map_err(|_| FAILED)?
+                != 0
+        {
+            return Err(FAILED.into());
+        }
+        Ok(())
     }
 
     /// Every backup Pockets made here, newest first. Reading needs no lock, so
@@ -729,9 +790,11 @@ pub async fn back_up(
     let _only_one = claim(ctx).await?;
     let started = unix_now();
     let made = back_up_now(ctx, &id, &cancel, false).await?;
-    // The backup itself is safe, so this only delays the next automatic one.
-    if let Err(err) = schedule::succeeded(ctx, &id, started, made.warning.clone()) {
-        eprintln!("encrypted backup: {err}");
+    // A partial manual export must not delay the next complete backup.
+    if made.note.is_none() {
+        if let Err(err) = schedule::succeeded(ctx, &id, started, made.warning.clone()) {
+            eprintln!("encrypted backup: {err}");
+        }
     }
     Ok(made)
 }
@@ -783,9 +846,41 @@ async fn back_up_now(
     })
 }
 
-/// Restores one backup: into its Pocket if that is here, or else as a Pocket
-/// added from scratch. Either way it stays stopped.
-pub async fn restore(ctx: &AppContext, backup_id: &str) -> Result<Restored, String> {
+/// The operation the user confirmed, independent of later changes on disk.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreMode {
+    Add,
+    Replace,
+}
+
+fn check_target(
+    ctx: &AppContext,
+    expected: &str,
+    actual: &str,
+    mode: RestoreMode,
+) -> Result<(), String> {
+    crate::projects::validate_project_id(expected)?;
+    let exists = ctx
+        .store()
+        .root()
+        .join(expected)
+        .try_exists()
+        .map_err(|e| format!("Cannot check the destination Pocket: {e}"))?;
+    if expected != actual || exists != (mode == RestoreMode::Replace) {
+        return Err(
+            "The destination Pocket changed. Refresh and confirm the restore again.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub async fn restore(
+    ctx: &AppContext,
+    backup_id: &str,
+    expected: &str,
+    mode: RestoreMode,
+) -> Result<Restored, String> {
     let _only_one = claim(ctx).await?;
     let _running = ctx
         .encrypted_backups
@@ -812,8 +907,11 @@ pub async fn restore(ctx: &AppContext, backup_id: &str) -> Result<Restored, Stri
 
     let name = Some("the encrypted backup".to_owned());
     let id = backup.pocket_id;
-    if !ctx.store().root().join(&id).exists() {
-        let added = project_lifecycle::add_pocket_from_backup(ctx, &file, name).await?;
+    check_target(ctx, expected, &id, mode)?;
+    if mode == RestoreMode::Add {
+        // Placement repeats the existence check under the lifecycle lock.
+        let added =
+            project_lifecycle::add_expected_pocket(ctx, &file, name, Some(expected)).await?;
         return Ok(Restored::Added(added));
     }
     let check = project_lifecycle::check_project_recovery(ctx, id.clone()).await?;

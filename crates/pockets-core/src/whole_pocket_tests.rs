@@ -120,7 +120,7 @@ async fn a_whole_pocket_comes_back_on_an_empty_setup() {
             &source,
             &f.path("tmp"),
             &Default::default(),
-            async {},
+            async { Ok(()) },
         )
         .await
         .unwrap();
@@ -347,7 +347,7 @@ async fn a_failed_recovery_keeps_the_new_pocket_locked_and_can_be_repeated() {
             &source,
             &f.path("tmp"),
             &Default::default(),
-            async {},
+            async { Ok(()) },
         )
         .await;
         assert_eq!(outcome.is_ok(), flag.is_empty(), "{flag}: {outcome:?}");
@@ -382,5 +382,25 @@ async fn a_pocket_whose_recovery_failed_can_be_deleted_and_added_again() {
         assert_eq!(f.volume(), None);
         assert!(store.list().unwrap().is_empty());
         whole_pocket::place(&store, &pack, &f.path("tmp")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_disappeared_volume_cannot_become_a_successful_empty_backup() {
+    for f in [Fixture::v1().await, Fixture::v2().await] {
+        f.stop();
+        success(f.whole(&CancelToken::new()).await);
+        std::fs::remove_file(f.path("whole.tar")).unwrap();
+        std::fs::remove_file(f.path("volume")).unwrap();
+        let err = failure(f.whole(&CancelToken::new()).await);
+        assert!(err.contains("missing for data"), "{err}");
+        assert!(!f.path("whole.tar").exists());
+        assert!(recovery::volume_counts(&f.store, &f.rt, &f.record(), false)
+            .await
+            .unwrap()
+            .require_intact()
+            .is_err());
+        recovery::save_inventory(&f.store, &f.record(), &[]).unwrap();
+        assert!(success(f.whole(&CancelToken::new()).await).note.is_some());
     }
 }

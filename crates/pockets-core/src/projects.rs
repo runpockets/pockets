@@ -434,6 +434,7 @@ impl Project {
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    pub(crate) journal_name: String,
 }
 
 impl Store {
@@ -441,7 +442,10 @@ impl Store {
     /// The root need not exist yet: a missing root is an empty store, and
     /// [`Store::create`] creates it on demand.
     pub fn new(root: PathBuf) -> Store {
-        Store { root }
+        Store {
+            root,
+            journal_name: "tx.json".into(),
+        }
     }
 
     /// The store root directory.
@@ -734,7 +738,7 @@ impl Store {
     }
 }
 
-fn write_project_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_project_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("{}.tmp", new_id()));
     if let Err(err) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);

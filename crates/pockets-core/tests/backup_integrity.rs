@@ -49,6 +49,27 @@ compose:
     .unwrap()
 }
 
+fn fixture_store(d: &Path) -> Store {
+    use pockets_core::projects::{Project, SourceSummary};
+    let store = Store::new(d.join("projects"));
+    fs::create_dir_all(store.source_path(ID).unwrap()).unwrap();
+    let mut project = Project::new(
+        manifest::parse_manifest(include_str!("../../../examples/hello-pocket/pocket.yaml"))
+            .unwrap(),
+        SourceSummary {
+            files: vec!["Containerfile".into(), "pocket.yaml".into()],
+            total_bytes: 12,
+            containerfile: "FROM scratch".into(),
+            source_digest: "a".repeat(64),
+        },
+    )
+    .unwrap();
+    project.id = ID.into();
+    project.desired_running = true;
+    store.save(&project).unwrap();
+    store
+}
+
 fn fake_engine(d: &Path) -> ContainerRuntime {
     let bin = d.join("engine");
     fs::write(&bin, include_str!("fixtures/podman-backup.sh")).unwrap();
@@ -100,8 +121,7 @@ async fn failed_restore_preserves_initial_absence_of_volumes() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let rt = fake_engine(d);
-    let store = Store::new(d.join("projects"));
-    fs::create_dir_all(store.source_path(ID).unwrap()).unwrap();
+    let store = fixture_store(d);
     let plan = build_plan();
     let bundle = sample_bundle(d).await;
     let manifest = inspect_v2_bundle(&bundle).unwrap().unwrap();
@@ -146,8 +166,7 @@ async fn valid_restore_control() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let rt = fake_engine(d);
-    let store = Store::new(d.join("projects"));
-    fs::create_dir_all(store.source_path(ID).unwrap()).unwrap();
+    let store = fixture_store(d);
     let plan = build_plan();
     let bundle = sample_bundle(d).await;
     let restored = restore_plan_backup(&store, &rt, ID, &plan, &bundle, d)
@@ -165,8 +184,7 @@ async fn pocketwatch_1_0_4_backup_restores_settings_and_leaves_prometheus_untouc
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let rt = fake_engine(d);
-    let store = Store::new(d.join("projects"));
-    fs::create_dir_all(store.source_path(ID).unwrap()).unwrap();
+    let store = fixture_store(d);
     // PocketWatch 1.0.4 declared its policy at the top level, which Compose
     // ignored. Reproduce the old export and the corrected binding.
     fs::write(

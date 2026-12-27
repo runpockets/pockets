@@ -113,48 +113,32 @@ impl Controller {
         }
     }
 
-    pub(crate) async fn lifecycle_guard(&self) -> LifecycleGuard<'_> {
+    pub(crate) async fn lifecycle_guard(&self) -> Result<LifecycleGuard<'_>, String> {
         let local = self.lifecycle.write().await;
-        LifecycleGuard {
-            _shared: self.lock_shared().await,
+        Ok(LifecycleGuard {
+            _shared: self.lock_shared().await?,
             _local: local,
-        }
+        })
     }
 
-    /// Waits for other processes. A folder that cannot be locked, as on some
-    /// network drives, must not stop Pockets from working.
-    async fn lock_shared(&self) -> Option<std::fs::File> {
-        let file = self.open_lock_file()?;
+    async fn lock_shared(&self) -> Result<Option<std::fs::File>, String> {
+        let Some(path) = self.lock_file.as_deref() else {
+            return Ok(None);
+        };
+        let file = open_lock_file(path)?;
         loop {
             match file.try_lock() {
-                Ok(()) => return Some(file),
+                Ok(()) => return Ok(Some(file)),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 Err(std::fs::TryLockError::Error(err)) => {
-                    eprintln!("pockets: could not lock the data folder: {err}");
-                    return None;
+                    return Err(format!(
+                        "Cannot safely change Pockets without locking the data folder: {err}"
+                    ));
                 }
             }
         }
-    }
-
-    fn open_lock_file(&self) -> Option<std::fs::File> {
-        let path = self.lock_file.as_deref()?;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let opened = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| options.open(path));
-        opened
-            .inspect_err(|err| eprintln!("pockets: could not lock the data folder: {err}"))
-            .ok()
     }
 
     /// Whether another process has been changing a Pocket for a whole second,
@@ -165,6 +149,22 @@ impl Controller {
             .await
             .is_err()
     }
+}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })
+        .map_err(|err| format!("Cannot lock {}: {err}", path.display()))
 }
 
 /// Cooperative cancellation handle shared between an active operation and
@@ -437,13 +437,32 @@ impl AppContext {
         Ok(dir)
     }
 
-    /// Runs non-fatal startup maintenance: sweeps orphaned preview containers
-    /// and stale transfer staging files, restarts installed Pockets that were
-    /// left running before a reboot, and restores the Tailscale port 443
-    /// launcher if any installed Pocket is opted in.
-    pub async fn startup_housekeeping(&self) {
+    /// Keep the file open for the entire daemon lifetime. Claim the folder
+    /// before accepting requests or sweeping interrupted transfers.
+    pub async fn claim_daemon(&self) -> Result<std::fs::File, String> {
+        let daemon = open_lock_file(&self.data_dir.join("daemon.lock"))?;
+        // A program that the previous daemon was just starting can hold a copy
+        // of its lock for a moment.
+        let mut tries = 0;
+        while let Err(err) = daemon.try_lock() {
+            tries += 1;
+            if tries > 20 {
+                return Err(format!(
+                    "Cannot claim the Pockets data folder. Check for another running daemon: {err}"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let _guard = self.controller.lifecycle_guard().await?;
         sweep_stale_staging_files(&self.data_dir.join("tmp"));
         data_snapshots::sweep_partial_archives(&self.data_dir);
+        Ok(daemon)
+    }
+
+    pub async fn startup_housekeeping(&self) {
+        if let Err(problem) = recovery::keep_pockets_on_this_host(self, None).await {
+            eprintln!("pockets: could not check which Pockets are installed here: {problem}");
+        }
         for problem in preview::sweep_at_launch(self).await {
             eprintln!("preview orphan sweep: {problem}");
         }
@@ -619,7 +638,7 @@ mod tests {
         let other = AppContext::new(temp.path().join("other"));
         let short = std::time::Duration::from_millis(300);
 
-        let working = app.controller.lifecycle_guard().await;
+        let working = app.controller.lifecycle_guard().await.unwrap();
         let waiting = terminal.controller.lifecycle_guard();
         assert!(tokio::time::timeout(short, waiting).await.is_err());
         let elsewhere = other.controller.lifecycle_guard();
@@ -701,5 +720,45 @@ mod tests {
             !exports.cancel("p-1").await,
             "completed export must be unregistered"
         );
+    }
+
+    #[tokio::test]
+    async fn lock_errors_deny_both_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(LIFECYCLE_LOCK)).unwrap();
+        for _ in 0..2 {
+            let app = AppContext::new(dir.path().to_owned());
+            assert!(app.controller.lifecycle_guard().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_waits_for_a_lock_that_is_being_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppContext::new(dir.path().to_owned());
+        let daemon = app.claim_daemon().await.unwrap();
+        // A program that is just being started has a copy for a moment.
+        let copy = daemon.try_clone().unwrap();
+        drop(daemon);
+        let started = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(copy);
+        };
+        let (next, ()) = tokio::join!(app.claim_daemon(), started);
+        next.unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_daemon_cannot_sweep_live_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = AppContext::new(dir.path().to_owned());
+        let second = AppContext::new(dir.path().to_owned());
+        let daemon = first.claim_daemon().await.unwrap();
+        let work = whole_pocket::Staging::create(&first.staging_dir().unwrap()).unwrap();
+        assert!(second.claim_daemon().await.is_err());
+        assert!(work.0.exists());
+        drop(daemon);
+        let _next = second.claim_daemon().await.unwrap();
+        assert!(!work.0.exists());
     }
 }

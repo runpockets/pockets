@@ -659,10 +659,15 @@ pub(crate) async fn apply_candidate_with_progress(
         return Ok(saved);
     }
     let id = previous.id.clone();
+    crate::recovery::volume_counts(store, rt, &previous, true)
+        .await?
+        .require_intact()?;
     // An engine that is already unreachable leaves nothing to recover.
     let containers = format!("{}{id}", pocket::MANAGED_NAME_PREFIX);
     rt.list_containers(Some(&containers)).await?;
-    crate::backup_v2::write_tx_journal(store, &crate::backup_v2::update_in_progress(&id))?;
+    let mut tx = crate::backup_v2::update_in_progress(&id);
+    tx.binding = Some(previous.effective_runtime_binding());
+    crate::backup_v2::write_tx_journal(store, &tx)?;
     let result = Box::pin(apply_over_installed(
         store,
         rt,

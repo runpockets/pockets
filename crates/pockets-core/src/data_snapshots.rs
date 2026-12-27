@@ -38,6 +38,9 @@ pub struct DataSnapshot {
     pub id: String,
     pub created_at_seconds: i64,
     pub bytes: u64,
+    /// Legacy snapshots can still be checked structurally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +228,7 @@ fn find_archives(dir: &Path) -> std::io::Result<Vec<DataSnapshot>> {
                 .map(|age| age.as_secs() as i64)
                 .unwrap_or(0),
             bytes: meta.len(),
+            sha256: None,
             version: None,
             revision_id: None,
             reason: "Recovered snapshot".to_owned(),
@@ -239,7 +243,7 @@ fn find_archives(dir: &Path) -> std::io::Result<Vec<DataSnapshot>> {
 
 /// Whether a tar ends with its closing zero blocks, which an export cut short
 /// by a crash does not have.
-fn is_complete_tar(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_complete_tar(path: &Path) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path)?;
@@ -283,11 +287,8 @@ fn add_to_index(dir: &Path, snapshot: DataSnapshot) -> Result<Vec<String>, Strin
     }
     index.version = 1;
     index.snapshots.retain(|entry| entry.id != snapshot.id);
-    // First among equals, so a same-second tie never evicts the new snapshot.
+    // The index is in commit order. Wall clocks can move backwards.
     index.snapshots.insert(0, snapshot);
-    index
-        .snapshots
-        .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_seconds));
     let evicted = over_limit(&index.snapshots);
     index.snapshots.retain(|entry| !evicted.contains(&entry.id));
     write_index(dir, &index)?;
@@ -351,6 +352,8 @@ pub(crate) fn update_finished(store: &Store, project_id: &str) {
 /// The copy of current data a restore saves before replacing it. It doubles as
 /// the restore's own rollback archive, then stays so the owner can undo it.
 pub(crate) struct UndoCopy {
+    protected_rollback: Option<PathBuf>,
+    pub(crate) binding: crate::engine::PocketRuntimeBinding,
     dir: PathBuf,
     id: String,
     version: String,
@@ -363,6 +366,14 @@ impl UndoCopy {
         ensure_private_dir(&backups_root(store))?;
         ensure_private_dir(&dir)?;
         Ok(Self {
+            // During a move the original engine may still need an older
+            // copy, even once it is no longer offered as this engine's undo.
+            protected_rollback: crate::backup_v2::read_tx_journal(
+                &Store::new(store.root().to_owned()),
+                &project.id,
+            )?
+            .and_then(|tx| tx.rollback_bundle_path),
+            binding: project.effective_runtime_binding(),
             dir,
             id: Uuid::new_v4().simple().to_string(),
             version: project.installed_manifest().metadata.version.clone(),
@@ -399,7 +410,11 @@ impl UndoCopy {
 
     /// Lists the finished copy. Called before any data is replaced, so a list
     /// that cannot be saved stops the restore. Older copies stay for now.
-    pub(crate) fn record(&self, absent_volumes: Vec<String>) -> Result<(), String> {
+    pub(crate) fn record(
+        &self,
+        absent_volumes: Vec<String>,
+        sha256: Option<String>,
+    ) -> Result<(), String> {
         let bytes = std::fs::metadata(self.path())
             .map_err(|err| format!("Could not check the copy of current data: {err}"))?
             .len();
@@ -414,6 +429,7 @@ impl UndoCopy {
                 id: self.id.clone(),
                 created_at_seconds,
                 bytes,
+                sha256,
                 version: Some(self.version.clone()),
                 revision_id: self.revision_id.clone(),
                 reason: "Before restore".to_owned(),
@@ -440,7 +456,10 @@ impl UndoCopy {
         match result {
             Ok(()) => {
                 for id in older.iter().filter(|id| validate_snapshot_id(id).is_ok()) {
-                    let _ = std::fs::remove_file(self.dir.join(format!("{id}.tar")));
+                    let path = self.dir.join(format!("{id}.tar"));
+                    if self.protected_rollback.as_ref() != Some(&path) {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
             Err(err) => eprintln!("pockets: could not drop an older undo copy: {err}"),
@@ -514,7 +533,7 @@ pub fn list(store: &Store, project_id: &str) -> Result<Vec<DataSnapshot>, String
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Ok(Vec::new());
     }
-    let mut surviving: Vec<DataSnapshot> = read_index(&dir)?
+    let surviving: Vec<DataSnapshot> = read_index(&dir)?
         .index
         .snapshots
         .into_iter()
@@ -523,7 +542,7 @@ pub fn list(store: &Store, project_id: &str) -> Result<Vec<DataSnapshot>, String
                 && is_regular_file(&dir.join(format!("{}.tar", entry.id)))
         })
         .collect();
-    surviving.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_seconds));
+
     Ok(surviving)
 }
 
@@ -536,6 +555,16 @@ pub fn archive_path(store: &Store, project_id: &str, snapshot_id: &str) -> Resul
         .map_err(|_| "That data snapshot could not be found.".to_owned())?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("That data snapshot is not a regular archive file.".to_owned());
+    }
+    let entry = find(store, project_id, snapshot_id)?;
+    if meta.len() != entry.bytes {
+        return Err("The data snapshot size has changed. Nothing was restored.".into());
+    }
+    if let Some(expected) = entry.sha256 {
+        let (_, actual) = crate::backup_v2::file_size_and_sha256_cancellable(&path, None)?;
+        if expected != actual {
+            return Err("This data snapshot is damaged. Nothing was restored.".into());
+        }
     }
     Ok(path)
 }
@@ -686,6 +715,7 @@ async fn capture_pre_update_v2_with_limit(
         None => (project.manifest.metadata.version.clone(), None),
     };
     let entry = DataSnapshot {
+        sha256: None,
         id: snapshot_id,
         created_at_seconds,
         bytes,
@@ -749,7 +779,18 @@ async fn capture_pre_update_with_limit(
         None => (Some(project.manifest.metadata.version.clone()), None),
     };
 
+    let file = dest.clone();
+    let sha256 = tokio::task::spawn_blocking(move || {
+        crate::backup_v2::file_size_and_sha256_cancellable(&file, None)
+    })
+    .await
+    .map_err(|_| "Checking snapshot was interrupted.")?
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&dest);
+    })?
+    .1;
     let snapshot = DataSnapshot {
+        sha256: Some(sha256),
         id: snapshot_id,
         created_at_seconds,
         bytes,
@@ -1047,6 +1088,7 @@ mod tests {
     fn fake_export_podman(dir: &Path, project_id: &str, payload: &str) -> PathBuf {
         let volume = format!("pockets-project-{project_id}-data");
         let owner = format!("project-{project_id}");
+        let export = crate::backup_safety_tests::export_script(dir, payload.as_bytes());
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
@@ -1057,10 +1099,7 @@ if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
   printf '[{{"Labels":{{"dev.pockets.managed":"{owner}"}}}}]'
   exit 0
 fi
-if [ "$1" = "volume" ] && [ "$2" = "export" ]; then
-  printf '%s' '{payload}'
-  exit 0
-fi
+{export}
 exit 1
 "#
         );

@@ -27,7 +27,7 @@ pub async fn restore_project_revision(
         .build_jobs
         .try_claim()
         .ok_or("Wait for the current Build/Update to finish before restoring source.")?;
-    let _lifecycle = ctx.controller.lifecycle_guard().await;
+    let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let store = ctx.store();
     tokio::task::spawn_blocking(move || {
         if crate::development::is_linked(&store, &id)? {

@@ -278,8 +278,7 @@ compose:
     }
 
     async fn restore_snapshot(&self, snapshot: &DataSnapshot) -> Result<bool, String> {
-        let archive =
-            data_snapshots::archive_path(&self.store, &self.project.id, &snapshot.id).unwrap();
+        let archive = data_snapshots::archive_path(&self.store, &self.project.id, &snapshot.id)?;
         std::fs::create_dir_all(self.path("tmp")).unwrap();
         restore_data_with_runtime(
             &self.store,
@@ -347,7 +346,16 @@ async fn wait_for(path: &Path) {
 }
 
 /// A one-file ustar archive whose payload is `body`.
-fn tar_with(body: &[u8]) -> Vec<u8> {
+pub(crate) fn export_script(dir: &Path, payload: &[u8]) -> String {
+    let path = dir.join("fixture-volume.tar");
+    std::fs::write(&path, tar_with(payload)).unwrap();
+    format!(
+        r#"if [ "$1" = "volume" ] && [ "$2" = "export" ]; then cat '{}'; exit $?; fi"#,
+        path.display()
+    )
+}
+
+pub(crate) fn tar_with(body: &[u8]) -> Vec<u8> {
     let mut tar = vec![0u8; 2048];
     tar[..8].copy_from_slice(b"note.txt");
     tar[100..108].copy_from_slice(b"0000644\0");
@@ -432,7 +440,7 @@ case "$1" in
   stop) rm -f running ;;
   rm) rm -f running container ;;
   run)
-    if [ -f fail-run ]; then echo 'port already in use' >&2; exit 1; fi
+    if [ -f fail-run ]; then echo 'port already in use; Recent logs: SECRET-FROM-APP' >&2; exit 1; fi
     touch container running started
     printf '{CID}' ;;
 esac
@@ -528,6 +536,7 @@ async fn v1_export_keeps_the_archive_and_reports_a_failed_restart() {
     assert!(f.path("backup.tar").exists());
     let warning = export.restart_warning.expect("restart failure is reported");
     assert!(warning.contains("port already in use"), "got {warning}");
+    assert!(!warning.contains("SECRET-FROM-APP"));
 }
 
 // --- v2 manual export ------------------------------------------------------
@@ -567,6 +576,7 @@ async fn v2_export_keeps_the_archive_and_reports_a_failed_restart() {
     assert!(f.path("backup.tar").exists());
     let warning = export.restart_warning.expect("restart failure is reported");
     assert!(warning.contains("port already in use"), "got {warning}");
+    assert!(!warning.contains("SECRET-FROM-APP"));
 }
 
 // --- v1 restore ------------------------------------------------------------
@@ -781,7 +791,7 @@ async fn a_preview_describes_the_restore_without_touching_anything() {
         };
         let saved = f.snapshot().await;
         let calls = f.calls().len();
-        let preview = preview_snapshot(&f.store, &f.project, &saved.id).unwrap();
+        let preview = preview_snapshot(&f.store, &f.project, &saved.id, &f.path("tmp")).unwrap();
         assert_eq!(preview.snapshot, saved);
         assert_eq!(
             preview.installed_version,
@@ -801,9 +811,9 @@ async fn a_preview_describes_the_restore_without_touching_anything() {
         };
         bytes[position] ^= 1;
         std::fs::write(&archive, bytes).unwrap();
-        preview_snapshot(&f.store, &f.project, &saved.id).unwrap_err();
+        preview_snapshot(&f.store, &f.project, &saved.id, &f.path("tmp")).unwrap_err();
         std::fs::remove_file(&archive).unwrap();
-        let error = preview_snapshot(&f.store, &f.project, &saved.id).unwrap_err();
+        let error = preview_snapshot(&f.store, &f.project, &saved.id, &f.path("tmp")).unwrap_err();
         assert!(error.contains("could not be found"), "{error}");
     }
 }
@@ -870,7 +880,7 @@ async fn undoing_a_restore_removes_volumes_it_created() {
 
     let undo = f.undo_copies().remove(0);
     assert_eq!(undo.absent_volumes, ["extra"]);
-    let preview = preview_snapshot(&f.store, &f.project, &undo.id).unwrap();
+    let preview = preview_snapshot(&f.store, &f.project, &undo.id, &f.path("tmp")).unwrap();
     assert_eq!(preview.replaced, ["data"]);
     assert_eq!(preview.removed, ["extra"]);
     assert!(f.restore_snapshot(&undo).await.unwrap());
@@ -933,7 +943,7 @@ impl Fixture {
             &source,
             &self.path("tmp"),
             &Default::default(),
-            async {},
+            async { Ok(()) },
         )
         .await
     }
@@ -1013,7 +1023,7 @@ async fn a_recovery_killed_midway_never_passes_partial_data_off_as_found() {
     std::fs::remove_file(f.path("hang-import")).unwrap();
     assert!(f.locked());
     assert!(f.volume().is_some(), "partial data is left behind");
-    let state = recovery::data_state(&f.store, &f.rt, &f.record()).await;
+    let state = recovery::data_state(&new_engine(), &f.store, &f.rt, &f.record()).await;
     assert_eq!(state.unwrap(), DataState::Missing);
     let refused = f
         .relocate(RecoverySource::Current { allow_empty: false })
@@ -1047,7 +1057,7 @@ async fn recovery_keeps_data_already_on_this_engine() {
     let mut f = Fixture::v1().await;
     f.move_to_new_machine();
     std::fs::write(f.path("volume"), tar_with(b"here")).unwrap();
-    let state = recovery::data_state(&f.store, &f.rt, &f.record()).await;
+    let state = recovery::data_state(&new_engine(), &f.store, &f.rt, &f.record()).await;
     assert_eq!(state.unwrap(), DataState::Found);
     f.relocate(RecoverySource::Current { allow_empty: false })
         .await
@@ -1118,3 +1128,291 @@ async fn missing_images_are_noticed_for_every_kind_of_pocket() {
 
 #[path = "whole_pocket_tests.rs"]
 mod whole_pocket_tests;
+
+#[tokio::test]
+async fn same_engine_recovery_cannot_hide_a_partial_volume_from_startup() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    f.project.runtime_binding = Some(PocketRuntimeBinding::from_identity(&new_engine()));
+    f.store.save(&f.project).unwrap();
+    f.flag("hang-import");
+    let importing = f.path("importing");
+    tokio::select! {
+        _ = f.relocate(f.incoming()) => panic!("expected an interrupted import"),
+        () = wait_for(&importing) => {}
+    }
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_err());
+    std::fs::remove_file(f.path("hang-import")).unwrap();
+    f.recover().await.unwrap();
+    assert!(f.volume().is_none());
+    assert!(!f.record().desired_running);
+}
+
+#[tokio::test]
+async fn startup_after_committing_a_move_only_archives_the_source_journal() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    let mut tx = backup_v2::single_volume_restore(&f.project.id, f.target().volume(), None);
+    tx.phase = TxPhase::Applying;
+    tx.binding = Some(f.project.effective_runtime_binding());
+    tx.superseded_by = Some(PocketRuntimeBinding::from_identity(&new_engine()));
+    backup_v2::write_tx_journal(&f.store, &tx).unwrap();
+    assert!(f.recover().await.is_ok()); // the original engine can still settle it
+    backup_v2::write_tx_journal(&f.store, &tx).unwrap();
+    f.project.runtime_binding = tx.superseded_by.clone();
+    f.store.save(&f.project).unwrap();
+    std::fs::write(f.path("volume"), tar_with(b"destination")).unwrap();
+    let calls = f.calls();
+    f.recover().await.unwrap();
+    assert_eq!(f.calls(), calls);
+    assert_eq!(f.volume(), Some(tar_with(b"destination")));
+    backup_v2::require_recovered(&f.store, &f.project.id).unwrap();
+}
+
+#[tokio::test]
+async fn truncated_export_cannot_replace_an_existing_backup_or_become_a_snapshot() {
+    let f = Fixture::v1().await;
+    f.stop();
+    let existing = f.path("manual.tar");
+    std::fs::write(&existing, tar_with(b"last good")).unwrap();
+    let mut cut_short = tar_with(b"partial");
+    cut_short.truncate(1024);
+    std::fs::write(f.path("volume"), cut_short).unwrap();
+    let err = pocket::export_volume_with_runtime(&f.rt, &f.target(), &existing)
+        .await
+        .unwrap_err();
+    assert!(err.contains("incomplete"), "{err}");
+    assert_eq!(std::fs::read(existing).unwrap(), tar_with(b"last good"));
+    assert!(data_snapshots::capture_pre_update_with_runtime(
+        &f.store,
+        &f.rt,
+        &f.project,
+        &f.target()
+    )
+    .await
+    .is_err());
+    assert!(f.snapshots().is_empty());
+}
+
+#[tokio::test]
+async fn recovery_never_replays_source_journal_over_destination_data() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    let mut journal = backup_v2::single_volume_restore(&f.project.id, f.target().volume(), None);
+    journal.phase = TxPhase::Applying;
+    backup_v2::write_tx_journal(&f.store, &journal).unwrap();
+    std::fs::write(f.path("volume"), tar_with(b"unique-on-destination")).unwrap();
+    let recovered = f.relocate(f.incoming()).await.unwrap();
+    assert_eq!(f.volume(), Some(tar_with(b"new")));
+    assert!(recovered.undo_saved);
+    let undo = f.undo_copies().remove(0);
+    f.restore_snapshot(&undo).await.unwrap();
+    assert_eq!(f.volume(), Some(tar_with(b"unique-on-destination")));
+}
+
+#[tokio::test]
+async fn clock_corrections_never_evict_the_new_snapshot() {
+    let f = Fixture::v1().await;
+    for _ in 0..2 {
+        f.snapshot().await;
+        data_snapshots::update_finished(&f.store, &f.project.id);
+    }
+    let path = f.path("backups").join(&f.project.id).join("snapshots.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for x in json["snapshots"].as_array_mut().unwrap() {
+        x["createdAtSeconds"] = serde_json::json!(4_000_000_000_i64);
+    }
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let new = f.snapshot().await;
+    assert_eq!(f.snapshots()[0].id, new.id);
+    assert!(data_snapshots::archive_path(&f.store, &f.project.id, &new.id).is_ok());
+}
+
+#[tokio::test]
+async fn damaged_rollback_blocks_recovery_without_replacing_partial_data() {
+    let f = Fixture::v1().await;
+    f.interrupt_restore().await;
+    let before = f.volume();
+    let tx = backup_v2::read_tx_journal(&f.store, &f.project.id)
+        .unwrap()
+        .unwrap();
+    let path = tx.rollback_bundle_path.unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[512] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert!(f.recover().await.unwrap_err().contains("damaged"));
+    assert_eq!(f.volume(), before);
+    assert!(path.exists());
+    assert!(backup_v2::require_recovered(&f.store, &f.project.id).is_err());
+}
+
+#[tokio::test]
+async fn zeroed_snapshot_cannot_replace_a_live_volume() {
+    let f = Fixture::v1().await;
+    let s = f.snapshot().await;
+    let archive = data_snapshots::archive_path(&f.store, &f.project.id, &s.id).unwrap();
+    std::fs::write(&archive, vec![0u8; s.bytes as usize]).unwrap();
+    assert!(preview_snapshot(&f.store, &f.project, &s.id, &f.path("tmp")).is_err());
+    assert!(f.restore_snapshot(&s).await.is_err());
+    assert_eq!(f.volume(), Some(tar_with(b"old")));
+}
+
+#[tokio::test]
+async fn unrestorable_links_are_rejected_at_capture() {
+    let f = Fixture::v2().await;
+    let mut bytes = tar_with(b"");
+    bytes[156] = b'2';
+    bytes[157..166].copy_from_slice(b"../shared");
+    bytes[148..156].fill(b' ');
+    let sum: u32 = bytes[..512].iter().map(|b| u32::from(*b)).sum();
+    bytes[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    // Also model a legacy snapshot with matching checksums but an
+    // unrestorable inner archive. Preview must catch this before confirm.
+    let saved = f.snapshot().await;
+    let archive = data_snapshots::archive_path(&f.store, &f.project.id, &saved.id).unwrap();
+    let mut manifest = backup_v2::inspect_v2_bundle(&archive).unwrap().unwrap();
+    std::fs::write(f.path("volume"), bytes).unwrap();
+    let (size, digest) =
+        backup_v2::file_size_and_sha256_cancellable(&f.path("volume"), None).unwrap();
+    manifest.volumes[0].bytes = size;
+    manifest.volumes[0].sha256 = digest;
+    backup_v2::pack_v2_bundle_cancellable(
+        &archive,
+        &serde_json::to_vec(&manifest).unwrap(),
+        &[("volumes/data.tar".into(), f.path("volume"))],
+        None,
+    )
+    .unwrap();
+    let err = preview_snapshot(&f.store, &f.project, &saved.id, &f.path("tmp")).unwrap_err();
+    assert!(err.contains("link target"), "{err}");
+    let err =
+        data_snapshots::capture_pre_update_with_runtime(&f.store, &f.rt, &f.project, &f.target())
+            .await
+            .unwrap_err();
+    assert!(err.contains("link target"), "{err}");
+    assert_eq!(f.snapshots(), [saved]);
+}
+
+#[tokio::test]
+async fn restore_commits_only_after_persisting_stopped_state() {
+    for f in [Fixture::v1().await, Fixture::v2().await] {
+        let mut p = f.record();
+        p.desired_running = true;
+        f.store.save(&p).unwrap();
+        let s = f.snapshot().await;
+        std::fs::write(f.path("volume"), tar_with(b"newer")).unwrap();
+        f.restore_snapshot(&s).await.unwrap();
+        assert!(
+            !f.record().desired_running
+                && backup_v2::read_tx_journal(&f.store, &p.id)
+                    .unwrap()
+                    .is_none()
+        );
+    }
+}
+
+const LINUX_ROOT: &str = "/home/user/.local/share/containers/storage";
+
+/// A Pocket installed by a version that told Linux hosts apart only by the
+/// path of their storage, and the identity that `host` has now.
+fn installed_by_an_older_version(f: &mut Fixture, host: &str) -> RuntimeIdentity {
+    let mut identity = new_engine();
+    identity.provider = Some("podman-native".to_owned());
+    identity.instance_id = Some(format!("native:{LINUX_ROOT}"));
+    f.project.runtime_binding = Some(PocketRuntimeBinding::from_identity(&identity));
+    f.store.save(&f.project).unwrap();
+    let now = crate::engine::podman::native_identity(LINUX_ROOT, Some(host));
+    identity.instance_id = Some(now);
+    identity
+}
+
+#[tokio::test]
+async fn an_update_on_linux_keeps_pockets_working() {
+    for mut f in [Fixture::v1().await, Fixture::v2().await] {
+        let live = installed_by_an_older_version(&mut f, "host-a");
+        let keep = async |identity: &RuntimeIdentity, host| {
+            recovery::keep_on_this_host(&f.store, &f.rt, identity, &f.project.id, Some(host))
+                .await
+                .unwrap()
+        };
+        assert!(f
+            .record()
+            .effective_runtime_binding()
+            .verify_against(&live)
+            .is_err());
+        assert!(!keep(&live, "host-b").await, "not what this host is called");
+        assert!(!keep(&new_engine(), "host-a").await, "another engine");
+        assert!(keep(&live, "host-a").await);
+        let kept = f.record();
+        kept.effective_runtime_binding()
+            .verify_against(&live)
+            .unwrap();
+        assert_eq!(kept.desired_running, f.project.desired_running);
+        assert!(!keep(&live, "host-a").await, "nothing left to do");
+    }
+}
+
+#[tokio::test]
+async fn a_copied_data_folder_still_needs_recovering_on_linux() {
+    for mut f in [Fixture::v1().await, Fixture::v2().await] {
+        // The same user name on another computer gives the same path.
+        let live = installed_by_an_older_version(&mut f, "host-b");
+        let before = f.record();
+        let data = std::fs::read(f.path("volume")).unwrap();
+        std::fs::remove_file(f.path("volume")).unwrap();
+        let keep = async || {
+            recovery::keep_on_this_host(&f.store, &f.rt, &live, &f.project.id, Some("host-b"))
+                .await
+                .unwrap()
+        };
+        assert!(!keep().await, "its data is not here");
+
+        // Data that an unfinished recovery left here may be partial.
+        std::fs::write(f.path("volume"), data).unwrap();
+        let folder = f.store.root().join(&f.project.id);
+        for journal in ["tx.json", "recovery-0123.json"] {
+            std::fs::write(folder.join(journal), "{}").unwrap();
+            assert!(!keep().await, "{journal}");
+            std::fs::remove_file(folder.join(journal)).unwrap();
+        }
+        assert_eq!(f.record(), before);
+    }
+}
+
+/// A tar whose entries are (type, name, link target).
+fn tar_of(entries: &[(u8, &str, &str)]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    for (kind, name, link) in entries {
+        let mut header = tar_with(b"")[..512].to_vec();
+        header[..100].fill(0);
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[156] = *kind;
+        header[157..257].fill(0);
+        header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        tar.extend(header);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    tar
+}
+
+#[tokio::test]
+async fn ordinary_links_can_be_backed_up_and_restored() {
+    let f = Fixture::v2().await;
+    let data = tar_of(&[
+        (b'0', "archive/site/cert1.pem", ""),
+        (b'2', "./live/site/cert.pem", "../../archive/site/cert1.pem"),
+        (b'2', "current", "/data/releases/1"),
+        (b'2', "cycle", "cycle"),
+        (b'1', "archive/copy.pem", "archive/site/cert1.pem"),
+    ]);
+    std::fs::write(f.path("volume"), &data).unwrap();
+    success(f.export(&CancelToken::new()).await);
+    let snapshot = f.snapshot().await;
+    std::fs::write(f.path("volume"), tar_with(b"newer")).unwrap();
+    f.restore_snapshot(&snapshot).await.unwrap();
+    assert_eq!(f.volume(), Some(data));
+}
