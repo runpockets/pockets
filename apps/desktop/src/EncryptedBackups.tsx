@@ -61,8 +61,17 @@ type SetUpResult =
   { result: "ready"; status: EncryptedBackupStatus } | { result: "keyNeeded" };
 
 type RestoreResult =
-  | { result: "added"; value: { problem: string | null } }
-  | { result: "data"; value: { undoSaved?: boolean } };
+  | {
+      result: "added";
+      value: { problem: string | null; recovered?: LeftOut | null };
+    }
+  | { result: "data"; value: LeftOut & { undoSaved?: boolean } };
+
+/** Volumes a restore had no data for, or did not put back. */
+interface LeftOut {
+  missingVolumes?: string[];
+  skippedVolumes?: string[];
+}
 
 interface PocketRow {
   id: string;
@@ -107,14 +116,35 @@ function pocketRows(
   return rows.filter((row) => row.installed || row.backups.length > 0);
 }
 
+function describeLeftOut(result: LeftOut | null | undefined): string {
+  const missing = result?.missingVolumes ?? [];
+  const skipped = result?.skippedVolumes ?? [];
+  return [
+    missing.length > 0 &&
+      `The backup had no saved data for ${missing.join(", ")}, so that starts empty.`,
+    skipped.length > 0 &&
+      `The current backup policy excluded ${skipped.join(", ")}. That data stayed unchanged.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 function describeRestored(name: string, restored: RestoreResult): string {
   if (restored.result === "added") {
-    return restored.value.problem
-      ? `“${name}” was added, but it can't be started yet. ${restored.value.problem}`
-      : `“${name}” is back. Start it when you're ready. If it used connected folders or network drives, connect them again first.`;
+    if (restored.value.problem) {
+      return `“${name}” was added, but it can't be started yet. ${restored.value.problem}`;
+    }
+    return [
+      `“${name}” is back.`,
+      describeLeftOut(restored.value.recovered),
+      "Start it when you're ready. If it used connected folders or network drives, connect them again first.",
+    ]
+      .filter(Boolean)
+      .join(" ");
   }
   return [
     `“${name}” has its data from the backup.`,
+    describeLeftOut(restored.value),
     restored.value.undoSaved &&
       "The data it replaced was saved, so you can undo this under Data snapshots.",
     "Start it when you're ready.",
@@ -263,12 +293,13 @@ export function EncryptedBackups({
 
   const backUp = (row: PocketRow) =>
     run(row.id, async () => {
-      const made = await invoke<{ addedBytes: number; warning: string | null }>(
-        "create_encrypted_backup",
-        { id: row.id },
-      );
+      const made = await invoke<{
+        addedBytes: number;
+        warning: string | null;
+        note?: string | null;
+      }>("create_encrypted_backup", { id: row.id });
       setNotice(
-        `“${row.name}” is backed up. This added ${formatBytes(made.addedBytes)}.`,
+        `“${row.name}” is backed up. This added ${formatBytes(made.addedBytes)}. ${made.note ?? ""}`.trim(),
       );
       if (made.warning) setError(made.warning);
     });
@@ -467,6 +498,13 @@ export function EncryptedBackups({
           computer is on. Pockets keeps a daily backup for 7 days, a weekly one
           for 4 weeks and a monthly one for 6 months, and never removes backups
           you make yourself.
+        </p>
+      )}
+      {location && (
+        <p className="hint">
+          Not included: folders and network drives you connected, data snapshots
+          and older versions. A Pocket with more than 4 GiB of data can&apos;t
+          be backed up here.
         </p>
       )}
       {running?.kind === "check" ? (

@@ -1,6 +1,6 @@
 //! Encrypted backups, tested against the real restic program. Those tests are
 //! opt-in because they need it; CI runs them with the release's own copy:
-//! `POCKETS_RESTIC=/path/to/restic cargo test -p pockets-core --lib encrypted_backups::tests -- --include-ignored`
+//! `POCKETS_RESTIC=/path/to/restic cargo test -p pockets-core --lib encrypted_backups:: -- --include-ignored`
 
 use super::*;
 

@@ -65,4 +65,4 @@ jobs:
       - name: Test encrypted backups with the restic that releases include
         run: |
           sh packaging/fetch-restic.sh "$(rustc -vV | sed -n 's/^host: //p')" "$RUNNER_TEMP/restic"
-          POCKETS_RESTIC="$RUNNER_TEMP/restic" cargo test -p pockets-core --lib encrypted_backups::tests -- --include-ignored
+          POCKETS_RESTIC="$RUNNER_TEMP/restic" cargo test -p pockets-core --lib encrypted_backups:: -- --include-ignored

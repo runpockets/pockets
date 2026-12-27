@@ -12,8 +12,8 @@ use crate::lan::LanShares;
 use crate::local_sites::Site;
 use crate::pocket::{self, Target};
 use crate::project_lifecycle::{
-    export_data_with_runtime, preview_snapshot, restore_data_with_runtime, BackupExport,
-    BackupExportError,
+    export_data_with_runtime, preview_snapshot, restore_data_with_runtime, BackupContents,
+    BackupExport, BackupExportError,
 };
 use crate::projects::{Project, Store};
 use crate::recovery::{self, DataState, Recovered, RecoverySource};
@@ -174,6 +174,7 @@ compose:
             &self.store,
             &self.rt,
             &self.project,
+            BackupContents::Data,
             &self.path("backup.tar"),
             &staging,
             &LanShares::default(),
@@ -384,6 +385,11 @@ fn write_engine(dir: &Path, project: &Project, service: &str, port: u16) -> Path
 cd '{dir}' || exit 9
 {{ printf '%s ' "$@"; printf '\n'; }} >> calls
 case "$1 $2" in
+  "system df")
+    if [ -f data-size ]; then
+      printf 'Local Volumes space usage:\n\nVOLUME NAME  LINKS  SIZE\npockets-project-{id}-data  1  %s\n' "$(cat data-size)"
+    fi
+    exit 0 ;;
   "volume ls")
     if [ -f volume ]; then printf '[{{"Name":"pockets-project-{id}-data"}}]'; else printf '[]'; fi
     exit 0 ;;
@@ -564,6 +570,20 @@ async fn v2_export_keeps_the_archive_and_reports_a_failed_restart() {
 }
 
 // --- v1 restore ------------------------------------------------------------
+
+#[tokio::test]
+async fn a_backup_that_cannot_fit_is_refused_before_stopping() {
+    for f in [Fixture::v1().await, Fixture::v2().await] {
+        std::fs::write(f.path("data-size"), "5GB").unwrap();
+        let message = failure(f.export(&CancelToken::new()).await);
+        assert!(message.contains("4 GiB limit"), "got {message}");
+        f.assert_untouched();
+        assert!(!f.path("backup.tar").exists());
+
+        std::fs::write(f.path("data-size"), "2kB").unwrap();
+        success(f.export(&CancelToken::new()).await);
+    }
+}
 
 #[tokio::test]
 async fn v1_restore_commits_and_leaves_nothing_behind() {

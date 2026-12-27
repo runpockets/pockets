@@ -1112,7 +1112,7 @@ async fn export_volume_with_limit(
     export_volume_with_limit_cancellable(rt, target, destination, max_bytes, None).await
 }
 
-async fn export_volume_with_limit_cancellable(
+pub(crate) async fn export_volume_with_limit_cancellable(
     rt: &ContainerRuntime,
     target: &Target,
     destination: &Path,

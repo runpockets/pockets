@@ -1673,8 +1673,18 @@ async fn run_add(ctx: AppContext, source: String, branch: Option<String>) -> Res
     Ok(())
 }
 
+/// Starting and stopping wait until nothing else is changing a Pocket.
+async fn explain_wait(ctx: &AppContext) {
+    if ctx.controller.is_busy_elsewhere().await {
+        eprintln!(
+            "Pockets is busy with a backup, restore, update or another change. Waiting for it to finish..."
+        );
+    }
+}
+
 async fn run_start(ctx: AppContext, id: Option<String>) -> Result<(), String> {
     let resolved = resolve_project_id(&ctx, id)?;
+    explain_wait(&ctx).await;
     if let Some(warning) = project_lifecycle::check_project_memory_budget(&ctx, &resolved).await {
         eprintln!("warning: {warning}");
     }
@@ -1690,6 +1700,7 @@ async fn run_start(ctx: AppContext, id: Option<String>) -> Result<(), String> {
 
 async fn run_stop(ctx: AppContext, id: Option<String>) -> Result<(), String> {
     let resolved = resolve_project_id(&ctx, id)?;
+    explain_wait(&ctx).await;
     let view = project_lifecycle::stop_project(&ctx, resolved).await?;
     println!("{:?}: {}", view.status.state, view.status.message);
     Ok(())

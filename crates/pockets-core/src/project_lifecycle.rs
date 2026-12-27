@@ -920,6 +920,9 @@ pub struct BackupExport {
     /// Set when the archive is good but the Pocket that was stopped to take it
     /// could not be started again.
     pub restart_warning: Option<String>,
+    /// What the archive leaves out because it does not exist yet. Nothing
+    /// went wrong.
+    pub note: Option<String>,
 }
 
 /// Cancels any active backup export for `id` and waits for its cleanup
@@ -1017,6 +1020,7 @@ pub async fn export_backup_to_path_cancellable(
                 &store,
                 &rt,
                 &project,
+                contents,
                 destination,
                 &staging_dir,
                 lan,
@@ -1040,11 +1044,13 @@ pub async fn export_backup_to_path_cancellable(
 }
 
 /// Engine-facing half of [`export_project_data_to_path_cancellable`]. The
-/// caller holds the lifecycle lock.
+/// caller holds the lifecycle lock, and says what the data is exported for.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn export_data_with_runtime(
     store: &Store,
     rt: &ContainerRuntime,
     project: &Project,
+    contents: BackupContents,
     destination: &Path,
     staging_dir: &Path,
     lan: &crate::lan::LanShares,
@@ -1077,9 +1083,10 @@ pub(crate) async fn export_data_with_runtime(
         if cancel.is_cancelled() {
             return Err(BackupExportError::Cancelled);
         }
+        let limit = measure_backup(store, rt, project, contents, staging_dir, cancel).await?;
         let mut stopped_for_export = false;
         lan.pause(id).await;
-        let export_res = crate::backup_v2::export_plan_backup_cancellable(
+        let export_res = crate::backup_v2::export_plan_backup_with_limit_cancellable(
             rt,
             id,
             &plan,
@@ -1087,10 +1094,12 @@ pub(crate) async fn export_data_with_runtime(
             staging_dir,
             crate::backup_v2::BackupScope::ManualFull,
             None,
+            Some(limit),
             Some(cancel),
             Some(&mut stopped_for_export),
         )
-        .await;
+        .await
+        .map_err(|err| crate::data_snapshots::explain_backup_size(err, limit));
         let restart_warning = match resume_values {
             Some(values) if stopped_for_export => restart_warning(
                 id,
@@ -1115,6 +1124,7 @@ pub(crate) async fn export_data_with_runtime(
         return Ok(BackupExport {
             file_name: v2_name,
             restart_warning,
+            note: None,
         });
     }
 
@@ -1149,6 +1159,7 @@ pub(crate) async fn export_data_with_runtime(
     if cancel.is_cancelled() {
         return Err(BackupExportError::Cancelled);
     }
+    let limit = measure_backup(store, rt, project, contents, staging_dir, cancel).await?;
     if was_active {
         lan.pause(id).await;
     }
@@ -1162,7 +1173,15 @@ pub(crate) async fn export_data_with_runtime(
                 );
             }
         }
-        pocket::export_volume_with_runtime_cancellable(rt, &target, destination, Some(cancel)).await
+        pocket::export_volume_with_limit_cancellable(
+            rt,
+            &target,
+            destination,
+            Some(limit),
+            Some(cancel),
+        )
+        .await
+        .map_err(|err| crate::data_snapshots::explain_backup_size(err, limit))
     }
     .await;
     let restart_warning = match resume_values {
@@ -1185,7 +1204,30 @@ pub(crate) async fn export_data_with_runtime(
     Ok(BackupExport {
         file_name: default_name,
         restart_warning,
+        note: None,
     })
+}
+
+/// Refuses a backup that is too large or has no room, before anything stops.
+/// Returns the most its data may take.
+async fn measure_backup(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+    contents: BackupContents,
+    staging_dir: &Path,
+    cancel: &crate::CancelToken,
+) -> Result<u64, BackupExportError> {
+    let bytes = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(BackupExportError::Cancelled),
+        bytes = crate::recovery::data_bytes(store, rt, project) => bytes,
+    };
+    // Packing holds the copied data and the finished file at the same time.
+    let packed = contents == BackupContents::WholePocket || project.installed_manifest().is_v2();
+    let free = crate::data_snapshots::free_bytes(staging_dir);
+    crate::data_snapshots::backup_limit(bytes, free, if packed { 2 } else { 1 })
+        .map_err(BackupExportError::Failed)
 }
 
 /// Loads the launch values an export needs to resume a running Pocket. An

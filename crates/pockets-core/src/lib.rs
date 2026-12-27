@@ -85,16 +85,85 @@ mod whole_pocket;
 /// via `POCKETS_VERSION`, falling back to `CARGO_PKG_VERSION` in local builds).
 pub const APP_VERSION: &str = env!("POCKETS_APP_VERSION");
 
-/// Shared lifecycle lock serializing mutating Podman operations across Pockets.
+/// Locked in the data folder by whichever process is changing a Pocket.
+pub const LIFECYCLE_LOCK: &str = "lifecycle.lock";
+
+/// Shared lifecycle lock serializing mutating Podman operations across Pockets,
+/// including those of other processes that use the same data folder.
 #[derive(Clone, Default)]
 pub struct Controller {
     lifecycle: Arc<tokio::sync::RwLock<()>>,
+    /// Absent only in tests that have no data folder.
+    lock_file: Option<Arc<Path>>,
     pub lan: lan::LanShares,
 }
 
+/// Held while a Pocket is being changed.
+pub(crate) struct LifecycleGuard<'a> {
+    /// Unlocked by closing it, which also happens if this process is killed.
+    _shared: Option<std::fs::File>,
+    _local: tokio::sync::RwLockWriteGuard<'a, ()>,
+}
+
 impl Controller {
-    pub(crate) async fn lifecycle_guard(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.lifecycle.write().await
+    fn for_data_dir(data_dir: &Path) -> Self {
+        Self {
+            lock_file: Some(data_dir.join(LIFECYCLE_LOCK).into()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) async fn lifecycle_guard(&self) -> LifecycleGuard<'_> {
+        let local = self.lifecycle.write().await;
+        LifecycleGuard {
+            _shared: self.lock_shared().await,
+            _local: local,
+        }
+    }
+
+    /// Waits for other processes. A folder that cannot be locked, as on some
+    /// network drives, must not stop Pockets from working.
+    async fn lock_shared(&self) -> Option<std::fs::File> {
+        let file = self.open_lock_file()?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    eprintln!("pockets: could not lock the data folder: {err}");
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn open_lock_file(&self) -> Option<std::fs::File> {
+        let path = self.lock_file.as_deref()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let opened = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| options.open(path));
+        opened
+            .inspect_err(|err| eprintln!("pockets: could not lock the data folder: {err}"))
+            .ok()
+    }
+
+    /// Whether another process has been changing a Pocket for a whole second,
+    /// so that whoever started a command can be told why it waits.
+    pub async fn is_busy_elsewhere(&self) -> bool {
+        let quick = std::time::Duration::from_secs(1);
+        tokio::time::timeout(quick, self.lock_shared())
+            .await
+            .is_err()
     }
 }
 
@@ -265,7 +334,7 @@ pub struct AppContext {
 
 impl AppContext {
     pub fn new(data_dir: PathBuf) -> Self {
-        let controller = Controller::default();
+        let controller = Controller::for_data_dir(&data_dir);
         let runtime_settings = Arc::new(runtime_settings::RuntimeSettings::default());
         let build_jobs = Arc::new(creation::BuildJobs::default());
         let previews = preview::Previews::default();
@@ -540,6 +609,30 @@ pub async fn open_path_in_os(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn separate_processes_change_pockets_one_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        // Like the app and a terminal command, these share only the folder.
+        let app = AppContext::new(temp.path().join("data"));
+        let terminal = AppContext::new(temp.path().join("data"));
+        let other = AppContext::new(temp.path().join("other"));
+        let short = std::time::Duration::from_millis(300);
+
+        let working = app.controller.lifecycle_guard().await;
+        let waiting = terminal.controller.lifecycle_guard();
+        assert!(tokio::time::timeout(short, waiting).await.is_err());
+        let elsewhere = other.controller.lifecycle_guard();
+        assert!(tokio::time::timeout(short, elsewhere).await.is_ok());
+
+        assert!(terminal.controller.is_busy_elsewhere().await);
+        drop(working);
+        assert!(!terminal.controller.is_busy_elsewhere().await);
+        let next = terminal.controller.lifecycle_guard();
+        assert!(tokio::time::timeout(short, next).await.is_ok());
+        let again = app.controller.lifecycle_guard();
+        assert!(tokio::time::timeout(short, again).await.is_ok());
+    }
 
     #[test]
     fn staging_dir_is_owner_only_and_sweep_preserves_rollback_archives() {

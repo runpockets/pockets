@@ -100,7 +100,10 @@ pub struct EncryptedBackup {
 pub struct BackedUp {
     /// How much this backup added to the location.
     pub added_bytes: u64,
+    /// Something went wrong even so, such as the Pocket not starting again.
     pub warning: Option<String>,
+    /// What the backup leaves out because it does not exist yet.
+    pub note: Option<String>,
 }
 
 /// What restoring an encrypted backup did.
@@ -776,6 +779,7 @@ async fn back_up_now(
     Ok(BackedUp {
         added_bytes,
         warning: export.restart_warning,
+        note: export.note,
     })
 }
 

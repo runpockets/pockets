@@ -103,6 +103,17 @@ impl Live {
 
     async fn export(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.temp.path().join(name);
+        // Without a size, a backup that is too large is found out too late.
+        let store = self.ctx.store();
+        let project = store.load(&self.id)?;
+        let engine = project.effective_runtime_binding().engine;
+        let (rt, _) = crate::engine::resolve_runtime(engine).await?;
+        match crate::recovery::data_bytes(&store, &rt, &project).await {
+            Some(bytes) if bytes > 0 => {
+                eprintln!("[backup_recovery_live] {engine:?} measured {bytes} bytes")
+            }
+            other => return Err(format!("{engine:?} could not measure the data: {other:?}")),
+        }
         let started = std::time::Instant::now();
         let export =
             project_lifecycle::export_project_data_to_path(&self.ctx, self.id.clone(), &path)
@@ -361,7 +372,7 @@ async fn relocate_whole(live: &Live, v2: bool) -> Result<Live, String> {
     )
     .await
     .map_err(|err| format!("{err:?}"))?;
-    if let Some(warning) = export.restart_warning {
+    if let Some(warning) = export.restart_warning.or(export.note) {
         return Err(format!("unexpected backup warning: {warning}"));
     }
     let again = project_lifecycle::add_pocket_from_backup(&live.ctx, &path, None).await;

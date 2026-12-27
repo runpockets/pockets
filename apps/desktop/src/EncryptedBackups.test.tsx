@@ -239,6 +239,46 @@ describe("EncryptedBackups", () => {
     expect(onRestored).toHaveBeenCalledTimes(2);
   });
 
+  it("says which data a restore could not bring back", async () => {
+    setup(connected(), {
+      restore_encrypted_backup: ({ backupId }) =>
+        backupId === "new"
+          ? { result: "data", value: { skippedVolumes: ["cache"] } }
+          : {
+              result: "added",
+              value: { problem: null, recovered: { missingVolumes: ["db"] } },
+            },
+    });
+    fireEvent.click(await button("Restore Notes"));
+    fireEvent.click(await button("Restore this"));
+    fireEvent.click(await button("Replace data"));
+    await screen.findByText(/excluded cache\. That data stayed unchanged/);
+
+    fireEvent.click(await button("Restore Recipes"));
+    fireEvent.click(await button("Bring back"));
+    fireEvent.click(await button("Bring back"));
+    await screen.findByText(/no saved data for db, so that starts empty/);
+  });
+
+  it("says what backups leave out and how large they can be", async () => {
+    setup(connected());
+    await screen.findByText(/folders and network drives you connected/);
+    await screen.findByText(/4 GiB/);
+  });
+
+  it("mentions missing data without calling it a failure", async () => {
+    setup(connected(), {
+      create_encrypted_backup: () => ({
+        addedBytes: 1024,
+        warning: null,
+        note: "This Pocket has no saved data here yet.",
+      }),
+    });
+    fireEvent.click(await button("Back up Notes now"));
+    await screen.findByText(/is backed up.*no saved data here yet/);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("turns daily backups on for one Pocket", async () => {
     let status = connected();
     setup(status, {

@@ -166,8 +166,18 @@ async fn a_pocket_without_data_can_still_be_backed_up_and_says_so() {
     f.stop();
     std::fs::remove_file(f.path("volume")).unwrap();
     let export = success(f.whole(&CancelToken::new()).await);
-    assert!(export.restart_warning.unwrap().contains("no saved data"));
+    assert!(export.note.unwrap().contains("no saved data"));
+    assert_eq!(export.restart_warning, None, "nothing went wrong");
     assert_eq!(f.unpack().unwrap().data(), None);
+}
+
+#[tokio::test]
+async fn a_pocket_too_large_to_back_up_keeps_running() {
+    let f = Fixture::v1().await;
+    std::fs::write(f.path("data-size"), "5GB").unwrap();
+    let message = failure(f.whole(&CancelToken::new()).await);
+    assert!(message.contains("4 GiB limit"), "got {message}");
+    f.assert_untouched();
 }
 
 #[tokio::test]

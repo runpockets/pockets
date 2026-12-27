@@ -130,6 +130,19 @@ async fn missing_volumes(
     Ok(missing)
 }
 
+/// How much data a backup of this Pocket would copy, if its engine can tell.
+pub(crate) async fn data_bytes(
+    store: &Store,
+    rt: &ContainerRuntime,
+    project: &Project,
+) -> Option<u64> {
+    let plan = installed_plan(store, project).ok()?;
+    let volumes = data_volumes(project, plan.as_ref()).ok()?;
+    let sizes = rt.volume_sizes().await.ok()?;
+    let known = volumes.iter().filter_map(|(_, volume)| sizes.get(volume));
+    Some(known.sum())
+}
+
 /// How many of a Pocket's data volumes there should be, and how many exist.
 pub(crate) struct VolumeCounts {
     pub expected: usize,

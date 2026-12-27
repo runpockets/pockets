@@ -26,7 +26,7 @@ use crate::engine::{ContainerRuntime, PocketRuntimeBinding};
 use crate::lan::LanShares;
 use crate::pocket::MAX_BACKUP_ARCHIVE_BYTES;
 use crate::project_lifecycle::{
-    export_data_with_runtime, export_failure, BackupExport, BackupExportError,
+    export_data_with_runtime, export_failure, BackupContents, BackupExport, BackupExportError,
 };
 use crate::projects::{validate_project_id, Project, Store};
 use crate::recovery::create_private_dir;
@@ -259,22 +259,28 @@ pub(crate) async fn create_with_runtime(
     let mut data = None;
     if volumes.present > 0 {
         let path = collected.staging.0.join(DATA);
-        let export =
-            export_data_with_runtime(store, rt, project, &path, staging_dir, lan, cancel).await?;
+        let export = export_data_with_runtime(
+            store,
+            rt,
+            project,
+            BackupContents::WholePocket,
+            &path,
+            staging_dir,
+            lan,
+            cancel,
+        )
+        .await?;
         warning = export.restart_warning;
         data = Some(path);
     }
-    if volumes.present < volumes.expected {
-        let note = if volumes.present == 0 {
+    let note = (volumes.present < volumes.expected).then(|| {
+        if volumes.present == 0 {
             "This Pocket has no saved data here yet, so the backup holds only its source and settings."
         } else {
             "Some of this Pocket's data volumes don't exist yet, so they are not in the backup."
-        };
-        warning = Some(match warning {
-            Some(first) => format!("{first} {note}"),
-            None => note.to_owned(),
-        });
-    }
+        }
+        .to_owned()
+    });
     let packed = {
         let (project, cancel) = (project.clone(), cancel.clone());
         let destination = destination.to_owned();
@@ -293,6 +299,7 @@ pub(crate) async fn create_with_runtime(
             "whole-pocket",
         ),
         restart_warning: warning,
+        note,
     })
 }
 

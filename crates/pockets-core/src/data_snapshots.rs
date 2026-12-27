@@ -781,6 +781,53 @@ fn room_for(free: Option<u64>, copies: u64) -> u64 {
     })
 }
 
+const TOO_LARGE: &str = "limit for one backup";
+
+/// The most a backup may take when making it briefly needs room for `copies`
+/// of data measured at `bytes`. One that could not be finished is refused, so
+/// call this before stopping the Pocket.
+pub(crate) fn backup_limit(
+    bytes: Option<u64>,
+    free: Option<u64>,
+    copies: u64,
+) -> Result<u64, String> {
+    let limit = room_for(free, copies).min(pocket::MAX_BACKUP_ARCHIVE_BYTES);
+    let bytes = bytes.unwrap_or(0);
+    // Engines round sizes, so one that is only just over may still fit.
+    if limit == 0 || bytes - bytes / 50 > limit {
+        return Err(backup_does_not_fit(limit));
+    }
+    Ok(limit)
+}
+
+fn backup_does_not_fit(limit: u64) -> String {
+    if limit < pocket::MAX_BACKUP_ARCHIVE_BYTES {
+        format!(
+            "There is not enough free disk space on this computer to prepare this backup, which has room for {} MiB of data. Free up some space, then try again.",
+            limit / (1024 * 1024)
+        )
+    } else {
+        format!(
+            "This Pocket's data is over the {} GiB {TOO_LARGE}.",
+            pocket::MAX_BACKUP_ARCHIVE_BYTES >> 30
+        )
+    }
+}
+
+/// Explains an export that hit the limit from [`backup_limit`].
+pub(crate) fn explain_backup_size(error: String, limit: u64) -> String {
+    if is_size_error(&error) {
+        backup_does_not_fit(limit)
+    } else {
+        error
+    }
+}
+
+/// Whether a backup failed in a way that trying again soon cannot fix.
+pub(crate) fn is_over_backup_limit(error: &str) -> bool {
+    error.contains(TOO_LARGE)
+}
+
 fn is_size_error(error: &str) -> bool {
     [
         "exceeds the maximum supported size",
@@ -1074,6 +1121,34 @@ exit 1
         // Project deletion cleans up all stored snapshots.
         remove_all(&store, &project.id).unwrap();
         assert!(list(&store, &project.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backups_that_cannot_fit_are_refused() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let plenty = Some(100 * GIB);
+        assert_eq!(backup_limit(Some(GIB), plenty, 2), Ok(4 * GIB));
+        assert_eq!(backup_limit(None, None, 2), Ok(4 * GIB), "unmeasured");
+        // Podman shows data of just under 4 GiB as 4.3GB.
+        assert_eq!(backup_limit(Some(4_300_000_000), plenty, 2), Ok(4 * GIB));
+        let large = backup_limit(Some(5 * GIB), plenty, 2).unwrap_err();
+        assert!(is_over_backup_limit(&large), "{large}");
+
+        let little = Some(3 * GIB + DISK_RESERVE_BYTES);
+        assert_eq!(backup_limit(Some(GIB), little, 2), Ok(3 * GIB / 2));
+        for bytes in [Some(2 * GIB), Some(5 * GIB)] {
+            let full = backup_limit(bytes, little, 2).unwrap_err();
+            assert!(full.contains("free disk space"), "{full}");
+            assert!(!is_over_backup_limit(&full), "{full}");
+        }
+        assert!(backup_limit(None, Some(DISK_RESERVE_BYTES), 1).is_err());
+
+        let hit = "Backup exceeded the 4096 MiB total size limit.".to_owned();
+        assert!(is_over_backup_limit(&explain_backup_size(hit, 4 * GIB)));
+        assert_eq!(
+            explain_backup_size("engine error".into(), 1),
+            "engine error"
+        );
     }
 
     #[test]

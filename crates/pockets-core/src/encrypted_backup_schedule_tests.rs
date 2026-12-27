@@ -48,7 +48,7 @@ fn failures_are_retried_after_growing_waits() {
         (1, HOUR),
         (2, 2 * HOUR),
         (5, 16 * HOUR),
-        (6, DAY),
+        (HOPELESS, DAY),
         (400, DAY),
     ] {
         let after = |elapsed| {
@@ -61,6 +61,18 @@ fn failures_are_retried_after_growing_waits() {
         assert!(!after(wait - 1), "{failures}");
         assert!(after(wait), "{failures}");
     }
+}
+
+#[test]
+fn a_pocket_over_the_limit_is_tried_only_daily() {
+    let retried_after = |err: String| {
+        let mut record = record(|r| (r.failures, r.last_failure) = (1, Some(NOW)));
+        record.failed(err);
+        (1..=24).find(|hours| record.is_due(NOW + hours * HOUR))
+    };
+    let large = crate::data_snapshots::backup_limit(Some(u64::MAX), None, 1).unwrap_err();
+    assert_eq!(retried_after(large), Some(24));
+    assert_eq!(retried_after("The drive is full.".to_owned()), Some(1));
 }
 
 #[test]

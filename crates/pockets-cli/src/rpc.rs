@@ -463,8 +463,8 @@ struct SetLanArgs {
 }
 
 /// Runs work in its own task, so that closing or reloading the page that asked
-/// for it cannot abandon an update halfway.
-async fn run_to_completion<T: Send + 'static>(
+/// for it cannot abandon an update or restore halfway.
+pub(crate) async fn run_to_completion<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {
     tokio::spawn(work)
@@ -1070,13 +1070,27 @@ async fn dispatch_lifecycle(
                     allow_empty: args.allow_empty,
                 },
             };
-            to_json(project_lifecycle::recover_project(ctx, args.id, from).await?)
+            let ctx = ctx.clone();
+            to_json(
+                run_to_completion(async move {
+                    project_lifecycle::recover_project(&ctx, args.id, from).await
+                })
+                .await?,
+            )
         }
         "restore_project_data_snapshot" => {
             let args: RestoreDataSnapshotArgs = parse_args(body)?;
+            let ctx = ctx.clone();
             to_json(
-                project_lifecycle::restore_project_data_snapshot(ctx, args.id, args.snapshot_id)
-                    .await?,
+                run_to_completion(async move {
+                    project_lifecycle::restore_project_data_snapshot(
+                        &ctx,
+                        args.id,
+                        args.snapshot_id,
+                    )
+                    .await
+                })
+                .await?,
             )
         }
         "project_runtime_settings" => {
@@ -1631,5 +1645,43 @@ mod tests {
             .expect("worker task did not panic or overflow")
         });
         assert!(outcome.is_err(), "non-existent project should return Err");
+    }
+
+    /// The page asking for these can be closed at any time.
+    #[tokio::test]
+    async fn an_abandoned_restore_request_still_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(dir.path().to_path_buf());
+        let id = "0".repeat(32);
+        let snapshot = "a".repeat(32);
+        let backups = dir.path().join("backups").join(&id);
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join(format!("{snapshot}.tar")), vec![0u8; 1024]).unwrap();
+        let busy = std::fs::File::create(dir.path().join(pockets_core::LIFECYCLE_LOCK)).unwrap();
+        busy.lock().unwrap();
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+        let request = dispatch(
+            &ctx,
+            "restore_project_data_snapshot",
+            json!({ "id": id, "snapshotId": snapshot }),
+            false,
+            None,
+        );
+        let page = tokio::time::timeout(std::time::Duration::from_millis(500), request).await;
+        assert!(page.is_err(), "it should be waiting: {page:?}");
+        assert_eq!(
+            tasks(),
+            before + 1,
+            "the restore was abandoned with its page"
+        );
+        drop(busy);
+        while tasks() > before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }

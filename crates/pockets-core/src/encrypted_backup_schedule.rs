@@ -2,7 +2,7 @@
 //! out their old automatic backups, and reading everything back once a month.
 //!
 //! Every outcome is saved, so that a backup cannot fail unnoticed, and a
-//! failed one waits longer each time, because each attempt stops the Pocket.
+//! failed one waits longer each time, because an attempt can stop the Pocket.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -34,6 +34,9 @@ const DAY: u64 = 24 * HOUR;
 const CHECK_EVERY: u64 = 30 * DAY;
 /// A drive may be away for a few days before its owner is warned.
 const OVERDUE: u64 = 3 * DAY;
+
+/// This many failures wait a whole day.
+const HOPELESS: u32 = 6;
 
 /// Leaves Pockets time to start after the computer does.
 const FIRST_TICK: Duration = Duration::from_secs(120);
@@ -136,6 +139,19 @@ impl Record {
             (_, _, Some(succeeded)) => at_least(DAY, succeeded, now),
             _ => true,
         }
+    }
+
+    /// Explains an attempt that was already counted as failed.
+    fn failed(&mut self, err: String) {
+        if crate::data_snapshots::is_over_backup_limit(&err) {
+            // Trying again within hours cannot help, and may stop the Pocket.
+            self.failures = self.failures.max(HOPELESS);
+        }
+        self.problem = Some(if err == BACKUP_EXPORT_CANCELLED {
+            "The last automatic backup was cancelled.".to_owned()
+        } else {
+            err
+        });
     }
 
     fn is_overdue(&self, now: u64) -> bool {
@@ -404,13 +420,7 @@ async fn back_up_automatically(ctx: &AppContext, id: &str, stop: &CancelToken) {
                 record.problem = before.problem;
             })
         }
-        Err(err) => set_record(ctx, id, |record| {
-            record.problem = Some(if err == BACKUP_EXPORT_CANCELLED {
-                "The last automatic backup was cancelled.".to_owned()
-            } else {
-                err
-            });
-        }),
+        Err(err) => set_record(ctx, id, |record| record.failed(err)),
     };
     if let Err(err) = recorded {
         eprintln!("automatic backup: {err}");

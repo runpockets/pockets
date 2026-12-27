@@ -2134,8 +2134,16 @@ async fn handle_backup_download(
     // Transfer ownership of temp file cleanup to ResponseBody::temp_file.
     guard.disarm();
     let mut response = Response::builder();
-    if let Some(warning) = export.restart_warning.as_deref() {
-        response = response.header(BACKUP_WARNING_HEADER, encode_warning_header(warning));
+    let warnings: Vec<_> = export
+        .restart_warning
+        .into_iter()
+        .chain(export.note)
+        .collect();
+    if !warnings.is_empty() {
+        response = response.header(
+            BACKUP_WARNING_HEADER,
+            encode_warning_header(&warnings.join(" ")),
+        );
     }
     response
         .status(StatusCode::OK)
@@ -2189,7 +2197,7 @@ async fn handle_backup_upload(
         }
     };
     let temp = staging.join(format!("pockets-import-{}.tar", Uuid::new_v4().simple()));
-    let _guard = StagingFileGuard::new(temp.clone());
+    let guard = StagingFileGuard::new(temp.clone());
     if let Err(err) = stream_body_to_temp_file(body, &temp, MAX_BACKUP_ARCHIVE_BYTES).await {
         return match err {
             UploadStreamError::Empty => json_response(
@@ -2207,25 +2215,33 @@ async fn handle_backup_upload(
             }
         };
     }
-    let outcome = match target {
-        BackupUpload::Add => project_lifecycle::add_pocket_from_backup(ctx, &temp, display_name)
-            .await
-            .map(|added| json!(added)),
-        BackupUpload::Recover(id) => {
-            let from = project_lifecycle::RecoverFrom::Backup {
-                path: temp.clone(),
-                display_name,
-            };
-            project_lifecycle::recover_project(ctx, id, from)
-                .await
-                .map(|result| json!(result))
+    let ctx = ctx.clone();
+    let outcome = crate::rpc::run_to_completion(async move {
+        // The upload has to outlive the page that sent it.
+        let _guard = guard;
+        match target {
+            BackupUpload::Add => {
+                project_lifecycle::add_pocket_from_backup(&ctx, &temp, display_name)
+                    .await
+                    .map(|added| json!(added))
+            }
+            BackupUpload::Recover(id) => {
+                let from = project_lifecycle::RecoverFrom::Backup {
+                    path: temp.clone(),
+                    display_name,
+                };
+                project_lifecycle::recover_project(&ctx, id, from)
+                    .await
+                    .map(|result| json!(result))
+            }
+            BackupUpload::Restore(id) => {
+                project_lifecycle::restore_project_data_from_path(&ctx, id, &temp, display_name)
+                    .await
+                    .map(|result| json!(result))
+            }
         }
-        BackupUpload::Restore(id) => {
-            project_lifecycle::restore_project_data_from_path(ctx, id, &temp, display_name)
-                .await
-                .map(|result| json!(result))
-        }
-    };
+    })
+    .await;
     match outcome {
         Ok(result) => json_response(StatusCode::OK, json!({ "ok": true, "result": result })),
         Err(error) => json_response(
@@ -3232,5 +3248,73 @@ mod tests {
             "cancel RPC must await export cleanup before returning"
         );
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_the_page_does_not_abandon_a_restore() {
+        use tokio::io::AsyncWriteExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = AppContext::new(temp.path().to_path_buf());
+        let token = load_or_create_session_token(&ctx).unwrap();
+        let example =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-pocket");
+        let mut project = pockets_core::source::import_project(&ctx.store(), &example).unwrap();
+        project.built_image_id = Some(format!("sha256:{}", "a".repeat(64)));
+        project.phase = pockets_core::projects::Phase::Installed;
+        ctx.store().save(&project).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let options = DaemonOptions {
+            port: 0,
+            dev_origin: None,
+            public_url: None,
+            enable_tailscale: false,
+            token: token.clone(),
+            token_from_env: false,
+        };
+        let daemon_ctx = ctx.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run_daemon(daemon_ctx, options, Some(tx)).await;
+        });
+        let port = rx.await.unwrap().port;
+        let staged = || std::fs::read_dir(temp.path().join("tmp")).map_or(0, |dir| dir.count());
+        let settled = async |wanted: usize| {
+            for _ in 0..100 {
+                if staged() == wanted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+
+        // Another process is busy, so the restore has to wait halfway.
+        let busy = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(temp.path().join(pockets_core::LIFECYCLE_LOCK))
+            .unwrap();
+        while busy.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut page = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let body = "x".repeat(2048);
+        let request = format!(
+            "POST /api/projects/{}/backup HTTP/1.1\r\nHost: pockets.localhost:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+            project.id,
+            body.len()
+        );
+        page.write_all(request.as_bytes()).await.unwrap();
+        assert!(settled(1).await, "the upload should be staged");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(page);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(staged(), 1, "the restore was abandoned with its page");
+        drop(busy);
+        assert!(settled(0).await, "a finished restore leaves nothing staged");
+        handle.abort();
     }
 }
