@@ -219,7 +219,9 @@ async fn setting_up_shows_the_key_until_it_is_confirmed() {
 async fn a_backup_is_encrypted_listed_and_read_back_exactly() {
     let s = Setup::new();
     set_up(&s.ctx, &s.drive(), None).await.unwrap();
-    let bytes = noise(3 << 20);
+    // restic's parts vary by repository but never exceed 8 MiB, so a larger
+    // file always has one that did not change.
+    let bytes = noise(12 << 20);
     let first = s.save(&id("a"), "Café, notes: v2", &bytes).await;
     assert!(first >= bytes.len() as u64);
     let mut changed = bytes.clone();
