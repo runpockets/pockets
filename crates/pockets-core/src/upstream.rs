@@ -158,6 +158,12 @@ pub struct UpstreamStatus {
     pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_url: Option<String>,
+    /// The linked folder's own GitHub `origin`, set in Watch mode when it
+    /// differs from the watched `repo`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_repo_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,6 +205,8 @@ impl UpstreamStatus {
             channel: None,
             repo: None,
             repo_url: None,
+            origin_repo: None,
+            origin_repo_url: None,
             branch: None,
             upstream_ref: None,
             local_commit: None,
@@ -1071,6 +1079,8 @@ fn inspect_local_upstream(
         latest_ref: stable.map(|t| t.release.tag),
         repo,
         repo_url,
+        origin_repo: None,
+        origin_repo_url: None,
         branch,
         upstream_ref: Some(upstream_ref),
         local_commit,
@@ -1604,6 +1614,22 @@ fn watched_image_version(store: &Store, project: &Project, slug: &str) -> Option
     .then(|| tag.to_owned())
 }
 
+/// GitHub `origin` of the project's linked folder, unless it is the watched
+/// repository itself. Best-effort: a missing folder, Git or remote is `None`.
+fn own_origin_repo(store: &Store, project: &Project, watched_slug: &str) -> Option<GitHubRepo> {
+    let folder = development::linked_folder(store, &project.id)
+        .ok()
+        .flatten()
+        .filter(|dir| dir.is_dir())?;
+    let git_bin = git::find_git()?;
+    if !is_standalone_git_root(&git_bin, &folder) {
+        return None;
+    }
+    let url = git::run_text(&git_bin, &folder, &["remote", "get-url", "origin"]).ok()?;
+    parse_git_remote_github_repo(&url)
+        .filter(|repo| !repo.display_slug().eq_ignore_ascii_case(watched_slug))
+}
+
 fn evaluate_watched_status(
     store: &Store,
     project: &Project,
@@ -1613,6 +1639,9 @@ fn evaluate_watched_status(
 ) -> Result<UpstreamStatus, String> {
     let mut dirty = false;
     let current_version = Some(project.manifest.metadata.version.clone());
+    let origin = own_origin_repo(store, project, &watch.slug());
+    let origin_repo = origin.as_ref().map(GitHubRepo::display_slug);
+    let origin_repo_url = origin.as_ref().map(GitHubRepo::html_url);
 
     let Some(latest) = watch.cached_latest.clone() else {
         return Ok(UpstreamStatus {
@@ -1620,6 +1649,8 @@ fn evaluate_watched_status(
             mode: Some(UpstreamMode::Watch),
             repo: Some(watch.slug()),
             repo_url: Some(watch.html_url()),
+            origin_repo,
+            origin_repo_url,
             current_version,
             baseline_ref: watch.baseline_ref.clone(),
             fetch_error,
@@ -1694,6 +1725,8 @@ fn evaluate_watched_status(
         mode: Some(UpstreamMode::Watch),
         repo: Some(watch.slug()),
         repo_url: Some(watch.html_url()),
+        origin_repo,
+        origin_repo_url,
         branch: None,
         upstream_ref: None,
         local_commit: if latest.kind == WatchedRefKind::Commit {
@@ -3876,6 +3909,57 @@ mod tests {
         let summary = batch.get(&project.id).expect("watched project in summary");
         assert_eq!(summary.state, UpstreamState::UpdateAvailable);
         assert_eq!(summary.upstream_version.as_deref(), Some("v1.1.0"));
+    }
+
+    #[tokio::test]
+    async fn watched_status_reports_own_github_origin_unless_it_is_the_watched_repo() {
+        let fx = setup_shallow_clone_fixture();
+        let routes = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            "/repos/mealie-recipes/mealie/releases/latest".to_owned(),
+            200,
+            r#"{"tag_name":"v3.0.0","name":"v3.0.0","html_url":"https://github.com/mealie-recipes/mealie/releases/tag/v3.0.0","body":"- Release"}"#
+                .to_owned(),
+        )]));
+        let api_base = spawn_mock_github_api(routes).await;
+
+        // The fixture's origin is a local path, not a GitHub repository.
+        let watched = watch_project_upstream_from_api_base(
+            &fx.ctx,
+            &fx.project.id,
+            "mealie-recipes/mealie",
+            false,
+            &api_base,
+        )
+        .await
+        .expect("watch");
+        assert_eq!(watched.origin_repo, None);
+
+        for (origin, slug) in [
+            (
+                "https://github.com/someone/mealie-pocket.git",
+                Some("someone/mealie-pocket"),
+            ),
+            (
+                "git@github.com:someone/mealie-pocket.git",
+                Some("someone/mealie-pocket"),
+            ),
+            ("https://github.com/Mealie-Recipes/mealie.git", None),
+        ] {
+            git_cmd(&fx.user_dir, &["remote", "set-url", "origin", origin]);
+            let checked =
+                check_project_upstream_from_api_base(&fx.ctx, &fx.project.id, false, &api_base)
+                    .await
+                    .expect("check");
+            assert_eq!(checked.repo.as_deref(), Some("mealie-recipes/mealie"));
+            assert_eq!(checked.origin_repo.as_deref(), slug, "{origin}");
+            assert_eq!(
+                checked.origin_repo_url,
+                slug.map(|s| format!("https://github.com/{s}"))
+            );
+            let acknowledged =
+                acknowledge_project_upstream(&fx.ctx, &fx.project.id).expect("acknowledge");
+            assert_eq!(acknowledged.origin_repo, checked.origin_repo);
+        }
     }
 
     #[tokio::test]

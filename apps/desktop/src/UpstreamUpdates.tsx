@@ -37,6 +37,9 @@ export interface UpstreamStatus {
   mode?: UpstreamMode | null;
   repo?: string | null;
   repoUrl?: string | null;
+  /** The Pocket's own GitHub origin, when it differs from the watched repo. */
+  originRepo?: string | null;
+  originRepoUrl?: string | null;
   branch?: string | null;
   upstreamRef?: string | null;
   localCommit?: string | null;
@@ -704,8 +707,26 @@ export default function UpstreamUpdates({
           className="upstream-body"
           aria-busy={pulling || checking || watchBusy}
         >
+          {isWatch && status.originRepo && (
+            <div className="upstream-source">
+              Your repo:{" "}
+              {safeExternalUrl(status.originRepoUrl) ? (
+                <a
+                  href={safeExternalUrl(status.originRepoUrl)!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="upstream-repo-link"
+                >
+                  {status.originRepo}
+                </a>
+              ) : (
+                <span>{status.originRepo}</span>
+              )}
+            </div>
+          )}
           {hasPrimarySource && (
             <div className="upstream-source">
+              {isWatch && "Watching: "}
               {safeExternalUrl(status.repoUrl) ? (
                 <a
                   href={safeExternalUrl(status.repoUrl)!}

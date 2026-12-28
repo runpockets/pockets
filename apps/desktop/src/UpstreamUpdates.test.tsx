@@ -547,6 +547,57 @@ describe("UpstreamUpdates", () => {
     expect(await screen.findByText("runpockets/coinkiwi")).toBeTruthy();
   });
 
+  it("links both the Pocket's own repo and the watched repo", async () => {
+    const watched: UpstreamStatus = {
+      state: "upToDate",
+      mode: "watch",
+      repo: "mealie-recipes/mealie",
+      repoUrl: "https://github.com/mealie-recipes/mealie",
+      originRepo: "someone/mealie-pocket",
+      originRepoUrl: "https://github.com/someone/mealie-pocket",
+      ahead: 0,
+      behind: 0,
+      localDirty: false,
+    };
+    invokeMock.mockResolvedValue(watched);
+    const { unmount } = render(
+      <UpstreamUpdates projectId="p1" built={false} workingDigest="digest" />,
+    );
+    fireEvent.click(await screen.findByText("Updates"));
+
+    const own = await screen.findByRole("link", {
+      name: "someone/mealie-pocket",
+    });
+    expect(own.getAttribute("href")).toBe(
+      "https://github.com/someone/mealie-pocket",
+    );
+    expect(own.parentElement?.textContent).toBe(
+      "Your repo: someone/mealie-pocket",
+    );
+    const upstream = screen.getByRole("link", {
+      name: "mealie-recipes/mealie",
+    });
+    expect(upstream.getAttribute("href")).toBe(
+      "https://github.com/mealie-recipes/mealie",
+    );
+    expect(upstream.parentElement?.textContent).toBe(
+      "Watching: mealie-recipes/mealie",
+    );
+    unmount();
+
+    invokeMock.mockResolvedValue({
+      ...watched,
+      originRepo: null,
+      originRepoUrl: null,
+    });
+    render(
+      <UpstreamUpdates projectId="p1" built={false} workingDigest="digest" />,
+    );
+    fireEvent.click(await screen.findByText("Updates"));
+    await screen.findByRole("link", { name: "mealie-recipes/mealie" });
+    expect(screen.queryByText(/Your repo/)).toBeNull();
+  });
+
   it("formats inline Markdown in upstream release notes without raw markers", async () => {
     invokeMock.mockResolvedValueOnce({
       state: "updateAvailable",

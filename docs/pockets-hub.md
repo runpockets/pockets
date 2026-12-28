@@ -144,7 +144,7 @@ Use this when upstream publishes official container images or Compose files (or 
 1. Import the app via **New pocket → GitHub → Create wrapper** (or **Import Compose**) with **Watch upstream repository for updates** checked.
 2. Adapt `pocket.yaml` and `compose.yaml` to pin the upstream image tag, and include root `README.md` + `LICENSE`.
 3. Initialize Git and push the lightweight wrapper folder to its own GitHub repository (`origin`), publish a stable release, then submit it via **Submit to Pockets Hub**.
-4. Your explicit **Watch upstream** configuration continues to take precedence over `origin` even after publishing (and can be configured or changed any time under **Updates → Watch upstream repo…**). When upstream ships a new release, upgrade your pinned tag, bump `metadata.version`, push and publish a new stable release.
+4. Your explicit **Watch upstream** configuration continues to take precedence over `origin` even after publishing (and can be configured or changed any time under **Updates → Watch upstream repo…**). **Updates** links to both: **Your repo** (`origin`) and **Watching** (upstream). When upstream ships a new release, upgrade your pinned tag, bump `metadata.version`, push and publish a new stable release.
 
 ## Testing a custom catalog locally
 
