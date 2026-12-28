@@ -1652,7 +1652,19 @@ export default function App() {
                           }}
                           previewApiAccess={preview.apiAccess}
                           previewApis={selectedProject.manifest.previewApis}
-                          building={catalog.buildingProjectId !== null}
+                          building={
+                            catalog.buildingProjectId !== null ||
+                            Boolean(catalog.queuedProjectIds?.length)
+                          }
+                          buildingName={
+                            catalog.buildingProjectId === selectedProject.id ||
+                            catalog.queuedProjectIds?.length
+                              ? undefined
+                              : catalog.projects.find(
+                                  (project) =>
+                                    project.id === catalog.buildingProjectId,
+                                )?.manifest.metadata.name
+                          }
                           sidebarCollapsed={layout.sidebarCollapsed}
                           previewCollapsed={layout.previewCollapsed}
                           onToggleSidebar={toggleSidebar}

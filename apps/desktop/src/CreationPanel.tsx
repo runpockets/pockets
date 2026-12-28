@@ -386,6 +386,45 @@ function LiveUpdateProgress({ status }: { status: BuildStatus | null }) {
   );
 }
 
+/** A build waiting for the one build slot. */
+interface QueuedBuild {
+  project: Project;
+  openAfter: boolean;
+  withoutSnapshot: boolean;
+}
+
+const lowerFirst = (text: string) => text[0].toLowerCase() + text.slice(1);
+
+function QueuedNotice({
+  name,
+  kind,
+  waitingFor,
+  onCancel,
+}: {
+  name: string;
+  kind: "update" | "build";
+  waitingFor: string | null;
+  onCancel: () => void;
+}) {
+  const text = waitingFor
+    ? `Queued · waiting for ${waitingFor} to finish`
+    : "Queued";
+  return (
+    <div className="creation-queued">
+      <span className="creation-queued-text" role="status" title={text}>
+        {text}
+      </span>
+      <button
+        type="button"
+        aria-label={`Cancel queued ${kind} for ${name}`}
+        onClick={onCancel}
+      >
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 export interface ServiceStatusView {
   name: string;
   state:
@@ -464,6 +503,8 @@ export interface PocketCatalog {
   loading: boolean;
   error: string | null;
   buildingProjectId: string | null;
+  /** Pockets waiting for their turn to build, in order. */
+  queuedProjectIds?: string[];
 }
 
 function restoreMessage(result: RestoreSnapshotResult): string {
@@ -793,6 +834,19 @@ export default function CreationPanel({
   const [filterQuery, setFilterQuery] = useState("");
   const [listing, setListing] = useState(true);
   const [activeBuild, setActiveBuild] = useState<ActiveBuild | null>(null);
+  // Each card keeps its last result once another Pocket starts building.
+  const [settledBuilds, setSettledBuilds] = useState<
+    Record<string, ActiveBuild>
+  >({});
+  // A run lasts from its click until its follow-up work (refetch, chained
+  // open) settles. The refs mirror the state so two clicks in one tick can
+  // never start two runs.
+  const [buildRun, setBuildRun] = useState<{ id: string; name: string } | null>(
+    null,
+  );
+  const buildRunRef = useRef(false);
+  const [buildQueue, setBuildQueue] = useState<QueuedBuild[]>([]);
+  const buildQueueRef = useRef<QueuedBuild[]>([]);
   // Lifecycle status per built project, plus the one lifecycle operation
   // allowed across the panel at a time and its error.
   const [statuses, setStatuses] = useState<
@@ -904,20 +958,36 @@ export default function CreationPanel({
   const buildTimerRef = useRef<number | null>(null);
   // Same idea for lifecycle statuses: bumped by every authoritative write and
   // bulk load so older bulk results cannot clobber fresher command results.
-  const statusSeqRef = useRef(0);
+  // Kept per Pocket: a build and a Start or Stop can run side by side, and one
+  // Pocket's result must not discard another's read.
+  const statusSeqRef = useRef<Record<string, number>>({});
 
   const buildRunning = activeBuild?.running === true;
   const stoppingAll = stoppingAllIds.length > 0;
   const lifecycleRunning = lifecycle !== null || stoppingAll;
-  const busy =
+  // Blocks everything, builds included.
+  const dataBusy =
     listing ||
-    buildRunning ||
-    lifecycleRunning ||
     deleting ||
     resetting ||
     restoringData ||
     exportingDataId !== null ||
     tailscaleBusyId !== null;
+  // Native keeps Start and Stop responsive during a build, so a build blocks
+  // them only on the Pocket being built.
+  const lifecycleBusy = dataBusy || lifecycleRunning;
+  // Everything else (backups, settings, source changes, delete) also waits for
+  // builds, including queued ones.
+  const busy = lifecycleBusy || buildRunning || buildQueue.length > 0;
+
+  // Lets a build's chained open wait for a Start or Stop on another Pocket.
+  const lifecycleRunningRef = useRef(false);
+  const lifecycleWaitersRef = useRef<(() => void)[]>([]);
+  useEffect(() => {
+    lifecycleRunningRef.current = lifecycleRunning;
+    if (lifecycleRunning) return;
+    for (const resume of lifecycleWaitersRef.current.splice(0)) resume();
+  }, [lifecycleRunning]);
 
   const stopPolling = useCallback(() => {
     if (buildTimerRef.current !== null) {
@@ -1012,10 +1082,14 @@ export default function CreationPanel({
   }, []);
 
   const listSeqRef = useRef(0);
+  const listingSeqRef = useRef(0);
 
   const refresh = useCallback(
     async (silent = false) => {
       const seq = ++listSeqRef.current;
+      // Tracked apart from `seq`: a silent refetch may supersede this one, and
+      // must not leave the panel listing forever.
+      const listingSeq = silent ? null : ++listingSeqRef.current;
       if (!silent) setListing(true);
       try {
         const value = await invoke<Project[]>("list_projects");
@@ -1033,7 +1107,7 @@ export default function CreationPanel({
           setProjects({ status: "error", message: errorMessage(err) });
         }
       } finally {
-        if (!silent && listSeqRef.current === seq) setListing(false);
+        if (listingSeqRef.current === listingSeq) setListing(false);
       }
     },
     [loadThumbs],
@@ -1070,31 +1144,38 @@ export default function CreationPanel({
       loading: listing,
       error: projects.status === "error" ? projects.message : null,
       buildingProjectId: activeBuild?.running === true ? activeBuild.id : null,
+      ...(buildQueue.length > 0 && {
+        queuedProjectIds: buildQueue.map((entry) => entry.project.id),
+      }),
     };
     const signature = JSON.stringify(catalog);
     if (signature === publishedSignatureRef.current) return;
     publishedSignatureRef.current = signature;
     onCatalogChangeRef.current?.(catalog);
-  }, [projects, statuses, listing, activeBuild]);
+  }, [projects, statuses, listing, activeBuild, buildQueue]);
 
-  // Unmount: invalidate any in-flight build and status reads and stop the
-  // build-log interval.
+  // Unmount: invalidate any in-flight build and stop the build-log interval.
   useEffect(
     () => () => {
       buildSeqRef.current += 1;
-      statusSeqRef.current += 1;
       stopPolling();
     },
     [stopPolling],
   );
 
+  const bumpStatusSeq = useCallback((id: string) => {
+    const seq = (statusSeqRef.current[id] ?? 0) + 1;
+    statusSeqRef.current[id] = seq;
+    return seq;
+  }, []);
+
   /** Authoritative status write that invalidates older bulk reads. */
   const applyStatus = useCallback(
     (id: string, entry: LoadState<PocketStatus>) => {
-      statusSeqRef.current += 1;
+      bumpStatusSeq(id);
       setStatuses((current) => ({ ...current, [id]: entry }));
     },
-    [],
+    [bumpStatusSeq],
   );
 
   const loadStatus = useCallback(
@@ -1110,32 +1191,38 @@ export default function CreationPanel({
   );
 
   /** Bulk status refresh for built projects; each record fails on its own. */
-  const refreshStatuses = useCallback(async (ids: string[], silent = false) => {
-    if (ids.length === 0) return;
-    const seq = ++statusSeqRef.current;
-    if (!silent) {
+  const refreshStatuses = useCallback(
+    async (ids: string[], silent = false) => {
+      if (ids.length === 0) return;
+      const seqs = ids.map(bumpStatusSeq);
+      if (!silent) {
+        setStatuses((current) => {
+          const next = { ...current };
+          for (const id of ids) next[id] = { status: "loading" };
+          return next;
+        });
+      }
+      const results = await Promise.allSettled(
+        ids.map((id) => invoke<PocketStatus>("project_status", { id })),
+      );
+      // Skip any Pocket that a command result (or newer load) superseded.
+      const fresh = ids.map(
+        (id, index) => statusSeqRef.current[id] === seqs[index],
+      );
       setStatuses((current) => {
         const next = { ...current };
-        for (const id of ids) next[id] = { status: "loading" };
+        results.forEach((result, index) => {
+          if (!fresh[index]) return;
+          next[ids[index]] =
+            result.status === "fulfilled"
+              ? { status: "ready", value: result.value }
+              : { status: "error", message: errorMessage(result.reason) };
+        });
         return next;
       });
-    }
-    const results = await Promise.allSettled(
-      ids.map((id) => invoke<PocketStatus>("project_status", { id })),
-    );
-    // An authoritative command result (or newer load) superseded this read.
-    if (seq !== statusSeqRef.current) return;
-    setStatuses((current) => {
-      const next = { ...current };
-      results.forEach((result, index) => {
-        next[ids[index]] =
-          result.status === "fulfilled"
-            ? { status: "ready", value: result.value }
-            : { status: "error", message: errorMessage(result.reason) };
-      });
-      return next;
-    });
-  }, []);
+    },
+    [bumpStatusSeq],
+  );
 
   /**
    * Open as one action: `start_project` starts if needed and waits for the
@@ -1355,6 +1442,7 @@ export default function CreationPanel({
       setLifecycleError((current) =>
         current && current.id === project.id ? null : current,
       );
+      setSettledBuilds(({ [project.id]: _retried, ...others }) => others);
       setActiveBuild({
         id: project.id,
         running: true,
@@ -1430,6 +1518,16 @@ export default function CreationPanel({
               }
             : current,
         );
+        setSettledBuilds((current) => ({
+          ...current,
+          [project.id]: {
+            id: project.id,
+            running: false,
+            status,
+            error,
+            previousSnapshotId: project.lastSnapshot?.id,
+          },
+        }));
       };
 
       try {
@@ -1447,6 +1545,11 @@ export default function CreationPanel({
         // are what the Live card shows, and the panel-level line covers this
         // page in the meantime. A settled-or-superseded run never opens: a
         // failed build or a newer operation leaves the record where it is.
+        if (openAfter && lifecycleRunningRef.current) {
+          await new Promise<void>((resume) =>
+            lifecycleWaitersRef.current.push(resume),
+          );
+        }
         if (openAfter && seq === buildSeqRef.current) {
           await startAndOpen(
             project.id,
@@ -1473,6 +1576,115 @@ export default function CreationPanel({
     [loadStatus, refresh, runtimeReady, startAndOpen, stopPolling],
   );
 
+  const updateQueue = useCallback(
+    (change: (queue: QueuedBuild[]) => QueuedBuild[]) => {
+      buildQueueRef.current = change(buildQueueRef.current);
+      setBuildQueue(buildQueueRef.current);
+    },
+    [],
+  );
+
+  const cancelQueuedBuild = useCallback(
+    (id: string) =>
+      updateQueue((queue) => queue.filter((entry) => entry.project.id !== id)),
+    [updateQueue],
+  );
+
+  /** Holds the one build slot while `work` runs. */
+  const withBuildSlot = useCallback(
+    async (project: Project, work: () => Promise<void>) => {
+      buildRunRef.current = true;
+      setBuildRun({ id: project.id, name: project.manifest.metadata.name });
+      try {
+        await work();
+      } finally {
+        buildRunRef.current = false;
+        setBuildRun(null);
+      }
+    },
+    [],
+  );
+
+  /** Builds now, or queues behind the build that is already running. */
+  const requestBuild = useCallback(
+    (project: Project, openAfter: boolean, withoutSnapshot = false) => {
+      if (buildRunRef.current || buildQueueRef.current.length > 0) {
+        updateQueue((queue) =>
+          queue.some((entry) => entry.project.id === project.id)
+            ? queue
+            : [...queue, { project, openAfter, withoutSnapshot }],
+        );
+        return;
+      }
+      void withBuildSlot(project, () =>
+        runBuild(project, openAfter, withoutSnapshot),
+      );
+    },
+    [runBuild, updateQueue, withBuildSlot],
+  );
+
+  /** Starts the queue's first build, unless it no longer applies. */
+  const startQueuedBuild = useCallback(
+    (entry: QueuedBuild) =>
+      withBuildSlot(entry.project, async () => {
+        const { id } = entry.project;
+        const seq = buildSeqRef.current;
+        let project: Project | undefined = entry.project;
+        try {
+          const latest = await invoke<Project[]>("list_projects");
+          project = latest.find((candidate) => candidate.id === id);
+        } catch {
+          // Native validates the build again, so the queued record will do.
+        }
+        // Unmounted, or cancelled while re-reading.
+        if (seq !== buildSeqRef.current) return;
+        if (!buildQueueRef.current.includes(entry)) return;
+        cancelQueuedBuild(id);
+        if (
+          project === undefined ||
+          project.readyToBuild === false ||
+          (isBuilt(project) &&
+            !entry.withoutSnapshot &&
+            !hasPendingChanges(project) &&
+            project.unsyncedChanges !== true &&
+            project.imageUpdatePending !== true)
+        ) {
+          // Deleted, blocked or already up to date: the card says which.
+          await refresh(true);
+          return;
+        }
+        await runBuild(
+          project,
+          entry.openAfter && !isBuilt(project),
+          entry.withoutSnapshot,
+        );
+      }),
+    [cancelQueuedBuild, refresh, runBuild, withBuildSlot],
+  );
+
+  // Advance the queue whenever the slot is free. It holds while something that
+  // replaces or copies data is running or being confirmed, and while the next
+  // Pocket is starting or stopping.
+  const nextBuild = buildQueue[0];
+  const queueHeld =
+    !runtimeReady ||
+    deleting ||
+    resetting ||
+    restoringData ||
+    exportingDataId !== null ||
+    deleteTarget !== null ||
+    resetTarget !== null ||
+    restoreTarget !== null ||
+    exportTarget !== null ||
+    (nextBuild !== undefined &&
+      (lifecycle?.id === nextBuild.project.id ||
+        stoppingAllIds.includes(nextBuild.project.id)));
+  useEffect(() => {
+    if (nextBuild === undefined || buildRun !== null || queueHeld) return;
+    if (buildRunRef.current) return;
+    void startQueuedBuild(nextBuild);
+  }, [nextBuild, buildRun, queueHeld, startQueuedBuild]);
+
   const handleBuild = useCallback(
     (project: Project, openAfter: boolean) => {
       if (openAfter) {
@@ -1489,15 +1701,15 @@ export default function CreationPanel({
             actionLabel: "build & start",
             proceed: () => {
               setMemoryWarning(null);
-              void runBuild(project, true);
+              requestBuild(project, true);
             },
           });
           return;
         }
       }
-      void runBuild(project, openAfter);
+      requestBuild(project, openAfter);
     },
-    [getOtherRunningContext, runBuild, runtimeOverview, usageByProject],
+    [getOtherRunningContext, requestBuild, runtimeOverview, usageByProject],
   );
 
   const runRestart = useCallback(
@@ -2159,22 +2371,26 @@ export default function CreationPanel({
     const poll = async () => {
       if (cancelled) return;
       attempts += 1;
-      const seq = statusSeqRef.current;
+      const seqs = ids.map((id) => statusSeqRef.current[id]);
       const results = await Promise.allSettled(
         ids.map((id) => invoke<PocketStatus>("project_status", { id })),
       );
-      if (cancelled || seq !== statusSeqRef.current) return;
-      let stillStarting = false;
+      if (cancelled) return;
+      const fresh = ids.map(
+        (id, index) => statusSeqRef.current[id] === seqs[index],
+      );
+      // A superseded read says nothing, so that Pocket is asked again.
+      const stillStarting = results.some(
+        (result, index) =>
+          !fresh[index] ||
+          result.status === "rejected" ||
+          (result.value.state === "running" && !result.value.ready),
+      );
       setStatuses((current) => {
         const next = { ...current };
         results.forEach((result, index) => {
-          if (result.status === "fulfilled") {
+          if (fresh[index] && result.status === "fulfilled") {
             next[ids[index]] = { status: "ready", value: result.value };
-            if (result.value.state === "running" && !result.value.ready) {
-              stillStarting = true;
-            }
-          } else {
-            stillStarting = true;
           }
         });
         return next;
@@ -2433,131 +2649,188 @@ export default function CreationPanel({
     return sum === null || bytes === null ? null : sum + bytes;
   }, 0);
 
+  const projectName = (id: string | null) =>
+    allProjects.find((project) => project.id === id)?.manifest.metadata.name ??
+    "another Pocket";
+  /** Why this Pocket's blocked actions are unavailable, when it can be named. */
+  const blockedReason = (id?: string): string | null => {
+    const buildingId = buildRunning ? activeBuild.id : null;
+    if (buildingId !== null || buildQueue.length > 0) {
+      if (buildQueue.length > 0) {
+        return "Available when all queued updates finish";
+      }
+      return buildingId === id
+        ? "Available when this update finishes"
+        : `Available when ${projectName(buildingId)} finishes updating`;
+    }
+    if (exportingDataId !== null) {
+      return exportingDataId === id
+        ? "Available when this backup finishes"
+        : `Available when ${projectName(exportingDataId)} finishes backing up`;
+    }
+    return null;
+  };
+  const queueInfo = (id: string): { waitingFor: string | null } | null => {
+    const index = buildQueue.findIndex((entry) => entry.project.id === id);
+    if (index === -1) return null;
+    if (index > 0) {
+      return {
+        waitingFor: buildQueue[index - 1].project.manifest.metadata.name,
+      };
+    }
+    return {
+      waitingFor:
+        buildRun !== null && buildRun.id !== id ? buildRun.name : null,
+    };
+  };
+
   // The one card renderer, used on both catalog pages and in the workspace
   // portal. In the workspace it focuses on Installed app lifecycle, history,
   // technical details, and delete without duplicating the project title.
-  const card = (project: Project, inWorkspace = false) => (
-    <ProjectCard
-      project={project}
-      inWorkspace={inWorkspace}
-      thumb={inWorkspace ? null : (thumbs[project.id] ?? null)}
-      onEnlargeThumb={
-        thumbs[project.id] === null
-          ? undefined
-          : () => {
-              enlargeReturnFocusRef.current =
-                document.activeElement instanceof HTMLElement
-                  ? document.activeElement
-                  : null;
-              setEnlarged({
-                projectId: project.id,
-                name: project.manifest.metadata.name,
-                dataUrl: thumbs[project.id]!.dataUrl,
-                capturedAt: thumbs[project.id]!.capturedAt,
-              });
-            }
-      }
-      editedFromName={editedFromName(project)}
-      build={activeBuild && activeBuild.id === project.id ? activeBuild : null}
-      status={statuses[project.id]}
-      usage={usageByProject?.[project.id] ?? null}
-      usageByProject={usageByProject}
-      storage={storageByProject?.[project.id] ?? null}
-      storageRefreshing={storageRefreshing}
-      onRefreshStorage={onRefreshStorage}
-      otherRunningContext={getOtherRunningContext()}
-      runtimeOverview={runtimeOverview}
-      cpuCores={cpuCores ?? null}
-      operation={
-        lifecycle && lifecycle.id === project.id
-          ? lifecycle.operation
-          : stoppingAllIds.includes(project.id)
-            ? "stopping"
+  const card = (project: Project, inWorkspace = false) => {
+    const queued = queueInfo(project.id);
+    return (
+      <ProjectCard
+        project={project}
+        inWorkspace={inWorkspace}
+        thumb={inWorkspace ? null : (thumbs[project.id] ?? null)}
+        onEnlargeThumb={
+          thumbs[project.id] === null
+            ? undefined
+            : () => {
+                enlargeReturnFocusRef.current =
+                  document.activeElement instanceof HTMLElement
+                    ? document.activeElement
+                    : null;
+                setEnlarged({
+                  projectId: project.id,
+                  name: project.manifest.metadata.name,
+                  dataUrl: thumbs[project.id]!.dataUrl,
+                  capturedAt: thumbs[project.id]!.capturedAt,
+                });
+              }
+        }
+        editedFromName={editedFromName(project)}
+        build={
+          // A queued retry replaces the last result.
+          queued
+            ? null
+            : activeBuild && activeBuild.id === project.id
+              ? activeBuild
+              : (settledBuilds[project.id] ?? null)
+        }
+        queued={queued}
+        onCancelQueued={cancelQueuedBuild}
+        status={statuses[project.id]}
+        usage={usageByProject?.[project.id] ?? null}
+        usageByProject={usageByProject}
+        storage={storageByProject?.[project.id] ?? null}
+        storageRefreshing={storageRefreshing}
+        onRefreshStorage={onRefreshStorage}
+        otherRunningContext={getOtherRunningContext()}
+        runtimeOverview={runtimeOverview}
+        cpuCores={cpuCores ?? null}
+        operation={
+          lifecycle && lifecycle.id === project.id
+            ? lifecycle.operation
+            : stoppingAllIds.includes(project.id)
+              ? "stopping"
+              : null
+        }
+        startingOnly={
+          lifecycle !== null &&
+          lifecycle.id === project.id &&
+          lifecycle.operation === "starting" &&
+          !lifecycle.openAfterStart
+        }
+        operationError={
+          lifecycleError && lifecycleError.id === project.id
+            ? lifecycleError
             : null
-      }
-      startingOnly={
-        lifecycle !== null &&
-        lifecycle.id === project.id &&
-        lifecycle.operation === "starting" &&
-        !lifecycle.openAfterStart
-      }
-      operationError={
-        lifecycleError && lifecycleError.id === project.id
-          ? lifecycleError
-          : null
-      }
-      onDismissOperationError={() =>
-        setLifecycleError((current) =>
-          current && current.id === project.id ? null : current,
-        )
-      }
-      busy={busy}
-      runtimeReady={runtimeReady}
-      onBuild={handleBuild}
-      onSkipSnapshot={handleAskSkipSnapshot}
-      onOpen={handleOpen}
-      onStart={handleStart}
-      onStop={handleStop}
-      onRestart={handleRestart}
-      onAskDelete={handleAskDelete}
-      onExportData={handleAskExportData}
-      onCancelExportData={handleCancelExportData}
-      onAskRestoreData={handleAskRestoreData}
-      onAskResetData={handleAskResetData}
-      exportingData={exportingDataId === project.id}
-      cancellingExport={cancellingExportId === project.id}
-      restoreCount={restoreCount}
-      dataFeedback={
-        dataFeedback && dataFeedback.id === project.id ? dataFeedback : null
-      }
-      onDismissDataFeedback={() =>
-        setDataFeedback((current) =>
-          current && current.id === project.id ? null : current,
-        )
-      }
-      lan={lan}
-      tailscaleBusy={tailscaleBusyId === project.id}
-      tailscaleError={
-        tailscaleError && tailscaleError.id === project.id
-          ? tailscaleError.message
-          : null
-      }
-      onDismissTailscaleError={() =>
-        setTailscaleError((current) =>
-          current && current.id === project.id ? null : current,
-        )
-      }
-      tailscaleReport={tailscaleReport}
-      onCheckTailscale={() => void handleCheckTailscale()}
-      onToggleTailscale={(target, enabled) =>
-        void handleToggleTailscale(target, enabled)
-      }
-      onShowTailscaleQr={handleShowTailscaleQr}
-      onSelectProject={inWorkspace ? undefined : onSelectProject}
-      // A successful source restore lands new working digests: refetch the
-      // catalog and statuses in place (no remount, so in-flight builds and
-      // dialogs survive) and the card's Update affordance reappears from the
-      // fresh data.
-      onRestored={handleRefreshAll}
-      upstream={upstreamByProject?.[project.id] ?? null}
-      onUpstreamStatusChange={onUpstreamStatusChange}
-      onRecovered={(projectId, result) => {
-        applyStatus(projectId, { status: "ready", value: result.status });
-        onRefreshStorage?.();
-        // The rebuilt images and new engine are part of the record.
-        void refresh(true);
-      }}
-      onSnapshotRestored={(projectId, result) => {
-        applyStatus(projectId, { status: "ready", value: result.status });
-        setDataFeedback({
-          id: projectId,
-          tone: "ok",
-          message: restoreMessage(result),
-        });
-        onRefreshStorage?.();
-      }}
-    />
-  );
+        }
+        onDismissOperationError={() =>
+          setLifecycleError((current) =>
+            current && current.id === project.id ? null : current,
+          )
+        }
+        busy={busy}
+        lifecycleBusy={
+          lifecycleBusy || (buildRunning && activeBuild.id === project.id)
+        }
+        buildBusy={
+          dataBusy ||
+          buildRun?.id === project.id ||
+          lifecycle?.id === project.id ||
+          stoppingAllIds.includes(project.id)
+        }
+        blockedReason={blockedReason(project.id)}
+        runtimeReady={runtimeReady}
+        onBuild={handleBuild}
+        onSkipSnapshot={handleAskSkipSnapshot}
+        onOpen={handleOpen}
+        onStart={handleStart}
+        onStop={handleStop}
+        onRestart={handleRestart}
+        onAskDelete={handleAskDelete}
+        onExportData={handleAskExportData}
+        onCancelExportData={handleCancelExportData}
+        onAskRestoreData={handleAskRestoreData}
+        onAskResetData={handleAskResetData}
+        exportingData={exportingDataId === project.id}
+        cancellingExport={cancellingExportId === project.id}
+        restoreCount={restoreCount}
+        dataFeedback={
+          dataFeedback && dataFeedback.id === project.id ? dataFeedback : null
+        }
+        onDismissDataFeedback={() =>
+          setDataFeedback((current) =>
+            current && current.id === project.id ? null : current,
+          )
+        }
+        lan={lan}
+        tailscaleBusy={tailscaleBusyId === project.id}
+        tailscaleError={
+          tailscaleError && tailscaleError.id === project.id
+            ? tailscaleError.message
+            : null
+        }
+        onDismissTailscaleError={() =>
+          setTailscaleError((current) =>
+            current && current.id === project.id ? null : current,
+          )
+        }
+        tailscaleReport={tailscaleReport}
+        onCheckTailscale={() => void handleCheckTailscale()}
+        onToggleTailscale={(target, enabled) =>
+          void handleToggleTailscale(target, enabled)
+        }
+        onShowTailscaleQr={handleShowTailscaleQr}
+        onSelectProject={inWorkspace ? undefined : onSelectProject}
+        // A successful source restore lands new working digests: refetch the
+        // catalog and statuses in place (no remount, so in-flight builds and
+        // dialogs survive) and the card's Update affordance reappears from the
+        // fresh data.
+        onRestored={handleRefreshAll}
+        upstream={upstreamByProject?.[project.id] ?? null}
+        onUpstreamStatusChange={onUpstreamStatusChange}
+        onRecovered={(projectId, result) => {
+          applyStatus(projectId, { status: "ready", value: result.status });
+          onRefreshStorage?.();
+          // The rebuilt images and new engine are part of the record.
+          void refresh(true);
+        }}
+        onSnapshotRestored={(projectId, result) => {
+          applyStatus(projectId, { status: "ready", value: result.status });
+          setDataFeedback({
+            id: projectId,
+            tone: "ok",
+            message: restoreMessage(result),
+          });
+          onRefreshStorage?.();
+        }}
+      />
+    );
+  };
 
   const controls = (pageProjects.length > 0 || filterQuery !== "") && (
     <div className="catalog-tools">
@@ -2579,11 +2852,12 @@ export default function CreationPanel({
           aria-label={stoppingAll ? "Stopping all…" : "Stop all pockets"}
           disabled={busy || !runtimeReady || stoppableProjects.length === 0}
           title={
-            stoppableProjects.length === 0
+            blockedReason() ??
+            (stoppableProjects.length === 0
               ? "No running Pockets to stop"
               : `Stop all ${stoppableProjects.length} running Pocket${
                   stoppableProjects.length === 1 ? "" : "s"
-                }`
+                }`)
           }
           onClick={() => void handleStopAll()}
         >
@@ -2659,6 +2933,13 @@ export default function CreationPanel({
               STARTING_NOTE}
           </p>
         )}
+        {page === "live" &&
+          stoppableProjects.length > 0 &&
+          blockedReason() !== null && (
+            <p className="hint creation-stop-all-note">
+              Stop all: {lowerFirst(blockedReason() ?? "")}.
+            </p>
+          )}
         {stopAllError !== null && (
           <div className="error-row">
             <p className="error">{stopAllError}</p>
@@ -3018,10 +3299,10 @@ export default function CreationPanel({
                 <button
                   type="button"
                   className="creation-delete"
-                  disabled={busy || !runtimeReady}
+                  disabled={dataBusy || !runtimeReady}
                   onClick={() => {
                     handleCloseSkipSnapshot();
-                    void runBuild(skipSnapshotTarget, false, true);
+                    requestBuild(skipSnapshotTarget, false, true);
                   }}
                 >
                   Update without a snapshot
@@ -3191,6 +3472,8 @@ function ProjectCard({
   onEnlargeThumb,
   editedFromName,
   build,
+  queued,
+  onCancelQueued,
   status,
   usage,
   usageByProject,
@@ -3205,6 +3488,9 @@ function ProjectCard({
   operationError,
   onDismissOperationError,
   busy,
+  lifecycleBusy,
+  buildBusy,
+  blockedReason,
   runtimeReady,
   onBuild,
   onSkipSnapshot,
@@ -3261,6 +3547,9 @@ function ProjectCard({
    */
   editedFromName?: string;
   build: ActiveBuild | null;
+  /** Set while this Pocket waits for the build slot. */
+  queued: { waitingFor: string | null } | null;
+  onCancelQueued: (id: string) => void;
   status: LoadState<PocketStatus> | undefined;
   usage: PocketUsage | null;
   usageByProject?: Record<string, PocketUsage>;
@@ -3278,7 +3567,14 @@ function ProjectCard({
     message: string;
   } | null;
   onDismissOperationError: () => void;
+  /** Blocks backups, settings, source changes and delete. */
   busy: boolean;
+  /** Blocks Open, Start and Stop. */
+  lifecycleBusy: boolean;
+  /** Blocks starting or queueing this Pocket's build. */
+  buildBusy: boolean;
+  /** Says when actions blocked by `busy` return, if it is worth saying. */
+  blockedReason: string | null;
   runtimeReady: boolean;
   /**
    * Runs the build for this card. `openAfter` is what the card decides, not
@@ -3480,6 +3776,7 @@ function ProjectCard({
   const stoppedUpdate =
     built &&
     canBuild &&
+    queued === null &&
     build?.running !== true &&
     project.lastSnapshot?.updateStopped
       ? project.lastSnapshot
@@ -3490,14 +3787,14 @@ function ProjectCard({
   const stopped = statusValue?.state === "stopped";
   // Open needs a trustworthy status like the Hello Pocket controls; native
   // Start/Open validate readiness themselves.
-  const canOpen = !busy && runtimeReady && statusValue !== null;
-  const canStart = !busy && runtimeReady && stopped;
+  const canOpen = !lifecycleBusy && runtimeReady && statusValue !== null;
+  const canStart = !lifecycleBusy && runtimeReady && stopped;
   const showStart = stopped || startingOnly;
   // Native Stop validates container ownership itself, so it stays available
   // even when status inspection failed (e.g. an unsafe or missing port
   // mapping) and the container is known to be Pockets-owned.
   const canStop =
-    !busy &&
+    !lifecycleBusy &&
     runtimeReady &&
     (running === true || degraded === true || status?.status === "error");
   // Live cards show update progress in the footer. The header still
@@ -3665,7 +3962,7 @@ function ProjectCard({
   // what is waiting, plus the button that applies it. A local change is
   // applied by the card's own Update; an upstream-only update is reviewed
   // under Manage.
-  const showUpdateBanner = hasWaitingUpdate && !liveUpdate;
+  const showUpdateBanner = hasWaitingUpdate && !liveUpdate && queued === null;
   const showInstalledActions = built && !liveUpdate;
   const showPullEstimate =
     canEstimatePull &&
@@ -3698,7 +3995,7 @@ function ProjectCard({
       type="button"
       className={className}
       disabled={
-        busy ||
+        buildBusy ||
         !runtimeReady ||
         project.readyToBuild === false ||
         (built && !hasChanges)
@@ -3844,6 +4141,9 @@ function ProjectCard({
               >
                 Delete pocket…
               </button>
+              {blockedReason && (
+                <p className="creation-menu-note">{blockedReason}</p>
+              )}
             </>
           )}
         </div>
@@ -4178,7 +4478,7 @@ function ProjectCard({
               <button
                 type="button"
                 disabled={
-                  busy || !runtimeReady || project.readyToBuild === false
+                  buildBusy || !runtimeReady || project.readyToBuild === false
                 }
                 onClick={() => onSkipSnapshot(project)}
               >
@@ -4338,6 +4638,14 @@ function ProjectCard({
 
         <div className="creation-command-row">
           {liveUpdate && <LiveUpdateProgress status={liveUpdate.status} />}
+          {queued && (
+            <QueuedNotice
+              name={metadata.name}
+              kind={built ? "update" : "build"}
+              waitingFor={queued.waitingFor}
+              onCancel={() => onCancelQueued(project.id)}
+            />
+          )}
           {live &&
             runtimeReady &&
             running &&
@@ -4401,6 +4709,7 @@ function ProjectCard({
                 </button>
               )}
               {canBuild &&
+                queued === null &&
                 !liveUpdate &&
                 !bannerHostsBuild &&
                 renderBuildButton(
@@ -4474,6 +4783,12 @@ function ProjectCard({
             one place to change settings or run backups and resets. */}
         {inWorkspace && (
           <div className="creation-card-disclosures">
+            {blockedReason && (
+              <p className="hint creation-blocked-note" role="status">
+                Settings, backups and source changes:{" "}
+                {lowerFirst(blockedReason)}.
+              </p>
+            )}
             {built && (
               <LanShare
                 key={project.id}

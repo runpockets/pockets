@@ -164,6 +164,7 @@ export default function ExternalWorkspace({
   previewApiAccess,
   previewApis,
   building,
+  buildingName,
   sidebarCollapsed,
   previewCollapsed,
   onToggleSidebar,
@@ -193,6 +194,8 @@ export default function ExternalWorkspace({
   previewApiAccess: PreviewApiAccess;
   previewApis?: PreviewApi[];
   building: boolean;
+  /** The Pocket being built, when it is not this one. */
+  buildingName?: string;
   sidebarCollapsed: boolean;
   previewCollapsed: boolean;
   onToggleSidebar: () => void;
@@ -599,6 +602,15 @@ export default function ExternalWorkspace({
         )}
         <div className="external-workspace-section">
           <h2>Develop in your coding tool</h2>
+          {building && (
+            <p className="hint" role="status">
+              Folder and runtime changes are available when{" "}
+              {buildingName
+                ? `${buildingName} finishes updating`
+                : "updates finish"}
+              .
+            </p>
+          )}
           <DevelopmentPanel
             projectId={projectId}
             disabled={building}

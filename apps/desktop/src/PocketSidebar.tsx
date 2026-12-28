@@ -441,31 +441,37 @@ export default function PocketSidebar({
           ? "Local update ready (image version changed)"
           : "Local update ready (saved source changes)"
       : undefined;
-    const updateCue = hasUpdateBlocker
+    const updateCue = catalog.queuedProjectIds?.includes(project.id)
       ? {
-          label: "· update blocked",
+          label: "· queued",
           toneClass: "pocket-sidebar-update--local",
-          title: blockerTitle,
+          title: "Waiting for another Pocket to finish updating",
         }
-      : showLocalUpdate && hasUpstreamUpdate
+      : hasUpdateBlocker
         ? {
-            label: "· local & upstream",
+            label: "· update blocked",
             toneClass: "pocket-sidebar-update--local",
-            title: `${localTitle} · ${upstreamTitle}`,
+            title: blockerTitle,
           }
-        : showLocalUpdate
+        : showLocalUpdate && hasUpstreamUpdate
           ? {
-              label: "· local update",
+              label: "· local & upstream",
               toneClass: "pocket-sidebar-update--local",
-              title: localTitle,
+              title: `${localTitle} · ${upstreamTitle}`,
             }
-          : hasUpstreamUpdate
+          : showLocalUpdate
             ? {
-                label: "· upstream update",
-                toneClass: "pocket-sidebar-update--upstream",
-                title: upstreamTitle,
+                label: "· local update",
+                toneClass: "pocket-sidebar-update--local",
+                title: localTitle,
               }
-            : null;
+            : hasUpstreamUpdate
+              ? {
+                  label: "· upstream update",
+                  toneClass: "pocket-sidebar-update--upstream",
+                  title: upstreamTitle,
+                }
+              : null;
     return (
       <button
         type="button"
