@@ -94,6 +94,10 @@ Use a trusted network. Anyone on the subnet can connect, and the Pocket is respo
 
 **Turn off LAN sharing** disconnects clients. Stopping the Pocket pauses sharing until it starts again. Closing the browser leaves sharing on. Restarting the daemon or detecting a change to the selected interface, IP or subnet ends approval. Turn sharing off before moving between networks that could use identical addresses.
 
+### Open a Pocket to people outside your network
+
+Use your own Cloudflare account to give a Pocket a public address with email sign-in. Visitors need only a browser. See [Open a Pocket with Cloudflare](docs/public-access-cloudflare.md).
+
 ---
 
 ## CLI Quick Reference
