@@ -2993,12 +2993,11 @@ describe("CreationPanel page modes", () => {
       ).getByRole("button", { name: "Stop and export" }),
     );
 
-    // While exporting, the Export button is disabled and Cancel export is available.
-    const exportingBtn = within(dataDetails).getByRole<HTMLButtonElement>(
-      "button",
-      { name: "Exporting…" },
-    );
-    expect(exportingBtn.disabled).toBe(true);
+    // While exporting, progress replaces the Export button and Cancel export is available.
+    within(dataDetails).getByText("Backing up…");
+    expect(
+      within(dataDetails).queryByRole("button", { name: "Export backup…" }),
+    ).toBeNull();
     const cancelBtn = within(dataDetails).getByRole<HTMLButtonElement>(
       "button",
       { name: "Cancel export" },

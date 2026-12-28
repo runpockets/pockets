@@ -366,22 +366,110 @@ function LiveUpdateProgress({ status }: { status: BuildStatus | null }) {
         : "Finishing update…";
   const detail = pull ? formatPullSummary(pull) : active && status.step;
   return (
+    <LiveProgress
+      phase={phase}
+      elapsedSecs={status?.elapsedSecs}
+      detail={detail}
+      title={pull && detail ? `${pull.image} · ${detail}` : undefined}
+    />
+  );
+}
+
+/** Spinner, what is happening, how long it has taken, and one quiet detail. */
+function LiveProgress({
+  phase,
+  elapsedSecs,
+  detail,
+  title,
+}: {
+  phase: string;
+  elapsedSecs?: number | null;
+  detail?: string | false | null;
+  title?: string;
+}) {
+  return (
     <div className="live-update-progress">
       <Spinner />
       <span role="status">{phase}</span>
-      {typeof status?.elapsedSecs === "number" && (
+      {typeof elapsedSecs === "number" && (
         <span className="live-update-elapsed">
-          {formatElapsedSecs(status.elapsedSecs)}
+          {formatElapsedSecs(elapsedSecs)}
         </span>
       )}
       {detail && (
-        <span
-          className="live-update-detail"
-          title={pull ? `${pull.image} · ${detail}` : detail}
-        >
+        <span className="live-update-detail" title={title ?? detail}>
           {detail}
         </span>
       )}
+    </div>
+  );
+}
+
+/** A backup being exported from this page. */
+interface BackupRun {
+  id: string;
+  startedAt: number;
+  /** The Pocket's status when it began: the copy itself stops the Pocket. */
+  status: LoadState<PocketStatus> | undefined;
+  cancelling: boolean;
+}
+
+function goesOffline(run: BackupRun): boolean {
+  return !(
+    run.status?.status === "ready" && run.status.value.state === "stopped"
+  );
+}
+
+/** The engine reports no steps for a backup, so the time is counted here. */
+function BackupProgress({ run, detail }: { run: BackupRun; detail?: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <LiveProgress
+      phase={run.cancelling ? "Cancelling backup…" : "Backing up…"}
+      elapsedSecs={(now - run.startedAt) / 1000}
+      detail={detail}
+    />
+  );
+}
+
+/** How a data action ended, shown on the Pocket it ran for. */
+interface DataFeedback {
+  tone: "ok" | "error";
+  message: string;
+  /** A finished backup names its file, so it stays until dismissed. */
+  keep?: boolean;
+}
+
+function DataFeedbackNote({
+  feedback,
+  onDismiss,
+}: {
+  feedback: DataFeedback;
+  onDismiss: () => void;
+}) {
+  if (feedback.tone === "ok" && !feedback.keep) {
+    return (
+      <p className="hint" role="status">
+        {feedback.message}
+      </p>
+    );
+  }
+  const failed = feedback.tone === "error";
+  return (
+    <div className="error-row">
+      <p
+        className={failed ? "error" : "creation-backup-saved"}
+        role={failed ? "alert" : "status"}
+      >
+        {feedback.message}
+      </p>
+      <button type="button" className="error-dismiss" onClick={onDismiss}>
+        Dismiss
+      </button>
     </div>
   );
 }
@@ -900,16 +988,21 @@ export default function CreationPanel({
   );
   const skipSnapshotReturnFocusRef = useRef<HTMLElement | null>(null);
   const exportReturnFocusRef = useRef<HTMLElement | null>(null);
-  const [exportingDataId, setExportingDataId] = useState<string | null>(null);
-  const [cancellingExportId, setCancellingExportId] = useState<string | null>(
-    null,
-  );
+  const [backupRun, setBackupRun] = useState<BackupRun | null>(null);
+  const exportingDataId = backupRun?.id ?? null;
   const [restoreCount, setRestoreCount] = useState(0);
-  const [dataFeedback, setDataFeedback] = useState<{
-    id: string;
-    tone: "ok" | "error";
-    message: string;
-  } | null>(null);
+  // Kept per Pocket, so one Pocket's result never hides another's.
+  const [dataFeedback, setDataFeedback] = useState<
+    Record<string, DataFeedback>
+  >({});
+  const showDataFeedback = useCallback(
+    (id: string, feedback: DataFeedback | null) =>
+      setDataFeedback((current) => {
+        const { [id]: _previous, ...rest } = current;
+        return feedback ? { ...rest, [id]: feedback } : rest;
+      }),
+    [],
+  );
   const lan = useLanShares(
     projects.status === "ready" && projects.value.length > 0,
     lifecycle !== null,
@@ -1829,13 +1922,19 @@ export default function CreationPanel({
     }
   }, [lifecycleError, statuses]);
 
-  // Auto-dismiss non-error data feedback banners (e.g. "Backup saved…") after
-  // a short delay. Errors stay visible until resolved or manually dismissed so
-  // users always have time to read and copy them.
+  // Clear passing notes (e.g. "Backup export cancelled.") after a short delay.
+  // Errors and finished backups stay until dismissed, so there is always time
+  // to read and copy them.
   useEffect(() => {
-    if (!dataFeedback || dataFeedback.tone === "error") return;
+    const passing = ([, feedback]: [string, DataFeedback]) =>
+      feedback.tone === "ok" && !feedback.keep;
+    if (!Object.entries(dataFeedback).some(passing)) return;
     const timer = window.setTimeout(() => {
-      setDataFeedback(null);
+      setDataFeedback((current) =>
+        Object.fromEntries(
+          Object.entries(current).filter((entry) => !passing(entry)),
+        ),
+      );
     }, 12_000);
     return () => window.clearTimeout(timer);
   }, [dataFeedback]);
@@ -1927,47 +2026,42 @@ export default function CreationPanel({
 
   const handleExportData = useCallback(
     async (project: Project, whole = false) => {
-      setExportingDataId(project.id);
-      setCancellingExportId(null);
-      setDataFeedback(null);
-      let shouldRefreshStatus = false;
+      setBackupRun({
+        id: project.id,
+        startedAt: Date.now(),
+        status: statuses[project.id],
+        cancelling: false,
+      });
+      showDataFeedback(project.id, null);
       try {
         const savedName = await invoke<string | null>("export_project_data", {
           id: project.id,
           ...(whole ? { contents: "whole" } : {}),
         });
-        if (savedName !== null) {
-          setDataFeedback({
-            id: project.id,
-            tone: "ok",
-            message: whole
-              ? `Whole Pocket saved to ${savedName}. It contains your secrets, so keep it somewhere private.`
-              : `Backup saved to ${savedName}.`,
-          });
-        } else {
-          shouldRefreshStatus = true;
-          setDataFeedback({
-            id: project.id,
-            tone: "ok",
-            message: "Backup export cancelled.",
-          });
-        }
+        showDataFeedback(
+          project.id,
+          savedName === null
+            ? { tone: "ok", message: "Backup export cancelled." }
+            : {
+                tone: "ok",
+                keep: true,
+                message: whole
+                  ? `Whole Pocket saved to ${savedName}. It contains your secrets, so keep it somewhere private.`
+                  : `Backup saved to ${savedName}.`,
+              },
+        );
       } catch (err) {
-        shouldRefreshStatus = true;
-        setDataFeedback({
-          id: project.id,
+        showDataFeedback(project.id, {
           tone: "error",
           message: errorMessage(err),
         });
       } finally {
-        if (shouldRefreshStatus) {
-          await loadStatus(project.id);
-        }
-        setExportingDataId(null);
-        setCancellingExportId(null);
+        // A read during the copy saw the Pocket stopped, so always ask again.
+        await loadStatus(project.id);
+        setBackupRun(null);
       }
     },
-    [loadStatus],
+    [loadStatus, showDataFeedback, statuses],
   );
 
   const isStopped = (id: string) => {
@@ -2039,17 +2133,15 @@ export default function CreationPanel({
 
   const handleCancelExportData = useCallback(
     async (project: Project) => {
-      if (exportingDataId !== project.id || cancellingExportId === project.id) {
-        return;
-      }
-      setCancellingExportId(project.id);
+      if (backupRun?.id !== project.id || backupRun.cancelling) return;
+      setBackupRun({ ...backupRun, cancelling: true });
       try {
         await invoke("cancel_export_project_data", { id: project.id });
       } catch {
         // Best effort: the export call itself reports any real failure.
       }
     },
-    [cancellingExportId, exportingDataId],
+    [backupRun],
   );
 
   const handleAskResetData = useCallback((project: Project) => {
@@ -2075,15 +2167,14 @@ export default function CreationPanel({
     const target = resetTarget;
     setResetting(true);
     setResetError(null);
-    setDataFeedback(null);
+    showDataFeedback(target.id, null);
     try {
       const status = await invoke<PocketStatus>("reset_project_data", {
         id: target.id,
       });
       applyStatus(target.id, { status: "ready", value: status });
       setResetTarget(null);
-      setDataFeedback({
-        id: target.id,
+      showDataFeedback(target.id, {
         tone: "ok",
         message:
           "Data reset. A fresh volume will be created the next time this Pocket starts.",
@@ -2098,7 +2189,14 @@ export default function CreationPanel({
     } finally {
       setResetting(false);
     }
-  }, [applyStatus, loadStatus, onRefreshStorage, resetTarget, resetting]);
+  }, [
+    applyStatus,
+    loadStatus,
+    onRefreshStorage,
+    resetTarget,
+    resetting,
+    showDataFeedback,
+  ]);
 
   useEffect(() => {
     if (resetTarget === null) return;
@@ -2132,7 +2230,7 @@ export default function CreationPanel({
     const target = restoreTarget;
     setRestoringData(true);
     setRestoreDataError(null);
-    setDataFeedback(null);
+    showDataFeedback(target.id, null);
     try {
       const result = await invoke<RestoreSnapshotResult | null>(
         "restore_project_data",
@@ -2151,8 +2249,7 @@ export default function CreationPanel({
       applyStatus(target.id, { status: "ready", value: result.status });
       setRestoreCount((count) => count + 1);
       setRestoreTarget(null);
-      setDataFeedback({
-        id: target.id,
+      showDataFeedback(target.id, {
         tone: "ok",
         message: restoreMessage(result),
       });
@@ -2166,7 +2263,14 @@ export default function CreationPanel({
     } finally {
       setRestoringData(false);
     }
-  }, [applyStatus, loadStatus, onRefreshStorage, restoreTarget, restoringData]);
+  }, [
+    applyStatus,
+    loadStatus,
+    onRefreshStorage,
+    restoreTarget,
+    restoringData,
+    showDataFeedback,
+  ]);
 
   useEffect(() => {
     if (restoreTarget === null) return;
@@ -2634,6 +2738,9 @@ export default function CreationPanel({
 
   // Keep the cards in one keyed list so moving between sections preserves
   // focus, local state and in-flight work. Never count an unknown status as stopped.
+  // The copy stops the Pocket for a moment. Its card stays where it was.
+  const shownStatus = (id: string) =>
+    backupRun?.id === id ? backupRun.status : statuses[id];
   const groups: Record<LiveGroup, Project[]> = {
     running: [],
     other: [],
@@ -2641,7 +2748,7 @@ export default function CreationPanel({
   };
   if (page === "live") {
     for (const project of visiblePageProjects) {
-      groups[liveGroup(statuses[project.id], runtimeReady)].push(project);
+      groups[liveGroup(shownStatus(project.id), runtimeReady)].push(project);
     }
   }
   const memoryTotal = groups.running.reduce<number | null>((sum, project) => {
@@ -2667,6 +2774,22 @@ export default function CreationPanel({
       return exportingDataId === id
         ? "Available when this backup finishes"
         : `Available when ${projectName(exportingDataId)} finishes backing up`;
+    }
+    return null;
+  };
+  /** The same, for the buttons in Data, which wait for more than builds. */
+  const dataBlockedReason = (id: string): string | null => {
+    if (!runtimeReady) return "Available when the container runtime is ready";
+    const reason = blockedReason(id);
+    if (reason !== null) return reason;
+    if (stoppingAll) return "Available when all Pockets have stopped";
+    if (lifecycle !== null) {
+      const name =
+        lifecycle.id === id ? "this Pocket" : projectName(lifecycle.id);
+      return `Available when ${name} finishes ${lifecycle.operation}`;
+    }
+    if (tailscaleBusyId !== null) {
+      return "Available when the Tailscale change finishes";
     }
     return null;
   };
@@ -2721,7 +2844,7 @@ export default function CreationPanel({
         }
         queued={queued}
         onCancelQueued={cancelQueuedBuild}
-        status={statuses[project.id]}
+        status={shownStatus(project.id)}
         usage={usageByProject?.[project.id] ?? null}
         usageByProject={usageByProject}
         storage={storageByProject?.[project.id] ?? null}
@@ -2776,17 +2899,11 @@ export default function CreationPanel({
         onCancelExportData={handleCancelExportData}
         onAskRestoreData={handleAskRestoreData}
         onAskResetData={handleAskResetData}
-        exportingData={exportingDataId === project.id}
-        cancellingExport={cancellingExportId === project.id}
+        backup={backupRun?.id === project.id ? backupRun : null}
+        dataBlockedReason={dataBlockedReason(project.id)}
         restoreCount={restoreCount}
-        dataFeedback={
-          dataFeedback && dataFeedback.id === project.id ? dataFeedback : null
-        }
-        onDismissDataFeedback={() =>
-          setDataFeedback((current) =>
-            current && current.id === project.id ? null : current,
-          )
-        }
+        dataFeedback={dataFeedback[project.id] ?? null}
+        onDismissDataFeedback={() => showDataFeedback(project.id, null)}
         lan={lan}
         tailscaleBusy={tailscaleBusyId === project.id}
         tailscaleError={
@@ -2821,8 +2938,7 @@ export default function CreationPanel({
         }}
         onSnapshotRestored={(projectId, result) => {
           applyStatus(projectId, { status: "ready", value: result.status });
-          setDataFeedback({
-            id: projectId,
+          showDataFeedback(projectId, {
             tone: "ok",
             message: restoreMessage(result),
           });
@@ -3503,8 +3619,8 @@ function ProjectCard({
   onCancelExportData,
   onAskRestoreData,
   onAskResetData,
-  exportingData,
-  cancellingExport,
+  backup,
+  dataBlockedReason,
   dataFeedback,
   restoreCount,
   onDismissDataFeedback,
@@ -3595,9 +3711,11 @@ function ProjectCard({
   onCancelExportData: (project: Project) => void;
   onAskRestoreData: (project: Project) => void;
   onAskResetData: (project: Project) => void;
-  exportingData: boolean;
-  cancellingExport: boolean;
-  dataFeedback: { tone: "ok" | "error"; message: string } | null;
+  /** This Pocket's backup, while it is being exported. */
+  backup: BackupRun | null;
+  /** Why the buttons in Data are off, when it can be named. */
+  dataBlockedReason: string | null;
+  dataFeedback: DataFeedback | null;
   /** Counts restores from a backup file, which add an undo copy. */
   restoreCount: number;
   onDismissDataFeedback: () => void;
@@ -3802,21 +3920,23 @@ function ProjectCard({
   const building = build?.running && !live;
   const header: { word: string; tone: PipTone } = building
     ? { word: "Building", tone: "warn" }
-    : !built
-      ? { word: "Draft", tone: "stopped" }
-      : !runtimeReady
-        ? { word: "Runtime not ready", tone: "warn" }
-        : statusValue === null
-          ? status?.status === "error"
-            ? { word: "Status unavailable", tone: "warn" }
-            : { word: "Checking…", tone: "warn" }
-          : running
-            ? statusValue.ready
-              ? { word: "Running", tone: "ok" }
-              : { word: "Starting", tone: "warn" }
-            : degraded
-              ? { word: "Degraded", tone: "warn" }
-              : { word: "Stopped", tone: "stopped" };
+    : backup
+      ? { word: "Backing up", tone: "warn" }
+      : !built
+        ? { word: "Draft", tone: "stopped" }
+        : !runtimeReady
+          ? { word: "Runtime not ready", tone: "warn" }
+          : statusValue === null
+            ? status?.status === "error"
+              ? { word: "Status unavailable", tone: "warn" }
+              : { word: "Checking…", tone: "warn" }
+            : running
+              ? statusValue.ready
+                ? { word: "Running", tone: "ok" }
+                : { word: "Starting", tone: "warn" }
+              : degraded
+                ? { word: "Degraded", tone: "warn" }
+                : { word: "Stopped", tone: "stopped" };
   // Meta row: only fields this record really carries. No port, no usage
   // counts, no storage figure — the catalog reports none of those.
   const meta: string[] = [];
@@ -3962,7 +4082,8 @@ function ProjectCard({
   // what is waiting, plus the button that applies it. A local change is
   // applied by the card's own Update; an upstream-only update is reviewed
   // under Manage.
-  const showUpdateBanner = hasWaitingUpdate && !liveUpdate && queued === null;
+  const showUpdateBanner =
+    hasWaitingUpdate && !liveUpdate && queued === null && !(live && backup);
   const showInstalledActions = built && !liveUpdate;
   const showPullEstimate =
     canEstimatePull &&
@@ -4235,7 +4356,7 @@ function ProjectCard({
           >
             <span
               className={
-                live && header.tone !== "warn"
+                live && (header.tone !== "warn" || backup)
                   ? "visually-hidden"
                   : "creation-state-label"
               }
@@ -4369,6 +4490,7 @@ function ProjectCard({
       {compact &&
         !showUpdateBanner &&
         !liveUpdate &&
+        !backup &&
         typeof builtAt === "number" && (
           <time
             className="live-built"
@@ -4621,6 +4743,17 @@ function ProjectCard({
           </section>
         )}
 
+        {live &&
+          dataFeedback &&
+          (dataFeedback.keep || dataFeedback.tone === "error") && (
+            <div className="creation-backup-result">
+              <DataFeedbackNote
+                feedback={dataFeedback}
+                onDismiss={onDismissDataFeedback}
+              />
+            </div>
+          )}
+
         {project.readyToBuild === false && (
           <div className="creation-build-blockers" role="status">
             <p className="hint">
@@ -4638,6 +4771,14 @@ function ProjectCard({
 
         <div className="creation-command-row">
           {liveUpdate && <LiveUpdateProgress status={liveUpdate.status} />}
+          {live && backup && (
+            <BackupProgress
+              run={backup}
+              detail={
+                goesOffline(backup) ? "Offline while data is copied" : undefined
+              }
+            />
+          )}
           {queued && (
             <QueuedNotice
               name={metadata.name}
@@ -4711,6 +4852,7 @@ function ProjectCard({
               {canBuild &&
                 queued === null &&
                 !liveUpdate &&
+                !(live && backup) &&
                 !bannerHostsBuild &&
                 renderBuildButton(
                   buildPrimary
@@ -5166,17 +5308,17 @@ function ProjectCard({
                 {built && (
                   <>
                     <div className="creation-data-actions">
-                      {exportingData ? (
+                      {backup ? (
                         <>
-                          <button type="button" disabled>
-                            Exporting…
-                          </button>
+                          <BackupProgress run={backup} />
                           <button
                             type="button"
-                            disabled={cancellingExport}
+                            disabled={backup.cancelling}
                             onClick={() => onCancelExportData(project)}
                           >
-                            {cancellingExport ? "Cancelling…" : "Cancel export"}
+                            {backup.cancelling
+                              ? "Cancelling…"
+                              : "Cancel export"}
                           </button>
                         </>
                       ) : (
@@ -5206,6 +5348,26 @@ function ProjectCard({
                         </>
                       )}
                     </div>
+                    {backup ? (
+                      <p className="hint creation-data-reason">
+                        {goesOffline(backup) &&
+                          "This Pocket is offline while its data is copied, then starts again. "}
+                        Keep Pockets open until the backup finishes.
+                      </p>
+                    ) : (
+                      (busy || !runtimeReady) &&
+                      dataBlockedReason && (
+                        <p className="hint creation-data-reason">
+                          {dataBlockedReason}.
+                        </p>
+                      )
+                    )}
+                    {dataFeedback && (
+                      <DataFeedbackNote
+                        feedback={dataFeedback}
+                        onDismiss={onDismissDataFeedback}
+                      />
+                    )}
                     <PreUpdateSnapshots
                       projectId={project.id}
                       open={dataOpen}
@@ -5237,25 +5399,6 @@ function ProjectCard({
                     </div>
                   </>
                 )}
-                {dataFeedback &&
-                  (dataFeedback.tone === "error" ? (
-                    <div className="error-row">
-                      <p className="error" role="alert">
-                        {dataFeedback.message}
-                      </p>
-                      <button
-                        type="button"
-                        className="error-dismiss"
-                        onClick={onDismissDataFeedback}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  ) : (
-                    <p className="hint" role="status">
-                      {dataFeedback.message}
-                    </p>
-                  ))}
               </div>
             </details>
 

@@ -1404,6 +1404,24 @@ button.creation-card-banner-action:disabled {
   color: var(--text-dim);
 }
 
+.creation-data-reason {
+  margin: 0;
+}
+
+/* The file name can be long and has no spaces to break at. */
+.creation-backup-saved {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.creation-backup-result .error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* Export and Restore as two equal buttons; Reset set apart below. */
 .creation-data-actions {
   display: grid;

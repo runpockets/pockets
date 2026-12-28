@@ -438,12 +438,21 @@ button.live-manage:hover {
   margin-right: calc(var(--stopped-meta-gap) - var(--stopped-cmd-gap));
 }
 [data-live-group="stopped"]
-  :is(.creation-lifecycle, .creation-build-section, .creation-build-blockers) {
+  :is(
+    .creation-lifecycle,
+    .creation-build-section,
+    .creation-build-blockers,
+    .creation-backup-result
+  ) {
   grid-column: 1/-1;
   padding-left: var(--stopped-text-indent);
 }
 [data-live-group="stopped"]
-  :is(.creation-lifecycle, .creation-build-blockers):not(:empty) {
+  :is(
+    .creation-lifecycle,
+    .creation-build-blockers,
+    .creation-backup-result
+  ):not(:empty) {
   margin-top: 10px;
 }
 /* Let long upstream notices ellipsize before pushing Manage, Stop and Visit down. */
