@@ -147,6 +147,17 @@ function manageHost(): HTMLElement {
   return host;
 }
 
+/** Buttons can appear while the list is still loading, and a click on a
+ * disabled one is silently ignored. */
+async function findEnabledButton(
+  scope: Pick<typeof screen, "findByRole">,
+  name: string | RegExp,
+): Promise<HTMLButtonElement> {
+  const button = await scope.findByRole<HTMLButtonElement>("button", { name });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  return button;
+}
+
 afterEach(() => {
   cleanup();
   hosts.splice(0).forEach((host) => host.remove());
@@ -548,7 +559,7 @@ describe("CreationPanel build retry", () => {
       />,
     );
     const manage = within(host);
-    fireEvent.click(await manage.findByRole("button", { name: "Update" }));
+    fireEvent.click(await findEnabledButton(manage, "Update"));
     await act(async () =>
       pending.reject(
         new Error(
@@ -2694,9 +2705,7 @@ describe("CreationPanel page modes", () => {
       // An older result is not news on the card.
       expect(within(card).queryByText(/before this update/)).toBeNull();
 
-      fireEvent.click(
-        await within(card).findByRole("button", { name: /Update/ }),
-      );
+      fireEvent.click(await findEnabledButton(within(card), /Update/));
       const result = await within(card).findByText(expected);
       expect(result.getAttribute("role")).toBe(
         outcome === "failed" ? "alert" : "status",
@@ -4485,7 +4494,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     render(<CreationPanel runtimeReady={true} page="live" />);
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
-    fireEvent.click(await within(card).findByRole("button", { name: "Visit" }));
+    fireEvent.click(await findEnabledButton(within(card), "Visit"));
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("start_project", {
@@ -4529,7 +4538,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     render(<CreationPanel runtimeReady={true} page="live" />);
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
-    fireEvent.click(await within(card).findByRole("button", { name: "Visit" }));
+    fireEvent.click(await findEnabledButton(within(card), "Visit"));
 
     expect(
       await within(card).findByText(
@@ -4581,7 +4590,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     render(<CreationPanel runtimeReady={true} page="live" />);
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
-    fireEvent.click(await within(card).findByRole("button", { name: "Open" }));
+    fireEvent.click(await findEnabledButton(within(card), "Open"));
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("start_project", {
@@ -4740,9 +4749,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
         name: "Installed app",
       });
       fireEvent.click(
-        await within(card).findByRole("button", {
-          name: "Start installed app",
-        }),
+        await findEnabledButton(within(card), "Start installed app"),
       );
       await within(card).findByText(
         /This Pocket needs user-approved storage before starting/,
