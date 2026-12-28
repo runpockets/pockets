@@ -422,6 +422,13 @@ button.live-manage:hover {
   max-width: 32cqi;
   margin-right: calc(var(--stopped-meta-gap) - var(--stopped-cmd-gap));
 }
+/* Shorten the progress text before pushing the buttons onto their own line. */
+[data-live-group="stopped"] .creation-command-row:has(.live-update-progress) {
+  flex-wrap: nowrap;
+  & .creation-card-actions {
+    flex: none;
+  }
+}
 [data-live-group="stopped"] .creation-visit,
 [data-live-group="stopped"] .creation-chat {
   background: transparent;
@@ -512,6 +519,9 @@ button.live-manage:hover {
     .creation-command-row {
     grid-area: 2/1/3/-1;
     margin-top: 10px;
+  }
+  [data-live-group="stopped"] .creation-queued {
+    flex-basis: 100%;
   }
   [data-live-group="stopped"] .creation-card-banner {
     max-width: 45%;
