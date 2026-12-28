@@ -1385,8 +1385,28 @@ async fn whole_pocket_data(
         .map_err(|_| "Checking the backup was interrupted.".to_owned())?
 }
 
-/// Replaces an installed project's data with `source`, keeping what was there
-/// as the undo copy. Returns the skipped volumes and whether a copy was kept.
+/// The import has finished, but a retry must still roll it back if the
+/// metadata cannot be saved. Dropping this leaves the journal intact.
+#[must_use]
+pub(crate) struct PendingRestore {
+    undo: crate::data_snapshots::UndoCopy,
+    undo_saved: bool,
+    skipped_volumes: Vec<String>,
+}
+
+impl PendingRestore {
+    pub(crate) fn commit(self, store: &Store, id: &str) -> Result<(Vec<String>, bool), String> {
+        crate::backup_v2::clear_tx_journal(store, id)?;
+        if self.undo_saved {
+            self.undo.keep();
+        } else {
+            self.undo.discard();
+        }
+        Ok((self.skipped_volumes, self.undo_saved))
+    }
+}
+
+/// Keep the lifecycle lock through commit.
 pub(crate) async fn restore_data_with_runtime(
     store: &Store,
     rt: &crate::engine::ContainerRuntime,
@@ -1394,7 +1414,7 @@ pub(crate) async fn restore_data_with_runtime(
     source: &Path,
     absent: &[String],
     staging_dir: &Path,
-) -> Result<(Vec<String>, bool), String> {
+) -> Result<PendingRestore, String> {
     let undo = crate::data_snapshots::UndoCopy::prepare(store, project)?;
     if project.installed_manifest().is_v2() {
         let plan = compile_installed_plan(
@@ -1415,7 +1435,11 @@ pub(crate) async fn restore_data_with_runtime(
         )
         .await?;
         let skipped = restored.skipped_volumes.into_iter().map(|vol| vol.name);
-        return Ok((skipped.collect(), undo_saved));
+        return Ok(PendingRestore {
+            undo,
+            undo_saved,
+            skipped_volumes: skipped.collect(),
+        });
     }
     let target = managed_target(project, require_built(project)?)?;
     let undo_saved = pocket::restore_project_volume_with_runtime(
@@ -1428,7 +1452,11 @@ pub(crate) async fn restore_data_with_runtime(
         Some(&undo),
     )
     .await?;
-    Ok((Vec::new(), undo_saved))
+    Ok(PendingRestore {
+        undo,
+        undo_saved,
+        skipped_volumes: Vec::new(),
+    })
 }
 
 async fn restore_project_data_locked(
@@ -1448,7 +1476,7 @@ async fn restore_project_data_locked(
     ctx.controller.lan.pause(&id).await;
     let outcome =
         restore_data_with_runtime(&store, &rt, &project, source, absent, &staging_dir).await;
-    let (skipped_volumes, undo_saved) = match outcome {
+    let pending = match outcome {
         Ok(restored) => restored,
         Err(err) => {
             // Validation errors leave a running Pocket and its share intact.
@@ -1460,6 +1488,7 @@ async fn restore_project_data_locked(
         }
     };
     let missing_volumes = crate::recovery::record_restored_volumes(&store, &rt, &project).await?;
+    let (skipped_volumes, undo_saved) = pending.commit(&store, &id)?;
     let mut status = status_for_project_with_runtime(&store, &rt, &project).await?;
     status.tailscale = Some(tailscale::pause_on_stop(&store, &ctx.tailscale_portal, &id).await);
     let file_name = display_name.unwrap_or_else(|| {

@@ -197,6 +197,28 @@ pub(crate) fn record_volumes(
     save_inventory(store, project, &names)
 }
 
+/// Until the installation record commits, a crash can return us to the
+/// previous version. Keep both sets of names. The next inventory check
+/// considers only the installed plan and retires unused names.
+pub(crate) fn record_update_volumes(
+    store: &Store,
+    previous: &Project,
+    next: &Project,
+) -> Result<(), String> {
+    let mut names = Vec::new();
+    for version in [previous, next] {
+        let plan = installed_plan(store, version)?;
+        names.extend(
+            data_volumes(version, plan.as_ref())?
+                .into_iter()
+                .map(|(name, _)| name),
+        );
+    }
+    names.sort();
+    names.dedup();
+    save_inventory(store, next, &names)
+}
+
 pub(crate) fn save_inventory(
     store: &Store,
     project: &Project,
@@ -263,8 +285,7 @@ pub(crate) async fn data_state(
     if volumes.is_empty() {
         return Ok(DataState::None);
     }
-    let destination = destination_store(store, &PocketRuntimeBinding::from_identity(identity))?;
-    let unfinished = backup_v2::read_tx_journal(&destination, &project.id)?.is_some()
+    let unfinished = destination_journal(store, project, identity)?.is_some()
         || backup_v2::read_tx_journal(store, &project.id)?.is_some();
     if unfinished || !missing_volumes(rt, &volumes).await?.is_empty() {
         return Ok(DataState::Missing);
@@ -348,10 +369,66 @@ const DESTINATION_JOURNAL: &str = "recovery-";
 /// archive must survive a failed or interrupted move.
 fn destination_store(store: &Store, binding: &PocketRuntimeBinding) -> Result<Store, String> {
     use sha2::{Digest, Sha256};
-    let identity = serde_json::to_vec(binding).map_err(|e| e.to_string())?;
+    // A context is a mutable alias. Several aliases can reach the same volumes.
+    let identity =
+        serde_json::to_vec(&(binding.engine, &binding.instance_id)).map_err(|e| e.to_string())?;
     let mut destination = store.clone();
     destination.journal_name = format!("{DESTINATION_JOURNAL}{:x}.json", Sha256::digest(identity));
     Ok(destination)
+}
+
+/// Include journals written by versions that hashed the entire binding.
+/// Use the recorded identity, never just the filename, to select a rollback.
+pub(crate) fn destination_journals(
+    store: &Store,
+    id: &str,
+) -> Result<Vec<(Store, backup_v2::LifecycleTransaction)>, String> {
+    crate::projects::validate_project_id(id)?;
+    let mut journals = Vec::new();
+    for entry in std::fs::read_dir(store.root().join(id))
+        .map_err(|e| format!("Cannot check recovery journals: {e}"))?
+    {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(DESTINATION_JOURNAL) || !name.ends_with(".json") {
+            continue;
+        }
+        let mut destination = store.clone();
+        destination.journal_name = name.to_owned();
+        if let Some(tx) = backup_v2::read_tx_journal(&destination, id)? {
+            if tx.project_id != id || tx.binding.is_none() || tx.kind == backup_v2::TxKind::Update {
+                return Err("Cannot verify the interrupted recovery journal.".into());
+            }
+            journals.push((destination, tx));
+        }
+    }
+    Ok(journals)
+}
+
+fn destination_journal(
+    store: &Store,
+    project: &Project,
+    identity: &RuntimeIdentity,
+) -> Result<Option<(Store, backup_v2::LifecycleTransaction)>, String> {
+    let mut found = None;
+    for (destination, tx) in destination_journals(store, &project.id)? {
+        let binding = tx.binding.as_ref().ok_or("Missing recovery engine.")?;
+        if binding.engine != identity.engine {
+            continue;
+        }
+        let (Some(saved), Some(live)) = (&binding.instance_id, &identity.instance_id) else {
+            return Err("Cannot identify the engine for this interrupted recovery.".into());
+        };
+        if saved != live {
+            continue;
+        }
+        binding.verify_against(identity)?;
+        if found.is_some() {
+            return Err("Multiple interrupted recoveries point to this engine.".into());
+        }
+        found = Some((destination, tx));
+    }
+    Ok(found)
 }
 
 /// Recovers `project` onto the engine behind `rt`. Images are prepared first,
@@ -392,6 +469,15 @@ pub(crate) async fn recover_with_runtime<T, G: Future<Output = Result<T, String>
         return Err("This Pocket changed while it was being recovered. Try again.".to_owned());
     }
     let binding = PocketRuntimeBinding::from_identity(identity);
+    // A move commits by saving the destination binding. If killed between
+    // save and journal removal, never replay that rollback on a later move.
+    for (destination, tx) in destination_journals(store, &project.id)? {
+        if tx.binding.as_ref() == Some(&project.effective_runtime_binding())
+            && tx.phase == backup_v2::TxPhase::Applying
+        {
+            backup_v2::clear_tx_journal(&destination, &project.id)?;
+        }
+    }
     // On the same engine startup must see and settle any interrupted
     // restore through the normal journal, even before the final save.
     if project
@@ -402,15 +488,14 @@ pub(crate) async fn recover_with_runtime<T, G: Future<Output = Result<T, String>
         backup_v2::require_recovered(store, &project.id)?;
         return move_data(store, rt, identity, next, source, &volumes, staging_dir).await;
     }
-    let destination = destination_store(store, &binding)?;
-    next.runtime_binding = Some(binding.clone());
-    if let Some(tx) = backup_v2::read_tx_journal(&destination, &project.id)? {
-        if tx.binding.as_ref() != Some(&binding) {
-            return Err("Cannot verify the engine for this interrupted recovery.".into());
-        }
+    if let Some((destination, tx)) = destination_journal(store, project, identity)? {
+        // Use the verified original binding for replay, including its alias.
+        next.runtime_binding = tx.binding.clone();
         backup_v2::recover_transaction(&destination, &next, tx, staging_dir, Some(rt.clone()))
             .await?;
     }
+    let destination = destination_store(store, &binding)?;
+    next.runtime_binding = Some(binding.clone());
     let original = backup_v2::read_tx_journal(store, &project.id)?;
     if let Some(mut tx) = original.clone() {
         // Upgrade legacy journals before changing the binding. If killed
@@ -456,11 +541,11 @@ async fn move_data(
     volumes: &[(String, String)],
     staging_dir: &Path,
 ) -> Result<Recovered, String> {
-    let (skipped_volumes, undo_saved) = match source {
+    let pending = match source {
         RecoverySource::Archive { path, absent } => {
-            restore_data_with_runtime(store, rt, &project, path, absent, staging_dir).await?
+            Some(restore_data_with_runtime(store, rt, &project, path, absent, staging_dir).await?)
         }
-        RecoverySource::Current { .. } => Default::default(),
+        RecoverySource::Current { .. } => None,
     };
     let missing_volumes = missing_volumes(rt, volumes).await?;
     if matches!(source, RecoverySource::Current { allow_empty: false })
@@ -472,6 +557,10 @@ async fn move_data(
     project.runtime_binding = Some(PocketRuntimeBinding::from_identity(identity));
     project.desired_running = false;
     store.save(&project)?;
+    let (skipped_volumes, undo_saved) = match pending {
+        Some(restore) => restore.commit(store, &project.id)?,
+        None => Default::default(),
+    };
     Ok(Recovered {
         project,
         skipped_volumes,

@@ -195,6 +195,16 @@ impl Saved {
             .map(|(id, _)| id)
     }
 
+    /// An unreadable record should surface a backup error, but cannot
+    /// authorize removal. Deleted Pockets can still have schedule entries.
+    fn cleanup_ids(&self, ctx: &AppContext) -> Vec<String> {
+        let store = ctx.store();
+        self.thinned()
+            .filter(|id| store.load(id).is_ok_and(|p| p.built_image_id.is_some()))
+            .cloned()
+            .collect()
+    }
+
     /// While backups may be damaged, an old one could be the only good one.
     fn may_clean_up(&self) -> bool {
         self.check
@@ -287,6 +297,8 @@ pub async fn set_automatic(ctx: &AppContext, id: &str, automatic: bool) -> Resul
         read_location(ctx)?.ok_or(NOT_SET_UP)?;
     }
     {
+        // Serialize changes with the final eligibility check and forget.
+        let _guard = ctx.controller.lifecycle_guard().await?;
         let _one_at_a_time = ctx.encrypted_backups.schedule_file();
         // Choosing again is how an unreadable file is replaced.
         let mut saved = read(ctx).unwrap_or_default();
@@ -297,6 +309,9 @@ pub async fn set_automatic(ctx: &AppContext, id: &str, automatic: bool) -> Resul
             ..Record::default()
         };
         write(ctx, &saved)?;
+        if let Some((Running::CleanUp, give_way)) = &*super::lock(&ctx.encrypted_backups.running) {
+            give_way.cancel();
+        }
     }
     status(ctx).await
 }
@@ -464,7 +479,10 @@ async fn clean_up(ctx: &AppContext, stop: &CancelToken) {
         return;
     };
     let Ok(saved) = read(ctx) else { return };
-    let ids: Vec<_> = saved.thinned().cloned().collect();
+    let ids = saved.cleanup_ids(ctx);
+    if ids.is_empty() || !saved.may_clean_up() {
+        return;
+    }
     // Without a way to save the result, this would repeat every minute.
     if update(ctx, |_| ()).is_err() {
         return;
@@ -475,7 +493,7 @@ async fn clean_up(ctx: &AppContext, stop: &CancelToken) {
         .begin(Running::CleanUp, give_way.clone());
     let cleaned = async {
         let repo = Repository::saved(ctx, Restic::find().await?)?;
-        repo.clean_up(&ids, &give_way, stop).await
+        repo.clean_up(ctx, &ids, &give_way, stop).await
     }
     .await;
     // Unplugging the drive says nothing about the backups on it.
@@ -548,6 +566,7 @@ impl Repository {
     /// backup, so the newest one always stays, however old it is.
     async fn clean_up(
         &self,
+        ctx: &AppContext,
         pocket_ids: &[String],
         give_way: &CancelToken,
         stop: &CancelToken,
@@ -577,19 +596,43 @@ impl Repository {
             _ = give_way.cancelled() => return Ok(CleanedUp::Interrupted),
             checked = self.check_everything() => checked?,
         }
+        // Checking a repository can take hours. Only hold the lifecycle
+        // lock for the final decision and removal, excluding Pocket deletion
+        // and schedule changes until restic has forgotten these exact IDs.
+        let guard = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(CleanedUp::Interrupted),
+            _ = give_way.cancelled() => return Ok(CleanedUp::Interrupted),
+            guard = ctx.controller.lifecycle_guard() => guard?,
+        };
+        let latest = read(ctx)?;
+        if !latest.may_clean_up() || latest.cleanup_ids(ctx) != pocket_ids {
+            return Ok(CleanedUp::Interrupted);
+        }
         let mut forget = vec!["forget"];
         forget.extend(remove.iter().map(String::as_str));
+        let result = self.cleanup_command(&forget, stop).await?;
+        drop(guard);
+        if result == CleanedUp::Interrupted {
+            return Ok(result);
+        }
         // Pruning also removes what an interrupted backup left behind.
-        for args in [&forget[..], &["prune"]] {
-            let mut command = self.command(args);
-            let out = tokio::select! {
-                _ = stop.cancelled() => return Ok(CleanedUp::Interrupted),
-                out = command.output() => out,
-            };
-            let out = out.map_err(|err| format!("restic could not be started: {err}"))?;
-            if !out.status.success() {
-                return Err(self.failure(&out));
-            }
+        self.cleanup_command(&["prune"], stop).await
+    }
+
+    async fn cleanup_command(
+        &self,
+        args: &[&str],
+        stop: &CancelToken,
+    ) -> Result<CleanedUp, String> {
+        let mut command = self.command(args);
+        let out = tokio::select! {
+            _ = stop.cancelled() => return Ok(CleanedUp::Interrupted),
+            out = command.output() => out,
+        };
+        let out = out.map_err(|err| format!("restic could not be started: {err}"))?;
+        if !out.status.success() {
+            return Err(self.failure(&out));
         }
         Ok(CleanedUp::Done)
     }

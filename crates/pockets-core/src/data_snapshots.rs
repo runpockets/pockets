@@ -352,7 +352,7 @@ pub(crate) fn update_finished(store: &Store, project_id: &str) {
 /// The copy of current data a restore saves before replacing it. It doubles as
 /// the restore's own rollback archive, then stays so the owner can undo it.
 pub(crate) struct UndoCopy {
-    protected_rollback: Option<PathBuf>,
+    protected_rollbacks: Vec<PathBuf>,
     pub(crate) binding: crate::engine::PocketRuntimeBinding,
     dir: PathBuf,
     id: String,
@@ -365,14 +365,18 @@ impl UndoCopy {
         let dir = project_backup_dir(store, &project.id)?;
         ensure_private_dir(&backups_root(store))?;
         ensure_private_dir(&dir)?;
+        // An interrupted move to another destination can still need its
+        // rollback even when it is no longer this engine's undo copy.
+        let original =
+            crate::backup_v2::read_tx_journal(&Store::new(store.root().to_owned()), &project.id)?;
+        let protected_rollbacks = crate::recovery::destination_journals(store, &project.id)?
+            .into_iter()
+            .map(|(_, tx)| tx)
+            .chain(original)
+            .filter_map(|tx| tx.rollback_bundle_path)
+            .collect();
         Ok(Self {
-            // During a move the original engine may still need an older
-            // copy, even once it is no longer offered as this engine's undo.
-            protected_rollback: crate::backup_v2::read_tx_journal(
-                &Store::new(store.root().to_owned()),
-                &project.id,
-            )?
-            .and_then(|tx| tx.rollback_bundle_path),
+            protected_rollbacks,
             binding: project.effective_runtime_binding(),
             dir,
             id: Uuid::new_v4().simple().to_string(),
@@ -457,7 +461,7 @@ impl UndoCopy {
             Ok(()) => {
                 for id in older.iter().filter(|id| validate_snapshot_id(id).is_ok()) {
                     let path = self.dir.join(format!("{id}.tar"));
-                    if self.protected_rollback.as_ref() != Some(&path) {
+                    if !self.protected_rollbacks.contains(&path) {
                         let _ = std::fs::remove_file(path);
                     }
                 }

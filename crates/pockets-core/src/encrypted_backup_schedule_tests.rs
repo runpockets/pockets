@@ -217,9 +217,26 @@ async fn times(repo: &Repository, tag: &str) -> Vec<String> {
     all.iter().map(time).collect()
 }
 
-async fn thin(repo: &Repository) -> Result<CleanedUp, String> {
+async fn choose_installed(s: &Setup, digit: &str) {
+    let store = s.ctx.store();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-pocket");
+    let mut project = crate::source::import_project(&store, &example).unwrap();
+    let original = store.root().join(&project.id);
+    project.id = id(digit);
+    std::fs::rename(original, store.root().join(&project.id)).unwrap();
+    project.phase = crate::projects::Phase::Installed;
+    project.built_image_id = Some(format!("sha256:{}", "a".repeat(64)));
+    store.save(&project).unwrap();
+    set_automatic(&s.ctx, &project.id, true).await.unwrap();
+    succeeded(&s.ctx, &project.id, unix_now(), None).unwrap();
+}
+
+async fn thin(s: &Setup, repo: &Repository) -> Result<CleanedUp, String> {
+    if !is_installed(&s.ctx, &id("a")) {
+        choose_installed(s, "a").await;
+    }
     let never = CancelToken::new();
-    repo.clean_up(&[id("a")], &never, &never).await
+    repo.clean_up(&s.ctx, &[id("a")], &never, &never).await
 }
 
 #[tokio::test]
@@ -246,7 +263,7 @@ async fn clean_up_thins_only_old_automatic_backups_of_one_pocket() {
         backup_at(&repo, dir, &[&other, AUTOMATIC], &time).await;
     }
 
-    thin(&repo).await.unwrap();
+    thin(&s, &repo).await.unwrap();
     let kept = times(&repo, &format!("{mine},{AUTOMATIC}")).await;
     let expected = [
         // Six months, the newest of which is a daily one too.
@@ -274,7 +291,7 @@ async fn clean_up_thins_only_old_automatic_backups_of_one_pocket() {
     assert_eq!(times(&repo, &other).await.len(), 2, "another Pocket");
 
     // Again changes nothing, however long the Pocket goes without backups.
-    thin(&repo).await.unwrap();
+    thin(&s, &repo).await.unwrap();
     assert_eq!(times(&repo, &format!("{mine},{AUTOMATIC}")).await, kept);
 }
 
@@ -302,7 +319,7 @@ async fn clean_up_frees_space_and_the_rest_still_reads_back() {
     s.save_automatic(&id("a"), "Notes", &bytes).await;
     // The same day as another one, so the first of the two goes.
     backup_at(&repo, dir, &[&mine, AUTOMATIC], "2025-09-01 11:00:00").await;
-    thin(&repo).await.unwrap();
+    thin(&s, &repo).await.unwrap();
     assert!(stored(()) < 3 << 20, "{}", stored(()));
     let backup = list(&s.ctx).await.unwrap().remove(0);
     assert!(backup.automatic);
@@ -323,7 +340,7 @@ async fn backups_from_a_wrong_clock_never_push_out_new_ones() {
     let tags = [mine.as_str(), "name:Tm90ZXM", &at, AUTOMATIC];
     backup_at(&repo, dir, &tags, "2045-01-01 10:00:00").await;
     s.save_automatic(&id("a"), "Notes", b"today").await;
-    let err = thin(&repo).await;
+    let err = thin(&s, &repo).await;
     assert!(err.unwrap_err().contains("future"));
     assert_eq!(times(&repo, &mine).await.len(), 2);
 }
@@ -437,7 +454,7 @@ async fn damaged_shared_chunks_fail_save_and_preserve_the_only_readable_backup()
         );
     }
     assert!(saved(&s).may_clean_up());
-    let cleanup = thin(&repo).await;
+    let cleanup = thin(&s, &repo).await;
     let left = repo.list().await.unwrap();
     let mut after = 0;
     for b in &left {
@@ -486,9 +503,7 @@ async fn two_to_clean_up(s: &Setup, bytes: usize) -> Repository {
     set_up(&s.ctx, &s.drive(), None).await.unwrap();
     let repo = Repository::open(&s.ctx).unwrap();
     for digit in ["a", "b"] {
-        broken_pocket(s, digit);
-        set_automatic(&s.ctx, &id(digit), true).await.unwrap();
-        succeeded(&s.ctx, &id(digit), unix_now(), None).unwrap();
+        choose_installed(s, digit).await;
         let mine = format!("pocket:{}", id(digit));
         let tags = [mine.as_str(), "name:RGVtbw", "at:1700000000", AUTOMATIC];
         for hour in [10, 11, 12] {
@@ -543,4 +558,66 @@ async fn a_clean_up_gives_way_to_the_owner_before_it_removes_anything() {
     assert_eq!(repo.list().await.unwrap().len(), 6);
     assert!(saved(&s).clean_up_is_due(unix_now()), "still to be done");
     assert_eq!(saved(&s).clean_up_problem, None);
+}
+
+#[tokio::test]
+#[ignore = "requires restic"]
+async fn cleanup_preserves_all_backups_of_a_deleted_pocket() {
+    let s = Setup::new();
+    let repo = two_to_clean_up(&s, 1000).await;
+    let gone = id("a");
+    let tag = format!("pocket:{gone}");
+    let old = times(&repo, &tag).await;
+
+    // Delete after the schedule selected both Pockets. Unlike changing
+    // the schedule, this cannot signal cancellation to the cleanup task.
+    let delete = async {
+        while s.ctx.encrypted_backups.running() != Some(Running::CleanUp) {
+            tokio::task::yield_now().await;
+        }
+        let _guard = s.ctx.controller.lifecycle_guard().await.unwrap();
+        s.ctx.store().remove(&gone).unwrap();
+    };
+    let stop = CancelToken::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(tick(&s.ctx, &stop), delete)
+    })
+    .await
+    .unwrap();
+    assert!(!is_installed(&s.ctx, &gone));
+    assert_eq!(old, times(&repo, &tag).await);
+    assert!(saved(&s).clean_up_is_due(unix_now()));
+
+    // The next pass may still thin the other Pocket.
+    tick(&s.ctx, &stop).await;
+    assert_eq!(old, times(&repo, &tag).await, "thinned deleted Pocket");
+    assert_eq!(times(&repo, &format!("pocket:{}", id("b"))).await.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires restic"]
+async fn disabling_automatic_backups_during_cleanup_prevents_removal() {
+    let s = Setup::new();
+    let repo = two_to_clean_up(&s, 1000).await;
+    let target = id("a");
+    let tag = format!("pocket:{target}");
+    let old = times(&repo, &tag).await;
+    let disable = async {
+        while s.ctx.encrypted_backups.running() != Some(Running::CleanUp) {
+            tokio::task::yield_now().await;
+        }
+        set_automatic(&s.ctx, &target, false).await.unwrap();
+        assert!(saved(&s).pockets[&target].automatic_since.is_none());
+    };
+    let stop = CancelToken::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(tick(&s.ctx, &stop), disable)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        old,
+        times(&repo, &tag).await,
+        "thinned Pocket disabled before check"
+    );
 }

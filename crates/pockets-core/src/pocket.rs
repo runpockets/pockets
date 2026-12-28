@@ -1383,17 +1383,14 @@ async fn restore_volume_inner(
         return Err(err);
     }
 
-    clear()?;
-    match undo.filter(|_| had_volume) {
-        Some(undo) => {
-            undo.keep();
-            Ok(true)
-        }
-        None => {
-            discard();
-            Ok(false)
-        }
+    // With undo, the caller commits after saving the volume inventory
+    // and (during a move) the new engine binding.
+    if undo.is_some() {
+        return Ok(had_volume);
     }
+    clear()?;
+    discard();
+    Ok(false)
 }
 
 /// Replaces the target's volume with `archive`, or leaves no volume at all

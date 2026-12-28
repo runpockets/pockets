@@ -1034,11 +1034,11 @@ pub(crate) async fn restore_plan_with_undo(
         }
     }
 
-    // 5. Commit: remove tx.json, then keep the replaced data or delete it.
-    clear_tx_journal(store, project_id)?;
-    match kept {
-        Some(undo) => undo.keep(),
-        None => discard(),
+    // Even an empty rollback bundle is needed until the caller commits
+    // the new inventory and binding. Standalone restores finish here.
+    if undo.is_none() {
+        clear_tx_journal(store, project_id)?;
+        discard();
     }
     Ok((manifest, kept.is_some()))
 }

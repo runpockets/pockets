@@ -566,7 +566,11 @@ async fn apply_v2_candidate_with_runtime(
                 failure.format_concise()
             })
         };
-        if let Err(error) = start_result {
+        // Starting the candidate creates its newly declared volumes. A
+        // stopped update must wait for first start before recording them.
+        let started = start_result
+            .and_then(|()| crate::recovery::record_update_volumes(store, &previous, &next));
+        if let Err(error) = started {
             return Err(restore_v2_after_failure(
                 store,
                 rt,

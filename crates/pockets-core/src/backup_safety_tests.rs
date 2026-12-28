@@ -288,7 +288,8 @@ compose:
             &snapshot.absent_volumes,
             &self.path("tmp"),
         )
-        .await
+        .await?
+        .commit(&self.store, &self.project.id)
         .map(|(_, undo_saved)| undo_saved)
     }
 
@@ -399,11 +400,17 @@ case "$1 $2" in
     fi
     exit 0 ;;
   "volume ls")
+    case "$*" in *-extra*)
+      if [ -f extra ]; then printf '[{{"Name":"pockets-project-{id}-extra"}}]'; else printf '[]'; fi
+      exit 0 ;;
+    esac
     if [ -f volume ]; then printf '[{{"Name":"pockets-project-{id}-data"}}]'; else printf '[]'; fi
     exit 0 ;;
   "volume inspect") printf '[{{{labels}}}]'; exit 0 ;;
   "volume rm") rm -f volume; exit 0 ;;
-  "volume create") : > volume; exit 0 ;;
+  "volume create")
+    case "$*" in *-extra*) touch extra ;; *) touch volume ;; esac
+    exit 0 ;;
   "volume export")
     if [ -f hang-export ]; then touch exporting; exec sleep 30; fi
     if [ -f fail-export ]; then echo 'no space left on device' >&2; exit 1; fi
@@ -1415,4 +1422,157 @@ async fn ordinary_links_can_be_backed_up_and_restored() {
     std::fs::write(f.path("volume"), tar_with(b"newer")).unwrap();
     f.restore_snapshot(&snapshot).await.unwrap();
     assert_eq!(f.volume(), Some(data));
+}
+
+#[tokio::test]
+async fn retry_after_failed_recovery_metadata_preserves_destination_undo() {
+    for mut f in [Fixture::v1().await, Fixture::v2().await] {
+        let snapshot = f.snapshot().await;
+        let path = data_snapshots::archive_path(&f.store, &f.project.id, &snapshot.id).unwrap();
+        let incoming = || RecoverySource::Archive {
+            path: path.clone(),
+            absent: vec![],
+        };
+        f.flag("container");
+        f.flag("running");
+        f.move_to_new_machine();
+        let unique = tar_with(b"unique-on-destination");
+        std::fs::write(f.path("volume"), &unique).unwrap();
+        let inventory = f
+            .store
+            .root()
+            .join(&f.project.id)
+            .join("initialized-volumes.json");
+        std::fs::create_dir(&inventory).unwrap();
+        // Make the inventory write fail after the incoming data is imported.
+        f.relocate(incoming()).await.unwrap_err();
+        assert_eq!(f.volume(), Some(tar_with(b"old")));
+        assert!(f.locked());
+        std::fs::remove_dir(&inventory).unwrap();
+        f.relocate(incoming()).await.unwrap();
+        let undo = f.undo_copies().remove(0);
+        f.restore_snapshot(&undo).await.unwrap();
+        assert!(f.volume() == Some(unique), "retry erased pre-recovery data");
+    }
+}
+
+#[tokio::test]
+async fn changing_context_cannot_hide_a_partial_destination_import() {
+    let mut f = Fixture::v1().await;
+    f.move_to_new_machine();
+    f.flag("hang-import");
+    let importing = f.path("importing");
+    tokio::select! {
+        _ = f.relocate(f.incoming()) => panic!("expected interruption"),
+        () = wait_for(&importing) => {}
+    }
+    std::fs::remove_file(f.path("hang-import")).unwrap();
+    // Older versions hashed the entire binding, including the alias.
+    let (destination, tx) = recovery::destination_journals(&f.store, &f.project.id)
+        .unwrap()
+        .remove(0);
+    let original = backup_v2::tx_journal_path(&destination, &f.project.id).unwrap();
+    use sha2::{Digest, Sha256};
+    let old_key = Sha256::digest(serde_json::to_vec(tx.binding.as_ref().unwrap()).unwrap());
+    std::fs::rename(
+        &original,
+        original.with_file_name(format!("recovery-{old_key:x}.json")),
+    )
+    .unwrap();
+    let mut alias = new_engine();
+    alias.context = Some("different-alias".into());
+    PocketRuntimeBinding::from_identity(&new_engine())
+        .verify_against(&alias)
+        .unwrap();
+    let before = f.volume();
+    let state = recovery::data_state(&alias, &f.store, &f.rt, &f.record())
+        .await
+        .unwrap();
+    let result = recovery::recover_with_runtime(
+        &f.store,
+        &f.rt,
+        &alias,
+        &f.record(),
+        &RecoverySource::Current { allow_empty: false },
+        &f.path("tmp"),
+        &Default::default(),
+        async { Ok(()) },
+    )
+    .await;
+    assert_eq!(before, Some(b"partial".to_vec()));
+    assert!(
+        f.volume().is_none(),
+        "rollback must remove the partial import"
+    );
+    assert!(f.locked());
+    assert_eq!(state, DataState::Missing, "a partial volume is not ready");
+    assert!(
+        result.is_err(),
+        "partial import accepted as complete after context alias change"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_update_records_newly_created_volumes_before_the_next_start() {
+    for replace in [false, true] {
+        let mut f = Fixture::v2().await;
+        let source = f.path("source");
+        let compose = std::fs::read_to_string(source.join("compose.yaml")).unwrap();
+        let compose = if replace {
+            let path = source.join("pocket.yaml");
+            let manifest = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, manifest.replace("    data:", "    extra:")).unwrap();
+            compose.replace("data", "extra")
+        } else {
+            compose.replace(
+                "      - data:/data\n",
+                "      - data:/data\n      - extra:/extra\n",
+            ) + "  extra:\n"
+        };
+        std::fs::write(source.join("compose.yaml"), compose).unwrap();
+        let previous = f.project.clone();
+        let project =
+            crate::revisions::publish_working(&f.store, &f.project.id, &source, "Two").unwrap();
+        let image_id = f.project.built_image_id.clone().unwrap();
+        recovery::record_volumes(&f.store, &f.project, &[]).unwrap();
+        let health = f.serve_health_once_started();
+        f.project = crate::project_updates::apply_candidate(
+            &f.store,
+            f.rt.binary(),
+            crate::creation::BuiltCandidate {
+                project,
+                service_images: [("web".to_owned(), image_id.clone())].into(),
+                image_id,
+                image_sources: Default::default(),
+                runtime_binding: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        health.abort();
+        assert!(f.running());
+        assert!(f.path("extra").exists(), "update must create extra");
+        f.stop();
+        std::fs::remove_file(f.path("extra")).unwrap();
+        let counts = recovery::volume_counts(&f.store, &f.rt, &f.record(), true)
+            .await
+            .unwrap();
+        assert_eq!(counts.expected, if replace { 1 } else { 2 });
+        assert_eq!(
+            counts.lost,
+            ["extra"],
+            "missing volume created by update went unnoticed"
+        );
+        if replace {
+            // A crash between inventory write and installation save leaves
+            // the previous project record authoritative.
+            std::fs::remove_file(f.path("volume")).unwrap();
+            let old = recovery::volume_counts(&f.store, &f.rt, &previous, false)
+                .await
+                .unwrap();
+            assert_eq!(old.lost, ["data"]);
+        }
+    }
 }
