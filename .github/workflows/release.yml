@@ -111,7 +111,10 @@ jobs:
           cd artifacts
           sha256sum pockets-* > SHA256SUMS.txt
       - name: Generate release notes
-        run: python3 scripts/release_notes.py > RELEASE_NOTES.md
+        # Checkout replaces the annotated tag with a plain one, losing its notes.
+        run: |
+          git fetch --force --no-tags origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          python3 scripts/release_notes.py > RELEASE_NOTES.md
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:

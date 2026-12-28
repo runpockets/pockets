@@ -1,12 +1,17 @@
 """Exercise the same Git history and tag formats as the release workflow."""
 
 import os
+import re
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 from release_notes import generate, highlight
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseNotesTests(unittest.TestCase):
@@ -73,6 +78,27 @@ class ReleaseNotesTests(unittest.TestCase):
     def test_hand_written_notes_replace_generated_bullets(self):
         self.commit("feat: generated item")
         body = self.notes("Pockets v0.9.1\n\n- A clearer Hub.")
+        self.assertIn("- A clearer Hub.", body)
+        self.assertNotIn("Generated item", body)
+
+    def test_release_job_keeps_hand_written_notes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        step = re.search(r"- name: Generate release notes\n(?: +#.*\n)* +run: \|\n((?: {10}.*\n)+)",
+                         workflow)
+        self.assertIsNotNone(step)
+        Path("scripts").mkdir()
+        shutil.copy(ROOT / "scripts/release_notes.py", "scripts")
+        self.git("add", "scripts")
+        self.commit("feat: generated item")
+        self.git("tag", "-a", "-m", "Release v0.9.1\n\n- A clearer Hub.", "v0.9.1")
+        self.git("clone", "-q", ".", "job")
+        os.chdir("job")
+        # actions/checkout points the tag straight at the commit.
+        self.git("tag", "-f", "v0.9.1", "v0.9.1^{commit}")
+        subprocess.run(["bash", "-e", "-c", textwrap.dedent(step[1])], check=True,
+                       env={**os.environ, "GITHUB_REF_NAME": "v0.9.1",
+                            "GITHUB_REPOSITORY": "runpockets/pockets"})
+        body = Path("RELEASE_NOTES.md").read_text()
         self.assertIn("- A clearer Hub.", body)
         self.assertNotIn("Generated item", body)
 
