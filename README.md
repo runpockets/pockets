@@ -4,7 +4,7 @@
   <img alt="Pockets" src="brand/pockets-wordmark-light.svg" height="44" />
 </picture>
 
-**A home for the personal software you build.**
+**The home for your personal software.**
 
 Pockets is an open-source, local-first platform for building, running and managing personal web apps on macOS, Linux and homelabs.
 
