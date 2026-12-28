@@ -583,7 +583,8 @@ describe("New project", () => {
         gitIsNonDefaultBranch: true,
         filesToAdd: ["pocket.yaml", "Containerfile", "POCKETS.md"],
         filesToUpdate: ["AGENTS.md"],
-        existingFilesKept: [],
+        existingFilesKept: [".gitignore"],
+        gitignoreWarning: "Your .gitignore doesn't ignore .env.",
         warnings: [],
         blockers: [],
       }),
@@ -614,6 +615,9 @@ describe("New project", () => {
     expect(inPlaceRadio.checked).toBe(true);
     expect(inPlaceRadio.closest("label")?.textContent).toContain("Recommended");
     expect(within(card).getByText(/Submit to Pockets Hub/)).toBeTruthy();
+    expect(
+      within(card).getByText("Your .gitignore doesn't ignore .env."),
+    ).toBeTruthy();
 
     await act(async () => {
       fireEvent.click(

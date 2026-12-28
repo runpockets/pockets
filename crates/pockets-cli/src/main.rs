@@ -1659,6 +1659,9 @@ async fn run_init(
     if !outcome.files_updated.is_empty() {
         println!("Updated: {}", outcome.files_updated.join(", "));
     }
+    if let Some(warning) = inspection.gitignore_warning {
+        eprintln!("warning: {warning}");
+    }
     println!("\nNext step — paste this prompt into your coding tool:");
     println!("  {}", outcome.ai_prompt);
     Ok(())

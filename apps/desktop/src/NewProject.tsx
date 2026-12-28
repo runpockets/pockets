@@ -153,6 +153,7 @@ export interface PocketizeInspection {
   filesToAdd: string[];
   filesToUpdate: string[];
   existingFilesKept: string[];
+  gitignoreWarning?: string | null;
   warnings: string[];
   blockers: string[];
 }
@@ -2457,6 +2458,9 @@ export default function NewProject({
                                   </code>
                                   .
                                 </li>
+                              )}
+                              {pocketizePlan.gitignoreWarning && (
+                                <li>{pocketizePlan.gitignoreWarning}</li>
                               )}
                               {pocketizePlan.gitIsRoot &&
                               pocketizePlan.gitBranch ? (

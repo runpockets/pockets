@@ -1,7 +1,7 @@
 //! Non-destructive in-place "Pocketize" for existing local project folders.
 //!
 //! Adds only the missing Pocket contract files (`pocket.yaml`, `Containerfile`,
-//! `POCKETS.md`, `POCKETS_CHANGES.md`, `.containerignore`, `pockets-brand/`
+//! `POCKETS.md`, `POCKETS_CHANGES.md`, `.containerignore`, `.gitignore`, `pockets-brand/`
 //! Pockets Edition badge SVGs, and `AGENTS.md` — appending a Pocket section if
 //! `AGENTS.md` already exists without referencing `POCKETS.md`), never
 //! overwrites existing source code, executes no code, and rolls back every file
@@ -61,6 +61,38 @@ optionally in the footer or about section):\n\
   add a fragile reverse proxy solely to inject a badge.\n";
 
 const MAX_AGENTS_BYTES: u64 = 512 * 1024;
+const MAX_GITIGNORE_BYTES: u64 = 512 * 1024;
+
+/// `.gitignore` for adapted projects that have none. Narrower than the
+/// starter's: `/data/` is root-only so a nested source folder named `data` is
+/// still committed, and shared `.claude/` or `.agents/` settings stay visible.
+const ADAPTED_GITIGNORE: &str = "\
+# Dependencies and caches
+node_modules/
+venv/
+__pycache__/
+
+# Local DATA_DIR for development
+/data/
+
+# Local environment files and credentials (never commit or publish)
+.env
+.env.*
+!.env.example
+!.env.defaults
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Personal AI tool settings
+.claude/settings.local.json
+CLAUDE.local.md
+
+# macOS
+.DS_Store
+";
 
 const AGENTS_APPEND_SECTION_BASE: &str = "## Working on this Pocket\n\
 \n\
@@ -186,6 +218,9 @@ pub struct PocketizeInspection {
     pub files_to_add: Vec<String>,
     pub files_to_update: Vec<String>,
     pub existing_files_kept: Vec<String>,
+    /// Set when an existing `.gitignore` would let `.env` be committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitignore_warning: Option<String>,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -625,6 +660,42 @@ fn render_containerignore() -> String {
     out
 }
 
+/// Whether root `.gitignore` text ignores a root `.env` file. Handles the
+/// patterns projects commonly use; the last matching line wins, as in Git.
+fn gitignore_covers_env(text: &str) -> bool {
+    let mut covered = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_end();
+        let (pattern, ignored) = match line.strip_prefix('!') {
+            Some(rest) => (rest, false),
+            None => (line, true),
+        };
+        let pattern = pattern
+            .strip_prefix("**/")
+            .or_else(|| pattern.strip_prefix('/'))
+            .unwrap_or(pattern);
+        if matches!(pattern, ".env" | ".env*" | "*.env" | "*.env*" | ".*" | "*") {
+            covered = ignored;
+        }
+    }
+    covered
+}
+
+/// Existing `.gitignore` files are never edited, so point out when one would
+/// let `.env` be committed. Unreadable or irregular files are left alone.
+fn gitignore_warning(dir: &Path) -> Option<String> {
+    let path = dir.join(".gitignore");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_GITIGNORE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    (!gitignore_covers_env(&text)).then(|| {
+        "Your .gitignore doesn't ignore .env, so secrets in it could be committed. Pockets won't change the file — add .env to it."
+            .to_owned()
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AgentsPlan {
     Create,
@@ -773,6 +844,7 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
             vec![
                 "pocket.yaml",
                 ".containerignore",
+                ".gitignore",
                 "POCKETS.md",
                 "POCKETS_CHANGES.md",
             ]
@@ -781,6 +853,7 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
                 "pocket.yaml",
                 "Containerfile",
                 ".containerignore",
+                ".gitignore",
                 "POCKETS.md",
                 "POCKETS_CHANGES.md",
             ]
@@ -870,6 +943,11 @@ pub fn inspect(store: &Store, folder: &Path) -> Result<PocketizeInspection, Stri
         files_to_add,
         files_to_update,
         existing_files_kept,
+        gitignore_warning: if already_pocket {
+            None
+        } else {
+            gitignore_warning(&canonical)
+        },
         warnings,
         blockers,
     })
@@ -1078,7 +1156,20 @@ pub fn pocketize(
             files_added.push(".containerignore".to_owned());
         }
 
-        // 4. POCKETS.md
+        // 4. .gitignore
+        let gitignore_path = canonical.join(".gitignore");
+        if path_exists_any(&gitignore_path) {
+            existing_files_kept.push(".gitignore".to_owned());
+        } else {
+            write_new_file(
+                &gitignore_path,
+                ADAPTED_GITIGNORE.as_bytes(),
+                &mut created_paths,
+            )?;
+            files_added.push(".gitignore".to_owned());
+        }
+
+        // 5. POCKETS.md
         let pockets_md_path = canonical.join("POCKETS.md");
         if path_exists_any(&pockets_md_path) {
             existing_files_kept.push("POCKETS.md".to_owned());
@@ -1087,7 +1178,7 @@ pub fn pocketize(
             files_added.push("POCKETS.md".to_owned());
         }
 
-        // 5. POCKETS_CHANGES.md
+        // 6. POCKETS_CHANGES.md
         let changes_path = canonical.join("POCKETS_CHANGES.md");
         if path_exists_any(&changes_path) {
             existing_files_kept.push("POCKETS_CHANGES.md".to_owned());
@@ -1100,7 +1191,7 @@ pub fn pocketize(
             files_added.push("POCKETS_CHANGES.md".to_owned());
         }
 
-        // 6. AGENTS.md (create if missing, append if present without POCKETS.md)
+        // 7. AGENTS.md (create if missing, append if present without POCKETS.md)
         let agents_path = canonical.join("AGENTS.md");
         match classify_agents_md(&canonical) {
             AgentsPlan::Create => {
@@ -1138,7 +1229,7 @@ pub fn pocketize(
             }
         }
 
-        // 7. Pockets Edition brand SVGs (`pockets-brand/pockets-edition-{dark,light}.svg`)
+        // 8. Pockets Edition brand SVGs (`pockets-brand/pockets-edition-{dark,light}.svg`)
         //    Only copied for source-backed adaptations, never for image-only Compose wrappers.
         if include_edition_brand {
             let brand_dir = canonical.join(EDITION_BRAND_DIR);
@@ -1404,6 +1495,146 @@ mod tests {
     }
 
     #[test]
+    fn adds_gitignore_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        for (id, compose) in [("plain", false), ("composed", true)] {
+            let repo = temp.path().join(id);
+            std::fs::create_dir(&repo).unwrap();
+            std::fs::write(repo.join("app.py"), "print('hi')\n").unwrap();
+            if compose {
+                std::fs::write(
+                    repo.join("compose.yaml"),
+                    "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"8080:80\"\n",
+                )
+                .unwrap();
+            }
+
+            let preflight = inspect(&store, &repo).unwrap();
+            assert!(preflight.files_to_add.contains(&".gitignore".to_owned()));
+            assert_eq!(preflight.gitignore_warning, None);
+
+            let result = pocketize(&store, &repo, "Test", id).unwrap();
+            assert!(result.files_added.contains(&".gitignore".to_owned()));
+            assert_eq!(
+                std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
+                ADAPTED_GITIGNORE
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_existing_gitignore_and_warns_when_env_is_not_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("store/projects"));
+        for (id, text, warns) in [("gap", "build/\n", true), ("covered", ".env\n", false)] {
+            let repo = temp.path().join(id);
+            std::fs::create_dir(&repo).unwrap();
+            std::fs::write(repo.join(".gitignore"), text).unwrap();
+
+            let preflight = inspect(&store, &repo).unwrap();
+            assert!(!preflight.files_to_add.contains(&".gitignore".to_owned()));
+            assert!(preflight
+                .existing_files_kept
+                .contains(&".gitignore".to_owned()));
+            assert_eq!(preflight.gitignore_warning.is_some(), warns);
+
+            let result = pocketize(&store, &repo, "Test", id).unwrap();
+            assert!(result
+                .existing_files_kept
+                .contains(&".gitignore".to_owned()));
+            assert_eq!(
+                std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_gitignore_patterns_that_cover_env() {
+        for text in [
+            ".env",
+            "/.env\r\n",
+            "**/.env\n",
+            ".env*\n!.env.example\n",
+            "*.env\n",
+            "!.env\n.env\n",
+            ADAPTED_GITIGNORE,
+            scaffold::template_file(".gitignore").unwrap(),
+        ] {
+            assert!(gitignore_covers_env(text), "{text:?}");
+        }
+        for text in ["", "# .env\n", ".env.*\n", ".env.local\n", ".env\n!.env\n"] {
+            assert!(!gitignore_covers_env(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn generated_gitignores_hide_secrets_but_keep_shared_files() {
+        let Some(git_bin) = crate::git::find_git() else {
+            return;
+        };
+        let starter = scaffold::template_file(".gitignore").unwrap();
+        for text in [ADAPTED_GITIGNORE, starter] {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path();
+            crate::git::run(&git_bin, repo, &["init", "-q"]).unwrap();
+            // Keep the developer's own global ignore rules out of the result.
+            crate::git::run(
+                &git_bin,
+                repo,
+                &["config", "core.excludesFile", "/dev/null"],
+            )
+            .unwrap();
+            std::fs::write(repo.join(".gitignore"), text).unwrap();
+            // `git::run` forces literal pathspecs, which check-ignore rejects.
+            let ignored = |path: &str| {
+                let status = std::process::Command::new(&git_bin)
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["check-ignore", "-q", path])
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_LITERAL_PATHSPECS")
+                    .status()
+                    .unwrap();
+                match status.code() {
+                    Some(0) => true,
+                    Some(1) => false,
+                    code => panic!("git check-ignore {path} failed: {code:?}"),
+                }
+            };
+            for path in [
+                ".env",
+                ".env.local",
+                "credentials.json",
+                "tls.pem",
+                "tls.key",
+                "data/app.db",
+                "CLAUDE.local.md",
+                ".claude/settings.local.json",
+            ] {
+                assert!(ignored(path), "{path} should be ignored");
+            }
+            for path in [
+                ".env.example",
+                ".env.defaults",
+                "AGENTS.md",
+                "POCKETS.md",
+                "POCKETS_CHANGES.md",
+                "pocket.yaml",
+            ] {
+                assert!(!ignored(path), "{path} should be committed");
+            }
+            // Adapted projects may already have source or shared settings here.
+            if text == ADAPTED_GITIGNORE {
+                assert!(!ignored("src/data/seed.json"));
+                assert!(!ignored(".claude/settings.json"));
+            }
+        }
+    }
+
+    #[test]
     fn rolls_back_created_files_and_agents_append_when_link_fails() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().join("store/projects"));
@@ -1424,6 +1655,7 @@ mod tests {
         assert!(!repo.join("POCKETS.md").exists());
         assert!(!repo.join("POCKETS_CHANGES.md").exists());
         assert!(!repo.join(".containerignore").exists());
+        assert!(!repo.join(".gitignore").exists());
         assert!(!repo.join("pockets-brand").exists());
         assert_eq!(
             std::fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
