@@ -572,7 +572,7 @@ describe("UpstreamUpdates", () => {
       "https://github.com/someone/mealie-pocket",
     );
     expect(own.parentElement?.textContent).toBe(
-      "Your repo: someone/mealie-pocket",
+      "Pocket repo: someone/mealie-pocket",
     );
     const upstream = screen.getByRole("link", {
       name: "mealie-recipes/mealie",
@@ -595,7 +595,7 @@ describe("UpstreamUpdates", () => {
     );
     fireEvent.click(await screen.findByText("Updates"));
     await screen.findByRole("link", { name: "mealie-recipes/mealie" });
-    expect(screen.queryByText(/Your repo/)).toBeNull();
+    expect(screen.queryByText(/Pocket repo/)).toBeNull();
   });
 
   it("formats inline Markdown in upstream release notes without raw markers", async () => {

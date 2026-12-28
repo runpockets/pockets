@@ -709,7 +709,7 @@ export default function UpstreamUpdates({
         >
           {isWatch && status.originRepo && (
             <div className="upstream-source">
-              Your repo:{" "}
+              Pocket repo:{" "}
               {safeExternalUrl(status.originRepoUrl) ? (
                 <a
                   href={safeExternalUrl(status.originRepoUrl)!}
