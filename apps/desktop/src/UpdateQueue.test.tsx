@@ -176,6 +176,51 @@ describe("update queue", () => {
     expect(screen.queryByRole("article", { name: "Bravo" })).toBeNull();
   });
 
+  it("cancels an update whose turn has just come", async () => {
+    await open();
+    click("a", "Update");
+    click("b", "Update");
+    click("c", "Update");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let listsAfterBuild = 0;
+    const respond = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      // The first list belongs to Alpha's finished update. The second is the
+      // queue checking Bravo before it starts.
+      if (cmd === "list_projects" && ++listsAfterBuild === 2) await gate;
+      return respond(cmd, args);
+    });
+    await settle(() => builds.a.resolve());
+    await waitFor(() => expect(listsAfterBuild).toBe(2));
+    click("b", "Cancel queued update for Bravo");
+    await settle(() => release());
+    await waitFor(() => expect(built()).toEqual(["a", "c"]));
+  });
+
+  it("skips a queued Pocket that can no longer be updated", async () => {
+    await open();
+    click("a", "Update");
+    click("b", "Update");
+    click("c", "Update");
+    store = [store[0], pocket("b", { readyToBuild: false }), store[2]];
+    await settle(() => builds.a.resolve());
+    await waitFor(() => expect(built()).toEqual(["a", "c"]));
+  });
+
+  it("waits while the container engine is unavailable", async () => {
+    const view = render(<CreationPanel runtimeReady={true} page="live" />);
+    await waitFor(() => expect(button("a", "Stop").disabled).toBe(false));
+    click("a", "Update");
+    click("b", "Update");
+    view.rerender(<CreationPanel runtimeReady={false} page="live" />);
+    await settle(() => builds.a.resolve());
+    await waitFor(() => within(card("b")).getByText("Queued"));
+    expect(built()).toEqual(["a"]);
+    view.rerender(<CreationPanel runtimeReady={true} page="live" />);
+    await waitFor(() => expect(built()).toEqual(["a", "b"]));
+  });
+
   it("waits while the next Pocket is still stopping", async () => {
     await open();
     click("a", "Update");
@@ -225,6 +270,9 @@ describe("actions during an update", () => {
     view.rerender(<CreationPanel runtimeReady={true} page="live" />);
     let release!: () => void;
     stopGate = new Promise((resolve) => (release = resolve));
+    // Bravo's status loads with the Live page, and a click on a disabled
+    // button is silently ignored.
+    await waitFor(() => expect(button("b", "Stop").disabled).toBe(false));
     click("b", "Stop");
     await settle(() => builds.a.resolve());
     const started = () =>
