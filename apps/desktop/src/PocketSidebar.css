@@ -360,7 +360,7 @@
   gap: 6px;
   flex: none;
   white-space: nowrap;
-  color: var(--text-faint);
+  color: var(--text-dim);
 }
 
 /* Only two meters ever exist and only with real `resource_snapshot`
@@ -375,7 +375,7 @@
   margin: 0 var(--space-10);
   padding: var(--space-10);
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--inset);
 }
 
 .pocket-sidebar-meter {
@@ -421,7 +421,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
 
@@ -542,9 +542,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Up to date needs no attention, so only a waiting update takes a colour. */
 .pocket-sidebar-version[data-version-state="current"]
   .pocket-sidebar-version-value {
-  color: var(--ok);
+  color: var(--text-dim);
 }
 
 .pocket-sidebar-version[data-version-state="update"]

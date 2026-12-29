@@ -592,9 +592,21 @@ export function formatCapturedFull(capturedAt: number): string {
 /** CPU above this share of total available CPU is called out in amber next to the status. */
 const HIGH_CPU_PERCENT = 50;
 
+/** Share of a Pocket's memory limit at which its bar turns amber, then red. */
+const HIGH_MEMORY_SHARE = 0.8;
+const CRITICAL_MEMORY_SHARE = 0.95;
+
 /** A Pocket address without the scheme: "pocket-x.localhost:18788". */
 export function displayAddress(url: string): string {
   return url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+}
+
+/** Splits an address so a tight card shortens the middle of the name and
+ *  always shows the port: ["pillage-first-ask-questions", "-later.localhost:18805"]. */
+export function splitAddress(address: string): [string, string] {
+  const end = address.search(/\.localhost(:\d+)?$/);
+  const cut = end < 0 ? address.length : Math.max(0, end - 6);
+  return [address.slice(0, cut), address.slice(cut)];
 }
 
 function IconCopy() {
@@ -3835,12 +3847,20 @@ function ProjectCard({
     meta.push("Waiting on update");
   }
   // `Visit` opens an already-ready Pocket directly (`open_project`, falling
-  // back to `start_project` only if it stopped in the meantime); `Open` starts
-  // a stopped or not-yet-ready Pocket first (`start_project` then
-  // `open_project`). So the word describes what the click actually does.
+  // back to `start_project` only if it stopped in the meantime). Otherwise it
+  // runs `start_project` then `open_project`: `Start` on a stopped live row,
+  // `Open` elsewhere. So the word describes what the click actually does.
   const visitBusy =
     (operation === "starting" && !startingOnly) || operation === "opening";
-  const visitWord = running && statusValue?.ready === true ? "Visit" : "Open";
+  const visitWord =
+    running && statusValue?.ready === true
+      ? "Visit"
+      : compact
+        ? "Start"
+        : "Open";
+  const [addressHead, addressTail] = splitAddress(
+    displayAddress(statusValue?.url ?? ""),
+  );
   const usageRunning = running && usage?.state === "running";
   const rawUsageCpu =
     usageRunning &&
@@ -3865,6 +3885,16 @@ function ProjectCard({
     usage.memoryLimitBytes > 0
       ? usage.memoryLimitBytes
       : null;
+  const memoryShare =
+    usageMemory !== null && usageMemoryLimit !== null
+      ? usageMemory / usageMemoryLimit
+      : null;
+  const memoryLevel =
+    memoryShare === null || memoryShare < HIGH_MEMORY_SHARE
+      ? undefined
+      : memoryShare < CRITICAL_MEMORY_SHARE
+        ? "high"
+        : "critical";
   const memoryFigure =
     usageMemory !== null
       ? usageMemoryLimit !== null
@@ -3978,6 +4008,9 @@ function ProjectCard({
       (canBuild && !runtimeReady) ||
       showPullEstimate);
   const bannerHostsBuild = showUpdateBanner && hasLocalUpdate && canBuild;
+  // Same colours as the sidebar: blue for a new version upstream, amber once
+  // the user's own changes are waiting, alone or alongside one.
+  const updateKind = hasLocalUpdate ? "local" : "upstream";
   const updateBannerText = [
     hasLocalUpdate
       ? unsynced
@@ -4082,7 +4115,7 @@ function ProjectCard({
                 onStart(project);
               }}
             >
-              Start
+              Start without opening
             </button>
           )}
           {running && statusValue?.url && (
@@ -4255,18 +4288,17 @@ function ProjectCard({
                 LAN
               </span>
             )}
-            {live &&
-              usageMemory !== null &&
-              usageMemoryLimit !== null &&
-              !highCpu && (
-                <span className="live-meter" aria-hidden="true">
-                  <span
-                    style={{
-                      width: `${Math.min(100, (usageMemory / usageMemoryLimit) * 100)}%`,
-                    }}
-                  />
-                </span>
-              )}
+            {live && memoryShare !== null && !highCpu && (
+              <span
+                className="live-meter"
+                data-level={memoryLevel}
+                aria-hidden="true"
+              >
+                <span
+                  style={{ width: `${Math.min(100, memoryShare * 100)}%` }}
+                />
+              </span>
+            )}
             {usageCpu !== null &&
             (highCpu || (live && memoryFigure === null)) ? (
               <span
@@ -4296,6 +4328,7 @@ function ProjectCard({
                 >
                   <IconHardDrive size={12} />
                   <span>{formatBytes(storageTotal)}</span>
+                  {live && <span>disk</span>}
                 </span>
               </>
             )}
@@ -4454,18 +4487,24 @@ function ProjectCard({
 
           {succeeded && !running && (
             <p className="hint strong">
-              Saved in your Pockets. Open it when ready.
+              Saved in your Pockets. Start it when ready.
             </p>
           )}
 
-          {updateSnapshot && !stoppedUpdate && (
-            <p
-              className={updateSnapshot.outcome === "failed" ? "error" : "hint"}
-              role={updateSnapshot.outcome === "failed" ? "alert" : "status"}
-            >
-              {describeSnapshot(updateSnapshot, "this update")}
-            </p>
-          )}
+          {/* On a live card only a failed snapshot is news. Other outcomes
+              are listed under Manage, and here would stretch the whole row. */}
+          {updateSnapshot &&
+            !stoppedUpdate &&
+            (!live || updateSnapshot.outcome === "failed") && (
+              <p
+                className={
+                  updateSnapshot.outcome === "failed" ? "error" : "hint"
+                }
+                role={updateSnapshot.outcome === "failed" ? "alert" : "status"}
+              >
+                {describeSnapshot(updateSnapshot, "this update")}
+              </p>
+            )}
 
           {stoppedUpdate && (
             <>
@@ -4539,11 +4578,17 @@ function ProjectCard({
                           <button
                             type="button"
                             className="creation-address-text"
+                            aria-label={displayAddress(statusValue.url)}
                             title={`Open ${statusValue.url}`}
                             onClick={() => onOpen(project)}
                             disabled={!canOpen}
                           >
-                            {displayAddress(statusValue.url)}
+                            <span className="creation-address-head">
+                              {addressHead}
+                            </span>
+                            <span className="creation-address-tail">
+                              {addressTail}
+                            </span>
                           </button>
                           <button
                             type="button"
@@ -4654,6 +4699,7 @@ function ProjectCard({
           {showUpdateBanner && (
             <div
               className="creation-card-banner"
+              data-update={updateKind}
               role="status"
               title={
                 builtDate !== null
@@ -4697,15 +4743,23 @@ function ProjectCard({
                       ? "creation-visit"
                       : "creation-visit button-primary"
                   }
+                  title={compact ? "Start and open in your browser" : undefined}
                   onClick={() => onOpen(project)}
                   disabled={!canOpen}
                 >
+                  {compact && (
+                    <span className="creation-start-icon" aria-hidden="true" />
+                  )}
                   {visitBusy
                     ? operation === "opening"
                       ? LIFECYCLE_LABELS.opening
                       : LIFECYCLE_LABELS.starting
                     : visitWord}
-                  {live ? <IconArrowUpRight size={14} /> : <IconExternalLink />}
+                  {compact ? null : live ? (
+                    <IconArrowUpRight size={14} />
+                  ) : (
+                    <IconExternalLink />
+                  )}
                 </button>
               )}
               {canBuild &&

@@ -61,6 +61,7 @@
   --chrome: #12161a; /* header and sidebar background */
   --surface: #1a1f24; /* inputs, composer, URL bar, buttons */
   --card: #161a1e; /* activity cards, pocket cards */
+  --inset: #0c0e11; /* boxes set into chrome: header search, sidebar meters */
   --selected: #242930; /* selected item, user bubble, bar track */
   --segment-active: #2c323b; /* active segment in segmented controls */
   --border: #262b31; /* all dividers and 1px outlines */
@@ -75,37 +76,42 @@
   --ok: #97c076; /* running pip, success check, +N lines */
   --info: #7ab3ff; /* update available indicator */
   --warn: #e0b45c; /* building pip, spinner, progress, −N lines */
+  --warn-fill: #e0b45c; /* amber bars; never carries text */
   --danger: #e57373; /* errors, irreversible destructive actions */
   --accent: #97c076; /* send fill, primary button, logo inner block */
   --on-accent: #0c0e11; /* icon/text on accent fills */
+  --card-shadow: none; /* borders alone separate cards in dark */
   --button-neutral: #20242a; /* "Open chat"-style action fill (v2 §8) */
   --brand-mark-accent: var(--ok);
   --brand-mark-muted: var(--text-dim);
 }
 
 :root[data-theme="light"] {
-  --bg: #ffffff;
-  --chrome: #f9f9f9;
+  --bg: #fafafa; /* off-white, so white cards lift off the page */
+  --chrome: #f3f3f3;
   --surface: #ffffff;
   --card: #ffffff;
-  --selected: #efefef;
-  --segment-active: #efefef;
-  --border: #ebebeb;
-  --border-strong: #dedede;
+  --inset: #ffffff;
+  --selected: #e8e8e8;
+  --segment-active: #e8e8e8;
+  --border: #e4e4e4;
+  --border-strong: #dcdcdc;
   --border-input: #d6d6d6;
   --preview-frame: #c9c9c9; /* stronger in light so a light pocket stays distinct */
   --text: #0d0d0d;
   --text-2: #424242;
-  --text-dim: #6b6b6b;
+  --text-dim: #666666;
   --text-faint: #8f8f8f; /* decorative */
   --separator: #bdbdbd; /* decorative */
-  --ok: #1a7f45;
+  --ok: #17753f;
   --info: #1a5fd6;
-  --warn: #9a5b00;
+  --warn: #8f5400;
+  --warn-fill: #d98200; /* amber bars; --warn reads brown as a fill */
   --danger: #c42b27;
-  --accent: #0d0d0d;
+  --accent: #1f1f1f; /* softer than --text: solid buttons are large */
   --on-accent: #ffffff;
-  --button-neutral: #f2f2f2; /* action fill (v2 §8) */
+  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  --button-neutral: #ededed; /* action fill (v2 §8) */
   --brand-mark-accent: #35a866; /* crisp brand green on light chrome */
   --brand-mark-muted: #b0b0b0; /* softer bottom bar so light mark separates cleanly */
 }

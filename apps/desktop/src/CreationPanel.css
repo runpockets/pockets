@@ -142,6 +142,7 @@
   flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--border-input);
+  box-shadow: var(--card-shadow);
   padding: var(--card-padding);
 }
 
@@ -691,6 +692,11 @@ button.creation-new:hover:not(:disabled) .creation-new-title {
   margin-top: 0.75rem;
 }
 
+/* The live region stays mounted with nothing to say; it takes no space. */
+.creation-build-section:empty {
+  margin-top: 0;
+}
+
 /* Highlighted callout when local folder edits (or saved snapshot changes)
    differ from the installed Pocket and are ready to apply via Update. */
 .creation-update-notice {
@@ -1098,11 +1104,11 @@ button.creation-start:disabled {
 
 .creation-card-footer .creation-address-text {
   flex: 0 1 auto;
+  display: flex;
   min-width: 0;
   height: auto;
   padding: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   text-align: left;
   font: inherit;
@@ -1110,6 +1116,17 @@ button.creation-start:disabled {
   background: transparent;
   color: var(--text-2);
   cursor: pointer;
+}
+
+/* Only the start of the name gives way, so the port is always readable. */
+.creation-address-head {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.creation-address-tail {
+  flex: none;
 }
 
 .creation-card-footer .creation-address-text:hover:not(:disabled) {
@@ -1146,11 +1163,16 @@ button.creation-start:disabled {
    line's, the reason, and the button that applies it. The build date lives
    in the tooltip. */
 .creation-card-banner {
+  --update-tone: var(--warn);
   display: flex;
   align-items: center;
   gap: var(--space-6);
   color: var(--text-2);
   font-size: 12px;
+}
+
+.creation-card-banner[data-update="upstream"] {
+  --update-tone: var(--info);
 }
 
 .creation-card-banner-text {
@@ -1165,16 +1187,16 @@ button.creation-card-banner-action {
   flex: none;
   height: 24px;
   padding: 0 var(--space-10);
-  border: 1px solid color-mix(in srgb, var(--warn) 50%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--update-tone) 50%, var(--border));
   background: transparent;
-  color: var(--warn);
+  color: var(--update-tone);
   font-size: 12px;
 }
 
 button.creation-card-banner-action:hover:not(:disabled) {
-  border-color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 16%, var(--surface));
-  color: var(--warn);
+  border-color: var(--update-tone);
+  background: color-mix(in srgb, var(--update-tone) 16%, var(--surface));
+  color: var(--update-tone);
 }
 
 button.creation-card-banner-action:disabled {

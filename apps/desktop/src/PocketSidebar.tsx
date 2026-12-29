@@ -570,7 +570,7 @@ export default function PocketSidebar({
 
       <div className="pocket-sidebar-body">
         {sectionRow(
-          "New",
+          "New pocket",
           <IconPlus />,
           null,
           page === "workspace" && selectedProjectId === null,
