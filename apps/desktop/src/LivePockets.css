@@ -33,19 +33,20 @@
   padding: 0 10px 0 32px;
   width: 100%;
   height: var(--control-height);
-  background: var(--bg);
+  background: var(--inset);
   border-radius: var(--radius-input);
 }
 .catalog-tools .creation-stop-all {
-  color: var(--text-2);
-  background: transparent;
-  border: 0;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-input);
   border-radius: var(--radius-button);
   height: var(--control-height);
-  padding: 0 8px;
+  padding: 0 11px;
 }
 .catalog-tools .creation-stop-all:disabled {
   color: var(--text-dim);
+  border-color: var(--border);
 }
 .catalog-tools button.creation-stop-all .creation-stop-icon,
 [data-live-group]
@@ -191,6 +192,9 @@ button.live-manage:hover {
 [data-live-group] .creation-state-label {
   color: var(--warn);
 }
+[data-live-group] .creation-card-status-storage span + span {
+  margin-left: 3px;
+}
 .live-meter {
   flex: 1;
   height: 5px;
@@ -201,8 +205,15 @@ button.live-manage:hover {
 .live-meter span {
   display: block;
   height: 100%;
-  background: var(--ok);
+  background: var(--text-dim);
   border-radius: inherit;
+}
+/* Colour means attention: neutral until memory nears the Pocket's limit. */
+.live-meter[data-level="high"] span {
+  background: var(--warn-fill);
+}
+.live-meter[data-level="critical"] span {
+  background: var(--danger);
 }
 [data-live-group] .creation-card-footer {
   padding-top: 8px;
@@ -275,13 +286,18 @@ button.live-manage:hover {
 }
 [data-live-group] .creation-address-tailscale {
   font: 12px var(--font-sans);
+  color: var(--text-dim);
   border: none;
   padding: 0;
   gap: 6px;
   border-radius: var(--radius-small);
 }
+[data-live-group] .creation-address-tailscale:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
 [data-live-group] .creation-card-banner {
-  color: var(--warn);
+  color: var(--update-tone);
   gap: 10px;
   flex: 0 1 auto;
   min-width: 0;
@@ -296,7 +312,7 @@ button.live-manage:hover {
   padding: 0 8px;
   border: none;
   border-radius: var(--radius-small);
-  background: color-mix(in srgb, var(--warn) 11%, var(--surface));
+  background: color-mix(in srgb, var(--update-tone) 11%, var(--surface));
 }
 [data-live-group] .creation-menu-button {
   display: grid;
@@ -371,6 +387,7 @@ button.live-manage:hover {
   border: 0;
   border-radius: 0;
   background: transparent;
+  box-shadow: none;
   margin: 0;
 }
 [data-live-group="stopped"] .creation-card:not(:has(.live-built)) {

@@ -56,8 +56,9 @@ installation and updates without needing a model connection for this workflow.
    before you confirm. Pockets saves your current data first and keeps the latest
    copy, so **Undo restore…** can bring it back. If there is no room for that
    copy, nothing is restored. The first install opens the Pocket's named
-   `.localhost` site on its assigned port. Installed-app **Open** starts the
-   app and opens the same address. **Stop** retains data.
+   `.localhost` site on its assigned port. Installed-app **Open**, or
+   **Start** on a stopped card, starts the app and opens the same address.
+   **Stop** retains data.
 
    A Pocket stays tied to the container engine it was installed on, so it never
    starts with empty data by accident. If you copy Pockets' data folder to a new

@@ -92,7 +92,9 @@ async function startImmich() {
   const card = await screen.findByRole("article", { name: "Immich" });
   await within(card).findByText("Stopped");
   fireEvent.click(within(card).getByRole("button", { name: "More actions" }));
-  fireEvent.click(within(card).getByRole("menuitem", { name: "Start" }));
+  fireEvent.click(
+    within(card).getByRole("menuitem", { name: "Start without opening" }),
+  );
 }
 
 describe("Pre-start memory warning", () => {

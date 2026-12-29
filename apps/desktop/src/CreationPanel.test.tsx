@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import CreationPanel, {
   displayAddress,
+  splitAddress,
   formatBuiltDate,
   formatCapturedAt,
   formatCapturedFull,
@@ -38,7 +39,7 @@ function deleteMenuItem(scope: HTMLElement): HTMLElement {
 function startMenuItem(card: HTMLElement) {
   fireEvent.click(within(card).getByRole("button", { name: "More actions" }));
   return within(card).getByRole<HTMLButtonElement>("menuitem", {
-    name: "Start",
+    name: "Start without opening",
   });
 }
 
@@ -971,7 +972,9 @@ describe("CreationPanel build autosave and open", () => {
       <CreationPanel runtimeReady={true} page="live" onNewPocket={vi.fn()} />,
     );
     expect(
-      await screen.findByText("notes-pocket.localhost:18788"),
+      await screen.findByRole("button", {
+        name: "notes-pocket.localhost:18788",
+      }),
     ).toBeTruthy();
   });
 
@@ -1806,7 +1809,7 @@ describe("CreationPanel page modes", () => {
     ).toEqual(["creation-name-p-2"]);
     const built = await screen.findByRole("article", { name: "Timer Pocket" });
     await within(built).findByText("Stopped");
-    expect(within(built).getByRole("button", { name: "Open" })).toBeTruthy();
+    expect(within(built).getByRole("button", { name: "Start" })).toBeTruthy();
     expect(
       within(built).queryByRole("button", { name: /^mock restore p-2/ }),
     ).toBeNull();
@@ -2299,6 +2302,7 @@ describe("CreationPanel page modes", () => {
     expect(upstreamBanner?.textContent).toContain(
       "Upstream update available (v1.4.0)",
     );
+    expect(upstreamBanner?.getAttribute("data-update")).toBe("upstream");
     fireEvent.click(
       within(upstreamBanner as HTMLElement).getByRole("button", {
         name: "Review",
@@ -2313,6 +2317,7 @@ describe("CreationPanel page modes", () => {
     expect(localBanner?.getAttribute("title")).toBe(
       "Unsynced folder changes waiting on update",
     );
+    expect(localBanner?.getAttribute("data-update")).toBe("local");
     expect(
       within(localBanner as HTMLElement).getByRole("button", {
         name: "Update",
@@ -2361,6 +2366,47 @@ describe("CreationPanel page modes", () => {
       ),
     ).toBeTruthy();
   });
+
+  it.each([
+    [79, null],
+    [80, "high"],
+    [95, "critical"],
+  ] as const)(
+    "colours the memory bar only near the limit (%s%%)",
+    async (percent, level) => {
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "list_projects") return [INSTALLED];
+        if (cmd === "pocket_thumb") return null;
+        if (cmd === "project_status") {
+          return { state: "running", ready: true, url: null, message: "" };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      });
+      render(
+        <CreationPanel
+          runtimeReady={true}
+          page="live"
+          usageByProject={{
+            [INSTALLED.id]: {
+              id: INSTALLED.id,
+              name: "Timer Pocket",
+              state: "running",
+              cpuPercent: 1,
+              memoryBytes: percent * 1024 * 1024,
+              memoryLimitBytes: 100 * 1024 * 1024,
+            },
+          }}
+        />,
+      );
+      const card = await screen.findByRole("article", { name: "Timer Pocket" });
+      await waitFor(() =>
+        expect(card.querySelector(".live-meter")).not.toBeNull(),
+      );
+      expect(
+        card.querySelector(".live-meter")!.getAttribute("data-level"),
+      ).toBe(level);
+    },
+  );
 
   it("shows container memory limit beside memory usage on running cards when reported", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -2653,12 +2699,9 @@ describe("CreationPanel page modes", () => {
   });
 
   it.each([
-    ["saved", false, /data snapshot was saved before this update/],
-    [
-      "nothingToSave",
-      false,
-      /nothing to save automatically before this update/,
-    ],
+    // Good news stays under Manage, so cards in a row keep one height.
+    ["saved", false, null],
+    ["nothingToSave", false, null],
     ["failed", false, /data snapshot before this update failed.*disk full/],
     ["failed", true, /data snapshot before this update failed.*disk full/],
   ] as const)(
@@ -2706,10 +2749,13 @@ describe("CreationPanel page modes", () => {
       expect(within(card).queryByText(/before this update/)).toBeNull();
 
       fireEvent.click(await findEnabledButton(within(card), /Update/));
+      if (expected === null) {
+        await within(card).findByText(/Saved in your Pockets/);
+        expect(within(card).queryByText(/before this update/)).toBeNull();
+        return;
+      }
       const result = await within(card).findByText(expected);
-      expect(result.getAttribute("role")).toBe(
-        outcome === "failed" ? "alert" : "status",
-      );
+      expect(result.getAttribute("role")).toBe("alert");
       if (updateFails) {
         expect(within(card).getByText(/The update failed/)).toBeTruthy();
       }
@@ -2774,18 +2820,19 @@ describe("CreationPanel page modes", () => {
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Update without a snapshot" }),
     );
-    expect(
-      await within(card).findByText(/chose to go ahead without one/),
-    ).toBeTruthy();
-    expect(builds()).toEqual([
-      ["build_project", { id: INSTALLED.id, withoutSnapshot: true }],
-    ]);
-    expect(
-      within(card).queryByRole("button", { name: /without a snapshot/ }),
-    ).toBeNull();
+    await waitFor(() =>
+      expect(builds()).toEqual([
+        ["build_project", { id: INSTALLED.id, withoutSnapshot: true }],
+      ]),
+    );
+    await waitFor(() =>
+      expect(
+        within(card).queryByRole("button", { name: /without a snapshot/ }),
+      ).toBeNull(),
+    );
 
     // The next update asks for a snapshot again.
-    fireEvent.click(within(card).getByRole("button", { name: /Update/ }));
+    fireEvent.click(await findEnabledButton(within(card), /Update/));
     await waitFor(() => expect(builds()).toHaveLength(2));
     expect(builds()[1]).toEqual(["build_project", { id: INSTALLED.id }]);
   });
@@ -3821,6 +3868,17 @@ describe("pocket card layout", () => {
       "pocket-p2.localhost:18789",
     );
   });
+
+  it("keeps the port out of the part of an address that can be shortened", () => {
+    expect(
+      splitAddress("pillage-first-ask-questions-later.localhost:18805"),
+    ).toEqual(["pillage-first-ask-questions", "-later.localhost:18805"]);
+    expect(splitAddress("wiki.localhost:18805")).toEqual([
+      "",
+      "wiki.localhost:18805",
+    ]);
+    expect(splitAddress("example.com/path")).toEqual(["example.com/path", ""]);
+  });
 });
 
 describe("CreationPanel Stop/Start toggle without opening", () => {
@@ -4170,7 +4228,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
     }
   });
 
-  it("re-reads live status after Update so a stopped Pocket switches from Visit/Stop to Open/Start", async () => {
+  it("re-reads live status after Update so a stopped Pocket switches from Visit/Stop to Start", async () => {
     const editedLinked: Project = {
       ...INSTALLED,
       phase: "installed",
@@ -4239,7 +4297,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     await within(card).findByText("Stopped");
     expect(startMenuItem(card)).toBeTruthy();
-    expect(within(card).getByRole("button", { name: "Open" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Start" })).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
@@ -4590,7 +4648,7 @@ describe("CreationPanel Stop/Start toggle without opening", () => {
 
     render(<CreationPanel runtimeReady={true} page="live" />);
     const card = await screen.findByRole("article", { name: "Timer Pocket" });
-    fireEvent.click(await findEnabledButton(within(card), "Open"));
+    fireEvent.click(await findEnabledButton(within(card), "Start"));
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("start_project", {

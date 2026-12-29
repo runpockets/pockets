@@ -639,7 +639,7 @@ describe("PocketSidebar callbacks and states", () => {
       makeCatalog({ projects: [makeProject("notes")] }),
       { page: "live" },
     );
-    const button = screen.getByRole("button", { name: "New" });
+    const button = screen.getByRole("button", { name: "New pocket" });
     expect(button.getAttribute("title")).toBe("New pocket ⌘N");
     expect(button.getAttribute("aria-current")).toBeNull();
     expect(button.classList.contains("pocket-sidebar-section")).toBe(true);
@@ -649,7 +649,7 @@ describe("PocketSidebar callbacks and states", () => {
     ).toBe(button);
     expect(
       container.querySelector(
-        '.pocket-sidebar-titlebar button[aria-label="New"]',
+        '.pocket-sidebar-titlebar button[aria-label="New pocket"]',
       ),
     ).toBeNull();
 
@@ -657,7 +657,9 @@ describe("PocketSidebar callbacks and states", () => {
     expect(props.onNewPocket).toHaveBeenCalledTimes(1);
     expect(props.onSelectProject).not.toHaveBeenCalled();
     expect(screen.queryByText(/\+ new/)).toBeNull();
-    expect(screen.getAllByRole("button", { name: /^new$/i })).toHaveLength(1);
+    expect(
+      screen.getAllByRole("button", { name: /^new pocket$/i }),
+    ).toHaveLength(1);
   });
 
   it("marks the top section New row current only when on the new-pocket workspace view", () => {
@@ -666,19 +668,25 @@ describe("PocketSidebar callbacks and states", () => {
       { page: "workspace", selectedProjectId: null },
     );
     expect(
-      screen.getByRole("button", { name: "New" }).getAttribute("aria-current"),
+      screen
+        .getByRole("button", { name: "New pocket" })
+        .getAttribute("aria-current"),
     ).toBe("page");
 
     rerender(
       <PocketSidebar {...props} page="workspace" selectedProjectId="notes" />,
     );
     expect(
-      screen.getByRole("button", { name: "New" }).getAttribute("aria-current"),
+      screen
+        .getByRole("button", { name: "New pocket" })
+        .getAttribute("aria-current"),
     ).toBeNull();
 
     rerender(<PocketSidebar {...props} page="live" selectedProjectId={null} />);
     expect(
-      screen.getByRole("button", { name: "New" }).getAttribute("aria-current"),
+      screen
+        .getByRole("button", { name: "New pocket" })
+        .getAttribute("aria-current"),
     ).toBeNull();
   });
 
@@ -862,7 +870,7 @@ describe("PocketSidebar footer meters", () => {
       1,
     );
     expect(container.querySelectorAll(".pocket-sidebar-meter")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "New" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "New pocket" })).toBeTruthy();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
