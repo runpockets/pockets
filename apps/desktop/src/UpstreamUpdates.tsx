@@ -33,6 +33,8 @@ export interface SourceUpstreamStatus {
 
 export interface UpstreamStatus {
   channel?: "stable" | "commits";
+  remote?: string | null;
+  updateBranch?: string | null;
   state: UpstreamState;
   mode?: UpstreamMode | null;
   repo?: string | null;
@@ -322,6 +324,93 @@ export function buildAgentUpgradePrompt(status: UpstreamStatus): string {
   return `Review the upstream update for ${repo} at ${refClause} and upgrade this Pocket: (1) check the upstream release notes and any Docker Compose, environment variable, volume, or breaking changes; (2) update the pinned container image tag(s) in compose.yaml (or adapt source/Containerfile if built from source) and bump the Pocket’s own metadata.version in pocket.yaml independently of the upstream version; (3) preserve metadata.id, volumeBindings, and externalFolderBindings; (4) run \`pockets validate\` and add a one-line summary to POCKETS_CHANGES.md when done.`;
 }
 
+function UpdateBranchPicker({
+  projectId,
+  remote,
+  selected,
+  upstreamRef,
+  disabled,
+  refresh,
+  onChange,
+}: {
+  projectId: string;
+  remote: string;
+  selected?: string | null;
+  upstreamRef?: string | null;
+  disabled: boolean;
+  refresh: number;
+  onChange: (branch: string | null) => void;
+}) {
+  const [branches, setBranches] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    invoke<string[]>("list_update_branches", { id: projectId, remote })
+      .then((names) => {
+        if (!cancelled) setBranches(names);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, remote, refresh]);
+
+  const missing = selected && !branches.includes(selected);
+  return (
+    <>
+      <label className="upstream-channel">
+        Upstream branch
+        <select
+          value={selected ?? ""}
+          disabled={disabled || loading || (!selected && !branches.length)}
+          title={upstreamRef ?? undefined}
+          onChange={(e) => onChange(e.currentTarget.value || null)}
+        >
+          <option value="">
+            {!selected && upstreamRef
+              ? `Automatic (${upstreamRef})`
+              : "Automatic"}
+          </option>
+          {missing && (
+            <option value={selected}>
+              {remote}/{selected}
+            </option>
+          )}
+          {branches.map((name) => (
+            <option key={name} value={name}>
+              {remote}/{name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {loading ? (
+        <p className="hint" role="status">
+          Loading branches…
+        </p>
+      ) : error ? (
+        <p className="hint" role="status">
+          Could not list branches. {error} Check for updates to retry.
+        </p>
+      ) : missing ? (
+        <p className="hint" role="status">
+          This branch is no longer on the remote. Choose another branch.
+        </p>
+      ) : !branches.length ? (
+        <p className="hint">No remote branches found.</p>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * Upstream update checker for linked Pockets:
  * - Git-tracked Pockets (Hub / `pockets add` / local git `origin`) support safe pulling.
@@ -340,6 +429,7 @@ export default function UpstreamUpdates({
   const [status, setStatus] = useState<UpstreamStatus | null>(null);
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [branchRefresh, setBranchRefresh] = useState(0);
   const [pulling, setPulling] = useState(false);
   const [watchBusy, setWatchBusy] = useState(false);
   const [watchInput, setWatchInput] = useState("");
@@ -395,9 +485,10 @@ export default function UpstreamUpdates({
   );
 
   const checkUpstream = useCallback(
-    async (force: boolean) => {
+    async (force: boolean, reportErrors = force) => {
       const seq = ++seqRef.current;
       if (force) {
+        setBranchRefresh((value) => value + 1);
         setChecking(true);
         setOutcome(null);
       }
@@ -422,7 +513,7 @@ export default function UpstreamUpdates({
         }
       } catch (err) {
         if (seq !== seqRef.current) return;
-        if (force) {
+        if (reportErrors) {
           setOutcome({ tone: "error", message: errorMessage(err) });
         }
       } finally {
@@ -438,14 +529,24 @@ export default function UpstreamUpdates({
     void checkUpstream(false);
   }, [checkUpstream, workingDigest]);
 
-  async function changeChannel(channel: string) {
+  async function changeUpdateSource(
+    change: { channel: string } | { remote: string; branch: string | null },
+  ) {
     const seq = ++seqRef.current;
     setChecking(true);
     setOutcome(null);
     setConfirmReplace(false);
     try {
-      await invoke("set_update_channel", { id: projectId, channel });
-      if (seq === seqRef.current) await checkUpstream(true);
+      const channelChange = "channel" in change;
+      await invoke(channelChange ? "set_update_channel" : "set_update_branch", {
+        id: projectId,
+        ...change,
+      });
+      // A branch change already fetched its target before saving it.
+      if (seq === seqRef.current) {
+        setCopiedPromptKey(null);
+        await checkUpstream(channelChange, true);
+      }
     } catch (err) {
       if (seq === seqRef.current) {
         setOutcome({ tone: "error", message: errorMessage(err) });
@@ -463,6 +564,7 @@ export default function UpstreamUpdates({
       const result = await invoke<UpstreamPullResult>("pull_project_upstream", {
         id: projectId,
         mode,
+        expectedRef: status?.upstreamRef,
       });
       if (seq !== seqRef.current) return;
       setConfirmReplace(false);
@@ -611,6 +713,7 @@ export default function UpstreamUpdates({
 
   const isWatch = status.mode === "watch";
   const isStable = status.channel === "stable";
+  const branchRemote = !isWatch && !isStable && status.remote;
   const isUnlinked = status.state === "unlinked";
   const isNoRemote = status.state === "noRemote";
   const isNonPocketFork =
@@ -787,16 +890,37 @@ export default function UpstreamUpdates({
               <select
                 value={status.channel}
                 disabled={busy}
-                onChange={(e) => void changeChannel(e.currentTarget.value)}
+                onChange={(e) =>
+                  void changeUpdateSource({ channel: e.currentTarget.value })
+                }
               >
                 <option value="stable">Stable releases</option>
                 <option value="commits">Latest commits</option>
               </select>
             </label>
           )}
+          {isStable && (
+            <p className="hint">
+              Switch to Latest commits to choose an upstream branch.
+            </p>
+          )}
+          {branchRemote && (
+            <UpdateBranchPicker
+              key={`${projectId}:${branchRemote}`}
+              projectId={projectId}
+              remote={branchRemote}
+              selected={status.updateBranch}
+              upstreamRef={status.upstreamRef}
+              disabled={busy}
+              refresh={branchRefresh}
+              onChange={(branch) =>
+                void changeUpdateSource({ remote: branchRemote, branch })
+              }
+            />
+          )}
           {status.fetchError && (
             <p className="hint">
-              {isStable
+              {isStable || (!status.upstreamRef && !isWatch)
                 ? status.fetchError
                 : `Could not reach remote (${status.fetchError}). Showing last fetched state.`}
             </p>
@@ -942,8 +1066,16 @@ export default function UpstreamUpdates({
                 {isStable
                   ? "New stable release available"
                   : "New upstream changes available"}{" "}
-                ({formatUpstreamDelta(status)}). Pulling updates your folder
-                without restarting the live app.
+                ({formatUpstreamDelta(status)}).{" "}
+                {status.updateBranch && status.branch ? (
+                  <>
+                    Pulling updates <code>{status.branch}</code> from{" "}
+                    <code>{status.upstreamRef}</code> without restarting the
+                    live app.
+                  </>
+                ) : (
+                  "Pulling updates your folder without restarting the live app."
+                )}
               </p>
               {notes.length > 0 && (
                 <ul className="upstream-notes" aria-label="Incoming changes">
@@ -1065,19 +1197,15 @@ export default function UpstreamUpdates({
 
           {!isWatch && status.state === "upToDate" && (
             <>
-              {isStable ? (
-                !status.fetchError && (
-                  <p className="hint">
-                    {status.ahead > 0
-                      ? "Your folder is ahead of the latest release. Pockets will wait for a newer release without rolling back your changes."
-                      : "You have the latest stable release."}
-                  </p>
-                )
-              ) : (
+              {!status.fetchError && (
                 <p className="hint">
-                  {status.ahead > 0
-                    ? `Up to date with ${status.upstreamRef ?? "origin"} (${status.ahead} local ${status.ahead === 1 ? "commit" : "commits"} ahead).`
-                    : `Up to date with ${status.upstreamRef ?? "origin"}.`}
+                  {isStable
+                    ? status.ahead > 0
+                      ? "Your folder is ahead of the latest release. Pockets will wait for a newer release without rolling back your changes."
+                      : "You have the latest stable release."
+                    : status.ahead > 0
+                      ? `Up to date with ${status.upstreamRef ?? "origin"} (${status.ahead} local ${status.ahead === 1 ? "commit" : "commits"} ahead).`
+                      : `Up to date with ${status.upstreamRef ?? "origin"}.`}
                 </p>
               )}
               <div className="upstream-actions">

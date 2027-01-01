@@ -53,6 +53,15 @@ their existing behavior. To change a GitHub checkout's channel, use
 the folder or restarting the app. A separate upstream watch or fork remote
 continues to take precedence.
 
+For a Git-tracked Pocket, choose **Updates → Upstream branch** to preview
+another branch on the active remote. If you use **Stable releases**, switch
+to **Latest commits** first. Pockets remembers the choice locally for that
+remote. Choose **Automatic** to resume normal Git branch detection.
+
+Selecting a branch fetches its commits for review and leaves the checked-out
+branch and files unchanged. **Pull update** fast-forwards the current local
+branch when safe. Choose **Update** to deploy the change.
+
 ## `catalog.json` format
 
 Create `catalog.json` at the root of `runpockets/pockets-hub` on the `main`

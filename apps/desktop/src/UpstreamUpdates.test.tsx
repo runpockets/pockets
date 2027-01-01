@@ -275,6 +275,7 @@ describe("UpstreamUpdates", () => {
       expect(invokeMock).toHaveBeenCalledWith("pull_project_upstream", {
         id: "p-1",
         mode: "fastForward",
+        expectedRef: "origin/main",
       }),
     );
     expect(onPulled).toHaveBeenCalledTimes(1);
@@ -356,6 +357,7 @@ describe("UpstreamUpdates", () => {
       expect(invokeMock).toHaveBeenCalledWith("pull_project_upstream", {
         id: "p-1",
         mode: "replaceWithUpstream",
+        expectedRef: "origin/main",
       }),
     );
     expect(onPulled).toHaveBeenCalledTimes(1);
@@ -806,6 +808,7 @@ it("changes the update channel without pulling or rebuilding", async () => {
     "Update channel",
   )) as HTMLSelectElement;
   expect(select.value).toBe("stable");
+  expect(screen.queryByLabelText("Upstream branch")).toBeNull();
   fireEvent.change(select, { target: { value: "commits" } });
   await waitFor(() => expect(select.value).toBe("commits"));
   expect(invokeMock).toHaveBeenCalledWith("set_update_channel", {
@@ -817,4 +820,122 @@ it("changes the update channel without pulling or rebuilding", async () => {
     force: true,
   });
   expect(invokeMock).toHaveBeenCalledTimes(3);
+});
+
+describe("Upstream branch picker", () => {
+  const automatic = {
+    ...UPDATE_AVAILABLE,
+    mode: "git",
+    remote: "origin",
+    channel: "commits",
+  } satisfies UpstreamStatus;
+
+  it("previews a branch without pulling, then pulls the displayed ref", async () => {
+    const preview = {
+      ...automatic,
+      updateBranch: "feature/preview",
+      upstreamRef: "origin/feature/preview",
+      notes: ["Preview feature"],
+    };
+    invokeMock
+      .mockResolvedValueOnce(automatic)
+      .mockResolvedValueOnce(["feature/preview", "main"])
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ updated: true, currentCommit: "ff7" })
+      .mockResolvedValueOnce({ ...preview, state: "upToDate", behind: 0 });
+    render(<UpstreamUpdates projectId="p1" built workingDigest="abc" />);
+    const option = await screen.findByRole("option", {
+      name: "origin/feature/preview",
+    });
+    const picker = screen.getByLabelText(
+      "Upstream branch",
+    ) as HTMLSelectElement;
+    expect(picker.selectedOptions[0].textContent).toBe(
+      "Automatic (origin/main)",
+    );
+    expect(invokeMock).toHaveBeenCalledWith("list_update_branches", {
+      id: "p1",
+      remote: "origin",
+    });
+    fireEvent.change(picker, {
+      target: { value: (option as HTMLOptionElement).value },
+    });
+    await screen.findByText("Preview feature");
+    expect(picker.value).toBe("feature/preview");
+    expect(invokeMock).toHaveBeenCalledWith("set_update_branch", {
+      id: "p1",
+      remote: "origin",
+      branch: "feature/preview",
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(4);
+    fireEvent.click(screen.getByRole("button", { name: "Pull update" }));
+    await screen.findByText("Up to date with origin/feature/preview.");
+    expect(invokeMock).toHaveBeenCalledWith("pull_project_upstream", {
+      id: "p1",
+      mode: "fastForward",
+      expectedRef: "origin/feature/preview",
+    });
+  });
+
+  it("can reset a deleted fork branch to automatic and clears replace confirmation", async () => {
+    invokeMock
+      .mockResolvedValueOnce({
+        ...UPDATE_AVAILABLE,
+        state: "diverged",
+        ahead: 1,
+        remote: "upstream",
+        upstreamRef: "upstream/preview",
+        updateBranch: "preview",
+      })
+      .mockResolvedValueOnce(["main"])
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        ...UPDATE_AVAILABLE,
+        remote: "upstream",
+        upstreamRef: "upstream/main",
+      });
+    render(<UpstreamUpdates projectId="p1" built workingDigest="abc" />);
+    await screen.findByText(/no longer on the remote/);
+    const picker = screen.getByLabelText(
+      "Upstream branch",
+    ) as HTMLSelectElement;
+    expect(picker.value).toBe("preview");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Replace with upstream…" }),
+    );
+    expect(
+      screen.getByRole("group", { name: "Confirm replace with upstream" }),
+    ).toBeTruthy();
+    fireEvent.change(picker, { target: { value: "" } });
+    await screen.findByText("Automatic (upstream/main)");
+    expect(invokeMock).toHaveBeenCalledWith("set_update_branch", {
+      id: "p1",
+      remote: "upstream",
+      branch: null,
+    });
+    expect(
+      screen.queryByRole("group", { name: "Confirm replace with upstream" }),
+    ).toBeNull();
+  });
+
+  it("retries listing on check and keeps the last selection after a failed fetch", async () => {
+    invokeMock
+      .mockResolvedValueOnce(automatic)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(automatic)
+      .mockResolvedValueOnce(["beta", "main"])
+      .mockRejectedValueOnce(new Error("branch was deleted"));
+    render(<UpstreamUpdates projectId="p1" built workingDigest="abc" />);
+    await screen.findByText(/Could not list branches/);
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByRole("option", { name: "origin/beta" });
+    const picker = screen.getByLabelText(
+      "Upstream branch",
+    ) as HTMLSelectElement;
+    fireEvent.change(picker, { target: { value: "beta" } });
+    await screen.findByText("branch was deleted");
+    expect(picker.value).toBe("");
+    expect(picker.disabled).toBe(false);
+  });
 });

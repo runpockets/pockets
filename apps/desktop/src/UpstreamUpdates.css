@@ -227,10 +227,21 @@
 }
 
 .upstream-channel {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 8.5em minmax(0, 22em);
+  min-width: 0;
   gap: var(--space-8);
   align-items: center;
   font-size: 13px;
   color: var(--text-2);
+}
+
+.upstream-channel select {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.upstream-body code,
+.upstream-source {
+  overflow-wrap: anywhere;
 }
