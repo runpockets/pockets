@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+unset POCKETS_RELEASE_NOTES_FILE
 
 # Exercise real pushes without touching the developer's refs or GitHub.
 root=$(git rev-parse --show-toplevel)
@@ -68,6 +69,7 @@ test -z "$(git tag -l)"
 response=$(printf '{"workflow_runs":[{"head_sha":"%s","status":"completed","conclusion":"success"}]}' "$expected")
 sh scripts/release-tag.sh v1.0.0
 test "$(git rev-parse 'v1.0.0^{commit}')" = "$expected"
+test "$(git tag -l --format='%(contents)' v1.0.0)" = "Release v1.0.0"
 success=$response
 response=$(printf '{"workflow_runs":[{"head_sha":"%s","status":"queued","conclusion":null}]}' "$expected")
 reject git push -q origin refs/tags/v1.0.0
@@ -124,5 +126,12 @@ grep -q 'out of sync' "$scratch/output"
 sh scripts/sync-hub.sh --dir "$scratch/pockets-hub" --push
 grep -q '"repo":"example/live-entry"' "$scratch/pockets-hub/catalog.json"
 sh scripts/sync-hub.sh --check --dir "$scratch/pockets-hub"
+export POCKETS_RELEASE_NOTES_FILE="$scratch/notes for users.md"
+reject sh scripts/release-tag.sh v1.0.1
+echo 'Draft' > "$POCKETS_RELEASE_NOTES_FILE"
+reject sh scripts/release-tag.sh v1.0.1
+test -z "$(git tag -l v1.0.1)"
+printf '%s\n' '- Queue multiple updates.' '- Choose a branch in Updates.' > "$POCKETS_RELEASE_NOTES_FILE"
 sh scripts/release-tag.sh v1.0.1
+test "$(git tag -l --format='%(contents)' v1.0.1)" = "$(printf 'Release v1.0.1\n\n'; cat "$POCKETS_RELEASE_NOTES_FILE")"
 git push -q origin refs/tags/v1.0.1
