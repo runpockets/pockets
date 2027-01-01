@@ -96,7 +96,7 @@ Use a trusted network. Anyone on the subnet can connect, and the Pocket is respo
 
 ### Open a Pocket to people outside your network
 
-Use your own Cloudflare account to give a Pocket a public address with email sign-in. Visitors need only a browser. See [Open a Pocket with Cloudflare](docs/public-access-cloudflare.md).
+Use your own Cloudflare account to give a Pocket a public address with email sign-in. Visitors need only a browser. For regular use, set up a permanent address on your own domain. Temporary links with email sign-in currently have a Cloudflare problem that can sign visitors out within seconds. See [Open a Pocket with Cloudflare](docs/public-access-cloudflare.md) for setup and troubleshooting.
 
 ---
 
