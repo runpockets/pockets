@@ -49,7 +49,11 @@ We're looking for practical, clean, local-first Pockets for [Pockets Hub](https:
 
 ## Releasing the Pockets app
 
-The update dialog displays the first six bullets from the GitHub release. Write commit subjects for users when using `feat`, `fix`, `perf`, `security` or `sec`. Add a `Release-note: Your sentence here.` trailer to give a change friendlier wording, or `Release-note: none` to skip it. Use `ci` for runner and workflow maintenance. The full changelog still links to every commit. Hand-written bullets on an annotated release tag take precedence over generated highlights.
+The update dialog displays up to six bullets from the GitHub release. Handwritten bullets on an annotated release tag take precedence over generated highlights. Use fewer when there’s less to say. The full changelog links to every commit.
+
+- Lead with new capabilities, important fixes, security changes and any steps users need to take. Combine related changes into one short bullet.
+- Include UI changes that make a task possible or remove a real obstacle, such as choosing an upstream branch or fixing a keyboard navigation problem. Skip minor changes to colors, spacing, alignment, labels and icons.
+- Automatic highlights come from `feat`, `fix`, `perf`, `security` and `sec` commits. Use `style:` for cosmetic changes or add a `Release-note: none` trailer to skip a commit. For mixed changes, use a trailer such as `Release-note: Choose which branch to follow for updates.` Use `ci` for runner and workflow maintenance.
 
 ### Mac mini shortcut
 

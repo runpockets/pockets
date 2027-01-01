@@ -44,12 +44,12 @@ class ReleaseNotesTests(unittest.TestCase):
         return generate("v0.9.1", "runpockets/pockets")
 
     def test_v091_lightweight_tag_never_leaks_runner_subject_or_hashes(self):
-        self.commit("fix(ui): keep Hub cards aligned")
+        self.commit("fix(ui): restore keyboard navigation in the Hub")
         self.commit("security(hub): check Compose overrides")
         self.commit("ci: use the Mac mini runner")
         body = self.notes()
         self.assertEqual([s for s in body.splitlines() if s.startswith("- ")],
-                         ["- Keep Hub cards aligned", "- Check Compose overrides"])
+                         ["- Restore keyboard navigation in the Hub", "- Check Compose overrides"])
         self.assertNotIn("runner", body)
         self.assertNotIn("old feature", body)
         self.assertIn("brew upgrade", body)
@@ -74,6 +74,16 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("- Find Pockets faster.", body)
         self.assertNotIn("implementation details", body)
         self.assertNotIn("invisible fix", body)
+
+    def test_ui_polish_stays_in_the_changelog(self):
+        self.commit("style(ui): adjust memory bar colors")
+        self.commit("fix(ui): align Hub cards\n\nRelease-note: none")
+        self.commit("feat(ui): add branch picker and adjust spacing\n\n"
+                    "Release-note: Choose which branch to follow for updates.")
+        body = self.notes()
+        self.assertEqual([s for s in body.splitlines() if s.startswith("- ")],
+                         ["- Choose which branch to follow for updates."])
+        self.assertIn("compare/v0.9.0...v0.9.1", body)
 
     def test_hand_written_notes_replace_generated_bullets(self):
         self.commit("feat: generated item")
