@@ -312,6 +312,13 @@ struct PublishArgs {
 }
 
 #[derive(Deserialize)]
+struct UpdateBranchArgs {
+    id: String,
+    remote: String,
+    branch: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ChannelArgs {
     id: String,
     channel: upstream::UpdateChannel,
@@ -424,6 +431,7 @@ struct PullUpstreamArgs {
     id: String,
     #[serde(default = "default_pull_mode")]
     mode: upstream::PullMode,
+    expected_ref: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -613,6 +621,8 @@ pub async fn dispatch(
         | "inspect_github_repo"
         | "prepare_release"
         | "publish_release"
+        | "list_update_branches"
+        | "set_update_branch"
         | "set_update_channel"
         | "add_hub_pocket"
         | "add_github_pocket"
@@ -1277,6 +1287,14 @@ async fn dispatch_hub_and_upstream(
                 releases::publish_release(ctx, &args.id, args.plan, args.title, args.notes).await?,
             )
         }
+        "list_update_branches" => {
+            let args: UpdateBranchArgs = parse_args(body)?;
+            to_json(upstream::list_update_branches(ctx, &args.id, &args.remote).await?)
+        }
+        "set_update_branch" => {
+            let args: UpdateBranchArgs = parse_args(body)?;
+            to_json(upstream::set_update_branch(ctx, &args.id, &args.remote, args.branch).await?)
+        }
         "set_update_channel" => {
             let args: ChannelArgs = parse_args(body)?;
             to_json(upstream::set_update_channel(ctx, &args.id, args.channel).await?)
@@ -1360,7 +1378,15 @@ async fn dispatch_hub_and_upstream(
 
         "pull_project_upstream" => {
             let args: PullUpstreamArgs = parse_args(body)?;
-            to_json(upstream::pull_project_upstream(ctx, &args.id, args.mode).await?)
+            to_json(
+                upstream::pull_project_upstream_checked(
+                    ctx,
+                    &args.id,
+                    args.mode,
+                    args.expected_ref,
+                )
+                .await?,
+            )
         }
 
         "watch_project_upstream" => {

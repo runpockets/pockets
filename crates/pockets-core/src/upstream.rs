@@ -151,6 +151,12 @@ pub struct SourceUpstreamStatus {
 pub struct UpstreamStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<UpdateChannel>,
+    /// Remote eligible for commit tracking. Absent for releases and watches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// Explicit Pocket override, independent of the checked-out branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_branch: Option<String>,
     pub state: UpstreamState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<UpstreamMode>,
@@ -203,6 +209,8 @@ impl UpstreamStatus {
             state,
             mode: None,
             channel: None,
+            remote: None,
+            update_branch: None,
             repo: None,
             repo_url: None,
             origin_repo: None,
@@ -420,18 +428,175 @@ fn update_channel(git_bin: &Path, folder: &Path) -> Result<UpdateChannel, String
     }
 }
 
+struct GitTracking {
+    remote: &'static str,
+    stable: Option<GitHubRepo>,
+    branch: Option<String>,
+}
+
+impl GitTracking {
+    async fn fetch_commits(&self, bin: &Path, folder: &Path) -> Result<(), String> {
+        // Hub and GitHub installs use --single-branch. Explicitly fetch the chosen
+        // head without rewriting the user's fetch refspec or branch tracking.
+        let spec = self
+            .branch
+            .as_ref()
+            .map(|branch| format!("+refs/heads/{branch}:refs/remotes/{}/{branch}", self.remote));
+        run_git_fetch(bin, folder, self.remote, spec.as_deref()).await?;
+        mark_fetched(folder, self.remote);
+        Ok(())
+    }
+
+    fn commit_ref(&self, bin: &Path, folder: &Path, local: Option<&str>) -> Option<String> {
+        match &self.branch {
+            Some(branch) => Some(format!("refs/remotes/{}/{branch}", self.remote)),
+            None => resolve_upstream_ref(bin, folder, self.remote, local),
+        }
+    }
+}
+
+fn branch_key(remote: &str) -> String {
+    format!("pockets.{remote}.updateBranch")
+}
+
+fn selectable_branch(branch: &str) -> bool {
+    is_safe_git_ref(branch) && !branch.eq_ignore_ascii_case("HEAD") && !branch.starts_with("refs/")
+}
+
+fn validate_update_branch(bin: &Path, folder: &Path, branch: &str) -> Result<(), String> {
+    if !selectable_branch(branch)
+        || git::run(
+            bin,
+            folder,
+            &["check-ref-format", &format!("refs/heads/{branch}")],
+        )
+        .is_err()
+    {
+        return Err("Invalid upstream branch name.".into());
+    }
+    Ok(())
+}
+
 fn git_tracking(
     bin: &Path,
     folder: &Path,
     remote: &'static str,
     url: &str,
-) -> Result<(&'static str, Option<GitHubRepo>), String> {
+) -> Result<GitTracking, String> {
     let stable = if remote == "origin" && update_channel(bin, folder)? == UpdateChannel::Stable {
         Some(parse_git_remote_github_repo(url).ok_or("Stable updates require a GitHub origin.")?)
     } else {
         None
     };
-    Ok((remote, stable))
+    let branch = if stable.is_none() {
+        let value = git::run_text(
+            bin,
+            folder,
+            &[
+                "config",
+                "--local",
+                "--default",
+                "",
+                "--get",
+                &branch_key(remote),
+            ],
+        )?;
+        if value.is_empty() {
+            None
+        } else {
+            validate_update_branch(bin, folder, &value)?;
+            Some(value)
+        }
+    } else {
+        None
+    };
+    Ok(GitTracking {
+        remote,
+        stable,
+        branch,
+    })
+}
+
+async fn branch_repository(
+    ctx: &AppContext,
+    id: &str,
+    remote: &str,
+) -> Result<(PathBuf, PathBuf, &'static str), String> {
+    let store = ctx.store();
+    let id = id.to_owned();
+    let expected = remote.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let folder = development::folder(&store, &id)?;
+        let bin = git::find_git().ok_or("Git is required to select a branch.")?;
+        let (remote, _) =
+            select_git_remote(&bin, &folder).ok_or("No Git remote for this Pocket.")?;
+        if remote != expected
+            || read_watch(&store, &id)?.is_some()
+            || (remote == "origin" && update_channel(&bin, &folder)? == UpdateChannel::Stable)
+        {
+            return Err("The update source changed. Check for updates again.".to_owned());
+        }
+        Ok((bin, folder, remote))
+    })
+    .await
+    .map_err(|_| "Reading the update source was interrupted.".to_owned())?
+}
+
+pub async fn list_update_branches(
+    ctx: &AppContext,
+    id: &str,
+    remote: &str,
+) -> Result<Vec<String>, String> {
+    let (bin, folder, remote) = branch_repository(ctx, id, remote).await?;
+    let output = run_remote_git(&bin, &folder, &["ls-remote", "--heads", remote]).await?;
+    let mut branches: Vec<_> = output
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            std::str::from_utf8(line)
+                .ok()?
+                .split_once("\trefs/heads/")
+                .map(|(_, name)| name)
+        })
+        .filter(|name| selectable_branch(name))
+        .map(str::to_owned)
+        .collect();
+    branches.sort();
+    Ok(branches)
+}
+
+pub async fn set_update_branch(
+    ctx: &AppContext,
+    id: &str,
+    remote: &str,
+    branch: Option<String>,
+) -> Result<(), String> {
+    let _guard = ctx.controller.lifecycle_guard().await?;
+    let (bin, folder, remote) = branch_repository(ctx, id, remote).await?;
+    if let Some(name) = &branch {
+        validate_update_branch(&bin, &folder, name)?;
+    }
+    let tracking = GitTracking {
+        remote,
+        stable: None,
+        branch,
+    };
+    // A deleted branch or failed fetch must leave the previous selection intact.
+    tracking.fetch_commits(&bin, &folder).await?;
+    tokio::task::spawn_blocking(move || {
+        git::run(
+            &bin,
+            &folder,
+            &[
+                "config",
+                "--local",
+                &branch_key(remote),
+                tracking.branch.as_deref().unwrap_or(""),
+            ],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Saving the update branch was interrupted.".to_owned())?
 }
 
 pub async fn set_update_channel(
@@ -532,6 +697,12 @@ async fn run_git_fetch(
     remote: &str,
     spec: Option<&str>,
 ) -> Result<(), String> {
+    let mut args = vec!["fetch", "--no-tags", "--quiet", remote];
+    args.extend(spec);
+    run_remote_git(git_bin, folder, &args).await.map(|_| ())
+}
+
+async fn run_remote_git(git_bin: &Path, folder: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(git_bin);
     cmd.arg("-C")
         .arg(folder)
@@ -548,12 +719,8 @@ async fn run_git_fetch(
             "protocol.ext.allow=never",
             "-c",
             "submodule.recurse=false",
-            "fetch",
-            "--no-tags",
-            "--quiet",
-            remote,
         ])
-        .args(spec)
+        .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -569,7 +736,7 @@ async fn run_git_fetch(
 
     let child = cmd
         .spawn()
-        .map_err(|err| format!("Could not start git fetch: {err}"))?;
+        .map_err(|err| format!("Could not start git {}: {err}", args[0]))?;
     let output = tokio::time::timeout(FETCH_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| {
@@ -578,7 +745,7 @@ async fn run_git_fetch(
                 FETCH_TIMEOUT.as_secs()
             )
         })?
-        .map_err(|err| format!("Could not finish git fetch: {err}"))?;
+        .map_err(|err| format!("Could not finish git {}: {err}", args[0]))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -589,7 +756,7 @@ async fn run_git_fetch(
             .trim();
         return Err(first_line.to_owned());
     }
-    Ok(())
+    Ok(output.stdout)
 }
 
 fn is_standalone_git_root(git_bin: &Path, folder: &Path) -> bool {
@@ -996,11 +1163,16 @@ fn inspect_local_upstream(
     project: &Project,
     fetch_error: Option<String>,
     stable: Option<StableTarget>,
+    tracking: GitTracking,
 ) -> Result<UpstreamStatus, String> {
     let Some((remote_name, remote_url)) = select_git_remote(git_bin, folder) else {
         return Ok(UpstreamStatus::empty(UpstreamState::NoRemote));
     };
 
+    if remote_name != tracking.remote {
+        return Err("The update remote changed. Check for updates again.".into());
+    }
+    let remote = stable.is_none().then(|| remote_name.to_owned());
     let gh = parse_git_remote_github_repo(&remote_url);
     let repo = gh.as_ref().map(|r| r.display_slug());
     let repo_url = gh.as_ref().map(|r| r.html_url());
@@ -1016,20 +1188,23 @@ fn inspect_local_upstream(
     let Some(upstream_ref) = stable
         .as_ref()
         .map(|t| t.commit.clone())
-        .or_else(|| resolve_upstream_ref(git_bin, folder, remote_name, branch.as_deref()))
+        .or_else(|| tracking.commit_ref(git_bin, folder, branch.as_deref()))
+        .filter(|reference| {
+            tracking.branch.is_none() || git_ref_exists(git_bin, folder, reference)
+        })
     else {
         return Ok(UpstreamStatus {
-            state: if channel.is_some() {
-                UpstreamState::UpToDate
-            } else {
-                UpstreamState::NoRemote
-            },
+            state: UpstreamState::UpToDate,
+            mode: Some(UpstreamMode::Git),
+            remote,
+            update_branch: tracking.branch,
             channel,
             repo,
             repo_url,
             branch,
-            fetch_error,
-            ..UpstreamStatus::empty(UpstreamState::NoRemote)
+            fetch_error: fetch_error
+                .or_else(|| Some("No tracking branch found. Choose an upstream branch.".into())),
+            ..UpstreamStatus::empty(UpstreamState::UpToDate)
         });
     };
 
@@ -1070,6 +1245,8 @@ fn inspect_local_upstream(
         state,
         mode: Some(UpstreamMode::Git),
         channel,
+        remote,
+        update_branch: tracking.branch,
         release_name: stable.as_ref().and_then(|t| t.release.name.clone()),
         release_url: stable.as_ref().and_then(|t| {
             repo_url
@@ -1082,7 +1259,7 @@ fn inspect_local_upstream(
         origin_repo: None,
         origin_repo_url: None,
         branch,
-        upstream_ref: Some(upstream_ref),
+        upstream_ref: Some(upstream_ref.trim_start_matches("refs/remotes/").to_owned()),
         local_commit,
         upstream_commit,
         ahead,
@@ -1722,6 +1899,8 @@ fn evaluate_watched_status(
     Ok(UpstreamStatus {
         state,
         channel: None,
+        remote: None,
+        update_branch: None,
         mode: Some(UpstreamMode::Watch),
         repo: Some(watch.slug()),
         repo_url: Some(watch.html_url()),
@@ -2706,6 +2885,7 @@ async fn check_project_upstream_inner(
                 return Ok((project, Some(folder), None, None, watched, live_sources));
             };
             let git_remote = select_git_remote(&git_bin, &folder)
+                .filter(|_| watched.is_none())
                 .map(|(name, url)| git_tracking(&git_bin, &folder, name, &url))
                 .transpose()?;
             Ok((
@@ -2740,14 +2920,13 @@ async fn check_project_upstream_inner(
             .await;
         }
 
-        if let (Some((remote_name, stable_repo)), Some(folder), Some(git_bin)) =
-            (git_remote, folder, git_bin)
-        {
-            if let Some(repo) = stable_repo {
+        if let (Some(tracking), Some(folder), Some(git_bin)) = (git_remote, folder, git_bin) {
+            let remote_name = tracking.remote;
+            if let Some(repo) = &tracking.stable {
                 let target = match stable_target(
                     &git_bin,
                     &folder,
-                    &repo,
+                    repo,
                     api_base,
                     allow_remote,
                     force,
@@ -2769,7 +2948,14 @@ async fn check_project_upstream_inner(
                     }
                 };
                 return tokio::task::spawn_blocking(move || {
-                    inspect_local_upstream(&git_bin, &folder, &project, None, Some(target))
+                    inspect_local_upstream(
+                        &git_bin,
+                        &folder,
+                        &project,
+                        None,
+                        Some(target),
+                        tracking,
+                    )
                 })
                 .await
                 .map_err(|_| "Reading the stable release was interrupted.".to_owned())?;
@@ -2777,19 +2963,13 @@ async fn check_project_upstream_inner(
             let fetch_error = if allow_remote
                 && should_fetch_with_cooldown(&folder, remote_name, force, cooldown)
             {
-                match run_git_fetch(&git_bin, &folder, remote_name, None).await {
-                    Ok(()) => {
-                        mark_fetched(&folder, remote_name);
-                        None
-                    }
-                    Err(err) => Some(err),
-                }
+                tracking.fetch_commits(&git_bin, &folder).await.err()
             } else {
                 None
             };
 
             return tokio::task::spawn_blocking(move || {
-                inspect_local_upstream(&git_bin, &folder, &project, fetch_error, None)
+                inspect_local_upstream(&git_bin, &folder, &project, fetch_error, None, tracking)
             })
             .await
             .map_err(|_| "Reading upstream status was interrupted.".to_owned())?;
@@ -3009,7 +3189,16 @@ pub async fn pull_project_upstream(
     project_id: &str,
     mode: PullMode,
 ) -> Result<UpstreamPullResult, String> {
-    pull_from_api_base(ctx, project_id, mode, GITHUB_API_BASE).await
+    pull_project_upstream_checked(ctx, project_id, mode, None).await
+}
+
+pub async fn pull_project_upstream_checked(
+    ctx: &AppContext,
+    project_id: &str,
+    mode: PullMode,
+    expected_ref: Option<String>,
+) -> Result<UpstreamPullResult, String> {
+    pull_from_api_base(ctx, project_id, mode, GITHUB_API_BASE, expected_ref).await
 }
 
 async fn pull_from_api_base(
@@ -3017,6 +3206,7 @@ async fn pull_from_api_base(
     project_id: &str,
     mode: PullMode,
     api: &str,
+    expected_ref: Option<String>,
 ) -> Result<UpstreamPullResult, String> {
     let _lifecycle = ctx.controller.lifecycle_guard().await?;
     let _building = ctx
@@ -3026,7 +3216,7 @@ async fn pull_from_api_base(
 
     let store = ctx.store();
     let pid = project_id.to_owned();
-    let (project, folder, git_bin, (remote_name, stable_repo)) = tokio::task::spawn_blocking(move || {
+    let (project, folder, git_bin, tracking) = tokio::task::spawn_blocking(move || {
         let project = store.load(&pid)?;
         if read_watch(&store, &project.id)?.is_some() {
             return Err(
@@ -3057,15 +3247,14 @@ async fn pull_from_api_base(
     .await
     .map_err(|_| "Preparing the upstream pull was interrupted.".to_owned())??;
 
-    let stable_commit = if let Some(repo) = stable_repo {
+    let stable_commit = if let Some(repo) = &tracking.stable {
         Some(
-            stable_target(&git_bin, &folder, &repo, api, true, true, FETCH_COOLDOWN)
+            stable_target(&git_bin, &folder, repo, api, true, true, FETCH_COOLDOWN)
                 .await?
                 .commit,
         )
     } else {
-        run_git_fetch(&git_bin, &folder, remote_name, None).await?;
-        mark_fetched(&folder, remote_name);
+        tracking.fetch_commits(&git_bin, &folder).await?;
         None
     };
 
@@ -3074,9 +3263,12 @@ async fn pull_from_api_base(
         let branch = git::run_text(&git_bin, &folder, &["symbolic-ref", "--short", "-q", "HEAD"])
             .ok()
             .filter(|b| !b.is_empty());
-        let upstream_ref = stable_commit.or_else(|| resolve_upstream_ref(&git_bin, &folder, remote_name, branch.as_deref()))
+        let upstream_ref = stable_commit.or_else(|| tracking.commit_ref(&git_bin, &folder, branch.as_deref()))
             .ok_or("Could not determine the upstream tracking branch for this Pocket.")?;
 
+        if expected_ref.as_deref().is_some_and(|expected| expected != upstream_ref.trim_start_matches("refs/remotes/")) {
+            return Err("The update source changed. Check for updates before pulling.".into());
+        }
         let prev_full = git::run_text(&git_bin, &folder, &["rev-parse", "HEAD"])?;
         let prev_short = git::run_text(&git_bin, &folder, &["rev-parse", "--short", "HEAD"])?;
         let (ahead, behind) = parse_ahead_behind(&git_bin, &folder, &upstream_ref)?;
@@ -3300,6 +3492,109 @@ mod tests {
             user_dir,
             project,
         }
+    }
+
+    #[tokio::test]
+    async fn branch_picker_fetches_and_pulls_a_non_default_head_in_a_single_branch_clone() {
+        let fx = setup_shallow_clone_fixture();
+        let id = &fx.project.id;
+        let dir = &fx.user_dir;
+        let head = git_cmd(dir, &["rev-parse", "HEAD"]);
+        let fetch = git_cmd(dir, &["config", "remote.origin.fetch"]);
+        std::fs::write(fx.author.join("server.js"), "preview").unwrap();
+        git_cmd(&fx.author, &["commit", "-am", "Preview changes"]);
+        git_cmd(&fx.author, &["push", "origin", "HEAD:feature/preview"]);
+        assert_eq!(
+            list_update_branches(&fx.ctx, id, "origin").await.unwrap(),
+            ["feature/preview", "main"]
+        );
+        set_update_branch(&fx.ctx, id, "origin", Some("feature/preview".into()))
+            .await
+            .unwrap();
+        assert_eq!(git_cmd(dir, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_cmd(dir, &["config", "remote.origin.fetch"]), fetch);
+        let preview = check_project_upstream(&fx.ctx, id, false).await.unwrap();
+        assert_eq!(preview.branch.as_deref(), Some("main"));
+        assert_eq!(preview.update_branch.as_deref(), Some("feature/preview"));
+        assert_eq!(
+            preview.upstream_ref.as_deref(),
+            Some("origin/feature/preview")
+        );
+        assert_eq!(preview.behind, 1);
+        assert!(pull_project_upstream_checked(
+            &fx.ctx,
+            id,
+            PullMode::ReplaceWithUpstream,
+            Some("origin/main".into())
+        )
+        .await
+        .unwrap_err()
+        .contains("source changed"));
+        assert_eq!(git_cmd(dir, &["rev-parse", "HEAD"]), head);
+
+        std::fs::write(fx.author.join("server.js"), "newer preview").unwrap();
+        git_cmd(&fx.author, &["commit", "-am", "Second preview"]);
+        git_cmd(&fx.author, &["push", "origin", "HEAD:feature/preview"]);
+        assert_eq!(
+            check_project_upstream(&fx.ctx, id, true)
+                .await
+                .unwrap()
+                .behind,
+            2
+        );
+        let pulled =
+            pull_project_upstream_checked(&fx.ctx, id, PullMode::FastForward, preview.upstream_ref)
+                .await
+                .unwrap();
+        assert!(pulled.updated);
+        assert_eq!(
+            git_cmd(dir, &["rev-parse", "HEAD"]),
+            git_cmd(&fx.author, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            git_cmd(dir, &["rev-parse", "--abbrev-ref", "@{u}"]),
+            "origin/main"
+        );
+        set_update_branch(&fx.ctx, id, "origin", None)
+            .await
+            .unwrap();
+        let auto = check_project_upstream(&fx.ctx, id, false).await.unwrap();
+        assert_eq!(auto.update_branch, None);
+        assert_eq!(auto.upstream_ref.as_deref(), Some("origin/main"));
+    }
+
+    #[tokio::test]
+    async fn fork_selection_rejects_invalid_and_deleted_branches_without_falling_back() {
+        let fx = setup_shallow_clone_fixture();
+        let id = &fx.project.id;
+        let dir = &fx.user_dir;
+        let url = git_cmd(dir, &["remote", "get-url", "origin"]);
+        git_cmd(dir, &["remote", "add", "upstream", &url]);
+        git_cmd(&fx.author, &["push", "origin", "HEAD:beta"]);
+        assert!(list_update_branches(&fx.ctx, id, "origin").await.is_err());
+        set_update_branch(&fx.ctx, id, "upstream", Some("beta".into()))
+            .await
+            .unwrap();
+        for name in ["HEAD", "a:b", "*", "main..beta", "--all", "missing"] {
+            assert!(
+                set_update_branch(&fx.ctx, id, "upstream", Some(name.into()))
+                    .await
+                    .is_err()
+            );
+        }
+        git_cmd(&fx.author, &["push", "origin", "--delete", "beta"]);
+        let status = check_project_upstream(&fx.ctx, id, true).await.unwrap();
+        assert_eq!(status.remote.as_deref(), Some("upstream"));
+        assert_eq!(status.upstream_ref.as_deref(), Some("upstream/beta"));
+        assert!(status.fetch_error.is_some());
+        assert!(pull_project_upstream(&fx.ctx, id, PullMode::FastForward)
+            .await
+            .is_err());
+        set_update_branch(&fx.ctx, id, "upstream", None)
+            .await
+            .unwrap();
+        let auto = check_project_upstream(&fx.ctx, id, false).await.unwrap();
+        assert_eq!(auto.upstream_ref.as_deref(), Some("upstream/main"));
     }
 
     #[tokio::test]
@@ -3631,6 +3926,12 @@ mod tests {
             .await
             .unwrap();
         let initial = check().await.unwrap();
+        assert_eq!(initial.remote, None);
+        assert!(
+            set_update_branch(&fx.ctx, id, "origin", Some("main".into()))
+                .await
+                .is_err()
+        );
         assert_eq!(initial.fetch_error, None);
         assert_eq!(initial.state, UpstreamState::UpToDate);
         routes.lock().unwrap()[0].2 =
@@ -3640,7 +3941,7 @@ mod tests {
         assert_eq!(update.state, UpstreamState::UpdateAvailable, "{update:?}");
         assert_eq!(update.behind, 1);
         assert_eq!(update.notes, vec!["Published fix"]);
-        let pulled = pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api)
+        let pulled = pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api, None)
             .await
             .unwrap();
         assert!(pulled.updated);
@@ -3650,14 +3951,16 @@ mod tests {
         let missing = check().await.unwrap();
         assert!(missing.fetch_error.is_some());
         assert_eq!(missing.behind, 0);
-        assert!(pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api)
-            .await
-            .is_err());
+        assert!(
+            pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api, None)
+                .await
+                .is_err()
+        );
         set_update_channel(&fx.ctx, id, UpdateChannel::Commits)
             .await
             .unwrap();
         assert_eq!(check().await.unwrap().behind, 1);
-        pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api)
+        pull_from_api_base(&fx.ctx, id, PullMode::FastForward, &api, None)
             .await
             .unwrap();
         routes.lock().unwrap()[0].1 = 200;
